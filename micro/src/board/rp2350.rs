@@ -14,6 +14,8 @@
 mod usb;
 
 pub use usb::INTERRUPT;
+#[cfg(feature = "demo")]
+pub use usb::{forget_opened, opened};
 
 use super::{Masked, read, wait_for_interrupt, write};
 
@@ -214,9 +216,28 @@ fn say(text: &str) {
 }
 
 pub fn write_byte(byte: u8) {
-    if usb::write_byte(byte) {
-        return;
+    if !usb::write_byte(byte, true) {
+        write_uart(byte);
     }
+}
+
+/// The screen of the demonstration: only a terminal on USB, if one is
+/// there.
+#[cfg(feature = "demo")]
+pub fn write_terminal(byte: u8) {
+    usb::write_byte(byte, false);
+}
+
+/// The log of the demonstration, on UART0 alone. A line comes out whole,
+/// with nothing of the screen's in between for whoever sees both.
+#[cfg(feature = "demo")]
+pub fn write_log(bytes: &[u8]) {
+    usb::flush();
+    bytes.iter().for_each(|&b| write_uart(b));
+    let _ = wait(UART_FR, FR_BUSY, 0);
+}
+
+fn write_uart(byte: u8) {
     // A byte is 87 us on the line: a full FIFO has room soon, or the UART
     // is not running and the byte is lost.
     let _ = wait(UART_FR, FR_TXFF, 0);
@@ -269,11 +290,23 @@ pub fn now() -> u64 {
 /// Sleeps until then. The alarm compares the time's lower 32 bits for
 /// equality: one set for a moment already past would come 71 minutes late,
 /// hence the look at the clock after it is set. For a time further away
-/// than that it comes early, which `Platform::idle` allows.
+/// than that it comes early, which `Platform::idle` allows. Returns when
+/// something is typed: on USB by its interrupt, or looking for it on UART0
+/// a hundred times a second.
 pub fn idle(until: Option<u64>) {
     // A masked interrupt ends the sleep all the same, and is taken back
     // here: nothing handles it.
     let _masked = Masked::new();
+    // It came after the program looked, and its interrupt is over.
+    if usb::typed() || cfg!(feature = "demo") && usb::opened() {
+        return;
+    }
+    let until = if usb::open() {
+        until
+    } else {
+        let soon = now() + 10 * 10_000;
+        Some(until.map_or(soon, |u| u.min(soon)))
+    };
     let Some(until) = until else { return wait_for_interrupt() };
     let until = until.div_ceil(10);
     write(TIMER_ALARM0, until as u32);

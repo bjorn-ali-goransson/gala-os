@@ -28,6 +28,11 @@ pub fn write_byte(byte: u8) {
     write(DATA, byte.into());
 }
 
+/// Nobody types in QEMU.
+pub fn read_byte() -> Option<u8> {
+    None
+}
+
 pub fn now() -> u64 {
     systick::now()
 }

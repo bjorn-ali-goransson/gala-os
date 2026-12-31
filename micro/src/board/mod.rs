@@ -3,7 +3,7 @@
 //! flash. A board's module supplies
 //!
 //! - `init()`: its clocks, its console and its timer;
-//! - `write_byte(u8)`: the console;
+//! - `write_byte(u8)` and `read_byte() -> Option<u8>`: the console;
 //! - `now() -> u64`: 100 ns since the start, never going back;
 //! - `idle(until: Option<u64>)`: sleep until then, or less;
 //! - `exit(ok: bool) -> !`: the run's end.
@@ -13,10 +13,20 @@
 //! has its limit register, so a stack that overflows faults before it
 //! writes anything, and the handler can still say so.
 
+/// A line of the kernel's own.
+macro_rules! log {
+    ($($arg:tt)*) => {
+        // The console's writes do not fail.
+        let _ = write!($crate::board::Console, "micro: {}\r\n", format_args!($($arg)*));
+    };
+}
+
 #[cfg(not(feature = "rp2350"))]
 mod an505;
 #[cfg(feature = "rp2350")]
 mod rp2350;
+#[cfg(feature = "demo")]
+mod show;
 #[cfg_attr(feature = "rp2350", allow(dead_code))]
 mod systick;
 
@@ -31,6 +41,7 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use gala_micro::BOARD_PAGES;
+#[cfg(not(feature = "demo"))]
 use gala_micro::bar::Bar;
 use gala_micro::kernel::{KERNEL32, Kernel, Platform};
 use gala_micro::mem::{CodeCache, PAGE, Page};
@@ -245,29 +256,49 @@ impl Platform for Board {
     fn now(&mut self) -> u64 {
         chip::now()
     }
+    #[cfg(not(feature = "demo"))]
     fn write(&mut self, bytes: &[u8]) {
         bytes.iter().for_each(|&b| chip::write_byte(b));
+    }
+    #[cfg(feature = "demo")]
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| chip::write_terminal(b));
+    }
+    #[cfg(feature = "demo")]
+    fn log(&mut self, bytes: &[u8]) {
+        chip::write_log(bytes);
     }
     fn idle(&mut self, until: Option<u64>) {
         chip::idle(until);
     }
+    fn read(&mut self, buf: &mut [u8]) -> usize {
+        let typed = core::iter::from_fn(chip::read_byte);
+        buf.iter_mut().zip(typed).map(|(to, key)| *to = key).count()
+    }
+    /// The demonstration starts again for a terminal that has just come.
+    #[cfg(feature = "demo")]
+    fn stopped(&mut self) -> bool {
+        chip::opened()
+    }
 }
 
-/// The console, for the kernel's own lines.
+/// The console, for the kernel's own lines: in the demonstration they go
+/// to its log, and to the screen as well once the kernel has failed.
 struct Console;
 
 impl Write for Console {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        #[cfg(feature = "demo")]
+        {
+            chip::write_log(s.as_bytes());
+            if REPORTING.load(Relaxed) != 0 {
+                s.bytes().for_each(chip::write_terminal);
+            }
+        }
+        #[cfg(not(feature = "demo"))]
         s.bytes().for_each(chip::write_byte);
         Ok(())
     }
-}
-
-macro_rules! log {
-    ($($arg:tt)*) => {
-        // The console's writes do not fail.
-        let _ = write!(Console, "micro: {}\r\n", format_args!($($arg)*));
-    };
 }
 
 /// The program that runs, from 1 (0: none), for the report of a fault.
@@ -311,6 +342,15 @@ extern "C" fn main() -> ! {
     let pool = unsafe { &mut *POOL.0.get() };
     // SAFETY: as the pool.
     let cache = unsafe { &mut *DECODED.0.get() };
+    #[cfg(feature = "demo")]
+    show::run((pool, cache));
+    #[cfg(not(feature = "demo"))]
+    test((pool, cache))
+}
+
+/// Every program in flash once: the tests' run.
+#[cfg(not(feature = "demo"))]
+fn test((pool, cache): Memory<'_>) -> ! {
     let mut failed = 0;
     let mut board = Board;
     let mut bar = Bar::new(&mut board, 520);
@@ -325,7 +365,11 @@ extern "C" fn main() -> ! {
     for (n, program) in PROGRAMS.iter().enumerate() {
         RUNNING.store(n as u32 + 1, Relaxed);
         failed += if program.file.starts_with(b"\x7fELF") {
-            run_linux((&mut *pool, &mut *cache), &mut bar, &mut files, program)
+            let run = |run| {
+                let memory: Memory<'_> = (&mut *pool, &mut *cache);
+                run_linux(memory, &mut bar, &mut files, program, run) != 0
+            };
+            demo::LINUX.iter().map(run).map(u32::from).sum()
         } else if program.name == "edit.exe" {
             let run = |run| {
                 let memory: Memory<'_> = (&mut *pool, &mut *cache);
@@ -371,7 +415,7 @@ fn run_windows(
     let len = node.map_or(0, |n| files.read(n, 0, &mut text));
     let disk = [(name.unwrap_or(""), &text[..len])];
 
-    let mut typist = Script::new(board, run.keys);
+    let mut typist = script(board, run);
     let mut kernel = Kernel::new(pool, &mut typist);
     kernel.cache(cache);
     if let Some(file) = NTDLL {
@@ -391,11 +435,29 @@ fn run_windows(
             log!("{}: worked {ms} ms for {}", program.name, keys.escape_ascii());
         }
     }
+    say_end(program.name, &typist);
     if lost {
         log!("{}: no room to keep {}", program.name, name.unwrap_or(""));
         return 1;
     }
     status
+}
+
+/// What types: a person, too, in the demonstration.
+fn script<'a, P: Platform>(board: &'a mut P, run: &demo::Run) -> Script<'a, P> {
+    let script = Script::new(board, run.keys);
+    if cfg!(feature = "demo") { script.hands_over(demo::PATIENCE) } else { script }
+}
+
+/// What the script did not do itself.
+fn say_end<P: Platform>(name: &str, script: &Script<'_, P>) {
+    let (person, given_up) = script.end();
+    if person {
+        log!("{name}: a person typed, and the script stopped");
+    }
+    if given_up {
+        log!("{name}: ended: no key for {} s", demo::PATIENCE / 1000);
+    }
 }
 
 /// A file a Windows program wrote, for the next programs.
@@ -414,23 +476,21 @@ fn keep(files: &mut Drive, path: &str, size: u32, read: &dyn Fn(u32, &mut [u8]))
     done
 }
 
-/// BusyBox's part of the demonstration: how many of its runs failed.
 #[inline(never)]
 fn run_linux(
     memory: Memory<'_>,
     board: &mut impl Platform,
     files: &mut Drive,
     program: &'static Program,
+    run: &'static demo::Run,
 ) -> u32 {
     let (pool, cache) = memory;
-    let mut failed = 0;
-    for run in demo::LINUX {
-        let mut typist = Script::new(board, run.keys).pace(demo::PACE);
-        let name = run.args.first().unwrap_or(&program.name);
-        let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
-        failed += u32::from(linux::run(pool, Some(cache), &mut typist, files, &start).status != 0);
-    }
-    failed
+    let mut typist = script(board, run).pace(demo::PACE);
+    let name = run.args.first().unwrap_or(&program.name);
+    let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
+    let status = linux::run(pool, Some(cache), &mut typist, files, &start).status;
+    say_end(name, &typist);
+    status
 }
 
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:

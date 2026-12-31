@@ -105,6 +105,8 @@ pub struct Cdc {
     address: Option<u8>,
     configured: bool,
     open: bool,
+    /// A terminal opened the port since `opened` was last cleared.
+    opened: bool,
     /// The line coding: kept and given back, it means nothing here.
     line: [u8; 7],
     output: Ring<OUTPUT>,
@@ -134,6 +136,7 @@ impl Cdc {
             address: None,
             configured: false,
             open: false,
+            opened: false,
             line: [0x00, 0xc2, 0x01, 0x00, 0, 0, 8], // 115200 8N1
             output: Ring::NEW,
             input: Ring::NEW,
@@ -151,6 +154,20 @@ impl Cdc {
     /// A terminal has the port open (it raised DTR).
     pub fn open(&self) -> bool {
         self.configured && self.open
+    }
+
+    /// A terminal has opened the port since `forget_opened`.
+    pub fn opened(&self) -> bool {
+        self.opened
+    }
+
+    pub fn forget_opened(&mut self) {
+        self.opened = false;
+    }
+
+    /// What was typed waits to be read.
+    pub fn typed(&self) -> bool {
+        self.input.len > 0
     }
 
     /// Everything written has been taken by the host.
@@ -255,7 +272,9 @@ impl Cdc {
             (0xa1, 0x21) => self.answer(&{ self.line }, len, usb),
             // SET_CONTROL_LINE_STATE: bit 0 is DTR
             (0x21, 0x22) => {
-                self.open = low & 1 != 0;
+                let open = low & 1 != 0;
+                self.opened |= open && !self.open;
+                self.open = open;
                 self.done(usb);
                 self.pump(usb);
             }

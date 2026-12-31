@@ -991,7 +991,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             10 => (24, DELETE),
             13 => (1, DELETE),
             14 => (8, 0),
-            20 => (8, WRITE_DATA),
+            19 | 20 => (8, WRITE_DATA),
             _ => {
                 return self.no_class(0x27, class, "a file information class to set");
             }
@@ -1025,10 +1025,22 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 }
                 self.files.opens[usize::from(open)].position = position;
             }
+            // FileAllocationInformation and FileEndOfFileInformation.
             _ => {
                 let size = self.get_u64(at)?;
                 if size >> 63 != 0 {
                     return Err(STATUS_INVALID_PARAMETER);
+                }
+                // "The end-of-file position must always be less than or equal
+                // to the allocation size": a smaller allocation cuts the file
+                // short. A larger one reserves room and changes nothing that
+                // a program reads; this volume has none to set aside.
+                let Node { store, .. } = *self.files.node(open);
+                if class == 19 && store != NONE {
+                    let end = u64::from(self.space.store_size(store));
+                    if size >= end {
+                        return self.done(iosb, STATUS_SUCCESS, 0);
+                    }
                 }
                 self.resize(open, size)?;
             }

@@ -139,6 +139,8 @@ pub mod status {
     /// waits for ever; the instruction limit (tests).
     pub const DEADLOCK: u32 = 0xe000_0001;
     pub const LIMIT: u32 = 0xe000_0002;
+    /// The board ended the program (`Platform::stopped`).
+    pub const STOPPED: u32 = 0xe000_0003;
 }
 use status::*;
 
@@ -148,6 +150,11 @@ pub trait Platform {
     fn now(&mut self) -> u64;
     /// The console.
     fn write(&mut self, bytes: &[u8]);
+    /// The kernel's own lines, in pieces: on the console too, unless the
+    /// board has another place for them.
+    fn log(&mut self, bytes: &[u8]) {
+        self.write(bytes);
+    }
     /// Nothing to run until then (None: ever). It may return early.
     ///
     /// While a program waits for input (`awaited`) it must also return
@@ -160,6 +167,11 @@ pub trait Platform {
     }
     /// A program starts to wait for the console's input.
     fn awaited(&mut self) {}
+    /// The program is to end now, whatever it does. Asked often: it must
+    /// be cheap.
+    fn stopped(&mut self) -> bool {
+        false
+    }
     /// The program holds `used` of its `total` pages of RAM. Said often,
     /// changed or not: it must be cheap.
     fn memory(&mut self, _program: &str, _used: usize, _total: usize) {}
@@ -359,11 +371,11 @@ impl<P: Platform> Local for Memory<'_, '_, P> {
 }
 
 /// The console as `core::fmt` writes it.
-struct Log<'k, P>(&'k mut P);
+pub(crate) struct Log<'k, P>(pub &'k mut P);
 
 impl<P: Platform> Write for Log<'_, P> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0.write(s.as_bytes());
+        self.0.log(s.as_bytes());
         Ok(())
     }
 }
@@ -641,6 +653,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
             }
             if self.instructions >= self.limit {
                 return LIMIT;
+            }
+            if self.platform.stopped() {
+                return STOPPED;
             }
             let next_time = self.expire();
             let awaited = self.console_awaited();

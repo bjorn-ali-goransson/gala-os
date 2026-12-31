@@ -15,6 +15,8 @@ publish.workspace = true
 # The RP2350's own boot block, UART and timer instead of QEMU's
 # mps2-an505.
 rp2350 = []
+# The demonstration for people instead of the tests' run (src/demo.rs).
+demo = ["rp2350"]
 
 [dependencies]
 x64emu = { path = "../kernel/x64emu" }

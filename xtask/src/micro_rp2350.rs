@@ -64,7 +64,7 @@ pub fn cli(args: &[String]) -> Result {
     fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
 
     let file = dir.join("gala-micro-rp2350.uf2");
-    let size = make(&programs, None, &file)?;
+    let size = make(&programs, None, "rp2350", &file)?;
     println!(
         "micro-test: {}: {} programs, {size} of {FLASH_SIZE} bytes of flash",
         file.display(),
@@ -76,7 +76,7 @@ pub fn cli(args: &[String]) -> Result {
 
     let emulator = emulator()?;
     type_a_line(&emulator, &dir)?;
-    let run = run(&emulator, &file, &[])?;
+    let run = run(&emulator, &file, STOPPED, 600, &[])?;
     if let Err(why) = verdict(&run, &programs) {
         let symbols = micro::Sizes::read(&file.with_extension("elf"))?.symbols;
         for line in micro::symbolize(&run.log, &symbols) {
@@ -89,12 +89,102 @@ pub fn cli(args: &[String]) -> Result {
     Ok(())
 }
 
+/// `cargo xtask micro-demo [--no-run]`: the image that shows gala micro to
+/// people. Edit and vi run by themselves, round after round, on the terminal
+/// that has the board's USB port open; the kernel's own lines go to UART0.
+///
+/// In the emulator it must get through a round: every program ended
+/// well, what it saved was on the next one's screen, and the USB port had
+/// the screen alone, while the log had all of the kernel's lines.
+pub fn demo(args: &[String]) -> Result {
+    let mut boot = true;
+    for arg in args {
+        match arg.as_str() {
+            "--no-run" => boot = false,
+            _ => return Err(format!("micro-demo: {arg}? usage: micro-demo [--no-run]")),
+        }
+    }
+    let programs = micro::programs(vec!["edit".into(), "busybox".into()])?;
+    let dir = target_dir().join("micro");
+    fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
+    let file = dir.join("gala-micro-demo.uf2");
+    let size = make(&programs, None, "demo", &file)?;
+    println!("micro-demo: {}: {size} of {FLASH_SIZE} bytes of flash", file.display());
+    if !boot {
+        return Ok(());
+    }
+    let run = run(&emulator()?, &file, DEMO_END, 300, &[])?;
+    if let Err(why) = demo_verdict(&run) {
+        return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
+    }
+    micro::print_steps(&run.log);
+    for line in run.log.lines().filter(|l| l.contains(": exit ") || l.contains(": stack: ")) {
+        println!("  {}", line.trim_start_matches("micro: "));
+    }
+    println!("micro-demo: ok: a round of the demonstration passed on the RP2350's emulator");
+    Ok(())
+}
+
+/// The board's line after a whole round. (The first one may stay short: the
+/// emulator's host opens the port just after the start, and it begins
+/// again.)
+const DEMO_END: &str = "micro: demo: the round is over";
+
+/// What a person must see in a round, one after the other.
+const DEMO_SHOWS: &[&str] = &[
+    "Next: Edit",
+    "This file was in flash.",
+    "program.",
+    "Save",
+    "Next: vi",
+    "Typed in Edit, a Windows program.",
+    "And this in vi, a Linux program.",
+];
+
+fn demo_verdict(run: &Run) -> Result {
+    if !run.ended {
+        return Err("the demonstration did not get through a round".into());
+    }
+    // A line of the log is whole in the console the emulator gives, and all
+    // else is the screen.
+    let (mut screen, mut log) = (String::new(), Vec::new());
+    let mut rest = run.log.as_str();
+    while let Some(at) = rest.find("micro: ") {
+        screen.push_str(&rest[..at]);
+        let line = rest[at..].split_inclusive('\n').next().unwrap_or("");
+        log.push(line.trim_end());
+        rest = &rest[at + line.len()..];
+    }
+    screen.push_str(rest);
+    let [all, usb] = run.bytes;
+    let logged: usize = log.iter().map(|l| l.len() + 2).sum();
+    // The host may not have taken the last packet yet when the run ends.
+    if all < usb + logged || all - usb - logged > 64 {
+        return Err(format!(
+            "{all} bytes of the console are not the screen's {usb} on USB and the log's {logged}"
+        ));
+    }
+    let mut left = screen.as_str();
+    for text in DEMO_SHOWS {
+        left = left.split_once(text).ok_or(format!("the screen did not show `{text}`"))?.1;
+    }
+    for name in ["edit.exe", "vi"] {
+        let ends = log.iter().filter(|l| l.starts_with(&format!("micro: {name}: exit "))).count();
+        let well = format!("micro: {name}: exit 0x0; ");
+        if ends != 1 || !log.iter().any(|l| l.starts_with(&well) && l.contains(" 0 gaps")) {
+            return Err(format!("{name} did not end well, once, without gaps"));
+        }
+    }
+    Ok(())
+}
+
 /// The console takes input: a line typed at it comes back.
 fn type_a_line(emulator: &Path, dir: &Path) -> Result {
     let programs = ["hello".to_string()];
     let file = dir.join("gala-micro-rp2350-echo.uf2");
-    make(&programs, Some("echo"), &file)?;
-    let run = run(emulator, &file, &["-input", "typed on the USB cable\r", "-input-at", "300ms"])?;
+    make(&programs, Some("echo"), "rp2350", &file)?;
+    let input = ["-input", "typed on the USB cable\r", "-input-at", "300ms"];
+    let run = run(emulator, &file, STOPPED, 600, &input)?;
     verdict(&run, &programs)
         .and_then(|()| match run.log.contains("it was \"typed on the USB cable\"") {
             true => Ok(()),
@@ -104,8 +194,8 @@ fn type_a_line(emulator: &Path, dir: &Path) -> Result {
 }
 
 /// Builds the image and writes it as a UF2 file: its size.
-fn make(programs: &[String], fault: Option<&str>, file: &Path) -> Result<usize> {
-    let elf = build(programs, fault)?;
+fn make(programs: &[String], fault: Option<&str>, features: &str, file: &Path) -> Result<usize> {
+    let elf = build(programs, fault, features)?;
     let parts = segments(&elf)?;
     check_hot_code(&parts)?;
     let image = flash_image(&parts)?;
@@ -117,11 +207,11 @@ fn make(programs: &[String], fault: Option<&str>, file: &Path) -> Result<usize> 
     Ok(image.len())
 }
 
-fn build(programs: &[String], fault: Option<&str>) -> Result<Vec<u8>> {
+fn build(programs: &[String], fault: Option<&str>, features: &str) -> Result<Vec<u8>> {
     let mut cargo = cargo();
     cargo
         .args(["build", "--quiet", "--package=gala_micro", "--bin=gala-micro", "--profile=micro"])
-        .args(["--features=rp2350", "--target", TARGET, "--target-dir"])
+        .args(["--features", features, "--target", TARGET, "--target-dir"])
         .arg(target_dir())
         .env("GALA_MICRO_PROGRAMS", programs.join(","))
         .env_remove("GALA_MICRO_FAULT");
@@ -331,19 +421,20 @@ struct Run {
     report: String,
 }
 
-/// Runs the UF2 file to the board's last line. The console stays beside it
+/// Runs the UF2 file to the text that ends it, or that many seconds of the
+/// board's time. The console stays beside it
 /// (.log), and the emulator's own report with every USB packet (.emulator).
-fn run(emulator: &Path, file: &Path, more: &[&str]) -> Result<Run> {
+fn run(emulator: &Path, file: &Path, end: &str, seconds: u32, more: &[&str]) -> Result<Run> {
     let path = file.with_extension("log");
     let report = file.with_extension("emulator");
     let create = |path: &Path| fs::File::create(path).map_err(|e| format!("writing {path:?}: {e}"));
     let mut child = Command::new(emulator)
         .arg("-fw")
         .arg(file)
-        .args(["-expect", STOPPED, "-stop-on-expect"])
+        .args(["-expect", end, "-stop-on-expect"])
         .args(["-xip-latency", &FLASH_MISS.to_string()])
         // Of the board's time and of the host's: far more than it takes.
-        .args(["-seconds", "600", "-wall-timeout", "3600s"])
+        .args(["-seconds", &seconds.to_string(), "-wall-timeout", "3600s"])
         .args(more)
         .env("RP2350SIM_USB_LOG", "1")
         .stdout(Stdio::piped())

@@ -211,13 +211,15 @@ pub fn clock() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Whether a terminal takes the byte. If none does, it is kept for one that
-/// comes later, as far as there is room.
-pub fn write_byte(byte: u8) -> bool {
+/// Whether a terminal takes the byte. If none does and it is to `keep`, it
+/// waits for one that comes later, as far as there is room.
+pub fn write_byte(byte: u8, keep: bool) -> bool {
     for _ in 0..PATIENCE {
         let done = with(|usb| {
             if usb.stuck || !usb.cdc.open() {
-                usb.cdc.keep(byte);
+                if keep {
+                    usb.cdc.keep(byte);
+                }
                 return Some(false);
             }
             if usb.cdc.write(byte, &mut Registers) {
@@ -234,7 +236,9 @@ pub fn write_byte(byte: u8) -> bool {
     }
     with(|usb| {
         usb.stuck = true;
-        usb.cdc.keep(byte);
+        if keep {
+            usb.cdc.keep(byte);
+        }
     });
     false
 }
@@ -252,7 +256,29 @@ pub fn flush() {
             usb.stuck || !usb.cdc.open() || usb.cdc.flushed()
         })
     };
-    let _ = (0..PATIENCE).any(|_| done() != Some(false));
+    if (0..PATIENCE).all(|_| done() == Some(false)) {
+        with(|usb| usb.stuck = true);
+    }
+}
+
+/// A terminal is there.
+pub fn open() -> bool {
+    with(|usb| usb.cdc.open()) == Some(true)
+}
+
+/// A terminal has opened the port since `forget_opened`.
+pub fn opened() -> bool {
+    with(|usb| usb.cdc.opened()) == Some(true)
+}
+
+#[cfg(feature = "demo")]
+pub fn forget_opened() {
+    with(|usb| usb.cdc.forget_opened());
+}
+
+/// Something was typed that nobody has read.
+pub fn typed() -> bool {
+    with(|usb| usb.cdc.typed()) == Some(true)
 }
 
 pub fn poll() {

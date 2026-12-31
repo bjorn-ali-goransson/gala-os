@@ -14,14 +14,14 @@
 
 use crate::elf::Image;
 use crate::kernel::status::{
-    DEADLOCK, LIMIT, STATUS_COMMITMENT_LIMIT, STATUS_INVALID_IMAGE_FORMAT,
+    DEADLOCK, LIMIT, STATUS_COMMITMENT_LIMIT, STATUS_INVALID_IMAGE_FORMAT, STOPPED,
 };
-use crate::kernel::{Memory, Outcome, Platform};
+use crate::kernel::{Log, Memory, Outcome, Platform};
 use crate::mem::linux::{Full, linux_protect};
 use crate::mem::{CodeCache, PAGE, Page, Space};
 use crate::store::{Files, Node, ROOT, Refused};
 use crate::tty::{Event, Input, Tty};
-use core::fmt::{self, Write};
+use core::fmt::Write;
 use lx_abi::layout::*;
 use lx_abi::signal::{DefaultAction, default_action};
 use lx_abi::termios::*;
@@ -186,15 +186,6 @@ type Fd = Option<(u8, bool)>;
 
 /// struct sigaction, as the program gave it.
 type Action = [u64; 4];
-
-struct Log<'k, P>(&'k mut P);
-
-impl<P: Platform> Write for Log<'_, P> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0.write(s.as_bytes());
-        Ok(())
-    }
-}
 
 macro_rules! log {
     ($k:expr, $($arg:tt)*) => {
@@ -411,6 +402,9 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             }
             if self.instructions >= limit {
                 return LIMIT;
+            }
+            if self.platform.stopped() {
+                return STOPPED;
             }
             self.platform.memory(self.name, self.space.in_use(), self.space.frames());
             self.pull();

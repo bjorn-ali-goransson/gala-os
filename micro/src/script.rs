@@ -7,6 +7,12 @@
 //! shows before the next one comes. When the steps are over, or before,
 //! the real keyboard types too.
 //!
+//! With `hands_over`, a person's first key ends the script: the program is
+//! theirs from then on. Once nobody, script or person, has typed for a
+//! while, or the program takes that long over one key, the program ends:
+//! a demonstration goes on whatever was done to it. What a terminal sends
+//! by itself (its answers, the mouse passing over it) is no person's key.
+//!
 //! It also has the part of a terminal nobody is at: a program that asks
 //! what the terminal is (DA1) gets a VT100's answer, unless a real one
 //! gives its own.
@@ -43,6 +49,26 @@ pub struct Script<'a, P> {
     step: usize,
     /// When it last began to work.
     since: u64,
+    /// `hands_over`'s while, in 100 ns, and when a key last came.
+    patience: Option<u64>,
+    last: u64,
+    given_up: bool,
+    /// A person has typed.
+    person: bool,
+    seen: Seen,
+}
+
+/// Where the terminal's input stands, for `Script::by_person`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Ground,
+    Escape,
+    /// `ESC [`; whether it is a report of the mouse's.
+    Csi {
+        mouse: bool,
+    },
+    /// `ESC ]` or `ESC P`: an answer, to BEL or `ESC \`.
+    Answer,
 }
 
 impl<'a, P: Platform> Script<'a, P> {
@@ -59,7 +85,58 @@ impl<'a, P: Platform> Script<'a, P> {
             times: [0; TIMES],
             step: 0,
             since,
+            patience: None,
+            last: since,
+            given_up: false,
+            person: false,
+            seen: Seen::Ground,
         }
+    }
+
+    /// A person's key ends the script, and `ms` without any key the program.
+    pub fn hands_over(mut self, ms: u32) -> Self {
+        self.patience = Some(u64::from(ms) * 10_000);
+        self
+    }
+
+    /// Whether a person typed, and whether the program was ended because
+    /// no key came for too long.
+    pub fn end(&self) -> (bool, bool) {
+        (self.person, self.given_up)
+    }
+
+    /// Follows the terminal's input: whether a person's key is in it.
+    fn by_person(&mut self, bytes: &[u8]) -> bool {
+        let mut person = false;
+        for &b in bytes {
+            self.seen = match (self.seen, b) {
+                (Seen::Answer, 7) => Seen::Ground,
+                (Seen::Answer, b) if b != 0x1b => Seen::Answer,
+                (_, 0x1b) => Seen::Escape,
+                (Seen::Escape, b'[') => Seen::Csi { mouse: false },
+                (Seen::Escape, b']' | b'P') => Seen::Answer,
+                (Seen::Escape, b'\\') => Seen::Ground,
+                (Seen::Csi { .. }, b'<') => Seen::Csi { mouse: true },
+                (Seen::Csi { mouse }, b) if !(0x40..=0x7e).contains(&b) => Seen::Csi { mouse },
+                (Seen::Csi { mouse }, end) => {
+                    // Reports: attributes, the cursor's place, the status,
+                    // modes, the focus, sizes.
+                    person |=
+                        !mouse && !matches!(end, b'c' | b'R' | b'n' | b'y' | b'I' | b'O' | b't');
+                    Seen::Ground
+                }
+                (Seen::Ground | Seen::Escape | Seen::Answer, _) => {
+                    person = true;
+                    Seen::Ground
+                }
+            };
+        }
+        // The Escape key alone.
+        if self.seen == Seen::Escape && bytes == b"\x1b" {
+            self.seen = Seen::Ground;
+            person = true;
+        }
+        person
     }
 
     /// A step's keys come one by one, `ms` apart, as if typed. One that
@@ -113,7 +190,8 @@ impl<P: Platform> Platform for Script<'_, P> {
 
     fn idle(&mut self, until: Option<u64>) {
         self.rest();
-        let first = [until, self.due, self.answer].into_iter().flatten().min();
+        let end = self.patience.map(|p| self.last.saturating_add(p));
+        let first = [until, self.due, self.answer, end].into_iter().flatten().min();
         self.platform.idle(first);
         self.since = self.platform.now();
     }
@@ -124,6 +202,10 @@ impl<P: Platform> Platform for Script<'_, P> {
         if n > 0 {
             if self.asked == QUESTION.len() && buf[..n].contains(&0x1b) {
                 (self.asked, self.answer) = (0, None);
+            }
+            if self.patience.is_some() && self.by_person(&buf[..n.min(buf.len())]) {
+                (self.person, self.last) = (true, now);
+                (self.steps, self.typed, self.due) = (&[], 0, None);
             }
             return n;
         }
@@ -145,6 +227,7 @@ impl<P: Platform> Platform for Script<'_, P> {
         let n = if at_once { left.len() } else { left.len().min(1) }.min(buf.len());
         buf[..n].copy_from_slice(&left[..n]);
         self.typed += n;
+        self.last = now;
         if n == left.len() {
             (self.steps, self.typed, self.due) = (rest, 0, None);
         } else if !at_once {
@@ -164,6 +247,20 @@ impl<P: Platform> Platform for Script<'_, P> {
         {
             self.due = Some(after(if self.typed == 0 { delay } else { self.pace }));
         }
+    }
+
+    fn log(&mut self, bytes: &[u8]) {
+        self.platform.log(bytes);
+    }
+
+    fn stopped(&mut self) -> bool {
+        if self.platform.stopped() {
+            return true;
+        }
+        if let Some(patience) = self.patience {
+            self.given_up = self.platform.now() >= self.last.saturating_add(patience);
+        }
+        self.given_up
     }
 
     fn memory(&mut self, name: &str, used: usize, total: usize) {

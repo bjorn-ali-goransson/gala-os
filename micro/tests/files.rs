@@ -292,9 +292,20 @@ fn call(r: &mut Random) -> Call {
         11..=13 => {
             Some([0x28, handle, u64::MAX, cell, 0, 0, r.of(&[0, cell]), cell + 8, 2, 0, protect, 0])
         }
-        14 | 15 => {
-            Some([0x27, handle, iosb, cell, length, r.of(&[4, 10, 13, 14, 20]), 0, 0, 0, 0, 0, 0])
-        }
+        14 | 15 => Some([
+            0x27,
+            handle,
+            iosb,
+            cell,
+            length,
+            r.of(&[4, 10, 13, 14, 19, 20]),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]),
         16..=21 => {
             let service = r.of(&[0x0d, 0x10, 0x11, 0x25, 0x49, 0x51, 0x56]);
             let class = r.of(&[0, 1, 2, 3, 4, 5, 6, 9, 11, 14, 16, 17, 20, 24, 27, 35]);
@@ -436,13 +447,21 @@ fn a_damaged_library_is_refused_or_mapped() {
 
 /// `calls`, and one more that writes what each answered.
 fn checked(calls: &[Call]) -> Vec<u8> {
+    checked_with(calls, &plain_data())
+}
+
+fn plain_data() -> Vec<u8> {
     let mut d = data(&mut Random(1));
     for name in 0..16 {
         d[0x100 * name + 8..0x100 * name + 16].fill(0); // no root
     }
+    d
+}
+
+fn checked_with(calls: &[Call], d: &[u8]) -> Vec<u8> {
     let len = 4 * calls.len() as u64;
     let last = [0x08, 4, 0, 0, 0, DATA + 0x7ff0, STATUSES, len, 0, 0, 0, 0];
-    program(&[calls, &[last]].concat(), &d)
+    program(&[calls, &[last]].concat(), d)
 }
 
 fn answers(out: &[u8], count: usize) -> (Vec<u32>, String) {
@@ -513,6 +532,44 @@ fn files_in_flash_take_ram_when_written() {
     let mut want = text.clone();
     want.copy_within(0..5, 12);
     assert!(kept == [("Users\\Public\\a.dat".to_owned(), want)]);
+}
+
+/// FILE_ALLOCATION_INFORMATION, as documented: a file is never longer than
+/// what is allocated for it, and a larger allocation does not lengthen it.
+/// (Rust's standard library empties a file with it.)
+#[test]
+fn an_allocation_cuts_a_file_short() {
+    // The sizes to set are in the program's data, and the file's lengths
+    // go behind them.
+    const SIZES: u64 = DATA + 0x7f00;
+    const LENGTHS: u64 = DATA + 0x7f40;
+    let sizes = [100_000u64, 40, 0, 1 << 63];
+    let mut d = plain_data();
+    for (n, size) in sizes.iter().enumerate() {
+        d[0x7f00 + 8 * n..0x7f08 + 8 * n].copy_from_slice(&size.to_le_bytes());
+    }
+    let mut calls = vec![create(0, 0xc001_0000, 2, 0x60)];
+    calls.push([0x08, 8, 0, 0, 0, IOSB, DATA, 100, 0, 0, 0, 0]);
+    for n in 0..4 {
+        calls.push([0x27, 8, IOSB, SIZES + 8 * n, 8, 19, 0, 0, 0, 0, 0, 0]);
+        calls.push([0x11, 8, IOSB, LENGTHS + 24 * n, 24, 5, 0, 0, 0, 0, 0, 0]);
+    }
+    calls.push([0x27, 8, IOSB, SIZES, 7, 19, 0, 0, 0, 0, 0, 0]);
+    calls.push(create(4, 0x0010_0000, 1, 0x21)); // a directory
+    calls.push([0x08, 4, 0, 0, 0, IOSB, LENGTHS, 96, 0, 0, 0, 0]);
+    let mut pool = vec![[0u8; PAGE]; 40];
+    let mut host = Host(0, Vec::new(), false);
+    let outcome = Kernel::new(&mut pool, &mut host).run("hostile.exe", &checked_with(&calls, &d));
+    let (got, out) = answers(&host.1, calls.len());
+    let (short, bad) = (0xc000_0004, 0xc000_000d);
+    assert_eq!(got, [0, 0, 0, 0, 0, 0, 0, 0, bad, 0, short, 0, 0], "{out}");
+    // Written just before the statuses: FILE_STANDARD_INFORMATION, whose
+    // EndOfFile is at 8.
+    let log = host.1.windows(7).rposition(|w| w == b"micro: ").unwrap();
+    let ends = &host.1[log - 4 * calls.len() - 96..][..96];
+    let ends: Vec<_> = ends.chunks(24).map(|b| b[8]).collect();
+    assert_eq!(ends, [100, 40, 0, 0]);
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{out}");
 }
 
 /// Files share the program's pages: a full disk fails the write, whole, and

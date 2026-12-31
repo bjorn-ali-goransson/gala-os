@@ -207,6 +207,27 @@ fn a_late_terminal_gets_the_last_of_the_text() {
     assert_eq!(host.text(), text[text.len() - 2048..]);
 }
 
+/// The demonstration starts again for each terminal that comes, not for one
+/// that says again that it is there.
+#[test]
+fn a_terminal_that_comes_is_noticed_once() {
+    let mut host = Host::new();
+    assert!(!host.cdc.opened());
+    host.open();
+    assert!(host.cdc.opened());
+    host.cdc.forget_opened();
+    assert!(host.set(0x21, 0x22, 1, 0, &[]));
+    assert!(!host.cdc.opened(), "DTR was up");
+    assert!(host.set(0x21, 0x22, 0, 0, &[]));
+    assert!(!host.cdc.opened() && !host.cdc.open());
+    assert!(host.set(0x21, 0x22, 3, 0, &[]));
+    assert!(host.cdc.opened() && host.cdc.open());
+    assert!(!host.cdc.typed());
+    assert!(host.give(b"k") && host.cdc.typed());
+    assert_eq!(host.cdc.read(&mut host.usb), Some(b'k'));
+    assert!(!host.cdc.typed());
+}
+
 #[test]
 fn a_slow_host_loses_nothing() {
     let mut host = Host::new();

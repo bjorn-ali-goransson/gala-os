@@ -104,6 +104,8 @@ pub struct Bar<'p, P> {
     /// The program's output removed it.
     gone: bool,
     drawn: u64,
+    /// The kernel's lines go to the board's log, not through the terminal.
+    apart: bool,
 }
 
 impl<'p, P: Platform> Bar<'p, P> {
@@ -122,10 +124,17 @@ impl<'p, P: Platform> Bar<'p, P> {
             stale: false,
             gone: false,
             drawn: 0,
+            apart: false,
         };
         bar.board.write(b"\x1b[0m\x1b[2J");
         bar.region();
         bar
+    }
+
+    /// The kernel's lines stay off the terminal: the board has a log.
+    pub fn log_apart(mut self) -> Self {
+        self.apart = true;
+        self
     }
 
     /// The scrolling region without the last row; the cursor goes home, as
@@ -314,6 +323,14 @@ impl<P: Platform> Platform for Bar<'_, P> {
         self.board.write(&bytes[from..]);
     }
 
+    fn log(&mut self, bytes: &[u8]) {
+        if self.apart {
+            self.board.log(bytes);
+        } else {
+            self.write(bytes);
+        }
+    }
+
     /// Draws what is not on the screen yet, or sleeps only until it may.
     fn idle(&mut self, until: Option<u64>) {
         let Some(due) = self.due() else { return self.board.idle(until) };
@@ -332,6 +349,10 @@ impl<P: Platform> Platform for Bar<'_, P> {
 
     fn awaited(&mut self) {
         self.board.awaited();
+    }
+
+    fn stopped(&mut self) -> bool {
+        self.board.stopped()
     }
 
     fn memory(&mut self, name: &str, used: usize, total: usize) {

@@ -1,6 +1,9 @@
 //! What the board does when nobody is there to type: Microsoft Edit and
 //! BusyBox's programs one after another, and the keys that go into them.
 //! Data only.
+//!
+//! `EDIT` and `LINUX` are the tests' runs; `SCENES` is the demonstration
+//! for people, which goes round for ever (`cargo xtask micro-demo`).
 
 use crate::script::Step;
 
@@ -52,4 +55,69 @@ pub const LINUX: &[Run] = &[
         ],
     },
     Run { args: &["cat", "hello.txt"], keys: &[] },
+];
+
+/// A part of the demonstration: what the screen says before it, and the run.
+pub struct Scene {
+    /// Its rows, centred. Edit is our own build of Microsoft's source as
+    /// long as Microsoft's file is not used: nothing here may call it the
+    /// unmodified program.
+    pub caption: &'static [&'static str],
+    /// The program's name in flash.
+    pub program: &'static str,
+    pub run: Run,
+}
+
+/// How long a caption stays, in milliseconds.
+pub const CAPTION: u32 = 5000;
+/// A program for which nobody types this long, script or person, ends (ms).
+pub const PATIENCE: u32 = 30_000;
+
+/// The second scene needs the file the first one saves.
+pub const SCENES: &[Scene] = &[
+    Scene {
+        caption: &[
+            "gala micro",
+            "",
+            "A small kernel that runs x64 programs on a microcontroller",
+            "with 520 KB of RAM. The last row shows what is free.",
+            "",
+            "Next: Edit, a Windows program, built from Microsoft's source",
+            "",
+            "It types by itself. Press any key in it, and it is yours.",
+        ],
+        program: "edit.exe",
+        run: Run {
+            args: &[EDITED],
+            keys: &[
+                (2000, b"Typed "),
+                (300, b"in Edit, "),
+                (300, b"a Windows "),
+                (300, b"program."),
+                (1000, b"\r"),
+                (2000, b"\x1bf"), // Alt+F: the File menu
+                (2500, b"s"),     // Save
+                (2500, b"\x11"),  // Ctrl+Q
+            ],
+        },
+    },
+    Scene {
+        caption: &[
+            "gala micro",
+            "",
+            "Next: vi, a Linux program (BusyBox)",
+            "",
+            "It opens the file that Edit has just saved.",
+        ],
+        program: "busybox",
+        run: Run {
+            args: &["vi", EDITED],
+            keys: &[
+                (3000, b"o"),
+                (300, b"And this in vi, a Linux program."),
+                (1000, b"\x1b"),
+                (2000, b":wq\r"),
+            ],
+        },
+    },
 ];
