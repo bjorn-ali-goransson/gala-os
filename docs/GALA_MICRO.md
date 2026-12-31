@@ -95,23 +95,26 @@ emulator, with the interpreter alone and as it is:
 | | interpreted | translated |
 |---|---|---|
 | Edit: start | 1983 ms | 536 ms |
-| 26 letters, one after the other | 1097 ms | 123 ms |
+| 26 letters at once, which Edit draws as one | 1097 ms | 123 ms |
 | Enter | 1161 ms | 111 ms |
 | Alt+F, the File menu | 1871 ms | 184 ms |
 | s, save | 1482 ms | 147 ms |
 | Ctrl+Q | 247 ms | 48 ms |
 | vi: start | 215 ms | 142 ms |
 | O, a new line | 87 ms | 31 ms |
-| 35 letters | 1949 ms | 350 ms |
+| 35 letters, each drawn | 1949 ms | 350 ms |
 | ESC | 60 ms | 11 ms |
 | :wq, Enter | 104 ms | 33 ms |
+
+Edit draws its whole screen anew for whatever it finds typed, one letter or
+many: 80 to 125 ms each time, less the more often it did before.
 
 More than half of what is left goes into code that runs for the first time:
 decoding and translating it. Programs that end after a few thousand
 instructions gain nothing, and take some milliseconds more than with the
 interpreter in RAM (thread_test 205 instead of 182), whose place the
-translator has now. The slowest cases
-are programs that write to their own code or across pages all the time.
+translator has now. Programs that write to their own code, or across
+pages, all the time lose the most.
 
 ## The parts
 
