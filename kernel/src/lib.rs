@@ -14,6 +14,11 @@ extern crate alloc;
 #[cfg(host_std)]
 extern crate std;
 
+/// The firmware's AML (DSDT, SSDTs) at run time: kernel/aml's interpreter
+/// on a thread of its own, the PCI routing, ACPI's power (ARCHITECTURE
+/// "ACPI in the kernel").
+#[cfg(all(metal, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub mod acpi;
 #[allow(unsafe_code)]
 pub mod arch;
 #[allow(unsafe_code)]
@@ -258,6 +263,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         pcitest::run(spec);
     }
     phase(&cmdline, "pci");
+    // The firmware's AML: loaded, its devices initialized and the PCI
+    // interrupt routing read before the drivers that need it
+    // (`acpi=off`: the FADT read, no AML).
+    #[cfg(all(metal, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    acpi::init(&info, cmdline.value("acpi") == Some("off"));
+    phase(&cmdline, "acpi");
     // The event stream by DMA when the machine has a virtio console (x86:
     // its port costs an exit a byte; aarch64 writes a file by semihosting).
     #[cfg(target_arch = "x86_64")]
@@ -265,6 +276,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // `diskpoll`: the disks' completions are polled, not taken by
     // interrupt (the comparison for the scenarios' numbers).
     disk::FORCE_POLL.store(cmdline.flag("diskpoll"), Ordering::Relaxed);
+    // `diskintx`: an AHCI HBA's completions by its INTx line, not its
+    // MSI (the line's path under test; QEMU's HBA always has MSI).
+    disk::FORCE_INTX.store(cmdline.flag("diskintx"), Ordering::Relaxed);
     disk::init();
     // `display=virtio`: the screen is virtio-gpu (default `fb`: the
     // bootloader's framebuffer); `gputrace` logs every command and

@@ -285,6 +285,9 @@ enum Mode {
     Polled = 0,
     Msi = 1,
     Msix = 2,
+    /// The function's INTx line, through the I/O APIC (its GSI from the
+    /// ACPI `_PRT`).
+    Line = 3,
 }
 
 impl Mode {
@@ -293,16 +296,22 @@ impl Mode {
             Mode::Polled => "polled",
             Mode::Msi => "MSI",
             Mode::Msix => "MSI-X",
+            Mode::Line => "INTx",
         }
     }
 }
 
-/// A controller's interrupt, kept while it is driven.
+/// A controller's interrupt, kept while it is driven (`ahci::probe` gives
+/// one).
 #[cfg_attr(test, allow(dead_code))]
 #[allow(clippy::large_enum_variant)] // one per controller, in a static, never moved
-enum Interrupt {
+pub enum Interrupt {
     Msix(crate::arch::msix::Msix),
     Msi(crate::arch::msix::Msi),
+    /// An INTx line (level-triggered, masked when delivered; `service`
+    /// unmasks it once the ports' news are taken).
+    #[cfg(target_arch = "x86_64")]
+    Line(crate::arch::ioapic::Line),
 }
 
 impl Interrupt {
@@ -314,6 +323,8 @@ impl Interrupt {
                 (1..=crate::arch::msix::MAX_ROUTED as u16).map(|e| m.taken(e)).sum()
             }
             Interrupt::Msi(m) => m.taken(),
+            #[cfg(target_arch = "x86_64")]
+            Interrupt::Line(l) => crate::arch::ioapic::line_taken(l),
         }
     }
 }
@@ -346,6 +357,7 @@ impl Controller {
         match self.mode.load(Ordering::Relaxed) {
             1 => Mode::Msi,
             2 => Mode::Msix,
+            3 => Mode::Line,
             _ => Mode::Polled,
         }
     }
@@ -435,6 +447,11 @@ pub const BUS_NVME: u32 = 0x11;
 /// is polled (the comparison the scenarios' numbers are against).
 pub static FORCE_POLL: AtomicBool = AtomicBool::new(false);
 
+/// `diskintx`: an AHCI HBA's completions come by its INTx line (routed
+/// by the ACPI `_PRT`) even where it has MSI (QEMU's ich9-ahci always
+/// has): the line's path, which real HBAs without MSI take, under test.
+pub static FORCE_INTX: AtomicBool = AtomicBool::new(false);
+
 /// How long a request waiting for its interrupt sleeps before it looks
 /// at its device itself: what notices a device reset under the driver, a
 /// command that never completes (each driver's COMMAND_TIMEOUT) and an
@@ -512,6 +529,8 @@ pub fn init() {
         let mode = match &interrupt {
             Some(Interrupt::Msix(_)) => Mode::Msix,
             Some(Interrupt::Msi(_)) => Mode::Msi,
+            #[cfg(target_arch = "x86_64")]
+            Some(Interrupt::Line(_)) => Mode::Line,
             None => Mode::Polled,
         };
         let ctl = &CONTROLLERS[c];
@@ -541,6 +560,11 @@ pub fn init() {
         ctl.mode.store(mode as u8, Ordering::Relaxed);
         *ctl.interrupt.lock() = interrupt;
         *ctl.dev.lock() = Some(dev);
+        // An INTx line is routed masked: the controller is ready for it.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(Interrupt::Line(line)) = ctl.interrupt.lock().as_ref() {
+            crate::arch::ioapic::line_serviced(line);
+        }
         controllers += 1;
         c
     });
@@ -682,7 +706,7 @@ fn probe(found: &mut dyn FnMut(Backend, Option<Interrupt>) -> usize) {
             warn!("disk: AHCI at {}: beyond the {MAX_DISKS} controllers driven", function.address);
             continue;
         }
-        let Some((dev, msi)) = ahci::probe(function, CALLBACKS[c]) else { continue };
+        let Some((dev, interrupt)) = ahci::probe(function, CALLBACKS[c]) else { continue };
         info!(
             "disk: AHCI at {} (AHCI {}.{}), {} port{} driven, completions {}",
             function.address,
@@ -690,7 +714,11 @@ fn probe(found: &mut dyn FnMut(Backend, Option<Interrupt>) -> usize) {
             dev.version >> 8 & 0xff,
             dev.units(),
             if dev.units() == 1 { "" } else { "s" },
-            if msi.is_some() { "by MSI" } else { "polled" }
+            match &interrupt {
+                Some(Interrupt::Msi(_)) => "by MSI",
+                Some(_) => "by INTx",
+                None => "polled",
+            }
         );
         for unit in 0..dev.units() {
             let Some(p) = dev.unit(unit) else { continue };
@@ -712,7 +740,6 @@ fn probe(found: &mut dyn FnMut(Backend, Option<Interrupt>) -> usize) {
             );
         }
         n += dev.units();
-        let interrupt = msi.map(Interrupt::Msi);
         c = found(Backend::Ahci(dev), interrupt) + 1;
     }
 }
@@ -856,6 +883,14 @@ fn service(ctl: &Controller, dev: &mut Backend, n: usize, unit: usize) -> Result
         if ended != 0 {
             disk.wake(ended);
         }
+    }
+    // An INTx line, masked when it was delivered, is unmasked now that
+    // what the device asserted it for is taken.
+    #[cfg(target_arch = "x86_64")]
+    if ctl.mode() == Mode::Line
+        && let Some(Interrupt::Line(line)) = ctl.interrupt.lock().as_ref()
+    {
+        crate::arch::ioapic::line_serviced(line);
     }
     Ok(())
 }

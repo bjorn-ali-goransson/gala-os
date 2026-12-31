@@ -1120,6 +1120,17 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("procsec_test", "user/access_test/access_test.regseed", "registry"),
     // kill(2)'s permission: busybox's sleep and kill (`procsec_lx`).
     ("procsec_lx", "target/prebuilt/busybox-linux/busybox", "lx"),
+    ("shutdown_test", "ntdll.dll", "Windows/System32"),
+    ("shutdown_test", "kernel32.dll", "Windows/System32"),
+    ("shutdown_test", "advapi32.dll", "Windows/System32"),
+    ("shutdown_test", "secur32.dll", "Windows/System32"),
+    ("shutdown_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("shutdown_test", "bcrypt.dll", "Windows/System32"),
+    ("shutdown_test", "user32.dll", "Windows/System32"),
+    ("shutdown_test", "gdi32.dll", "Windows/System32"),
+    ("power_test", "ntdll.dll", "Windows/System32"),
+    ("power_test", "kernel32.dll", "Windows/System32"),
+    ("power_test", "powrprof.dll", "Windows/System32"),
     ("fwenv_test", "ntdll.dll", "Windows/System32"),
     ("fwenv_test", "kernel32.dll", "Windows/System32"),
     ("fwenv_test", "advapi32.dll", "Windows/System32"),
@@ -4521,6 +4532,8 @@ const USER_PROGRAMS: &[&str] = &[
     "system_test",
     "procsec_test",
     "fwenv_test",
+    "shutdown_test",
+    "power_test",
     "session_test",
     "presenter_test",
     "rdpsrv",
@@ -4722,6 +4735,9 @@ const BOOT_OK_MARKER: &str = "gala: boot ok";
 /// QEMU exit statuses for `QemuExitCode::{Success, Failure}` (`(code << 1) | 1`).
 const QEMU_EXIT_SUCCESS: i32 = 33;
 const QEMU_EXIT_FAILURE: i32 = 35;
+/// QEMU's status when the machine turned itself off (ACPI S5, PSCI
+/// SYSTEM_OFF) or restarted under `-no-reboot`.
+const QEMU_POWERED_OFF: i32 = 0;
 /// Logged by the kernel when a finished process's memory is still referenced.
 const LEAK_MARKER: &str = "address space still referenced";
 
@@ -5556,6 +5572,9 @@ fn unit_tests() -> Result {
     // vectors, and its 4-way handshake against a scripted authenticator
     // (kernel/wpa; ROADMAP WF layer 3).
     run_cmd(cargo().args(["test", "--package", "wpa"]))?;
+    // The AML interpreter against tables compiled from its own ASL
+    // fixtures (kernel/aml; ARCHITECTURE "ACPI: the AML interpreter").
+    run_cmd(cargo().args(["test", "--package", "aml"]))?;
     // galavm, gala's own virtual machine program (ROADMAP HV): its
     // loader against the kernel's own parsers, its devices.
     run_cmd(cargo().args(["test", "--package", "galavm"]))?;
@@ -8305,6 +8324,7 @@ const SINGLE_THREAD_TCG: &[&str] = &[
 /// `aarch64-unknown-none-softfloat` and put in their image instead of x86-64's.
 const AARCH64_SCENARIOS: &[&str] = &[
     "arm_boot",
+    "arm_acpi",
     "arm_net_echo",
     "arm_persist",
     "arm_persist_newer",
@@ -8332,6 +8352,13 @@ const AARCH64_SCENARIOS: &[&str] = &[
 /// through virtio-input and, where the check takes screendumps, shown on
 /// a virtio-gpu (`aarch64_display`).
 const ARM64_TWINS: &[&str] = &[
+    // ExitWindowsEx refused, the machine turned off and restarted (PSCI's
+    // SYSTEM_OFF and SYSTEM_RESET after ACPI's \_TTS and \_PTS).
+    "shutdown_test",
+    "shutdown_poweroff",
+    "shutdown_reboot",
+    // No AC adapter and no battery in virt's DSDT either.
+    "power_test",
     // The PCI pieces under ROADMAP AMD (MSI-X has no target on aarch64
     // yet: no msix_test twin).
     "pci_ecam",
@@ -8954,8 +8981,28 @@ fn image_scenario(name: &str) -> &str {
 /// AVX and AVX-512's; aarch64's FP/SIMD), and the firmware's name for the
 /// machine's default loader (UEFI 3.5.1.1), which an install's boot entry
 /// names in `EFI/gala/`.
-const TWIN_MACHINE_FACTS: &[(&str, &str)] =
-    &[("extended state 0xe7", "extended state 0x1"), ("BOOTX64.EFI", "BOOTAA64.EFI")];
+const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[
+    ("extended state 0xe7", "extended state 0x1"),
+    ("BOOTX64.EFI", "BOOTAA64.EFI"),
+    // S5 and the reset (`shutdown_poweroff`, `shutdown_reboot`): a PC's
+    // PM1 control register and reset register; virt is hardware-reduced
+    // with neither a sleep control register nor a reset register.
+    (
+        "acpi: entering S5 (soft off): \\_S5 SLP_TYPa ",
+        "acpi: entering S5 (soft off) by the architecture's way",
+    ),
+    ("acpi: S5: PM1a_CNT port 0x604 <- ", "power: PSCI SYSTEM_OFF"),
+    // power_test: virt's DSDT has a control-method power button (its
+    // Generic Event Device's Notify), a PC's is the fixed one.
+    (
+        "0 lids, 0 power button devices, 0 sleep button devices",
+        "0 lids, 1 power button devices (\\_SB_.PWRB), 0 sleep button devices",
+    ),
+    (
+        "power: the FADT's reset register: port 0xcf9 <- 0xf",
+        "power: the FADT names no reset register (RESET_REG_SUP clear)",
+    ),
+];
 
 /// An x64 scenario's expected line as its ARM64 twin expects it
 /// (TWIN_MACHINE_FACTS).
@@ -8993,6 +9040,11 @@ const TWIN_X64_ONLY: &[&str] = &[
     "events: the stream goes through the virtio console at ",
     // The IVRS is read on x86-64 alone.
     "iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of",
+    // A hardware-reduced machine has no ACPI mode to enter, and no SCI
+    // from PM1 blocks it does not have.
+    "acpi: ACPI mode ",
+    "acpi: the fixed power button's event enabled (PM1 PWRBTN_EN)",
+    "acpi: the SCI (SCI_INT 9) on ",
 ];
 
 /// Every scenario: BASE_SCENARIOS and, for each ARM64_TWINS entry, its
@@ -9476,6 +9528,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if TOUCH_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "virtio-multitouch-pci"]);
     }
+    if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
+    }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
     // what SINGLE_THREAD_TCG avoids).
@@ -9585,6 +9640,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "Hello from user mode!",
             "process hello.exe (pid 4) exited with status 0x00000000",
             BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5a on aarch64: QEMU virt's DSDT (hardware-reduced
+        // ACPI: no PM1 blocks) loaded into the AML interpreter with no
+        // error and its PCI routing read (GIC SPIs through link devices).
+        name: "arm_acpi",
+        cmdline: "qemu_exit stop_after=acpi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "hardware-reduced (no PM1 blocks, no SCI from them)",
+            "acpi: DSDT \"",
+            "acpi: AML: ",
+            "; 0 errors; ",
+            "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
+            "boot: stopping after boot phase acpi (stop_after)",
         ],
     },
     Scenario {
@@ -11067,6 +11138,115 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "fwenv_test: info firmware type 0x0000000000000001",
             "fwenv_test: ok",
             "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ExitWindowsEx without SeShutdownPrivilege enabled
+        // (user/shutdown_test): ERROR_PRIVILEGE_NOT_HELD for a shutdown and
+        // a restart, logged; the machine stays on.
+        name: "shutdown_test",
+        cmdline: "qemu_exit as=system run=shutdown_test.exe args=refused",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " asked to turn off the machine without SeShutdownPrivilege enabled: refused",
+            " asked to restart the machine without SeShutdownPrivilege enabled: refused",
+            "shutdown_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The privilege enabled, ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF)
+        // turns the machine off by ACPI (ARCHITECTURE "ACPI in the
+        // kernel"): C: written back, \_TTS(5) and \_PTS(5) where the
+        // firmware has them, SLP_TYPa from \_S5 with SLP_EN into
+        // PM1a_CNT; QEMU ends with status 0 (a machine that turned itself
+        // off), not isa-debug-exit's. Its twin (aarch64, hardware-reduced
+        // with no sleep control register): PSCI SYSTEM_OFF.
+        name: "shutdown_poweroff",
+        cmdline: "as=system run=shutdown_test.exe args=poweroff",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "acpi: ACPI mode ",
+            "shutdown_test: turning the machine off",
+            " asks to turn off the machine (C: written back)",
+            "acpi: entering S5 (soft off): \\_S5 SLP_TYPa ",
+            // QEMU's DSDT has neither (acpi_power_button's SSDT has both).
+            "acpi: no \\_TTS",
+            "acpi: no \\_PTS",
+            "acpi: S5: PM1a_CNT port 0x604 <- ",
+        ],
+    },
+    Scenario {
+        // EWX_REBOOT: the FADT's reset register (q35: port 0xcf9, value
+        // 0xf); QEMU's -no-reboot ends the run with status 0. Its twin:
+        // no reset register in virt's FADT, PSCI SYSTEM_RESET.
+        name: "shutdown_reboot",
+        cmdline: "as=system run=shutdown_test.exe args=reboot",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "shutdown_test: restarting the machine",
+            " asks to restart the machine (C: written back)",
+            "power: the FADT's reset register: port 0xcf9 <- 0xf",
+        ],
+    },
+    Scenario {
+        // The power source and battery a program reads (user/power_test:
+        // GetSystemPowerStatus, CallNtPowerInformation's
+        // SystemBatteryState) on QEMU's machine, which has neither an AC
+        // adapter nor a battery: on AC power, no battery. The SCI routed
+        // and the fixed power button's event enabled (acpi_power_button
+        // presses it).
+        name: "power_test",
+        cmdline: "qemu_exit run=power_test.exe args=nobattery",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: power devices: 0 batteries, 0 AC adapters, 0 lids, 0 power button devices, 0 sleep button devices",
+            "acpi: the fixed power button's event enabled (PM1 PWRBTN_EN)",
+            "acpi: the SCI (SCI_INT 9) on ",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // gala's own SSDT (kernel/aml/fixtures/power.asl, given to QEMU
+        // with -acpitable: ACPI_TABLE_SCENARIOS): an AC adapter off line,
+        // a battery at 75 percent discharging, a closed lid whose _INI
+        // says so with Notify 0x80. GetSystemPowerStatus and
+        // SystemBatteryState give the battery's numbers; the lid is
+        // logged with what Windows would do (sleep) and gala does not.
+        name: "acpi_battery",
+        cmdline: "qemu_exit run=power_test.exe args=battery",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: SSDT \"POWER\" (revision 2, ",
+            "acpi: power devices: 1 batteries (\\_SB_.BAT0), 1 AC adapters (\\_SB_.ADP1), 1 lids (\\_SB_.LID0)",
+            "acpi: lid \\_SB_.LID0: closed (Windows' default is to sleep; ",
+            "acpi: AC adapter \\_SB_.ADP1: off line",
+            "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
+            "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The power button (QEMU's system_powerdown through the monitor
+        // when power_test says it waits: LINK_STEPS): the PM1 fixed
+        // event raises the SCI, the acpi thread finds PWRBTN_STS, and
+        // the machine shuts down as Windows' default action has it,
+        // through gala's SSDT's \_TTS and \_PTS into S5.
+        name: "acpi_power_button",
+        cmdline: "run=power_test.exe args=button",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "power_test: waiting for the power button",
+            "acpi: SCI: PM1a status ",
+            "power: the power button: shutting down (Windows' default action)",
+            "power: the power button asks to turn off the machine (C: written back)",
+            "acpi: AML Debug: gala SSDT: _TTS",
+            "acpi: \\_TTS(5) evaluated",
+            "acpi: AML Debug: gala SSDT: _PTS",
+            "acpi: \\_PTS(5) evaluated",
+            "acpi: S5: PM1a_CNT port 0x604 <- ",
         ],
     },
     Scenario {
@@ -12841,6 +13021,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
             "disk_stress_test: ok",
             "disk 0: completions MSI, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress_ahci with the HBA's INTx line instead of its MSI
+        // (`diskintx`; QEMU's ich9-ahci always has MSI): the line's GSI
+        // from the DSDT's _PRT (acpi::pci_interrupt), routed through the
+        // I/O APIC level-triggered, masked while the driver takes the
+        // ports' news and unmasked after (ioapic::route_line).
+        name: "disk_stress_ahci_intx",
+        cmdline: "qemu_exit diskintx as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "INTx (diskintx): MSI not used",
+            "-> GSI ",
+            "ioapic: GSI ",
+            "port driven, completions by INTx",
+            "queue depth 8 (NCQ): disk 0",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions INTx, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same INTx on i440fx (PC_MACHINE_SCENARIOS): the _PRT names
+        // a link device (LNKA-LNKD), whose _CRS gives an ISA IRQ the
+        // MADT overrides to level, active high.
+        name: "disk_test_ahci_intx_pc",
+        cmdline: "qemu_exit diskintx as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "INTx (diskintx): MSI not used",
+            ", link LNK",
+            "port driven, completions by INTx",
+            "disk_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -21158,6 +21374,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP HW step 5a: the firmware's DSDT and SSDTs (OVMF's, on
+        // q35) loaded into gala's AML interpreter with no error, \_PIC
+        // told the APIC model, the devices initialized, the _OSI strings
+        // answered as Windows 11 and PCI0's _PRT read (ARCHITECTURE "ACPI
+        // in the kernel").
+        name: "acpi_q35",
+        cmdline: "qemu_exit stop_after=acpi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: FADT revision ",
+            ", reset register port 0xcf9 value 0xf",
+            "acpi: DSDT \"",
+            "acpi: \\_PIC(1) evaluated (interrupt model APIC)",
+            "acpi: AML: ",
+            "_INI run on ",
+            "; 0 errors; ",
+            "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
+            "boot: stopping after boot phase acpi (stop_after)",
+        ],
+    },
+    Scenario {
+        // The same on i440fx (PC_MACHINE_SCENARIOS): PCI0's _PRT routes
+        // through the link devices LNKA-LNKD, whose _CRS reads PIIX's
+        // PIRQ routing registers in PCI configuration space (a
+        // PCI_Config operation region through ports 0xcf8/0xcfc).
+        name: "acpi_pc",
+        cmdline: "qemu_exit stop_after=acpi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: FADT revision ",
+            "acpi: DSDT \"",
+            "acpi: AML: ",
+            "; 0 errors; ",
+            "acpi: link \\_SB_.LNKA ",
+            "acpi: link \\_SB_.LNKD ",
+            "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
+            "boot: stopping after boot phase acpi (stop_after)",
+        ],
+    },
+    Scenario {
         // The fallback: i440fx has no MCFG (PC_MACHINE_SCENARIOS), so
         // configuration space is reached through ports 0xcf8/0xcfc, no
         // extended space; MSI-X works the same (its capability is in the
@@ -21696,6 +21952,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("multi_disk_controllers", "multi_disk_test"),
     ("disk_stress_ahci", "disk_stress"),
     ("disk_stress_ahci_poll", "disk_stress"),
+    ("disk_stress_ahci_intx", "disk_stress"),
+    ("disk_test_ahci_intx_pc", "disk_test"),
     ("disk_stress_nvme", "disk_stress"),
     ("disk_stress_nvme_poll", "disk_stress"),
     ("wlan_persist", "wlan_connect_test"),
@@ -21705,6 +21963,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),
     ("fwenv_bios", "fwenv_test"),
+    ("shutdown_poweroff", "shutdown_test"),
+    ("shutdown_reboot", "shutdown_test"),
+    ("acpi_battery", "power_test"),
+    ("acpi_power_button", "power_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
     ("kernel32_misc_admin", "kernel32_misc_test"),
@@ -22246,7 +22508,8 @@ fn machine_of(name: &str) -> u8 {
 /// Whether scenario `name`'s machine is given devices of its own by
 /// name (a network card: CARD_SCENARIOS, USB_NET_SCENARIOS,
 /// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS;
-/// a sound device: SOUND_SCENARIOS, SOUND_CAPTURE_SCENARIOS)
+/// a sound device: SOUND_SCENARIOS, SOUND_CAPTURE_SCENARIOS; an ACPI
+/// table: ACPI_TABLE_SCENARIOS)
 /// or has them acted on during its run (LINK_STEPS: a link taken down,
 /// a card unplugged). A shared VM is set up as its group's, so such a
 /// scenario would find no card of its own, or act on another program's.
@@ -22262,6 +22525,7 @@ fn own_devices(name: &str) -> bool {
         SOUND_CAPTURE_SCENARIOS,
         PCI_SCENARIOS,
         IOMMU_SCENARIOS,
+        ACPI_TABLE_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -23225,6 +23489,9 @@ fn kernel_only(line: &str) -> bool {
         || line.starts_with("(top left 0x")
         // The machine's clock: calibration, the RTC check, xtask's timing.
         || ["clockcal:", "tsc: ", "clock: ", "xtask: clock"].iter().any(|p| line.starts_with(p))
+        // The firmware's ACPI tables, their devices and the SCI: gala-um
+        // has no firmware, so its power status is "AC, no battery".
+        || line.starts_with("acpi: ")
 }
 
 /// Seconds a gala-um program may run (they take milliseconds).
@@ -30829,7 +31096,21 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_serial", USB_SERIAL_STEPS),
     ("usb_serial_slow_gone", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
+    ("acpi_power_button", POWER_BUTTON_STEPS),
 ];
+
+/// acpi_power_button's step: the power button pressed (QEMU's ACPI power
+/// button event, PWRBTN_STS) once power_test waits for it.
+const POWER_BUTTON_STEPS: &[(&str, &str)] =
+    &[("power_test: waiting for the power button", "system_powerdown")];
+
+/// Scenarios whose machine has gala's own SSDT besides QEMU's tables
+/// (`POWER_SSDT`, `-acpitable`): an AC adapter, a battery and a lid.
+const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button"];
+
+/// gala's SSDT for ACPI_TABLE_SCENARIOS, compiled from its ASL beside it
+/// (WORKFLOW "ACPI test tables").
+const POWER_SSDT: &str = "kernel/aml/fixtures/power.aml";
 
 /// user/multi_nic_test's steps: a second adapter, QEMU's usb-net on the
 /// second user network (`add_two_nets`), plugged in beside the virtio-net
@@ -31454,7 +31735,7 @@ fn add_iommu(cmd: &mut Command, scenario: &str) {
 }
 
 /// Scenarios on QEMU's i440fx machine (`pc`) instead of q35.
-const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports"];
+const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports", "acpi_pc", "disk_test_ahci_intx_pc"];
 
 /// The size of ivshmem-plain's 64-bit BAR: a Radeon AI PRO R9700's VRAM
 /// with resizable BAR (ARCHITECTURE "AMD compute driver"), backed by RAM
@@ -31518,6 +31799,8 @@ const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("multi_disk_controllers", Controller::Nvme),
     ("disk_stress_ahci", Controller::Ahci),
     ("disk_stress_ahci_poll", Controller::Ahci),
+    ("disk_stress_ahci_intx", Controller::Ahci),
+    ("disk_test_ahci_intx_pc", Controller::Ahci),
     ("disk_stress_nvme", Controller::Nvme),
     ("disk_stress_nvme_poll", Controller::Nvme),
     ("hwreport_uefi", Controller::UsbStorage),
@@ -31777,6 +32060,24 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: disk_stress_setup,
         check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_ahci_intx",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_ahci_intx_pc",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
         earlier_boots: &[],
         earlier_fail: false,
     },

@@ -163,6 +163,12 @@ export const componentGroups: ComponentGroup[] = [
         what: "A virtio sound card's playback and capture streams, and WASAPI on top: programs play and record through COM's MMDevice API and IAudioClient in shared mode, and the kernel mixes every program onto the card. A tone played in a test, and two programs playing at once, are checked sample for sample. winmm's waveOut and DirectSound come next.",
       },
       {
+        name: "Power (ACPI)",
+        path: "kernel/aml, kernel/src/acpi",
+        status: "building",
+        what: "gala's own interpreter of the firmware's ACPI tables (AML), written from the specification: it routes PCI interrupts, turns the machine off and restarts it as Windows' ExitWindowsEx asks, and shuts down when the power button is pressed, as Windows does by default. Programs read the AC adapter and the battery through GetSystemPowerStatus, as on Windows. A laptop's embedded controller, which its battery and lid sit behind, the screen's brightness and sleep come next.",
+      },
+      {
         name: "Kiosk mode",
         path: "kernel/src/nt/kiosk.rs",
         status: "works",
@@ -1297,7 +1303,7 @@ export const usb: {
     },
     {
       title: "What you will see",
-      body: "gala's boot screen, then its log scrolling as it starts, and then its desktop with the taskbar and the start menu. To leave, hold the power button until the PC turns off and take the stick out: the PC then starts its usual system.",
+      body: "gala's boot screen, then its log scrolling as it starts, and then its desktop with the taskbar and the start menu. To leave, press the power button: gala shuts down, as Windows does (if the PC stays on, hold the button until it turns off). Then take the stick out: the PC starts its usual system.",
     },
   ],
   limits: [
