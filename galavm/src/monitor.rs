@@ -11,6 +11,9 @@
 //! - `sendkey <key>[-<key>...]`, `mouse_move <dx> <dy> [<dz>]`,
 //!   `mouse_button <mask>`: input, as QEMU's commands of those names. Each
 //!   waits for the guest to listen and answers once it has read it all.
+//! - `memsave <address> <size> <file>`: that much of the guest's memory at
+//!   a virtual address, as QEMU's: a desktop that no screen shows
+//!   (`presenter=test`) is read there.
 //! - `nmi`: an NMI to every processor, as QEMU's; the kernel answers with a
 //!   state dump in its log.
 
@@ -83,11 +86,27 @@ fn send(input: &Input, name: &str, argument: &str) -> Result<String, String> {
     Ok(format!("{name} {argument}"))
 }
 
+/// `memsave`'s `<address> <size> <file>`, the file with or without quotes.
+fn save(argument: &str) -> Result<String, String> {
+    let parse = || -> Option<(u64, usize, &str)> {
+        let (address, rest) = argument.strip_prefix("0x")?.split_once(' ')?;
+        let (size, file) = rest.split_once(' ')?;
+        Some((u64::from_str_radix(address, 16).ok()?, size.parse().ok()?, file.trim_matches('"')))
+    };
+    let (address, size, file) = parse().ok_or(format!("memsave {argument}: unreadable"))?;
+    let data = processors::guest_memory(address, size, GUEST)?;
+    std::fs::write(file, data).map_err(|e| format!("{file}: {e}"))?;
+    Ok(format!("memsave {file}"))
+}
+
 fn command(line: &str, shown: Option<(&Screen, &Input, &mut Viewer)>) -> Result<String, String> {
     let (name, argument) = line.split_once(' ').unwrap_or((line, ""));
     if name == "nmi" {
         processors::ask_nmi();
         return Ok("nmi".into());
+    }
+    if name == "memsave" {
+        return save(argument);
     }
     if !matches!(name, "screendump" | "changes" | "sendkey" | "mouse_move" | "mouse_button") {
         return Err(format!("no command {name:?}"));

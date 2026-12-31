@@ -534,15 +534,19 @@ once:
   as the protocol says) and answers bootloader info, firmware type
   (BIOS), command line, HHDM, memory map, executable address and file,
   modules, date at boot, MP (the BSP alone), RSDP and, on a machine
-  with a screen, the framebuffer (without one it goes unanswered);
-  SMBIOS and the EFI system table and memory map (it is no UEFI
-  firmware) go unanswered (named in galavm's log). Every pointer in a
+  with a screen, the framebuffer (without one it goes unanswered), and
+  SMBIOS (`smbios.rs`: BIOS, system, the memory array and its one device
+  of all the memory, at 0xf0000, reserved but mapped); the EFI system
+  table and memory map (it is no UEFI firmware) go unanswered (named in
+  galavm's log). Every pointer in a
   response is an HHDM address.
 - **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
   starts its APs from is there), the legacy area reserved, galavm's
   pages (tables, GDT, stack, responses) bootloader-reclaimable, the ACPI
-  tables ACPI-reclaimable, the kernel and modules
-  executable-and-modules, the rest usable; RAM over 3 GiB continues at
+  tables ACPI-reclaimable, the kernel's image executable-and-modules,
+  its file and the modules bootloader-reclaimable (as Limine has files
+  whose hashes it checks: the kernel keeps what it uses and takes the
+  rest back), the rest usable; RAM over 3 GiB continues at
   4 GiB (`memory.rs`).
 - **ACPI** (`acpi.rs`): an RSDP (revision 2), an XSDT, a MADT with one
   local APIC per processor and a FADT whose PM timer is port 0x608, 32
@@ -617,7 +621,11 @@ once:
   scenario's time has passed), `screendump <file>` and
   `changes` on standard input, a line back on standard error. Its
   picture is a viewer's, kept as the window's is, so a screen check
-  tests the change tracking as well as the pixels. `sendkey`,
+  tests the change tracking as well as the pixels. `memsave <address>
+  <size> <file>` reads the guest's memory at a virtual address, as
+  QEMU's does, for a desktop that is only in memory (`presenter=test`):
+  the first processor reads it between two entries of the guest, with
+  its own page tables. `sendkey`,
   `mouse_move` and `mouse_button` are QEMU's commands of those names;
   each is answered once the guest has read it, so nothing is paced by
   time.

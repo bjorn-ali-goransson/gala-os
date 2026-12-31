@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::boot::{Entry, Report};
+use crate::boot::{Entry, Report, read_virtual};
 use crate::devices::Ports;
 use crate::memory::Ram;
 use crate::output;
@@ -39,6 +39,40 @@ const NMI_LOOK: Duration = Duration::from_millis(20);
 /// answers with a state dump.
 pub fn ask_nmi() {
     NMI_ASKED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The most of the guest's memory read at once (`guest_memory`).
+const MOST_READ: usize = 64 << 20;
+
+/// What `guest_memory` asked for and what came of it.
+enum Wanted {
+    Nothing,
+    Read { va: u64, len: usize },
+    Done(Result<Vec<u8>, String>),
+}
+
+static WANTED: Mutex<Wanted> = Mutex::new(Wanted::Nothing);
+static WANTS: AtomicBool = AtomicBool::new(false);
+static DONE: Condvar = Condvar::new();
+
+/// The `len` bytes at the guest's virtual address `va`, as the machine's
+/// first processor maps them, which reads them between two entries of the
+/// guest. Asked by one thread at a time (the monitor's).
+pub fn guest_memory(va: u64, len: usize, within: Duration) -> Result<Vec<u8>, String> {
+    if len > MOST_READ {
+        return Err(format!("{len} bytes are more than {MOST_READ} at once"));
+    }
+    let mut wanted = lock(&WANTED);
+    *wanted = Wanted::Read { va, len };
+    WANTS.store(true, Ordering::Release);
+    let waiting = |w: &mut Wanted| !matches!(w, Wanted::Done(_));
+    let mut wanted =
+        DONE.wait_timeout_while(wanted, within, waiting).unwrap_or_else(PoisonError::into_inner).0;
+    WANTS.store(false, Ordering::Release);
+    match std::mem::replace(&mut *wanted, Wanted::Nothing) {
+        Wanted::Done(read) => read,
+        _ => Err("the first processor did not come out of the guest".into()),
+    }
 }
 
 pub struct Shared<'a> {
@@ -161,6 +195,34 @@ impl<'a> Shared<'a> {
             && self.nmi.fetch_and(!(1 << index), Ordering::AcqRel) & 1 << index != 0
     }
 
+    /// Whether processor `index` was made to leave the guest for
+    /// `guest_memory`.
+    pub fn memory_wanted(&self, index: u32) -> bool {
+        index == 0 && WANTS.load(Ordering::Acquire)
+    }
+
+    /// Reads what `guest_memory` wants, with the page tables at `cr3`.
+    pub fn read_wanted(&self, cr3: u64) {
+        let mut wanted = lock(&WANTED);
+        if let Wanted::Read { va, len } = *wanted {
+            let mut data = vec![0; len];
+            let read = read_virtual(self.ram, cr3, va, &mut data);
+            *wanted = Wanted::Done(if read == len {
+                Ok(data)
+            } else {
+                Err(format!("{:#x} is no memory of the guest's", va.wrapping_add(read as u64)))
+            });
+            DONE.notify_all();
+        }
+        WANTS.store(false, Ordering::Release);
+    }
+
+    /// Whether a kick made processor `index` leave the guest for one of
+    /// the machine's own reasons, and not for the ticker's sample.
+    pub fn has_errand(&self, index: u32) -> bool {
+        self.over() || self.nmi_waits(index) || self.memory_wanted(index)
+    }
+
     /// A processor halted with interrupts off (a panic's halt): only an NMI
     /// can wake it. It waits here before it is run again. Whether that is
     /// so of every processor: nothing can happen any more.
@@ -215,7 +277,7 @@ impl<'a> Shared<'a> {
                 }
                 // Again until it has: a kick just before it enters does
                 // nothing.
-                (0..self.count()).filter(|&index| self.nmi_waits(index)).for_each(&kick);
+                (0..self.count()).filter(|&index| self.has_errand(index)).for_each(&kick);
             }
             drop(over);
             let mut count = lock(&here.count);
@@ -337,6 +399,42 @@ mod tests {
             |_| {},
         );
         assert_eq!(ran, Ok(0));
+    }
+
+    #[test]
+    fn the_first_processor_reads_memory_for_the_monitor() {
+        let ram = Ram::zeroed(64 << 20);
+        // A page table of one 2 MiB page: virtual 0 is physical 2 MiB.
+        for (at, entry) in [(0x1000, 0x2003), (0x2000, 0x3003), (0x3000, 0x20_0083)] {
+            ram.write_u64(at, entry).unwrap();
+        }
+        ram.write(0x20_0ffe, b"over a page").unwrap();
+        let (report, mut ports) = (loaded(1), ports());
+        let shared = Shared::new(&ram, &report, &mut ports, None);
+        let long = Duration::from_secs(20);
+        std::thread::scope(|s| {
+            let machine = s.spawn(|| {
+                shared.run(
+                    |index| {
+                        shared.entry(index).ok_or("not started")?;
+                        while !shared.over() {
+                            if shared.memory_wanted(index) {
+                                shared.read_wanted(0x1000);
+                            }
+                            std::thread::yield_now();
+                        }
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            });
+            assert_eq!(guest_memory(0xffe, 11, long).unwrap(), b"over a page");
+            assert!(guest_memory(0x1f_fff0, 32, long).unwrap_err().starts_with("0x200000 is no"));
+            assert!(guest_memory(0, MOST_READ + 1, long).is_err());
+            shared.end(Ok(0));
+            assert_eq!(machine.join().unwrap(), Ok(0));
+        });
+        assert!(guest_memory(0, 1, Duration::from_millis(1)).is_err());
     }
 
     #[test]

@@ -723,6 +723,10 @@ impl Processor<'_> {
             if shared.take_nmi(self.index) {
                 self.send_nmi()?;
             }
+            if shared.memory_wanted(self.index) {
+                let [cr3] = self.get([WHvX64RegisterCr3])?;
+                shared.read_wanted(cr3);
+            }
             // SAFETY: a zeroed exit context is a valid value of it.
             let mut exit: Aligned<WHV_RUN_VP_EXIT_CONTEXT> = unsafe { std::mem::zeroed() };
             // SAFETY: the exit context and its size.
@@ -891,7 +895,7 @@ impl Processor<'_> {
                     self.state()
                 ));
             }
-            WHvRunVpExitReasonCanceled if shared.over() || shared.nmi_waits(self.index) => {}
+            WHvRunVpExitReasonCanceled if shared.has_errand(self.index) => {}
             // Else only the ticker cancels: a sample.
             WHvRunVpExitReasonCanceled => {
                 let [rbp, cr3, gs, other_gs] = self.get([

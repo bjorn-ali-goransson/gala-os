@@ -31,6 +31,31 @@ use crate::{
 
 /// Why galavm cannot run `name` yet, if it cannot.
 fn not_yet(name: &str) -> Option<&'static str> {
+    if let Some(s) = crate::scenarios().iter().find(|s| s.name == name) {
+        // What only a firmware, Limine or boot-test itself could say.
+        const SAID: [(&str, &str); 7] = [
+            ("firmware: UEFI", "checks UEFI's firmware (galavm has none)"),
+            ("efi: ", "checks UEFI's firmware (galavm has none)"),
+            ("bootloader's trampoline", "checks Limine's start of the processors"),
+            (
+                "reported by the bootloader, 2 in the MADT",
+                "checks Limine's start of the processors",
+            ),
+            ("xtask: clock: ", "boot-test compares the clock"),
+            ("xtask: recording ", "boot-test records the run"),
+            ("through the virtio console", "needs a device galavm does not have"),
+        ];
+        let said = SAID.iter().find(|(text, _)| s.expect.iter().any(|e| e.contains(text)));
+        if let Some((_, why)) = said {
+            return Some(why);
+        }
+        if s.cmdline.contains("hook=window=shot") {
+            return Some("boot-test takes the pictures its hook asks for");
+        }
+    }
+    if matches!(name, "boot_tampered" | "boot_config_edited") {
+        return Some("checks that Limine refuses the image");
+    }
     if crate::scenario_boot(name) == Boot::UefiAarch64 {
         return Some("an aarch64 scenario (galavm runs x86-64)");
     }
@@ -56,6 +81,9 @@ fn not_yet(name: &str) -> Option<&'static str> {
         crate::PCI_SCENARIOS,
         crate::GPU_SCENARIOS,
         crate::SOUND_SCENARIOS,
+        crate::SOUND_CAPTURE_SCENARIOS,
+        crate::USB_INPUT_SCENARIOS,
+        crate::QMP_INPUT_SCENARIOS,
         crate::SERIAL_SCENARIOS,
         crate::USB_SERIAL_SCENARIOS,
     ];
@@ -66,6 +94,13 @@ fn not_yet(name: &str) -> Option<&'static str> {
         return Some("plugs and unplugs as it runs");
     }
     None
+}
+
+/// Whether the kernel of a release build ignores what `s` is about: clock
+/// control and failpoints are compiled out of it.
+fn needs_debug(s: &Scenario) -> bool {
+    let mut words = s.cmdline.split_whitespace();
+    words.any(|w| w.starts_with("clock=") || w.starts_with("failpoint="))
 }
 
 /// The scenario's command line, `chromium_site`'s page the one XTASK_SITE
@@ -161,6 +196,8 @@ struct Machine<'a> {
     disks: &'a [PathBuf],
     net: Option<&'a Net>,
     screen: Option<&'static ScreenCheck>,
+    /// That its desktop is shown in memory alone (`presenter=test`).
+    headless: bool,
     /// It does not end by itself: it is stopped after the screen check.
     stops: bool,
     timeout: Duration,
@@ -227,7 +264,7 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
     let mut monitor = child.stdin.take().ok_or("galavm: no stdin")?;
     let checked = screen.map(|c| {
         let mut monitor = Monitor::new(&mut monitor, &mut child)?;
-        check_screen(&mut monitor, c, &said, t0 + timeout, log)
+        check_screen(&mut monitor, c, &said, t0 + timeout, log, m.headless)
     });
     // The check failed, or passed on a machine that does not end by
     // itself (`stops`): it is stopped, as boot-test stops QEMU's.
@@ -383,6 +420,20 @@ fn ends_it(step: &crate::ScreenStep) -> bool {
     !step.input.is_empty() && step.pixels.is_empty()
 }
 
+/// The desktop as a PPM at `ppm`: the screen's, or for a `headless` one
+/// (`presenter=test`) the frame in memory whose place the log tells.
+fn picture(monitor: &mut Monitor, headless: bool, said: &Mutex<Vec<u8>>, ppm: &Path) -> Result {
+    if !headless {
+        return monitor.ask(&format!("screendump {}", ppm.display())).map(drop);
+    }
+    let (address, w, h) = crate::frame_place(&String::from_utf8_lossy(&said.lock().unwrap()))?;
+    let raw = ppm.with_extension("frame");
+    monitor.ask(&format!("memsave {address:#x} {} {}", 4 * w * h, raw.display()))?;
+    let data = fs::read(&raw).map_err(|e| format!("reading {raw:?}: {e}"))?;
+    let _ = fs::remove_file(&raw);
+    crate::write_ppm(&data, w, h, ppm)
+}
+
 /// The steps of `check`, then that the screen comes to
 /// rest: galavm's window repaints what `changes` names, so a desktop
 /// nobody touches must have times with nothing written at all.
@@ -392,6 +443,7 @@ fn check_screen(
     said: &Mutex<Vec<u8>>,
     end: Instant,
     log: &Path,
+    headless: bool,
 ) -> Result<String> {
     let wait_for = |line: &str| -> Result {
         while !String::from_utf8_lossy(&said.lock().unwrap()).contains(line) {
@@ -422,7 +474,7 @@ fn check_screen(
         let ppm = log.with_extension(format!("screen{n}.ppm"));
         let began = Instant::now();
         loop {
-            monitor.ask(&format!("screendump {}", ppm.display()))?;
+            picture(monitor, headless, said, &ppm)?;
             let (w, h, rgb) = crate::read_ppm(&ppm)?;
             let r = crate::check_pixels(w, h, &rgb, step.pixels);
             let _ = crate::ppm_to_png(&ppm, &ppm.with_extension("png"));
@@ -499,6 +551,9 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
         if let Some(why) = not_yet(n) {
             return Err(format!("{n}: galavm cannot run it yet: {why}"));
         }
+        if release && needs_debug(s) {
+            return Err(format!("{n}: needs the debug kernel (without --release)"));
+        }
         selected.push(s);
     }
     if !Path::new("/dev/kvm").exists() {
@@ -542,6 +597,7 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
             memory_mib: crate::memory_mib(s.name, crate::tree_size(&tree) >> 20),
             disks: &disks,
             screen,
+            headless: crate::headless_screen(s.name),
             stops,
             timeout: crate::scenario_timeout(s.name),
             log: &log,

@@ -30,6 +30,7 @@ use crate::config;
 use crate::elf::{self, Elf};
 use crate::memory::{self, Ram};
 use crate::screen::{self, Mode};
+use crate::smbios;
 
 pub const HHDM: u64 = 0xffff_8000_0000_0000;
 pub const BASE_REVISION: u64 = 6;
@@ -43,6 +44,7 @@ const BASE_REVISION_MAGIC: [u64; 2] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc];
 
 // Request ids (their last two words).
 const BOOTLOADER_INFO: [u64; 2] = [0xf55038d8e2a1202f, 0x279426fcf5f59740];
+const SMBIOS: [u64; 2] = [0x9e9046f11e095391, 0xaa4a520fefbde5ee];
 const FIRMWARE_TYPE: [u64; 2] = [0x8c2f75d90bef28a8, 0x7045a4688eac00c3];
 const CMDLINE: [u64; 2] = [0x4b161536e598651e, 0xb390ad4a2f1f303a];
 const HHDM_REQ: [u64; 2] = [0x48dcf1cb8ad2b852, 0x63984e959a98244b];
@@ -64,6 +66,8 @@ pub enum Kind {
     BootloaderReclaimable = 5,
     ExecutableAndModules = 6,
     Framebuffer = 7,
+    /// The firmware's, and in the direct map all the same (SMBIOS).
+    ReservedMapped = 8,
 }
 
 /// A file Limine loads besides the kernel.
@@ -373,6 +377,7 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
         ));
     }
     ram.write(acpi_at, &tables)?;
+    ram.write(smbios::AT, &smbios::build(ram.size()))?;
 
     // The kernel's segments, then its file.
     for s in &elf.segments {
@@ -428,14 +433,18 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
     // The memory map.
     let mut memmap: Vec<(u64, u64, Kind)> = vec![
         (0x1000, 0x9f000 - 0x1000, Kind::Usable),
-        (0x9f000, 0x10_0000 - 0x9f000, Kind::Reserved),
+        (0x9f000, smbios::AT - 0x9f000, Kind::Reserved),
+        (smbios::AT, 0x10_0000 - smbios::AT, Kind::ReservedMapped),
         (0x10_0000, bump.end - 0x10_0000, Kind::BootloaderReclaimable),
         (acpi_at, acpi_end - acpi_at, Kind::AcpiReclaimable),
     ];
     if kernel_phys > acpi_end {
         memmap.push((acpi_end, kernel_phys - acpi_end, Kind::Usable));
     }
-    memmap.push((kernel_phys, loaded_end - kernel_phys, Kind::ExecutableAndModules));
+    memmap.push((kernel_phys, kernel_len, Kind::ExecutableAndModules));
+    // The files, as Limine has those whose hash it checked: the kernel
+    // keeps the ones it uses and takes the rest back.
+    memmap.push((file_at, loaded_end - file_at, Kind::BootloaderReclaimable));
     memmap.push((loaded_end, low_end - loaded_end, Kind::Usable));
     if let Some(mode) = image.screen {
         memmap.push((screen::BASE, mode.bytes(), Kind::Framebuffer));
@@ -565,6 +574,8 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
                 ram,
                 &mut bump,
             )?),
+            // No 32-bit entry point.
+            SMBIOS => Some(response("SMBIOS", words(&[0, 0, HHDM + smbios::AT]), ram, &mut bump)?),
             FRAMEBUFFER => match image.screen {
                 Some(mode) => {
                     // address, width, height, pitch; bpp 32 (u16), memory
@@ -901,7 +912,7 @@ mod tests {
     }
 
     /// gala's own kernel, when it has been built: every request it makes
-    /// but the framebuffer, SMBIOS and UEFI's (its system table and memory
+    /// but the framebuffer and UEFI's (its system table and memory
     /// map: galavm is no UEFI firmware) is answered.
     #[test]
     fn answers_the_kernels_requests() {
@@ -913,10 +924,9 @@ mod tests {
         };
         let mut ram = Ram::zeroed(512 << 20);
         let r = load(&mut ram, &image(elf)).unwrap();
-        assert_eq!(r.answered.len(), 11, "{:?}", r.answered);
-        let smbios = [0x9e9046f11e095391, 0xaa4a520fefbde5ee];
+        assert_eq!(r.answered.len(), 12, "{:?}", r.answered);
         let efi_system_table = [0x5ceba5163eaaf6d6, 0x0a6981610cf65fcc];
         let efi_memmap = [0x7df62a431d6872d5, 0xa4fcdfb3e57306c8];
-        assert_eq!(r.unanswered, vec![FRAMEBUFFER, smbios, efi_system_table, efi_memmap]);
+        assert_eq!(r.unanswered, vec![FRAMEBUFFER, efi_system_table, efi_memmap]);
     }
 }

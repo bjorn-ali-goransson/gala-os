@@ -30649,9 +30649,8 @@ fn headless_screen(name: &str) -> bool {
 /// from the serial log's last `presenter: test frame for session 1:` line
 /// (the kernel logs it when it makes the frame; ARCHITECTURE
 /// "Presenters (B3a)").
-fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
+fn frame_place(text: &str) -> Result<(u64, usize, usize)> {
     const LINE: &str = "presenter: test frame for session 1: ";
-    let text = fs::read_to_string(log).map_err(|e| format!("reading {log:?}: {e}"))?;
     let rest = text
         .lines()
         .rev()
@@ -30670,7 +30669,9 @@ fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
 /// The guest's Test frame as a PPM at `ppm` (its place from the serial
 /// log, its pixels through the monitor).
 fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Path) -> Result {
-    let (address, w, h) = frame_place(&iso.with_extension("serial.log"))?;
+    let log = iso.with_extension("serial.log");
+    let text = fs::read_to_string(&log).map_err(|e| format!("reading {log:?}: {e}"))?;
+    let (address, w, h) = frame_place(&text)?;
     memsave_ppm(monitor, address, w, h, ppm)
 }
 
@@ -30710,6 +30711,11 @@ fn memsave_ppm(
             "memsave of the {size} bytes at {address:#x} gave no file; the monitor: {said:?}"
         ));
     }
+    write_ppm(&data, w, h, ppm)
+}
+
+/// `w` by `h` 0x00RRGGBB pixels as a PPM at `ppm`.
+fn write_ppm(data: &[u8], w: usize, h: usize, ppm: &Path) -> Result {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     for p in data.chunks_exact(4) {
         out.extend_from_slice(&[p[2], p[1], p[0]]);

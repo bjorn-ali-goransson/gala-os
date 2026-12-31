@@ -344,6 +344,9 @@ fn processor(vcpu: &mut VcpuFd, index: u32, shared: &Shared) -> Result<(), Strin
         if shared.take_nmi(index) {
             vcpu.nmi().map_err(|e| format!("KVM_NMI: {e}"))?;
         }
+        if shared.memory_wanted(index) {
+            shared.read_wanted(vcpu.get_sregs().map_err(|e| format!("KVM_GET_SREGS: {e}"))?.cr3);
+        }
         match vcpu.run() {
             Ok(VcpuExit::IoOut(DEBUGCON, &[a, b, c, d])) => {
                 let line = u32::from_le_bytes([a, b, c, d]);
@@ -393,11 +396,11 @@ fn processor(vcpu: &mut VcpuFd, index: u32, shared: &Shared) -> Result<(), Strin
                 let what = format!("{other:?}");
                 return Err(format!("an exit galavm does not handle ({what}): {}", state(vcpu)));
             }
-            // A kick: the machine is over, an NMI is to be sent, or it is
-            // the ticker's, a sample.
+            // A kick: the machine is over, has something for this
+            // processor to do, or it is the ticker's, a sample.
             Err(e) if e.errno() == libc::EINTR => {
                 let at = Instant::now();
-                if !shared.over() && !shared.nmi_waits(index) {
+                if !shared.has_errand(index) {
                     let sample = samples::event(shared.ram, index, &stopped(vcpu)?);
                     shared.ports(|ports| ports.event(at, sample));
                 }

@@ -6375,7 +6375,8 @@ command line).
   `gui_test_headless`); each step reads the frame with the monitor's
   `memsave` at the address of the serial log's `presenter: test frame
   for session 1:` line instead of a screendump (kept the same way as
-  `screen<n>.png`). Input is the same (PS/2 through the monitor). A
+  `screen<n>.png`), under QEMU and galavm alike. Input is the same
+  (PS/2 through the monitor). A
   failed read quotes the monitor's reply (`memsave`'s file name must be
   quoted: unquoted, its slashes are read as part of the size).
 - **Each desktop keeps its own pointer** (a session's, across console
