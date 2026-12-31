@@ -1171,18 +1171,26 @@ impl PipeEnd {
     }
 
     /// FSCTL_PIPE_PEEK: (NamedPipeState, bytes available, messages, the
-    /// length of the first message, a copy of up to `max` bytes).
+    /// length of the first message, a copy of up to `max` bytes). What the
+    /// other end left is there to see once it is gone; then the pipe is
+    /// broken, as for a read.
     pub fn peek(&self, max: usize) -> Result<(u32, usize, usize, usize, Vec<u8>), NtStatus> {
         let s = self.pipe.state.lock();
+        if self.end == 0 && matches!(s.conn, Conn::Listening | Conn::Disconnected) {
+            return Err(NtStatus::INVALID_PIPE_STATE);
+        }
         s.check_connected(self.end, self.generation)?;
         let inbox = &s.inbox[self.end];
+        let peer_open = if self.end == 0 { s.conn == Conn::Connected } else { s.server_open };
         let mut copy = Vec::new();
         let message = s.messages[self.end].front().copied().unwrap_or(0);
         let limit = if s.message_type && message > 0 { message } else { inbox.len() };
         let n = max.min(limit);
         copy.try_reserve_exact(n).map_err(|_| NtStatus::NO_MEMORY)?;
         copy.extend(inbox.iter().take(n));
-        let peer_open = if self.end == 0 { s.conn == Conn::Connected } else { s.server_open };
+        if !peer_open && inbox.is_empty() && s.messages[self.end].is_empty() {
+            return Err(NtStatus::PIPE_BROKEN);
+        }
         let state = if peer_open { FILE_PIPE_CONNECTED_STATE } else { FILE_PIPE_CLOSING_STATE };
         Ok((state, inbox.len(), s.messages[self.end].len(), message, copy))
     }

@@ -792,7 +792,10 @@ fn siblings(hwnd: Hwnd) -> Option<([Hwnd; 64], usize, usize)> {
         // its siblings from the registry.
         let info = crate::foreign::query(hwnd)?;
         let mut all = [0; 256];
-        let n = crate::foreign::children(info.parent, &mut all).min(64);
+        let n = {
+            let above = if info.message { crate::foreign::HWND_MESSAGE } else { info.parent };
+            crate::foreign::children(above, &mut all).min(64)
+        };
         let mut out = [0; 64];
         out[..n].copy_from_slice(&all[..n]);
         let at = out[..n].iter().position(|&h| h == hwnd)?;
@@ -806,7 +809,8 @@ fn siblings(hwnd: Hwnd) -> Option<([Hwnd; 64], usize, usize)> {
         } else {
             let mut n = 0;
             for i in 0..MAX_WINDOWS {
-                if s.windows[i].used && s.windows[i].parent == 0 && n < 64 {
+                let v = &s.windows[i];
+                if v.used && v.parent == 0 && v.message == w.message && n < 64 {
                     idx[n] = i;
                     n += 1;
                 }
@@ -887,7 +891,8 @@ fn top_levels(thread: u32, out: &mut [Hwnd; 256]) -> usize {
     with(|s| {
         let mut n = 0;
         for (i, w) in s.windows.iter().enumerate() {
-            if n < out.len() && w.used && w.parent == 0 && (thread == 0 || w.thread == thread) {
+            let top_level = w.used && w.parent == 0 && !w.message;
+            if n < out.len() && top_level && (thread == 0 || w.thread == thread) {
                 out[n] = hwnd_of(i);
                 n += 1;
             }

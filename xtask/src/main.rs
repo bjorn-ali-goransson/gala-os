@@ -2502,6 +2502,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_startattr_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_startattr_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
     ("wow64_startattr_test", "user/bin/wow64_startattr_test.exe", "gala"),
+    ("stdhandles_test", "ntdll.dll", "Windows/System32"),
+    ("stdhandles_test", "kernel32.dll", "Windows/System32"),
+    ("stdhandles_test", "msvcrt.dll", "Windows/System32"),
+    ("stdhandles_test", "user/bin/stdhandles_test.exe", "gala"),
+    ("wow64_stdhandles_test", "wow64.dll", "Windows/System32"),
+    ("wow64_stdhandles_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "user/bin/wow64_stdhandles_test.exe", "gala"),
     ("procinfo_test", "ntdll.dll", "Windows/System32"),
     ("procinfo_test", "kernel32.dll", "Windows/System32"),
     ("procinfo_test", "msvcrt.dll", "Windows/System32"),
@@ -15543,6 +15552,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_startattr_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The standard handles a child gets, and whether it holds a pipe it
+        // was not given (user/stdhandles_test, mingw).
+        name: "stdhandles_test",
+        cmdline: "qemu_exit run=stdhandles_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["stdhandles_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_stdhandles_test",
+        cmdline: "qemu_exit run=wow64_stdhandles_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_stdhandles_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // Memory priorities, absolute priorities and power throttling of
         // processes and threads (user/procinfo_test, mingw).
         name: "procinfo_test",
@@ -17055,7 +17079,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // about:blank and prints its DOM: the browser process, its
         // children (renderer, network service) over Mojo, V8.
         name: "chromium_version",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<html><head></head><body></body></html>",
@@ -17066,7 +17090,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // BR stage 1: a local page whose script changes it (so V8 ran),
         // its DOM printed after the script.
         name: "chromium_dump",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<p id=\"static\">static text</p>",
@@ -17079,7 +17103,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // (the broker) starts its renderers with restricted tokens, in
         // jobs, on a desktop of their own, patched before they run.
         name: "chromium_sandbox",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<p id=\"static\">static text</p>",
@@ -17095,7 +17119,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // through crypt32's chain engine.
         name: "chromium_https",
         cmdline: "qemu_exit start=nginx.exe start_args=-p%20C:/nginx/%20-c%20conf/nginx.conf \
-                  run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20https://127.0.0.1:8443/ \
+                  run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20https://127.0.0.1:8443/ \
                   dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["<h1>Welcome to nginx!</h1>", "chrome.exe finished with status 0x00000000"],
@@ -17107,7 +17131,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // `serve-page` on the host: HOST_PAGE_SCENARIOS); the network
         // service's sockets leave the guest through virtio-net.
         name: "chromium_host",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20http://gala-host.test/ \
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20http://gala-host.test/ \
                   dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
@@ -34555,7 +34579,7 @@ fn webdriver_session(port: u16) -> Result {
     // (a CPU-bound UI thread: image page faults and relocation, lockdep in
     // the test kernel, Chrome's own code), 40-70 s after launch under TCG
     // with the gate's load. Removed once Chrome starts within 60 s there.
-    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\chromium\\chrome.exe","args":["--headless","--no-sandbox","--disable-gpu","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\chromium\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
+    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\chromium\\chrome.exe","args":["--headless","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\chromium\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
     let (status, body) = webdriver(port, "POST", "/session", capabilities, 600)?;
     let Some(id) = json_string(&body, "sessionId").filter(|_| status == 200) else {
         return Err(format!("POST /session: {status} {body}"));

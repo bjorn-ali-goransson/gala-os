@@ -231,9 +231,43 @@ pub fn kernel_env(cmd: &mut Command) -> Result {
     Ok(())
 }
 
-/// Hashes `files` with a coreutils tool (`b2sum`, `sha256sum`): one
-/// process for all of them, hex digests in order.
+/// How many processes hash an image's files side by side.
+const HASHERS: usize = 4;
+
+/// Hashes `files` with a coreutils tool (`b2sum`, `sha256sum`), hex
+/// digests in order: `HASHERS` processes, each file with the one that has
+/// the least to read so far, the largest files first (an image with
+/// Chromium in it is a gigabyte, half of it one file with its symbols).
 fn hash_files(tool: &str, files: &[PathBuf]) -> Result<Vec<String>> {
+    let size = |i: usize| fs::metadata(&files[i]).map_or(0, |m| m.len());
+    let mut order: Vec<(u64, usize)> = (0..files.len()).map(|i| (size(i), i)).collect();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    let mut shares = vec![(0u64, Vec::new()); HASHERS];
+    for (bytes, i) in order {
+        if let Some(share) = shares.iter_mut().min_by_key(|s| s.0) {
+            share.0 += bytes;
+            share.1.push(i);
+        }
+    }
+    let mut digests = vec![String::new(); files.len()];
+    let hash = |share: Vec<usize>| {
+        let named: Vec<PathBuf> = share.iter().map(|&i| files[i].clone()).collect();
+        hash_share(tool, &named).map(|d| share.into_iter().zip(d).collect::<Vec<_>>())
+    };
+    std::thread::scope(|s| {
+        let hash = &hash;
+        let running: Vec<_> = shares.into_iter().map(|(_, v)| s.spawn(move || hash(v))).collect();
+        for r in running {
+            for (i, d) in r.join().map_err(|_| format!("{tool}: a hashing thread died"))?? {
+                digests[i] = d;
+            }
+        }
+        Ok(digests)
+    })
+}
+
+/// One process's share of `hash_files`.
+fn hash_share(tool: &str, files: &[PathBuf]) -> Result<Vec<String>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }

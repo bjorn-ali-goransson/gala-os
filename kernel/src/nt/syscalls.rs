@@ -3026,7 +3026,7 @@ fn gala_window_resize(call: &mut Call<'_>) -> NtStatus {
 
 /// GalaWindowChildren(Parent, *Hwnds, Max, *Count): the windows whose
 /// parent is Parent (0: every process's top-level windows on the calling
-/// thread's desktop), the highest first; Count says how many there are
+/// thread's desktop; HWND_MESSAGE: its message-only ones), the highest first; Count says how many there are
 /// (more than Max when the array is short).
 fn gala_window_children(call: &mut Call<'_>) -> NtStatus {
     let (parent, ptr, max, count) =
@@ -3036,7 +3036,7 @@ fn gala_window_children(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::NO_MEMORY;
     }
     hwnds.resize(max, 0u64);
-    let on = if parent == 0 { tri!(call.own_desktop_id()) } else { 0 };
+    let on = if super::window::of_desktop(parent) { tri!(call.own_desktop_id()) } else { 0 };
     let n = call.process.desk.windows.children(parent, on, &mut hwnds);
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(8 * max).is_err() {
@@ -3054,14 +3054,16 @@ fn gala_window_children(call: &mut Call<'_>) -> NtStatus {
 
 /// GalaWindowFind(Parent, After, *Class, *Title, *Hwnd): the highest window
 /// below After (0: from the top) whose parent is Parent (0: every process's
-/// top-level windows on the calling thread's desktop) and whose class and
+/// top-level windows on the calling thread's desktop; HWND_MESSAGE: its
+/// message-only ones) and whose class and
 /// title are those of the UNICODE_STRINGs (NULL: any); 0 when there is none,
 /// STATUS_INVALID_HANDLE when After is no window. A job's limits on window
 /// handles do not apply to a search, as on Windows.
 fn gala_window_find(call: &mut Call<'_>) -> NtStatus {
     let name = |ptr: u64| (ptr != 0).then(|| call.unicode_string(ptr)).transpose();
     let (class, title) = (tri!(name(arg!(call, 2))), tri!(name(arg!(call, 3))));
-    let on = if arg!(call, 0) == 0 { tri!(call.own_desktop_id()) } else { 0 };
+    let of_desktop = super::window::of_desktop(arg!(call, 0));
+    let on = if of_desktop { tri!(call.own_desktop_id()) } else { 0 };
     let from = (arg!(call, 0), arg!(call, 1), on);
     let found = call.process.desk.windows.find(from, class.as_deref(), title.as_deref());
     if call.process.write(arg!(call, 4), &tri!(found).to_le_bytes()).is_err() {
@@ -3372,14 +3374,13 @@ fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
 /// handle is STATUS_OBJECT_TYPE_MISMATCH.
 fn gala_window_wait_idle(call: &mut Call<'_>) -> NtStatus {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
     const INFINITE: u32 = u32::MAX;
     let (handle, ms) = (arg!(call, 0), arg!(call, 1) as u32);
     let target = tri!(call.dup_process(handle, PROCESS_QUERY_LIMITED_INFORMATION));
     let pid = target.id as u32;
     // A GUI image, or there is nothing here to wait for.
     let subsystem = target.layout().map(|l| l.info.subsystem);
-    if !matches!(subsystem, Some(s) if s != IMAGE_SUBSYSTEM_WINDOWS_CUI) {
+    if !matches!(subsystem, Some(s) if s != super::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI) {
         return NtStatus::NOT_SUPPORTED;
     }
     let windows = &target.desk.windows;
@@ -8654,8 +8655,26 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::NO_MEMORY;
     };
 
-    // The child's handles: inheritable ones and the standard handles, at
-    // the parent's values.
+    // The child's handles: inheritable ones, at the parent's values. Its
+    // standard handles (Windows: user/stdhandles_test):
+    // - bInheritHandles TRUE: the values it is given, each a handle there
+    //   if it was one to inherit;
+    // - FALSE, the caller's own (no STARTF_USESTDHANDLES, flag 16384):
+    //   copies of them for a console program that shares the caller's
+    //   console, none for a GUI program. One that kept the caller's pipe
+    //   would keep its reader waiting for as long as it runs: an
+    //   installer's browser, started and left running;
+    // - FALSE, named in STARTUPINFO: none;
+    // - a console of its own (flag 32768) or none at all (128): never the
+    //   caller's own.
+    let named = flags & 16384 != 0;
+    let console_program = layout.info.subsystem == super::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    let new_console = flags & (32 | 32768) != 0;
+    let shares = console_program && !new_console && flags & 128 == 0;
+    let copied = !inherit && !named && shares;
+    if !copied && (!inherit || (!named && (new_console || flags & 128 != 0))) {
+        std = [0; 3];
+    }
     let mut table = super::object::HandleTable::default();
     let none = list.contains(&0);
     let mut missing = list.iter().filter(|h| **h != 0).count();
@@ -8665,31 +8684,51 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
             let inheritable = entry.attributes & HANDLE_ATTRIBUTES != 0;
             let listed = list.contains(&h.0);
             missing -= usize::from(listed && (inheritable || none));
-            let wanted = (inherit && inheritable && !none && (flags & 4 == 0 || listed))
-                || std.contains(&h.0);
+            let wanted = inherit && inheritable && !none && (flags & 4 == 0 || listed);
             let mut copy = entry.clone();
             copy.attributes &= !OBJ_OWN_CLOSE;
             if wanted && table.insert_at(h, copy).is_err() {
                 return NtStatus::NO_MEMORY;
             }
         }
+        if copied {
+            // Standard output and error are often one handle, and stay one.
+            let own = std;
+            for i in 0..3 {
+                std[i] = match own[..i].iter().position(|h| *h == own[i]) {
+                    Some(same) => std[same],
+                    None => match parent.iter().find(|(h, _)| h.0 == own[i]) {
+                        Some((_, entry)) => {
+                            let mut copy = entry.clone();
+                            copy.attributes &= !OBJ_OWN_CLOSE;
+                            tri!(table.insert(copy)).0
+                        }
+                        None => 0,
+                    },
+                };
+            }
+        }
     }
     if missing != 0 {
         return NtStatus::INVALID_PARAMETER;
     }
-    // A pseudo console's own standard handles (CONIN$, CONOUT$ twice):
-    // all three without STARTF_USESTDHANDLES (flag 64, zeroed above), and
-    // each one given as NULL with it. Microsoft's ConPTY samples pass
+    // A new console's own standard handles (CONIN$, CONOUT$ twice), for a
+    // console program: all three without STARTF_USESTDHANDLES (zeroed
+    // above), and each one given as NULL with it. A GUI program that starts
+    // one has no console to share, so that one is new too. Microsoft's ConPTY samples pass
     // STARTF_USESTDHANDLES with NULL handles so that the child does not
     // take the parent's (Windows 11 25H2: conpty_test's child is then
     // attached to the pseudo console).
-    if flags & 32 != 0 && std.contains(&0) {
+    let caller_shares = call.process.layout().map(|l| l.info.subsystem)
+        == Some(super::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI);
+    let fills = console_program && flags & 128 == 0 && (new_console || (!caller_shares && !named));
+    if fills && std.contains(&0) {
         let input = KObject::new(ObjectBody::ConsoleInput).map_err(|_| NtStatus::NO_MEMORY);
         let output = KObject::new(ObjectBody::ConsoleOutput).map_err(|_| NtStatus::NO_MEMORY);
         let (input, output) = (tri!(input), tri!(output));
         for (i, object) in [input, output.clone(), output].into_iter().enumerate() {
             if std[i] == 0 {
-                std[i] = tri!(table.insert_object(object)).0;
+                std[i] = tri!(table.insert_console(object)).0;
             }
         }
     }

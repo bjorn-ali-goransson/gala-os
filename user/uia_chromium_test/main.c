@@ -107,8 +107,7 @@ int main(void) {
               S_OK &&
           uia);
 
-    wchar_t cmd[] = L"\"C:\\chromium\\chrome.exe\" --no-sandbox --disable-gpu --disable-direct-composition "
-                    L"--no-first-run --user-data-dir=C:\\tmp\\chr --enable-logging=stderr "
+    wchar_t cmd[] = L"\"C:\\chromium\\chrome.exe\" --no-first-run --user-data-dir=C:\\tmp\\chr --enable-logging=stderr "
                     L"--ipc-connection-timeout=120 --window-position=0,0 --window-size=800,600 "
                     L"file:///C:/gala/window.html";
     STARTUPINFOW si = { sizeof si };

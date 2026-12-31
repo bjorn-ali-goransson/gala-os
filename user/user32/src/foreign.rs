@@ -256,6 +256,8 @@ pub(crate) fn index_of(hwnd: Hwnd) -> Option<usize> {
 pub(crate) struct Info {
     pub hwnd: Hwnd,
     pub parent: Hwnd,
+    /// A message-only window (its parent is 0 here).
+    pub message: bool,
     pub owner: Hwnd,
     pub id: usize,
     pub pid: u32,
@@ -279,11 +281,22 @@ pub(crate) struct Info {
     pub client: [i32; 4],
 }
 
+/// CreateWindowEx's parent of a message-only window: one that gets
+/// messages and is nothing else (never shown, enumerated or broadcast to).
+pub(crate) const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
+
+/// `parent` as the kernel's registry has it, the same from a 32-bit
+/// program.
+fn registered(parent: Hwnd) -> u64 {
+    parent as isize as i64 as u64
+}
+
 impl Info {
     fn bytes(&self) -> [u8; INFO_SIZE] {
         let mut b = [0u8; INFO_SIZE];
         b[0..8].copy_from_slice(&(self.hwnd as u64).to_le_bytes());
-        b[8..16].copy_from_slice(&(self.parent as u64).to_le_bytes());
+        let parent = registered(if self.message { HWND_MESSAGE } else { self.parent });
+        b[8..16].copy_from_slice(&parent.to_le_bytes());
         b[16..24].copy_from_slice(&(self.owner as u64).to_le_bytes());
         b[24..32].copy_from_slice(&(self.id as u64).to_le_bytes());
         b[36..40].copy_from_slice(&self.tid.to_le_bytes());
@@ -322,7 +335,8 @@ impl Info {
         let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or([0; 4]));
         let mut info = Info {
             hwnd: u64_at(0) as Hwnd,
-            parent: u64_at(8) as Hwnd,
+            message: u64_at(8) == registered(HWND_MESSAGE),
+            parent: if u64_at(8) == registered(HWND_MESSAGE) { 0 } else { u64_at(8) as Hwnd },
             owner: u64_at(16) as Hwnd,
             id: u64_at(24) as usize,
             pid: u32_at(32),
@@ -370,6 +384,7 @@ fn local_info(i: usize) -> Option<Info> {
     let mut info = Info {
         hwnd,
         parent: w.parent,
+        message: w.message,
         owner: w.owner,
         id: w.id,
         pid: 0,
@@ -416,6 +431,7 @@ pub(crate) fn assign(i: usize) -> Hwnd {
     let blank = Info {
         hwnd: 0,
         parent: 0,
+        message: with(|s| s.windows[i].message),
         owner: 0,
         id: 0,
         pid: 0,
@@ -491,7 +507,8 @@ pub(crate) fn children(parent: Hwnd, out: &mut [Hwnd; 256]) -> usize {
     let mut raw = [0u64; 256];
     let mut count = 0u32;
     // SAFETY: our array of 256.
-    let status = unsafe { GalaWindowChildren(parent as u64, raw.as_mut_ptr(), 256, &mut count) };
+    let status =
+        unsafe { GalaWindowChildren(registered(parent), raw.as_mut_ptr(), 256, &mut count) };
     if status != 0 {
         return 0;
     }
@@ -550,6 +567,16 @@ pub(crate) fn copy_out(text: &[u16], buf: *mut u16, n: i32) -> i32 {
 /// match: the kernel's search (GalaWindowFind). ERROR_INVALID_NAME for an
 /// empty class name, ERROR_INVALID_WINDOW_HANDLE for an `after` that is no
 /// window; finding nothing is no error.
+/// FindWindow, and FindWindowEx for no parent and nothing to search after:
+/// the message-only windows too, after the top-level ones (Windows 11:
+/// windows_across_test).
+pub(crate) fn find_any(class: *const u16, title: *const u16) -> Hwnd {
+    match find(0, 0, class, title) {
+        0 => find(HWND_MESSAGE, 0, class, title),
+        found => found,
+    }
+}
+
 pub(crate) fn find(parent: Hwnd, after: Hwnd, class: *const u16, title: *const u16) -> Hwnd {
     const ERROR_INVALID_NAME: u32 = 123;
     let atom = class as usize as u16;
@@ -576,7 +603,13 @@ pub(crate) fn find(parent: Hwnd, after: Hwnd, class: *const u16, title: *const u
     let mut found = 0u64;
     // SAFETY: the caller's strings (or a class name of ours) and our output.
     let status = unsafe {
-        GalaWindowFind(parent as u64, after as u64, pointer(&class), pointer(&title), &mut found)
+        GalaWindowFind(
+            registered(parent),
+            after as u64,
+            pointer(&class),
+            pointer(&title),
+            &mut found,
+        )
     };
     if status != 0 { crate::window::no_window(0) } else { found as Hwnd }
 }

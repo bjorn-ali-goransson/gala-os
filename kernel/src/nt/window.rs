@@ -79,6 +79,15 @@ pub const FLAG_ICONIC: u32 = 8;
 /// (`desktop::Typing`).
 pub const FLAG_TEXT_FOCUS: u32 = 16;
 
+/// The parent of a message-only window's record (HWND_MESSAGE): such a
+/// window is among no top-level windows and is found by asking for it.
+pub const MESSAGE_PARENT: u64 = -3i64 as u64;
+
+/// Whether `parent` stands for one desktop's windows, not for a window.
+pub fn of_desktop(parent: u64) -> bool {
+    matches!(parent, 0 | MESSAGE_PARENT)
+}
+
 /// The first HWND handed out and the step between them (Windows' handles
 /// are even; user32's own pseudo handles, such as the desktop's, stay
 /// below).
@@ -1101,7 +1110,7 @@ impl Windows {
     pub fn children(&self, parent: u64, on: u64, out: &mut [u64]) -> usize {
         let r = self.0.lock();
         let mut found: Vec<(i64, u64)> = Vec::new();
-        let ours = |w: &&Info| w.parent == parent && (parent != 0 || w.on == on);
+        let ours = |w: &&Info| w.parent == parent && (!of_desktop(parent) || w.on == on);
         for w in r.windows.iter().filter(ours) {
             if found.try_push((w.z, w.hwnd)).is_err() {
                 break;
@@ -1116,7 +1125,7 @@ impl Windows {
     }
 
     /// The highest of `parent`'s children (0: the top-level windows of
-    /// desktop `on`) below `after` (0: from the top) whose class and title
+    /// desktop `on`, MESSAGE_PARENT its message-only ones) below `after` (0: from the top) whose class and title
     /// are `class` and `title` (None: any), 0 when there is none;
     /// INVALID_HANDLE when `after` is no window. Every process's windows are
     /// found, those a job's limits keep from the caller too (Windows 11).
@@ -1127,7 +1136,7 @@ impl Windows {
         title: Option<&[u16]>,
     ) -> Result<u64, NtStatus> {
         let r = self.0.lock();
-        let ours = |w: &&Info| w.parent == parent && (parent != 0 || w.on == on);
+        let ours = |w: &&Info| w.parent == parent && (!of_desktop(parent) || w.on == on);
         let mut above = None;
         if after != 0 {
             let w = r.windows.iter().find(|w| w.hwnd == after).ok_or(NtStatus::INVALID_HANDLE)?;

@@ -363,9 +363,135 @@ static BOOL CALLBACK each_child(HWND h, LPARAM l) {
     return TRUE;
 }
 
+/* A message-only window of another process, made with a title that says
+ * whose it is (Chromium: its profile's directory), and nothing else. */
+static int message_child(void) {
+    HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"GalaAcrossMessage");
+    HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, L"GalaAcrossMessageDone");
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = child_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"GalaMessage";
+    if (!ready || !done || !RegisterClassW(&wc) ||
+        !CreateWindowExW(0, L"GalaMessage", L"C:\\one profile", 0, 0, 0, 0, 0,
+                         HWND_MESSAGE, NULL, wc.hInstance, NULL))
+        return 2;
+    SetEvent(ready);
+    while (MsgWaitForMultipleObjects(1, &done, FALSE, 20000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+            DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+static int sees(HWND h, int thread) {
+    seen_top = h;
+    top_found = 0;
+    if (thread)
+        EnumThreadWindows(GetWindowThreadProcessId(h, NULL), each_top, 0);
+    else
+        EnumWindows(each_top, 0);
+    return top_found;
+}
+
+static BOOL CALLBACK is_top(HWND h, LPARAM l) {
+    if (h == (HWND)l)
+        top_found = 1;
+    return TRUE;
+}
+
+/* Message-only windows (HWND_MESSAGE as the parent), here and in another
+ * process: found by asking for them, or after the top-level windows, and
+ * otherwise not there. */
+static void message_only(const WCHAR *self) {
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, L"GalaAcrossMessage");
+    HANDLE done = CreateEventW(NULL, TRUE, FALSE, L"GalaAcrossMessageDone");
+    WCHAR cmd[MAX_PATH + 24];
+    swprintf(cmd, MAX_PATH + 24, L"\"%ls\" message-child", self);
+    STARTUPINFOW si = {sizeof si};
+    PROCESS_INFORMATION pi;
+    CHECK(CreateProcessW(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    HANDLE wait[2] = {ready, pi.hProcess};
+    CHECK(WaitForMultipleObjects(2, wait, FALSE, 20000) == WAIT_OBJECT_0);
+
+    const WCHAR *c = L"GalaMessage", *t = L"C:\\one profile";
+    HWND theirs = FindWindowExW(HWND_MESSAGE, NULL, c, t);
+    CHECK(theirs != NULL);
+    CHECK(FindWindowExW(HWND_MESSAGE, NULL, c, L"c:\\ONE profile") == theirs);
+    CHECK(FindWindowExW(HWND_MESSAGE, NULL, c, L"C:\\another") == NULL);
+    CHECK(FindWindowW(c, t) == theirs);
+    CHECK(FindWindowExW(NULL, NULL, c, NULL) == theirs);
+    CHECK(FindWindowExW(GetDesktopWindow(), NULL, c, NULL) == NULL);
+    CHECK(!sees(theirs, 0) && !sees(theirs, 1));
+    DWORD pid = 0;
+    CHECK(GetWindowThreadProcessId(theirs, &pid) == pi.dwThreadId && pid == pi.dwProcessId);
+    CHECK(GetParent(theirs) == NULL && GetWindow(theirs, GW_OWNER) == NULL);
+    CHECK(!IsWindowVisible(theirs));
+    COPYDATASTRUCT cds = {7, 6, "hello"};
+    DWORD_PTR result = 0;
+    CHECK(SendMessageTimeoutW(theirs, WM_COPYDATA, 0, (LPARAM)&cds, SMTO_ABORTIFHUNG, 20000, &result));
+    CHECK(result == 6);
+
+    /* Two of ours and a top-level window (not shown). */
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"GalaMessageHere";
+    CHECK(RegisterClassW(&wc));
+    c = wc.lpszClassName;
+    HWND one = CreateWindowExW(0, c, L"one", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    HWND two = CreateWindowExW(0, c, L"two", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    HWND top = CreateWindowExW(0, c, L"top", WS_POPUP, 0, 0, 5, 5, NULL, NULL, wc.hInstance, NULL);
+    HWND kid = CreateWindowExW(0, c, L"kid", WS_CHILD, 0, 0, 5, 5, one, NULL, wc.hInstance, NULL);
+    CHECK(one && two && top && kid);
+    CHECK(FindWindowExW(HWND_MESSAGE, NULL, c, NULL) == two);
+    CHECK(FindWindowExW(HWND_MESSAGE, two, c, NULL) == one);
+    CHECK(FindWindowExW(HWND_MESSAGE, one, c, NULL) == NULL);
+    CHECK(FindWindowExW(HWND_MESSAGE, NULL, c, L"top") == NULL);
+    CHECK(FindWindowExW(HWND_MESSAGE, top, c, NULL) == NULL);
+    CHECK(FindWindowExW(NULL, NULL, c, NULL) == top);
+    CHECK(FindWindowExW(NULL, NULL, c, L"one") == one);
+    CHECK(FindWindowExW(NULL, one, c, NULL) == NULL);
+    CHECK(FindWindowW(NULL, L"two") == two);
+    CHECK(FindWindowExW(one, NULL, NULL, NULL) == kid);
+    CHECK(!sees(one, 0) && !sees(one, 1) && sees(top, 0) && sees(top, 1));
+    top_found = 0;
+    EnumChildWindows(GetDesktopWindow(), is_top, (LPARAM)one);
+    CHECK(!top_found);
+    CHECK(GetParent(one) == NULL && GetWindow(one, GW_OWNER) == NULL);
+    CHECK(GetAncestor(one, GA_ROOT) == one && GetAncestor(kid, GA_ROOT) == one);
+    CHECK(GetWindow(two, GW_HWNDNEXT) == one);
+    /* Shown, it is still not visible. */
+    CHECK(!ShowWindow(two, SW_SHOWNOACTIVATE) && !IsWindowVisible(two));
+    CHECK(GetWindowLongW(two, GWL_STYLE) & WS_VISIBLE);
+    DestroyWindow(one);
+    DestroyWindow(two);
+    DestroyWindow(top);
+    CHECK(FindWindowW(c, NULL) == NULL);
+
+    SetEvent(done);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(ready);
+    CloseHandle(done);
+    CHECK(FindWindowExW(HWND_MESSAGE, NULL, L"GalaMessage", NULL) == NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "child") == 0)
         return child();
+    if (argc > 1 && strcmp(argv[1], "message-child") == 0)
+        return message_child();
+    if (argc > 1 && strcmp(argv[1], "message") == 0) {
+        /* Alone: nothing of it shows on the desktop it runs on. */
+        WCHAR path[MAX_PATH];
+        GetModuleFileNameW(NULL, path, MAX_PATH);
+        message_only(path);
+        printf("windows_across_test: message-only windows ok (%d checks)\n", checks);
+        return 0;
+    }
 
     HANDLE ready = CreateEventW(NULL, TRUE, FALSE, L"GalaAcrossReady");
     HANDLE done = CreateEventW(NULL, TRUE, FALSE, L"GalaAcrossDone");
@@ -379,6 +505,7 @@ int main(int argc, char **argv) {
     CHECK(CreateProcessW(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
     HANDLE wait[2] = {ready, pi.hProcess};
     CHECK(WaitForMultipleObjects(2, wait, FALSE, 20000) == WAIT_OBJECT_0);
+    message_only(self);
 
     /* The child's top-level window, by class and by title. */
     HWND top = FindWindowW(L"GalaAcross", NULL);

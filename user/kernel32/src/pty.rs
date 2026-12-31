@@ -152,17 +152,33 @@ pub extern "system" fn CreatePseudoConsole(
         put(&mut line, &mut l, b" --inheritcursor");
     }
     line[l] = 0;
-    // Only the signal pipe is inherited (besides the standard handles):
-    // the caller's other inheritable handles stay out of the host.
-    let inherited = [signal_read];
-    let mut room = super::attributes::Room::<1>::new();
+    // The host's own copies of the caller's pipes, to inherit (the
+    // caller's need not be).
+    let me = usize::MAX as Handle; // NtCurrentProcess()
+    let mut pipes = [core::ptr::null_mut(); 2];
+    for (copy, given) in pipes.iter_mut().zip([input, output]) {
+        const DUPLICATE_SAME_ACCESS: u32 = 2;
+        if super::DuplicateHandle(me, given, me, copy, 0, TRUE, DUPLICATE_SAME_ACCESS) == FALSE {
+            let hr = last_hresult();
+            for h in [signal_read, signal_write, pipes[0]] {
+                if !h.is_null() {
+                    CloseHandle(h);
+                }
+            }
+            return closed(hr);
+        }
+    }
+    // Only these are inherited: the caller's other inheritable handles
+    // stay out of the host.
+    let inherited = [signal_read, pipes[0], pipes[1]];
+    let mut room = super::attributes::Room::<3>::new();
     let list = room.with_handles(&inherited);
     // STARTUPINFOEXW: the standard handles and the attribute list.
     // SAFETY: an all-zero STARTUPINFOEXW is a valid bit pattern.
     let mut startup: super::process::StartupInfoEx = unsafe { core::mem::zeroed() };
     startup.cb = size_of_val(&startup) as u32;
     startup.flags = STARTF_USESTDHANDLES;
-    startup.std = [input as usize, output as usize, output as usize];
+    startup.std = [pipes[0] as usize, pipes[1] as usize, pipes[1] as usize];
     startup.attribute_list = list as usize;
     let mut process = [0usize; 3];
     let ok = super::process::CreateProcessW(
@@ -177,7 +193,9 @@ pub extern "system" fn CreatePseudoConsole(
         (&raw const startup).cast(),
         process.as_mut_ptr(),
     );
-    CloseHandle(signal_read);
+    for h in inherited {
+        CloseHandle(h);
+    }
     if ok == FALSE {
         let hr = last_hresult();
         CloseHandle(signal_write);

@@ -891,7 +891,10 @@ impl Handle {
 /// SetHandleInformation's HANDLE_FLAG_PROTECT_FROM_CLOSE: NtClose refuses
 /// the handle.
 pub const OBJ_PROTECT_CLOSE: u32 = 0x01;
-/// The same for a handle that only its own call closes (a desktop's:
+/// A child process made with bInheritHandles gets the handle
+/// (HANDLE_FLAG_INHERIT).
+pub const OBJ_INHERIT: u32 = 0x02;
+/// As OBJ_PROTECT_CLOSE, for a handle that only its own call closes (a desktop's:
 /// CloseDesktop). Set by the kernel and in no answer, and a duplicate or
 /// a child's copy of the handle does not get it, as on Windows 11.
 pub const OBJ_OWN_CLOSE: u32 = 0x8000_0000;
@@ -1078,6 +1081,13 @@ impl HandleTable {
     pub fn insert_object(&mut self, object: ObjectRef) -> Result<Handle, NtStatus> {
         let access = object.mapping().all;
         self.insert(HandleEntry { object, access, attributes: 0 })
+    }
+
+    /// `insert_object` for a console's standard handle: one to inherit, as
+    /// Windows makes them (user/stdhandles_test).
+    pub fn insert_console(&mut self, object: ObjectRef) -> Result<Handle, NtStatus> {
+        let access = object.mapping().all;
+        self.insert(HandleEntry { object, access, attributes: OBJ_INHERIT })
     }
 
     /// Replaces a handle's attribute bits; false if there is no such handle.

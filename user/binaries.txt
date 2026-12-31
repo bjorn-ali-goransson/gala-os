@@ -39,6 +39,8 @@ user/bin/mitigation_test.exe         build user/mitigation_test/build.sh
 user/bin/wow64_mitigation_test.exe   build user/mitigation_test/build.sh
 user/bin/startattr_test.exe          build user/startattr_test/build.sh
 user/bin/wow64_startattr_test.exe    build user/startattr_test/build.sh
+user/bin/stdhandles_test.exe         build user/stdhandles_test/build.sh
+user/bin/wow64_stdhandles_test.exe   build user/stdhandles_test/build.sh
 user/bin/procinfo_test.exe           build user/procinfo_test/build.sh
 user/bin/wow64_procinfo_test.exe     build user/procinfo_test/build.sh
 user/bin/dllpath_test.exe         build user/dllpath_test/build.sh

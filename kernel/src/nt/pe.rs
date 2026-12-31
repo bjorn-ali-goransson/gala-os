@@ -12,6 +12,8 @@ use core::fmt;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 pub const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+/// The optional header's Subsystem of a console program; a GUI one's is 2.
+pub const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
 const PE32_MAGIC: u16 = 0x10b;
 const PE32_PLUS_MAGIC: u16 = 0x20b;
 const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;

@@ -36,6 +36,12 @@ codegen-units = 1024
 [profile.dev.package.ed25519-compact]
 opt-level = 3
 
+# galavm reads and checks a scenario's whole image before it boots
+# (`cargo xtask galavm-test`): 9.7 s for one with Chromium unoptimized,
+# most of the run.
+[profile.dev.package.galavm]
+opt-level = 3
+
 # SHA-256: every page read from the boot volume is checked with it, and
 # xtask hashes every page of every boot file when it seals an image
 # (ROADMAP MEM step 2): optimized in test builds too.

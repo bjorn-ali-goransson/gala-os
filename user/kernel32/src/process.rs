@@ -754,6 +754,14 @@ fn create_process(
         // Flag 128: no console at all.
         bits |= 128;
     }
+    // Flag 16384: the standard handles are STARTUPINFO's, not the caller's
+    // own; 32768: the child has a console of its own.
+    if own_std {
+        bits |= 16384;
+    }
+    if flags & (CREATE_NEW_CONSOLE | CREATE_NO_WINDOW) != 0 {
+        bits |= 32768;
+    }
     // Flag 256: STARTUPINFO.lpDesktop, the window station and desktop the
     // child connects to (else it inherits the caller's).
     // SAFETY: the caller's STARTUPINFOW.

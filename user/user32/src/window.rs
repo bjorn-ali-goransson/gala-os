@@ -249,6 +249,8 @@ pub(crate) struct Window {
     pub(crate) layered: Option<(u32, u8, u32)>,
     /// The owned popup activated last (GetLastActivePopup).
     pub(crate) last_popup: Hwnd,
+    /// A message-only window: HWND_MESSAGE was its parent.
+    pub(crate) message: bool,
     /// Hidden by ShowOwnedPopups(owner, FALSE), shown again by TRUE.
     pub(crate) hidden_with_owner: bool,
     /// The class's extra bytes for this window (extra.rs; null for none).
@@ -717,6 +719,7 @@ pub(crate) const NO_WINDOW: Window = Window {
     owner: 0,
     custom: None,
     layered: None,
+    message: false,
     last_popup: 0,
     hidden_with_owner: false,
     extra: core::ptr::null_mut(),
@@ -1555,9 +1558,10 @@ pub extern "system" fn CreateWindowExW(
     // desktop give none).
     let owner = match parent {
         0 | crate::tree::DESKTOP => 0,
-        p if p as isize == -3 => 0,
+        crate::foreign::HWND_MESSAGE => 0,
         p => crate::tree::GetAncestor(p, 2),
     };
+    let message = parent == crate::foreign::HWND_MESSAGE;
     let popup = is_popup(style);
     // A top-level window's hMenu is its menu bar.
     let bar = if !popup && !menu.is_null() && crate::menu::IsMenu(menu as usize) != 0 {
@@ -1593,8 +1597,12 @@ pub extern "system" fn CreateWindowExW(
             }
         }
         let mut id = 0;
-        // Without a screen the window exists but is never shown.
-        let _ = GalaWindowCreate(x, y, w as u32, h as u32, name, len, &mut id, u32::from(popup));
+        // Without a screen the window exists but is never shown, and a
+        // message-only one has no place on any.
+        if !message {
+            let _ =
+                GalaWindowCreate(x, y, w as u32, h as u32, name, len, &mut id, u32::from(popup));
+        }
         (pixels, section, id)
     };
     let mut title = [0u16; 128];
@@ -1660,6 +1668,7 @@ pub extern "system" fn CreateWindowExW(
             owner,
             custom: None,
             layered: None,
+            message,
             last_popup: 0,
             hidden_with_owner: false,
             extra: crate::extra::alloc(s.classes[class].window_extra),
@@ -3091,12 +3100,12 @@ pub extern "system" fn GetCursorPos(point: *mut [i32; 2]) -> i32 {
 /// NULL.
 #[unsafe(no_mangle)]
 pub extern "system" fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd {
-    crate::foreign::find(0, 0, class, title)
+    crate::foreign::find_any(class, title)
 }
 
 /// FindWindowExW(parent, after, class, title): the next child of
-/// `parent` (NULL: the desktop's top-level windows; HWND_MESSAGE: none
-/// here) after `after` with that class and title.
+/// `parent` (NULL: the desktop's top-level windows, then its message-only
+/// ones; HWND_MESSAGE: those) after `after` with that class and title.
 #[unsafe(no_mangle)]
 pub extern "system" fn FindWindowExW(
     parent: Hwnd,
@@ -3104,12 +3113,11 @@ pub extern "system" fn FindWindowExW(
     class: *const u16,
     title: *const u16,
 ) -> Hwnd {
-    const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
-    if parent == HWND_MESSAGE {
-        return 0;
+    if parent == 0 && after == 0 {
+        return crate::foreign::find_any(class, title);
     }
     let parent = if parent == crate::tree::DESKTOP { 0 } else { parent };
-    if parent != 0 && !exists(parent) {
+    if parent != 0 && parent != crate::foreign::HWND_MESSAGE && !exists(parent) {
         return 0;
     }
     crate::foreign::find(parent, after, class, title)

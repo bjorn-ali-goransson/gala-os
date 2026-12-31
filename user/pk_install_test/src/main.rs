@@ -1240,7 +1240,8 @@ const CHROMIUM_EXE: &str = "\\Chromium\\Application\\chrome.exe";
 /// after the version, setup.exe and its archive in `Installer` below that,
 /// the uninstall entry `Chromium` under HKCU and the Start menu's
 /// shortcut. Then the installed browser, its sandbox on as a user runs it,
-/// prints a page's document, a script's work in it. The installer grants the
+/// prints a page's document, a script's work in it, and shows a page in a
+/// window (`browser_windows`). The installer grants the
 /// browser's app containers its folder, so that its network service (which
 /// runs in one) keeps running: unpacked by hand it ends and the browser
 /// starts one without a sandbox, saying so in its log.
@@ -1268,7 +1269,7 @@ fn chromium_test() -> Result<(), u32> {
     c.ok(exists(roaming(link)), 0, "the Start menu's shortcut")?;
     let mut e = [0u8; 300];
     let exe = local_text(&mut e, CHROMIUM_EXE);
-    let line = "chrome.exe --headless --disable-gpu --no-first-run --enable-logging=stderr \
+    let line = "chrome.exe --headless --no-first-run --enable-logging=stderr \
                 --user-data-dir=C:\\tmp\\chr --dump-dom \
                 data:text/html,<p></p><script>document.querySelector('p').append(6*7)</script>";
     let (got, o) = run(Some(exe), line);
@@ -1282,8 +1283,136 @@ fn chromium_test() -> Result<(), u32> {
     }
     c.ok(page && got == 0, got, "the installed browser prints a page")?;
     c.ok(sandboxed, 0, "its network service runs in its app container")?;
+    let (step, code) = browser_windows(exe);
+    c.ok(step == "closed" && code == 0, code, step)?;
     c.gala("list", 0, &[b"Hibbiki.Chromium", CHROMIUM_VERSION.as_bytes()])?;
     Ok(())
+}
+
+/// The top-level window titled `title`, or null.
+fn window(user32: Handle, title: &W) -> Handle {
+    type FindWindow = unsafe extern "system" fn(*const u16, *const u16) -> Handle;
+    // SAFETY: user32's export with its documented signature; our string.
+    unsafe {
+        let find = GetProcAddress(user32, c"FindWindowW".as_ptr().cast());
+        if find.is_null() {
+            return find;
+        }
+        let find = core::mem::transmute::<*mut c_void, FindWindow>(find);
+        find(core::ptr::null(), title.b.as_ptr())
+    }
+}
+
+/// Waits up to 20 s for a window titled `title` to be there, or gone.
+fn becomes(user32: Handle, title: &W, there: bool) -> bool {
+    (0..200).any(|_| {
+        let done = window(user32, title).is_null() != there;
+        if !done {
+            // SAFETY: a plain call.
+            unsafe { Sleep(100) };
+        }
+        done
+    })
+}
+
+/// The browser's windows, no switch turning anything of it off (its
+/// sandbox, its GPU process: one whose GPU process cannot draw ends after
+/// three tries). The browser its installer started shows the page for a
+/// first start, is there three seconds later and closes; started again it
+/// shows a page whose script gives it its title; started once more it
+/// finds the running one by its message-only window, hands it the page and
+/// ends. How far that came, and an exit code or error.
+fn browser_windows(exe: &str) -> (&'static str, u32) {
+    type PostMessage = unsafe extern "system" fn(Handle, u32, usize, isize) -> Bool;
+    const WM_CLOSE: u32 = 0x10;
+    let null = core::ptr::null_mut();
+    let start = |page: &str| {
+        let mut startup = [0u8; 104];
+        startup[0] = 104;
+        let mut info = [0usize; 3];
+        let mut line = W::new("chrome.exe --no-first-run --enable-logging=stderr ");
+        line.add(page.as_bytes());
+        // SAFETY: plain calls with our buffers and handles.
+        unsafe {
+            let ok = CreateProcessW(
+                W::new(exe).ptr(),
+                line.ptr(),
+                null,
+                null,
+                1,
+                0,
+                null,
+                core::ptr::null(),
+                startup.as_ptr(),
+                &mut info,
+            );
+            if ok != 0 {
+                CloseHandle(info[1] as Handle);
+            }
+        }
+        info[0] as Handle
+    };
+    let ended = |process: Handle| {
+        let mut code = 0xdead_0000;
+        // SAFETY: our process handle.
+        unsafe {
+            if WaitForSingleObject(process, 20_000) == 0 {
+                GetExitCodeProcess(process, &mut code);
+            }
+            CloseHandle(process);
+        }
+        code
+    };
+    // SAFETY: plain calls; user32's export with its documented signature.
+    let (user32, post) = unsafe {
+        let user32 = LoadLibraryW(W::new("user32.dll").ptr());
+        let post = GetProcAddress(user32, c"PostMessageW".as_ptr().cast());
+        if post.is_null() {
+            return ("user32", GetLastError());
+        }
+        (user32, core::mem::transmute::<*mut c_void, PostMessage>(post))
+    };
+    let close = |title: &W| {
+        // SAFETY: a window of the browser's, or none.
+        unsafe { post(window(user32, title), WM_CLOSE, 0, 0) };
+        becomes(user32, title, false)
+    };
+
+    let first = W::new("Chromium");
+    if !becomes(user32, &first, true) {
+        return ("the browser its installer starts shows a window", 0);
+    }
+    let at_first = window(user32, &first);
+    // SAFETY: a plain call.
+    unsafe { Sleep(3_000) };
+    if window(user32, &first) != at_first {
+        return ("that window stays", 0);
+    }
+    if !close(&first) {
+        return ("that window closes", 0);
+    }
+
+    let (one, two) = (W::new("gala42 - Chromium"), W::new("gala43 - Chromium"));
+    let browser = start("data:text/html,<body><script>document.title='gala'+6*7</script>");
+    if !becomes(user32, &one, true) {
+        return ("a page's window comes up", 0);
+    }
+    let second =
+        start("--new-window data:text/html,<body><script>document.title='gala'+(6*7+1)</script>");
+    let code = ended(second);
+    if code != 0 {
+        return ("the running browser takes the page", code);
+    }
+    if !becomes(user32, &two, true) || window(user32, &one).is_null() {
+        return ("the second page's window comes up", 0);
+    }
+    if !close(&two) || !close(&one) {
+        return ("the pages' windows close", 0);
+    }
+    match ended(browser) {
+        0 => ("closed", 0),
+        code => ("the browser ends with its last window", code),
+    }
 }
 
 // ---- Downloads over HTTPS (scenario pk_install_https) -----------------

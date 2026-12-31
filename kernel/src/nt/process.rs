@@ -1208,10 +1208,10 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         Some(given) => given,
         None => {
             let mut handles = HandleTable::default();
-            let stdin = handles.insert_object(KObject::new(ObjectBody::ConsoleInput)?)?;
+            let stdin = handles.insert_console(KObject::new(ObjectBody::ConsoleInput)?)?;
             let output = KObject::new(ObjectBody::ConsoleOutput)?;
-            let stdout = handles.insert_object(output.clone())?;
-            let stderr = handles.insert_object(output)?;
+            let stdout = handles.insert_console(output.clone())?;
+            let stderr = handles.insert_console(output)?;
             (handles, [stdin.0, stdout.0, stderr.0])
         }
     };
@@ -2297,10 +2297,10 @@ pub fn program_exists(path: &str) -> bool {
 /// (IMAGE_SUBSYSTEM_WINDOWS_CUI): started from the start menu, it gets a
 /// console window, as one started from Explorer does.
 pub fn is_console_program(path: &str) -> Result<bool, NtStatus> {
-    const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
     let object = open_program(path)?;
     let ObjectBody::File(f) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
-    Ok(super::section::image_layout(f.node)?.info.subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI)
+    Ok(super::section::image_layout(f.node)?.info.subsystem
+        == super::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI)
 }
 
 /// `text` with each `%NAME%` of the initial environment (ENVIRONMENT,
