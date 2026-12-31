@@ -9,6 +9,7 @@ use std::{env, fs};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     font();
+    faces();
     let var = |name: &str| env::var(name).unwrap_or_default();
     if var("CARGO_CFG_TARGET_OS") != "none" {
         return;
@@ -161,4 +162,42 @@ fn font() {
     );
     let dir = env::var("OUT_DIR").expect("cargo sets it");
     fs::write(Path::new(&dir).join("font.rs"), out).expect("writing font.rs");
+}
+
+/// The other sizes of the font, for programs with windows: `FACES`, each
+/// its size, the row its characters stand on, and the rows of the
+/// characters from the space to the tilde, every row in whole bytes.
+fn faces() {
+    let mut out = String::from("pub const FACES: [Face; 5] = [\n");
+    for (width, height) in [(6, 12), (8, 16), (12, 24), (16, 32), (32, 64)] {
+        let file = format!("font/spleen-{width}x{height}.bdf");
+        println!("cargo:rerun-if-changed={file}");
+        let text = fs::read_to_string(&file).expect(&file);
+        let below = text.lines().find_map(|l| l.strip_prefix("FONTBOUNDINGBOX "));
+        let below = below.and_then(|b| b.rsplit(' ').next()?.strip_prefix('-'));
+        let below: usize = below.and_then(|b| b.parse().ok()).expect("the font's box");
+        let (mut bits, mut count) = (Vec::new(), 0);
+        let (mut code, mut lines) = (0, text.lines());
+        while let Some(line) = lines.next() {
+            if let Some(c) = line.strip_prefix("ENCODING ") {
+                code = c.parse().expect("a character");
+            } else if line == "BITMAP" && (32..127).contains(&code) {
+                count += 1;
+                for _ in 0..height {
+                    let row = lines.next().expect("a row");
+                    assert_eq!(row.len(), usize::div_ceil(width, 8) * 2, "{file}");
+                    let byte = |at| u8::from_str_radix(&row[at..at + 2], 16).expect("a row");
+                    bits.extend((0..row.len()).step_by(2).map(byte));
+                }
+            }
+        }
+        assert_eq!(count, 95, "{file}");
+        let ascent = height - below;
+        out += &format!(
+            "Face {{ width: {width}, height: {height}, ascent: {ascent}, bits: &{bits:?} }},\n"
+        );
+    }
+    out += "];\n";
+    let dir = env::var("OUT_DIR").expect("cargo sets it");
+    fs::write(Path::new(&dir).join("faces.rs"), out).expect("writing faces.rs");
 }

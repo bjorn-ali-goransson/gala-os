@@ -367,6 +367,25 @@ impl<'a> Space<'a> {
         Some(i)
     }
 
+    /// Gives the last frame away for good, and the rest is the program's:
+    /// what was in it moves to a free one. None without a free one.
+    pub fn give_frame(&mut self) -> Option<&'a mut Page> {
+        let last = self.frames().checked_sub(1)?;
+        if self.owner[last] != 0 {
+            let free = self.owner[..last].iter().position(|&o| o == 0)?;
+            self.frames.copy_within(last..last + 1, free);
+            self.owner[free] = core::mem::replace(&mut self.owner[last], 0);
+            self.clean = self.clean & !(1 << free) | (self.clean >> last & 1) << free;
+            self.clean &= !(1 << last);
+            self.forget_translations();
+        }
+        // More than MAX_FRAMES are of no use to anybody.
+        let frames = core::mem::take(&mut self.frames);
+        let (rest, page) = frames.split_at_mut(last);
+        self.frames = rest;
+        page.first_mut()
+    }
+
     fn fill_frame(&mut self, i: usize, bytes: &[u8]) {
         let (head, tail) = self.frames[i].split_at_mut(bytes.len());
         head.copy_from_slice(bytes);

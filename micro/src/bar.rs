@@ -22,8 +22,10 @@
 //! What it says is exact: free is the page frames nobody holds, and the
 //! rest of the board's RAM is the kernel's and the program's.
 
+use crate::gfx::TilePage;
 use crate::kernel::Platform;
-use crate::mem::PAGE;
+use crate::mem::{PAGE, Page};
+use crate::vt::Screen;
 use crate::{COLUMNS, ROWS};
 use core::fmt::{self, Write};
 
@@ -322,6 +324,10 @@ impl<'p, P: Platform> Bar<'p, P> {
             let _ = write!(row, "| {notice}");
         }
         let text = core::str::from_utf8(&row.text).unwrap_or("");
+        (self.stale, self.gone, self.drawn) = (false, false, now);
+        if self.board.status(text) {
+            return;
+        }
         let last = ROWS + 1;
         // Absolute rows and plain letters, whatever the program has set
         // (DECOM, its character sets): DECRC puts that back too.
@@ -329,7 +335,6 @@ impl<'p, P: Platform> Bar<'p, P> {
             Out(&mut *self.board),
             "\x1b7\x1b[?6l\x0f\x1b(B\x1b[{last};1H\x1b[0;7m{text}\x1b[0m\x1b8"
         );
-        (self.stale, self.gone, self.drawn) = (false, false, now);
     }
 }
 
@@ -388,6 +393,18 @@ impl<P: Platform> Platform for Bar<'_, P> {
 
     fn stopped(&mut self) -> bool {
         self.board.stopped()
+    }
+
+    fn screen(&mut self) -> Option<&'static Screen> {
+        self.board.screen()
+    }
+
+    fn tiles<'a>(&mut self, page: &'a mut Page) -> Option<&'a TilePage> {
+        self.board.tiles(page)
+    }
+
+    fn untile(&mut self) {
+        self.board.untile();
     }
 
     fn memory(&mut self, name: &str, used: usize, total: usize) {

@@ -26,3 +26,35 @@ pub static ROWS: [[AtomicU8; 256]; HEIGHT] = {
     }
     rows
 };
+
+/// The font in one size, for text in windows: it stays in flash.
+pub struct Face {
+    pub width: usize,
+    pub height: usize,
+    /// Rows above the line the characters stand on.
+    pub ascent: usize,
+    bits: &'static [u8],
+}
+
+include!(concat!(env!("OUT_DIR"), "/faces.rs"));
+
+impl Face {
+    /// A row of a character's pixels, the left one in bit 31. What the face
+    /// lacks is a box.
+    pub fn row(&self, c: u16, y: usize) -> u32 {
+        let Some(n) = usize::from(c).checked_sub(0x20).filter(|&n| n < 95) else {
+            let (left, right) = (self.width / 8, self.width - 1 - self.width / 8);
+            let (top, bottom) = (self.height - self.ascent, self.ascent);
+            let row = |a: usize, b: usize| u32::MAX << (31 - (b - a)) >> a;
+            return match y {
+                _ if y == top || y == bottom => row(left, right - 1),
+                _ if y > top && y < bottom => row(left, left) | row(right - 1, right - 1),
+                _ => 0,
+            };
+        };
+        let bytes = self.width.div_ceil(8);
+        let at = (n * self.height + y) * bytes;
+        let row = self.bits.get(at..at + bytes).unwrap_or(&[]);
+        row.iter().zip([24, 16, 8, 0]).fold(0, |all, (&b, shift)| all | u32::from(b) << shift)
+    }
+}

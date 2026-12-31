@@ -192,8 +192,9 @@ fn frame(screen: &Screen, cursor_on: bool) -> Vec<Got> {
     let mut hstx = Hstx::default();
     let line = dvi::line();
     for n in 0..LINES {
-        let words: Vec<u32> = match dvi::send(n) {
+        let words: Vec<u32> = match dvi::send(n, false) {
             Send::Same(words) => words.iter().map(|w| w.load(Relaxed)).collect(),
+            Send::Picture(_) => panic!("a picture"),
             Send::Text(y) => {
                 dvi::draw(screen, y, cursor_on, &line);
                 line.iter().map(|w| w.load(Relaxed)).collect()
@@ -294,8 +295,9 @@ fn a_monitor_gets_the_text() {
 fn channels_finish_a_line_apart() {
     let text = dvi::line();
     let done = |n| {
-        let words: Vec<u32> = match dvi::send(n) {
+        let words: Vec<u32> = match dvi::send(n, false) {
             Send::Same(words) => words.iter().map(|w| w.load(Relaxed)).collect(),
+            Send::Picture(_) => panic!("a picture"),
             Send::Text(_) => text.iter().map(|w| w.load(Relaxed)).collect(),
         };
         let (mut left_at, mut pixel, mut at) = (Vec::new(), 0, 0);

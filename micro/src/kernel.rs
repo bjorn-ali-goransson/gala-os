@@ -9,6 +9,7 @@
 //! - `console`: the console's input.
 //! - `dll`: the DLL a program imports from.
 //! - `file`: the file system.
+//! - `gui`: drawing, for programs with windows.
 //! - `section`: sections and their views.
 //! - `info`: the program's parameters and the information classes.
 //!
@@ -30,16 +31,19 @@ mod context;
 mod dll;
 mod exception;
 mod file;
+mod gui;
 mod info;
 mod names;
 mod ntdll;
 mod section;
 mod sync;
 
+use crate::gfx::TilePage;
 use crate::linux::{self, Program};
 use crate::mem::{self, CodeCache, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
 use crate::pe::{Image, u16_at, u32_at, u64_at};
 use crate::store::Store;
+use crate::vt::Screen;
 use core::fmt::{self, Write};
 pub use dll::{Dll, KERNEL32};
 use x64emu::cpu::{RAX, RCX, RDX, RSP};
@@ -185,6 +189,23 @@ pub trait Platform {
     /// what `seen` stands for. `idle` returns early when it changes.
     fn notice(&mut self, _seen: &mut u32, _text: &mut [u8]) -> Option<usize> {
         None
+    }
+    /// The monitor's memory, for a program with a window.
+    fn screen(&mut self) -> Option<&'static Screen> {
+        None
+    }
+    /// Makes a page of the pool, the last there is, one of the picture's
+    /// tiles, which the monitor's side reads until `untile`.
+    fn tiles<'a>(&mut self, _page: &'a mut Page) -> Option<&'a TilePage> {
+        None
+    }
+    /// The picture is over: when this comes back, nothing reads the pages
+    /// `tiles` was given.
+    fn untile(&mut self) {}
+    /// The status bar's text, for a monitor that shows a picture. False:
+    /// it goes on the terminal.
+    fn status(&mut self, _text: &str) -> bool {
+        false
     }
 }
 
@@ -425,6 +446,7 @@ pub struct Kernel<'a, P> {
     objects: [Object; MAX_OBJECTS],
     handles: [Option<Handle>; MAX_HANDLES],
     ntdll: Option<ntdll::Ntdll<'a>>,
+    gui: gui::Gui<'a>,
     apcs: apc::Queue,
     next_tid: u32,
     instructions: u64,
@@ -460,6 +482,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             objects: const { [Object { refs: 0, body: Body::Free }; MAX_OBJECTS] },
             handles: const { [None; MAX_HANDLES] },
             ntdll: None,
+            gui: const { gui::Gui::NONE },
             apcs: const { apc::Queue::new() },
             next_tid: 8,
             instructions: 0,
@@ -526,11 +549,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
             }
         };
         let ms = (self.platform.now() - start) / 10_000;
+        let pages = self.pages().1;
+        let picture = pages - self.space.frames();
+        self.end_gui();
         let out = Outcome {
             status,
             instructions: self.instructions,
             syscalls: self.syscalls,
-            pages: self.space.peak,
+            pages: self.space.peak + picture,
             gaps: self.gaps,
         };
         log!(
@@ -539,7 +565,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             out.instructions,
             out.syscalls,
             out.pages,
-            self.space.frames(),
+            pages,
             out.gaps,
             self.space.decoded
         );
@@ -673,7 +699,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             if awaited {
                 self.poll_console();
             }
-            self.platform.memory(self.name, self.space.used(), self.space.frames());
+            let (used, pages) = self.pages();
+            self.platform.memory(self.name, used, pages);
             let ready = (1..=MAX_THREADS).map(|n| (last + n) % MAX_THREADS).find(|&i| {
                 self.threads[i].as_ref().is_some_and(|t| t.suspended == 0 && t.wait.is_none())
             });
@@ -1355,6 +1382,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             0x51 => self.query_section(a, rsp).into(),
             0x55 => self.create_file(a, rsp).into(),
             0x58 => self.open(a0, a1 as u32, a2, names::ANY_DIRECTORY).into(),
+            // GalaMicroGui(what, block, data, count): gala micro's own.
+            0x7e00 => self.gui(a0 as u32, a1, a2, a3 as u32).into(),
             _ => self.more_services(i, number, a, rsp)?,
         })
     }

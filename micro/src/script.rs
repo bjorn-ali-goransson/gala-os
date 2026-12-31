@@ -17,7 +17,10 @@
 //! what the terminal is (DA1) gets a VT100's answer, unless a real one
 //! gives its own.
 
+use crate::gfx::TilePage;
 use crate::kernel::Platform;
+use crate::mem::Page;
+use crate::vt::Screen;
 
 /// Primary device attributes (DA1): the question, and a VT100's answer.
 const QUESTION: &[u8] = b"\x1b[c";
@@ -255,6 +258,22 @@ impl<P: Platform> Platform for Script<'_, P> {
 
     fn answers(&mut self) -> bool {
         self.platform.answers()
+    }
+
+    fn screen(&mut self) -> Option<&'static Screen> {
+        self.platform.screen()
+    }
+
+    fn tiles<'a>(&mut self, page: &'a mut Page) -> Option<&'a TilePage> {
+        self.platform.tiles(page)
+    }
+
+    fn untile(&mut self) {
+        self.platform.untile();
+    }
+
+    fn status(&mut self, text: &str) -> bool {
+        self.platform.status(text)
     }
 
     fn stopped(&mut self) -> bool {

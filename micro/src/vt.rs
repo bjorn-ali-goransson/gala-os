@@ -18,9 +18,12 @@
 //! combining characters are left out; tab stops are every 8 columns.
 
 use crate::font::CODES;
+use crate::gfx::TilePage;
 use crate::kernel::Platform;
+use crate::mem::Page;
+use crate::picture::Picture;
 use crate::{COLUMNS, ROWS};
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed, Ordering::Release};
 
 /// The programs' rows and the status bar's.
 pub const HEIGHT: usize = ROWS + 1;
@@ -47,6 +50,8 @@ pub struct Screen {
     under: [[AtomicU32; UNDER]; HEIGHT],
     /// Row * 256 + column, or `HIDDEN`.
     cursor: AtomicU32,
+    /// Not 0: a program's picture is where the text was (`picture`).
+    picture: AtomicU32,
 }
 
 impl Default for Screen {
@@ -61,7 +66,32 @@ impl Screen {
             cells: [const { [const { AtomicU32::new(BLANK) }; COLUMNS] }; HEIGHT],
             under: [const { [const { AtomicU32::new(0) }; UNDER] }; HEIGHT],
             cursor: AtomicU32::new(HIDDEN),
+            picture: AtomicU32::new(0),
         }
+    }
+
+    /// Whether it shows a picture; the terminal then writes nothing.
+    #[inline(always)]
+    pub fn has_picture(&self) -> bool {
+        self.picture.load(Relaxed) != 0
+    }
+
+    /// The text's memory, for `picture`.
+    #[inline(always)]
+    pub fn words(&self) -> &[AtomicU32] {
+        self.cells.as_flattened()
+    }
+
+    /// Gives the text's memory to a picture, or takes it back, empty.
+    pub fn show_picture(&self, on: bool) {
+        if on {
+            self.cursor.store(HIDDEN, Relaxed);
+        } else {
+            self.words().iter().for_each(|w| w.store(BLANK, Relaxed));
+            self.under.as_flattened().iter().for_each(|w| w.store(0, Relaxed));
+        }
+        // After what it says is so.
+        self.picture.store(on.into(), Release);
     }
 
     /// A row's cells and underlines, and the column of the cursor in it.
@@ -89,6 +119,9 @@ impl Screen {
     }
 
     fn set(&self, row: usize, column: usize, cell: u32, under: bool) {
+        if self.has_picture() {
+            return;
+        }
         if let (Some(cells), Some(unders)) = (self.cells.get(row), self.under.get(row))
             && let (Some(to), Some(bits)) = (cells.get(column), unders.get(column / 32))
         {
@@ -111,6 +144,9 @@ impl Screen {
     }
 
     fn copy_row(&self, from: usize, to: usize) {
+        if self.has_picture() {
+            return;
+        }
         let (Some(a), Some(b)) = (self.row(from), self.row(to)) else { return };
         for (from, to) in a.0.iter().zip(b.0).chain(a.1.iter().zip(b.1)) {
             to.store(from.load(Relaxed), Relaxed);
@@ -130,6 +166,9 @@ impl Screen {
         const IN_SEQUENCE: u32 = 1 << 31;
         let mut place = at.load(Relaxed);
         if place == REPORT {
+            if self.has_picture() {
+                self.show_picture(false);
+            }
             for row in 0..HEIGHT {
                 self.blank(row, 0..COLUMNS, BLANK);
             }
@@ -165,7 +204,7 @@ impl Screen {
 pub const REPORT: u32 = 0x7fff_ffff;
 
 /// The glyph of a character.
-fn glyph(c: u32) -> u8 {
+pub fn glyph(c: u32) -> u8 {
     match c {
         0x20..=0x7e => (c - 0x20) as u8 + SPACE,
         _ => u16::try_from(c)
@@ -955,5 +994,27 @@ impl<P: Platform> Platform for Vt<'_, P> {
 
     fn notice(&mut self, seen: &mut u32, text: &mut [u8]) -> Option<usize> {
         self.board.notice(seen, text)
+    }
+
+    fn screen(&mut self) -> Option<&'static Screen> {
+        self.board.screen()
+    }
+
+    fn tiles<'a>(&mut self, page: &'a mut Page) -> Option<&'a TilePage> {
+        self.board.tiles(page)
+    }
+
+    fn untile(&mut self) {
+        self.board.untile();
+    }
+
+    fn status(&mut self, text: &str) -> bool {
+        if self.screen.has_picture()
+            && let Some(p) = Picture::of(self.screen)
+        {
+            p.status(text);
+            return true;
+        }
+        false
     }
 }
