@@ -1,12 +1,14 @@
 /* msvcrt functions as real Windows' msvcrt.dll behaves (documented
  * behaviour only): sscanf, _vsnprintf measuring and truncating,
- * setjmp/longjmp, _pipe/_read/_write/_close with end of file, _dup and
- * _dup2 on fd 1, strtok, atof, _stricmp/_strnicmp, mbstowcs, _isatty,
- * _getcwd; __argc, _controlfp, _snprintf, _strlwr and remove (TinyCC's
- * startup code and tcc.exe use them); strtod (tcc parses float
- * constants with it); the math functions, strcoll, _difftime64, and
- * printf's %e/%g with msvcrt's three-digit exponents and 17 significant
- * digits (Lua prints numbers with %.14g); a fopen'd FILE's lock (_FILEX);
+ * setjmp/longjmp (and what RtlVirtualUnwind reads of the frame that
+ * called setjmp: its establisher frame, an XMM save's address),
+ * _pipe/_read/_write/_close with end of file, _dup and _dup2 on fd 1,
+ * strtok, atof, _stricmp/_strnicmp, mbstowcs, _isatty, _getcwd; __argc,
+ * _controlfp, _snprintf, _strlwr and remove (TinyCC's startup code and
+ * tcc.exe use them); strtod (tcc parses float constants with it); the
+ * math functions, strcoll, _difftime64, and printf's %e/%g with msvcrt's
+ * three-digit exponents and 17 significant digits (Lua prints numbers
+ * with %.14g); a fopen'd FILE's lock (_FILEX);
  * _open taking the lowest free descriptor (0 after closing stdin);
  * what PostgreSQL's mingw-built DLLs (libintl, libiconv) use: wcschr,
  * _ultoa, __mb_cur_max (1 in the C locale), fputwc/fwprintf to a
@@ -105,8 +107,239 @@ static int format(char *buf, size_t n, const char *fmt, ...) {
     return r;
 }
 
+/* setjmp/longjmp. mingw-w64's setjmp.h makes x64's setjmp(buf)
+ * _setjmp(buf, __builtin_frame_address(0)): the frame argument is stored
+ * in the buffer's Frame, and msvcrt's longjmp of a buffer whose Frame is
+ * not NULL unwinds to that frame with RtlUnwindEx ("longjmp uses the same
+ * stack-unwinding semantics as exception-handling code", Microsoft's
+ * longjmp documentation). The unwind reads the unwind data of every frame
+ * up to and including the one that called setjmp, and GCC's unwind data
+ * for a function that calls __builtin_frame_address(0) is wrong as soon
+ * as that function saves an XMM register: GCC sets the frame pointer
+ * right after `push rbp` (gcc/config/i386/i386.cc, "return the
+ * establisher frame for __builtin_frame_address (0)", hard frame pointer
+ * offset = the frame pointer's save slot) and then gives the SAVE_XMM128
+ * offset from the stack pointer after the whole allocation
+ * (config/i386/winnt.cc, seh_emit_save: sp_offset - cfa_offset), where
+ * Microsoft's x64 unwind data defines it "from where RSP was located when
+ * the FP register was established. It equals the FP register minus the
+ * FP register offset" (learn.microsoft.com, "x64 exception handling",
+ * "Unwind operation code"). The unwinder then reads the register from
+ * above the frame by the size of everything the prologue pushed and
+ * allocated after `mov rbp, rsp`. When main did the setjmp (xmm6 saved,
+ * 1600 bytes pushed and allocated), that was 1520 bytes above main's
+ * frame pointer, beyond the stack's top unless something else is mapped
+ * there: on real Windows the program died with 0xc0000005 in most runs,
+ * the unwinder faulting and every dispatch of that fault walking through
+ * main and faulting again until the stack ran out. So the setjmp is in a
+ * function of its own that keeps no floating-point value (no XMM save:
+ * its unwind data is right), and unwind_checks below asks
+ * RtlVirtualUnwind where it reads such a save from (Microsoft's base is
+ * checked) and prints what the unwinder sees of each frame
+ * ("msvcrt_test: unwind:" lines). */
+#ifdef __TINYC__
+#define NOINLINE
+#else
+#define NOINLINE __attribute__((noinline))
+#endif
 static jmp_buf jump;
 static void jump_back(int value) { longjmp(jump, value); }
+
+#ifndef __TINYC__
+/* What the unwinder makes of a frame, from the documented calls alone
+ * (RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+ * GetCurrentThreadStackLimits, VirtualQuery). Everything is printed
+ * before anything that could fault, and RtlVirtualUnwind is only asked
+ * to unwind a frame once every address its unwind data names lies inside
+ * the stack. */
+WINBASEAPI VOID WINAPI GetCurrentThreadStackLimits(PULONG_PTR low, PULONG_PTR high);
+typedef struct {
+    int found;             /* the frame has a function table entry */
+    int frame_reg;         /* UNWIND_INFO's frame register (0: none) */
+    unsigned frame_off;    /* its offset (16 * the scaled field) */
+    int xmm6_off;          /* SAVE_XMM128 of xmm6: its offset, or -1 */
+    DWORD64 rsp, fp;       /* the frame's rsp and frame register */
+    DWORD64 doc_xmm6;      /* fp - frame_off + xmm6_off (Microsoft's base) */
+    DWORD64 rsp_xmm6;      /* rsp + xmm6_off (what GCC's offset means) */
+    int unwound;           /* RtlVirtualUnwind was called */
+    DWORD64 establisher;   /* its EstablisherFrame */
+    DWORD64 read_xmm6;     /* its ContextPointers->FloatingContext[6] */
+    DWORD64 caller_rsp;    /* the caller's rsp it computed */
+    DWORD64 top;           /* the stack's top (GetCurrentThreadStackLimits) */
+} frame_facts;
+
+/* The unwind data of the function `up` frames above the caller of
+ * describe_frame (0: that caller), printed as `name`. */
+static NOINLINE void describe_frame(const char *name, int up, frame_facts *out) {
+    memset(out, 0, sizeof *out);
+    out->xmm6_off = -1;
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof ctx);
+    RtlCaptureContext(&ctx);
+    /* Up to the caller (one frame), then `up` more. */
+    for (int i = 0; i <= up; i++) {
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
+        if (!f) {
+            printf("msvcrt_test: unwind: %s: no function entry at %p\n", name, (void *)ctx.Rip);
+            return;
+        }
+        PVOID data = NULL;
+        DWORD64 est = 0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, f, &ctx, &data, &est, NULL);
+    }
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
+    if (!f) {
+        printf("msvcrt_test: unwind: %s: no function entry at %p\n", name, (void *)ctx.Rip);
+        return;
+    }
+    out->found = 1;
+    out->top = high;
+    const unsigned char *info = (const unsigned char *)(base + f->UnwindData);
+    out->frame_reg = info[3] & 15;
+    out->frame_off = (info[3] >> 4) * 16u;
+    out->rsp = ctx.Rsp;
+    DWORD64 regs[16] = {ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi,
+                        ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15};
+    out->fp = out->frame_reg ? regs[out->frame_reg] : ctx.Rsp;
+    DWORD64 frame_base = out->frame_reg ? out->fp - out->frame_off : ctx.Rsp;
+    printf("msvcrt_test: unwind: %s: rva %#lx-%#lx pc +%#llx, stack %p-%p (top - rsp %#llx),"
+           " rsp %p rbp %p, flags %u prolog %u codes %u frame reg %d offset %u\n",
+           name, (unsigned long)f->BeginAddress, (unsigned long)f->EndAddress,
+           (unsigned long long)(ctx.Rip - base - f->BeginAddress), (void *)low, (void *)high,
+           (unsigned long long)(high - ctx.Rsp), (void *)ctx.Rsp, (void *)ctx.Rbp,
+           info[0] >> 3, info[1], info[2], out->frame_reg, out->frame_off);
+    /* The codes, and whether each offset's address (from the documented
+     * base) is inside the stack. */
+    int count = info[2], inside = 1;
+    const unsigned char *code = info + 4;
+    for (int i = 0; i < count;) {
+        int op = code[2 * i + 1] & 15, op_info = code[2 * i + 1] >> 4;
+        unsigned slot = code[2 * i + 2] | (unsigned)code[2 * i + 3] << 8;
+        int slots = (op == 1) ? (op_info ? 3 : 2) : (op == 4 || op == 8) ? 2 : (op == 5 || op == 9) ? 3 : 1;
+        DWORD64 off = 0, width = 0;
+        if (op == 4) { off = slot * 8u; width = 8; }
+        if (op == 8) { off = slot * 16u; width = 16; }
+        if (op == 5 || op == 9) {
+            off = slot | (DWORD64)(code[2 * i + 4] | (unsigned)code[2 * i + 5] << 8) << 16;
+            width = op == 5 ? 8 : 16;
+        }
+        printf("msvcrt_test: unwind: %s:   code at +%u op %d info %d", name, code[2 * i], op, op_info);
+        if (width) {
+            DWORD64 at = frame_base + off;
+            int in = at >= low && at + width <= high;
+            inside &= in;
+            printf(" offset %#llx: from the frame base %p (%s), from rsp %p", (unsigned long long)off,
+                   (void *)at, in ? "in the stack" : "OUTSIDE the stack", (void *)(ctx.Rsp + off));
+            if (op == 8 && op_info == 6) {
+                out->xmm6_off = (int)off;
+                out->doc_xmm6 = at;
+                out->rsp_xmm6 = ctx.Rsp + off;
+            }
+        }
+        printf("\n");
+        i += slots;
+    }
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    VirtualQuery((LPCVOID)high, &mbi, sizeof mbi);
+    printf("msvcrt_test: unwind: %s: above the stack's top: state %#lx protect %#lx\n", name,
+           (unsigned long)mbi.State, (unsigned long)mbi.Protect);
+    if (!inside) {
+        printf("msvcrt_test: unwind: %s: not unwound (it would read outside the stack)\n", name);
+        return;
+    }
+    KNONVOLATILE_CONTEXT_POINTERS ptrs;
+    memset(&ptrs, 0, sizeof ptrs);
+    PVOID data = NULL;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, f, &ctx, &data, &out->establisher, &ptrs);
+    out->unwound = 1;
+    out->read_xmm6 = (DWORD64)ptrs.FloatingContext[6];
+    out->caller_rsp = ctx.Rsp;
+    printf("msvcrt_test: unwind: %s: establisher frame %p, xmm6 read from %p, caller's rsp %p\n",
+           name, (void *)out->establisher, (void *)out->read_xmm6, (void *)ctx.Rsp);
+}
+
+/* A function laid out as main was when it called setjmp: the frame
+ * pointer set by the setjmp macro's __builtin_frame_address(0), and a
+ * double kept across a call, so in xmm6 (saved in the prologue). The
+ * buffer is never jumped to. */
+static volatile double xmm_seed = 1.5;
+static NOINLINE double xmm_frame(frame_facts *facts, jmp_buf *buf) {
+    double kept = xmm_seed * 3.0;
+    describe_frame("setjmp caller with xmm6", 0, facts);
+    kept += xmm_seed;
+    setjmp(*buf);
+    return kept;
+}
+
+/* Calls xmm_frame below a page of its own, so that its frame base plus
+ * its offsets stays inside the stack whichever reading the unwinder
+ * makes. */
+static NOINLINE double below_a_page(frame_facts *facts, jmp_buf *buf) {
+    volatile char pad[4096];
+    pad[0] = 1;
+    double r = xmm_frame(facts, buf);
+    return r + pad[0];
+}
+
+static NOINLINE void unwind_checks(void) {
+    frame_facts facts;
+    /* Where main's xmm6 was read from when main called setjmp: its frame
+     * pointer was its entry rsp less 8 (`push rbp; mov rbp, rsp`), that
+     * is its caller's rsp less 16, and its SAVE_XMM128 offset 0x5f0. */
+    describe_frame("main", 1, &facts);
+    if (facts.unwound) {
+        DWORD64 was = facts.caller_rsp - 16 + 0x5f0;
+        printf("msvcrt_test: unwind: main with setjmp would read xmm6 from %p to %p, the stack's top %p (%s)\n",
+               (void *)was, (void *)(was + 16), (void *)facts.top,
+               was + 16 <= facts.top ? "inside" : "beyond it");
+    }
+    jmp_buf buf;
+    memset(&buf, 0, sizeof buf);
+    CHECK(below_a_page(&facts, &buf) == 6.0 + 1);
+    _JUMP_BUFFER *jb = (_JUMP_BUFFER *)&buf;
+    printf("msvcrt_test: unwind: setjmp caller with xmm6: jmp_buf Frame %p Rsp %p Rbp %p Rip %p\n",
+           (void *)jb->Frame, (void *)jb->Rsp, (void *)jb->Rbp, (void *)jb->Rip);
+    CHECK(facts.found && facts.unwound);
+    /* The establisher frame is the frame register less its offset, the
+     * value mingw's setjmp macro stores as Frame. */
+    CHECK(facts.frame_reg == 5 && facts.establisher == facts.fp - facts.frame_off);
+    CHECK(facts.establisher == jb->Frame);
+    /* xmm6 is read from the documented base (frame register less its
+     * offset) plus the code's offset, wherever the compiler stored it. */
+    if (facts.xmm6_off >= 0) {
+        printf("msvcrt_test: unwind: xmm6: documented base gives %p, gcc's offset means %p, read from %p\n",
+               (void *)facts.doc_xmm6, (void *)facts.rsp_xmm6, (void *)facts.read_xmm6);
+        CHECK(facts.read_xmm6 == facts.doc_xmm6);
+    } else {
+        printf("msvcrt_test: unwind: xmm6: not saved by this compiler's layout\n");
+    }
+}
+#endif
+
+/* setjmp/longjmp: the value, and 0 becomes 1; a run first prints what
+ * the unwinder will make of this frame (describe_frame). */
+static NOINLINE void jump_checks(void) {
+    volatile int round = 0;
+    int got = setjmp(jump);
+#ifndef __TINYC__
+    if (got == 0) {
+        frame_facts facts;
+        describe_frame("setjmp caller", 0, &facts);
+        _JUMP_BUFFER *jb = (_JUMP_BUFFER *)&jump;
+        printf("msvcrt_test: unwind: setjmp caller: jmp_buf Frame %p Rsp %p Rbp %p Rip %p\n",
+               (void *)jb->Frame, (void *)jb->Rsp, (void *)jb->Rbp, (void *)jb->Rip);
+        CHECK(facts.found && facts.unwound && facts.establisher == jb->Frame);
+    }
+#endif
+    if (got == 0) { round = 1; jump_back(7); }
+    if (round == 1) { CHECK(got == 7); round = 2; jump_back(0); }
+    CHECK(round == 2 && got == 1);
+}
 
 #ifndef __TINYC__
 static volatile LONG begun;
@@ -478,12 +711,10 @@ int main(void) {
     CHECK(format(text, sizeof text, "%I64d|%5.2f|%x", (long long)-7, 2.5, 255) == 11
           && strcmp(text, "-7| 2.50|ff") == 0);
 
-    /* setjmp/longjmp: the value, and 0 becomes 1. */
-    volatile int round = 0;
-    int got = setjmp(jump);
-    if (got == 0) { round = 1; jump_back(7); }
-    if (round == 1) { CHECK(got == 7); round = 2; jump_back(0); }
-    CHECK(round == 2 && got == 1);
+#ifndef __TINYC__
+    unwind_checks();
+#endif
+    jump_checks();
 
     SECTION("_pipe, _dup2 onto fd 1, _open's lowest descriptor");
     /* _pipe: write, read, end of file once the write end is closed. */

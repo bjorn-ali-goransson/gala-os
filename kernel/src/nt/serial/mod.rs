@@ -399,11 +399,12 @@ struct Finished {
 struct Done {
     list: [Option<Finished>; PENDING],
     port: Text,
+    index: usize,
 }
 
 impl Done {
-    fn new(port: Text) -> Done {
-        Done { list: [const { None }; PENDING], port }
+    fn new(index: usize, port: Text) -> Done {
+        Done { list: [const { None }; PENDING], port, index }
     }
 
     fn push(&mut self, f: Finished) {
@@ -418,8 +419,12 @@ impl Done {
     }
 
     /// Completes them (with the ports' lock let go: the program's memory
-    /// is written); a cancelled one is logged.
+    /// is written); a cancelled one is logged. A port whose adapter was
+    /// found gone is let go first (`let_go_if_lost`).
     fn complete(self) {
+        if self.list.iter().any(Option::is_some) {
+            let_go_if_lost(self.index);
+        }
         for f in self.list.into_iter().flatten() {
             let pid = f.request.process.id;
             let bytes = match &f.outcome {
@@ -526,6 +531,9 @@ struct Port {
     /// A USB adapter unplugged: its names are gone, its requests fail
     /// (`transport::GONE`); the slot is reused once its handle closes.
     gone: bool,
+    /// Its adapter is gone and a thread is removing its names
+    /// (`let_go`); `gone` is set once they are.
+    leaving: bool,
     /// A USB adapter's device object and DOS name link, let go of when
     /// it is unplugged.
     objects: Option<(ObjectRef, ObjectRef)>,
@@ -1371,6 +1379,7 @@ fn new_port(link: Link, device: Text, name: Text, linux: Text) -> Result<Port, N
         linux,
         lx_waiters: None,
         gone: false,
+        leaving: false,
         objects: None,
         pnp: None,
         owner: None,
@@ -1721,30 +1730,65 @@ impl fmt::Display for JsonPath<'_> {
     }
 }
 
-/// Lets port `index` go: its USB adapter is gone. Its names and
-/// SERIALCOMM value go, the requests in it end and its handle's fail
-/// from now on (`transport::GONE`); the slot is taken again once the
-/// handle is closed.
+/// Lets port `index` go if its adapter was found gone (a transfer or
+/// request answered `Failure::Gone`) and it is not yet: what every
+/// request runs before it returns and every completion before it is
+/// delivered, so that whatever tells a program its adapter is gone comes
+/// after its names are (`let_go`).
+fn let_go_if_lost(index: usize) {
+    let lost = PORTS.lock().get(index).is_some_and(|p| !p.gone && p.tr().gone());
+    if lost {
+        let_go(index);
+    }
+}
+
+/// Lets go of port `index`, whose USB adapter is gone. **Invariant: the
+/// names go before anything says the adapter is gone**, as on Windows,
+/// where a program that sees a device removed no longer finds it in
+/// SERIALCOMM or SetupAPI: the port is claimed (`leaving`), its
+/// SERIALCOMM value removed, its Plug and Play entry, then its device
+/// object and DOS name; only then is it marked gone, its waiters woken
+/// and its requests failed. Every path that can see the adapter gone
+/// first (a request, the `serial` thread's poll, a completion: they go
+/// through `let_go_if_lost`) comes here, and one that finds another
+/// thread letting it go waits until it is done. Each step is logged.
+/// The requests in it end and its handle's fail from then on
+/// (`transport::GONE`); the slot is taken again once the handle is
+/// closed.
 fn let_go(index: usize) {
-    let (device, name, owner, objects, entry) = {
+    let claim = {
         let mut ports = PORTS.lock();
         let Some(p) = ports.get_mut(index) else { return };
         if p.gone {
             return;
         }
-        p.gone = true;
-        if let Link::Usb(u) = &mut p.link {
-            u.set_gone();
+        if p.leaving {
+            None
+        } else {
+            p.leaving = true;
+            Some((p.device, p.name, p.owner, p.objects.take(), p.pnp.take()))
         }
-        p.wake_all();
-        (p.device, p.name, p.owner, p.objects.take(), p.pnp.take())
     };
-    if let Some((object, link)) = objects {
-        super::namespace::unlink(&link);
-        super::namespace::unlink(&object);
+    let Some((device, name, owner, objects, entry)) = claim else {
+        wait_until_gone(index);
+        return;
+    };
+    log!(info, "serial: {name}: its adapter is gone: its names go first, then its requests fail");
+    // `failpoint=serial_gone:delay:<ms>`: the window between the claim
+    // and the names' removal widened (scenario usb_serial_slow_gone).
+    let _ = crate::failpoint::hit(crate::failpoint::Point::SerialGone);
+    let delay = crate::failpoint::delay_ms(crate::failpoint::Point::SerialGone);
+    if delay > 0 {
+        log!(info, "serial: {name}: letting go held {delay} ms (failpoint serial_gone)");
+        platform::sleep_ms(delay);
     }
-    if let Err(e) = unlist_in_serialcomm(device.as_str()) {
-        log!(warn, "serial: {name}: its SERIALCOMM value not removed ({e:?})");
+    match unlist_in_serialcomm(device.as_str()) {
+        Ok(()) => {
+            log!(info, "serial: {name}: {device} removed from SERIALCOMM");
+        }
+        Err(e) => {
+            log!(warn, "serial: {name}: its SERIALCOMM value not removed ({e:?})");
+        }
     }
     if let Some(entry) = entry {
         match pnp::remove(&entry, platform::system_time()) {
@@ -1764,6 +1808,19 @@ fn let_go(index: usize) {
             }
         }
     }
+    if let Some((object, link)) = objects {
+        super::namespace::unlink(&link);
+        super::namespace::unlink(&object);
+        log!(info, "serial: {name}: {device} and \\??\\{name} unlinked");
+    }
+    if let Some(p) = PORTS.lock().get_mut(index) {
+        p.gone = true;
+        p.leaving = false;
+        if let Link::Usb(u) = &mut p.link {
+            u.set_gone();
+        }
+        p.wake_all();
+    }
     match owner {
         Some(pid) => {
             log!(
@@ -1781,6 +1838,33 @@ fn let_go(index: usize) {
         owner.unwrap_or(0),
         format_args!(r#","device":"{}""#, JsonPath(device.as_str())),
     );
+}
+
+/// Waits until another thread's `let_go` of port `index` is done (woken
+/// by its `wake_all`).
+fn wait_until_gone(index: usize) {
+    let waiter = match Waiter::new(index) {
+        Ok(w) => w,
+        Err(e) => {
+            log!(
+                warn,
+                "serial: port {index}: not waited for while it is let go ({e:?}): this request may end before its names are gone"
+            );
+            return;
+        }
+    };
+    loop {
+        {
+            let ports = PORTS.lock();
+            match ports.get(index) {
+                Some(p) if !p.gone => waiter.arm(),
+                _ => return,
+            }
+        }
+        if waiter.wait(None).is_err() {
+            return;
+        }
+    }
 }
 
 /// Removes port `device`'s value from SERIALCOMM.
@@ -2024,7 +2108,7 @@ fn close(index: usize) {
             }
         }
         // Its requests still pending end (IRP_MJ_CLEANUP's cancel).
-        let mut done = Done::new(port.name);
+        let mut done = Done::new(index, port.name);
         while !port.pending.is_empty() {
             let p = port.pending.remove(0);
             let outcome = match p.op {
@@ -2053,6 +2137,7 @@ fn close(index: usize) {
     };
     let (name, pid, s, unread, (reads, writes, pended, cancelled), irqs, settings, done, flow) =
         note;
+    let_go_if_lost(index);
     done.complete();
     if let Some(settings) = settings {
         log!(info, "serial: {name}: {settings} (set by pid {pid})");
@@ -2137,7 +2222,7 @@ fn on_interrupt(hw: usize) {
 
 /// The `serial` thread: names the USB adapters that come and lets go of
 /// those that leave; polls each open USB adapter's port every
-/// millisecond (until the xHCI has its interrupter: ROADMAP "Known
+/// millisecond (until its transfers wake the port: ROADMAP "Known
 /// issues"); logs what the UARTs' interrupts saw; completes the pending
 /// requests that ended, waking at the next one's timeout. Asleep on
 /// KICK otherwise: an open, an adapter coming or going, an interrupt
@@ -2162,7 +2247,7 @@ fn poll_thread(seen: usize) {
                     let polled = port.poll();
                     port.unreported.merge(&polled);
                 }
-                let mut done = Done::new(port.name);
+                let mut done = Done::new(index, port.name);
                 if let Some(at) = port.service_pending(platform::ticks(), &mut done) {
                     next = Some(next.map_or(at, |n| n.min(at)));
                 }
@@ -2184,14 +2269,16 @@ fn poll_thread(seen: usize) {
                 };
                 (report, done)
             };
-            done.complete();
             if report.polled.gone {
                 // The adapter stopped answering (unplugged, or a transfer
                 // of its failed): its port goes now, before `usb`'s
-                // thread says so.
+                // thread says so, and before the requests it ended are
+                // completed.
                 let_go(index);
+                done.complete();
                 continue;
             }
+            done.complete();
             report_poll(report);
         }
         if polling {
@@ -2424,6 +2511,16 @@ pub fn read(
     want: usize,
     deliver: &mut dyn FnMut(&[u8]) -> Result<(), NtStatus>,
 ) -> (NtStatus, usize) {
+    let r = read_port(file, want, deliver);
+    let_go_if_lost(file.port);
+    r
+}
+
+fn read_port(
+    file: &File,
+    want: usize,
+    deliver: &mut dyn FnMut(&[u8]) -> Result<(), NtStatus>,
+) -> (NtStatus, usize) {
     log_settings(file.port);
     if want == 0 {
         return (NtStatus::SUCCESS, 0);
@@ -2501,6 +2598,12 @@ pub fn names(index: usize) -> Option<(Text, Text, &'static str)> {
 /// descriptor's line discipline reads this way: `lx::serial`).
 /// STATUS_INVALID_DEVICE_STATE once the adapter is gone.
 pub fn take(file: &File, buf: &mut [u8]) -> Result<usize, NtStatus> {
+    let r = take_now(file, buf);
+    let_go_if_lost(file.port);
+    r
+}
+
+fn take_now(file: &File, buf: &mut [u8]) -> Result<usize, NtStatus> {
     let mut ports = PORTS.lock();
     let port = ports.get_mut(file.port).ok_or(NtStatus::NO_SUCH_DEVICE)?;
     port.present()?;
@@ -2598,6 +2701,12 @@ pub fn set_linux_flow(file: &File, flow: LinuxFlow) -> Result<(), NtStatus> {
 /// Sends `c` (an XON or XOFF: tcflow's TCION and TCIOFF) at once, ahead
 /// of what is being written and whatever holds it.
 pub fn send_flow_char(file: &File, c: u8) -> Result<(), NtStatus> {
+    let r = send_flow_char_now(file, c);
+    let_go_if_lost(file.port);
+    r
+}
+
+fn send_flow_char_now(file: &File, c: u8) -> Result<(), NtStatus> {
     let mut ports = PORTS.lock();
     let port = ports.get_mut(file.port).ok_or(NtStatus::NO_SUCH_DEVICE)?;
     port.present()?;
@@ -2635,6 +2744,7 @@ pub fn write(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize
         p.sync_writes += 1;
     }
     let result = write_synchronous(file, len, fetch);
+    let_go_if_lost(file.port);
     // Its end may be the transmitter's (EV_TXEMPTY), which no interrupt
     // reports if the FIFO emptied while the write was still under way.
     if let Some(p) = PORTS.lock().get_mut(file.port) {
@@ -2746,6 +2856,12 @@ fn write_synchronous(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatu
 /// NtFlushBuffersFile: returns once everything written has left the
 /// UART (its FIFO and shift register are empty).
 pub fn flush(file: &File) -> NtStatus {
+    let status = flush_now(file);
+    let_go_if_lost(file.port);
+    status
+}
+
+fn flush_now(file: &File) -> NtStatus {
     let waiter = match Waiter::new(file.port) {
         Ok(w) => w,
         Err(e) => return e,
@@ -2812,6 +2928,7 @@ fn input(input: &[u8], len: usize) -> Result<&[u8], NtStatus> {
 pub fn control(file: &File, code: u32, data: &[u8], out_len: usize) -> Result<Answer, NtStatus> {
     let mut after = After::default();
     let answer = control_answer(file, code, data, &mut after);
+    let_go_if_lost(file.port);
     // The pending requests it ended (a purge's aborts, SetCommMask's end
     // of a WaitCommEvent), completed now; what it saw for the thread.
     settle(file.port);
@@ -2854,7 +2971,7 @@ fn settle(index: usize) {
         if port.pending.is_empty() && !port.dirty {
             return;
         }
-        let mut done = Done::new(port.name);
+        let mut done = Done::new(index, port.name);
         let _ = port.service_pending(platform::ticks(), &mut done);
         let wake = port.dirty || !port.pending.is_empty();
         port.dirty |= wake;
@@ -2883,6 +3000,12 @@ pub enum Start {
 /// whoever sees it end. An error that fails it in its call completes
 /// nothing: the caller only returns it.
 pub fn start(file: &File, op: Start, request: Request) -> NtStatus {
+    let status = start_now(file, op, request);
+    let_go_if_lost(file.port);
+    status
+}
+
+fn start_now(file: &File, op: Start, request: Request) -> NtStatus {
     log_settings(file.port);
     let skip_port = file.modes.load(core::sync::atomic::Ordering::Acquire) & 1 != 0;
     let pid = request.process.id;
@@ -2925,7 +3048,7 @@ pub fn start(file: &File, op: Start, request: Request) -> NtStatus {
             }
             return NtStatus::INSUFFICIENT_RESOURCES;
         }
-        let mut done = Done::new(port.name);
+        let mut done = Done::new(file.port, port.name);
         let _ = port.service_pending(platform::ticks(), &mut done);
         // Done in its call: its packet is skipped with
         // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS.
@@ -2959,7 +3082,7 @@ pub fn cancel(file: &File, pid: u64, iosb: Option<u64>) -> usize {
     let (done, n, name) = {
         let mut ports = PORTS.lock();
         let Some(port) = ports.get_mut(file.port) else { return 0 };
-        let mut done = Done::new(port.name);
+        let mut done = Done::new(file.port, port.name);
         let mut n = 0;
         let mut i = 0;
         while i < port.pending.len() {

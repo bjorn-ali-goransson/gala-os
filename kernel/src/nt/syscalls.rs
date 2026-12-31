@@ -304,6 +304,11 @@ pub const GALA_UNHANDLED_EXCEPTION: u32 = 0x7f5c;
 /// took, which nothing else in the system sees (nt::crashreport's
 /// handled account, OBSERVABILITY "Handled exceptions").
 pub const GALA_HANDLED_EXCEPTION: u32 = 0x7f5d;
+/// gala's own: ntdll's startup reports a DLL it loads for the process
+/// whatever the executable imports (kernel32, which Windows loads into
+/// every process but a native one), when no import of the executable
+/// names it or when it did not load (ARCHITECTURE "The module graph").
+pub const GALA_STARTUP_MODULE: u32 = 0x7f76;
 pub const NT_WRITE_FILE: u32 = 0x0008;
 pub const NT_QUERY_INFORMATION_FILE: u32 = 0x0011;
 pub const NT_SET_INFORMATION_FILE: u32 = 0x0027;
@@ -573,6 +578,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_UPDATE, "GalaUpdate", 5, update_calls::gala_update),
     (GALA_UNHANDLED_EXCEPTION, "GalaUnhandledException", 3, gala_unhandled_exception),
     (GALA_HANDLED_EXCEPTION, "GalaHandledException", 4, gala_handled_exception),
+    (GALA_STARTUP_MODULE, "GalaStartupModule", 4, gala_startup_module),
     (GALA_USER_OBJECT_OPEN, "GalaUserObjectOpen", 6, winsta_calls::gala_user_object_open),
     (
         GALA_USER_OBJECT_CONNECTION,
@@ -5375,6 +5381,53 @@ fn gala_record_missing(call: &mut Call<'_>) -> NtStatus {
         && let Some(tid) = super::thread::current_id()
     {
         crate::flight::record(crate::flight::Kind::Gap, tid, handle);
+    }
+    NtStatus::SUCCESS
+}
+
+/// GalaStartupModule(Name, NameLength, Status, Imported): ntdll's
+/// startup loaded (Status 0) or failed to load the DLL `Name` (ASCII,
+/// as the loader names modules: `kernel32.dll`) for the process rather
+/// than for an import -- Windows' startup loads kernel32 into every
+/// process but a native one, whatever the executable imports -- and
+/// `Imported` says whether an import of the executable names it too.
+/// Only the log hears of it: a program that imports nothing and finds
+/// kernel32 in its address space is told why, and a process that dies
+/// of that load is told which load it was (the loader's `missing dll` or
+/// `load failed` row names the DLL, not that no import asked for it).
+fn gala_startup_module(call: &mut Call<'_>) -> NtStatus {
+    let (ptr, len) = (arg!(call, 0), arg!(call, 1) as usize);
+    let (status, imported) = (arg!(call, 2) as u32, arg!(call, 3) != 0);
+    let mut name = [0u8; 64];
+    let len = len.min(name.len());
+    if call.process.read(ptr, &mut name[..len]).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let dll = match core::str::from_utf8(&name[..len]) {
+        Ok(text) if text.bytes().all(|b| b.is_ascii_graphic()) => text,
+        _ => return NtStatus::INVALID_PARAMETER,
+    };
+    let why = "every process but a native one gets it, as on Windows";
+    if status != 0 {
+        warn!(
+            "loader: {} (pid {}): {dll}, which the startup loads for the process ({why}), did \
+             not load (status {status:#010x}): the process ends",
+            call.process.name, call.process.id
+        );
+    } else if imported {
+        crate::info!(
+            "loader: {} (pid {}): {dll} loaded for the process by its startup ({why}); the \
+             executable imports it too",
+            call.process.name,
+            call.process.id
+        );
+    } else {
+        crate::info!(
+            "loader: {} (pid {}): {dll} loaded for the process by its startup, not by an import \
+             ({why})",
+            call.process.name,
+            call.process.id
+        );
     }
     NtStatus::SUCCESS
 }

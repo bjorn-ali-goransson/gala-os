@@ -322,7 +322,11 @@ impl WaitClass {
             WaitClass::Pipe
         } else if has("nt/afd.rs") || has("net/tcp.rs") || has("net/socket.rs") {
             WaitClass::Socket
-        } else if has("nt/file.rs") || has("nt/disk.rs") || has("nt/pagefile.rs") || has("disk.rs")
+        } else if has("nt/file.rs")
+            || has("nt/disk.rs")
+            || has("nt/pagefile.rs")
+            || has("disk.rs")
+            || has("disk/mod.rs")
         {
             WaitClass::Disk
         } else if has("nt/locks.rs") || has("nt/keyed_event.rs") || has("sync/mod.rs") {
@@ -682,6 +686,7 @@ mod tests {
             ("kernel/src/nt/pipe.rs", WaitClass::Pipe),
             ("/home/x/gala-os/kernel/src/nt/afd.rs", WaitClass::Socket),
             ("kernel\\src\\nt\\file.rs", WaitClass::Disk),
+            ("kernel/src/disk/mod.rs", WaitClass::Disk),
             ("kernel/src/nt/locks.rs", WaitClass::Lock),
             ("kernel/src/wayland/mod.rs", WaitClass::Input),
             ("kernel/src/lx/fork.rs", WaitClass::Process),

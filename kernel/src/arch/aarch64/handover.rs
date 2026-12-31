@@ -458,6 +458,8 @@ pub fn quiesce_and_jump(p: &Prepared, record_phys: u64, others: &[(u32, u32)]) -
     }
     // No other CPU runs now; stop the devices' DMA.
     crate::arch::virtio::reset_all();
+    // The NVMe and AHCI controllers stopped (no DMA, no interrupt).
+    crate::disk::quiesce();
     // SAFETY: interrupts are masked, every other CPU is off and the
     // devices are reset: nothing uses this kernel's memory any more.
     // TTBR0 becomes the scaffold's (the trampoline at its physical

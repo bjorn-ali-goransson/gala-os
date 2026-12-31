@@ -87,6 +87,87 @@ fn bulk_index(dci: u32) -> usize {
     }
 }
 
+/// Where a model device is: its root port and route string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Loc {
+    port: u8,
+    route: u32,
+}
+
+impl From<u8> for Loc {
+    fn from(port: u8) -> Self {
+        Self { port, route: 0 }
+    }
+}
+
+/// Root port `port`, then the hub ports of `hubs` in order: `at(1, &[2,
+/// 3])` is 1.2.3.
+fn at(port: u8, hubs: &[u8]) -> Loc {
+    let route = hubs.iter().enumerate().fold(0, |r, (t, &p)| r | u32::from(p) << (4 * t));
+    Loc { port, route }
+}
+
+/// A hub's state in the model: each port's power, whether a device is
+/// on it (and its speed ID), enabled, the change bits not cleared, and
+/// the ports whose change its status change endpoint has not said yet.
+#[derive(Clone, Debug, Default)]
+struct FakeHub {
+    ports: u8,
+    usb3: bool,
+    powered: [bool; 15],
+    attached: [Option<u32>; 15],
+    enabled: [bool; 15],
+    change: [u16; 15],
+    /// Ports reset and their device not yet addressed (address 0).
+    unaddressed: [bool; 15],
+    pending: u16,
+    /// SET_HUB_DEPTH's value, the resets asked per port.
+    depth: Option<u16>,
+    resets: [u32; 15],
+    /// The slot context its second Configure Endpoint gave: Hub, number
+    /// of ports, TTT.
+    slot_ctx: Option<(bool, u8, u8)>,
+}
+
+impl FakeHub {
+    fn status(&self, p: usize) -> u16 {
+        let mut s = 0;
+        if self.powered[p] {
+            s |= if self.usb3 { 1 << 9 } else { 1 << 8 };
+            if let Some(speed) = self.attached[p] {
+                s |= 1;
+                if self.enabled[p] {
+                    s |= 2;
+                    if !self.usb3 {
+                        s |= match speed {
+                            SPEED_LOW => 1 << 9,
+                            SPEED_HIGH => 1 << 10,
+                            _ => 0,
+                        };
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    /// The change bit a ClearPortFeature selector clears.
+    fn change_bit(&self, feature: u16) -> u16 {
+        match feature {
+            16..=20 => 1 << (feature - 16),
+            29 => 1 << 5,
+            25 => 1 << 6,
+            26 => 1 << 7,
+            f => panic!("ClearPortFeature {f}"),
+        }
+    }
+
+    fn changed(&mut self, p: usize, bit: u16) {
+        self.change[p] |= bit;
+        self.pending |= 1 << (p + 1);
+    }
+}
+
 /// A ring the model reads: where it is and the cycle it expects.
 #[derive(Default, Clone, Copy)]
 struct Cursor {
@@ -125,6 +206,15 @@ impl Cursor {
 struct FakeDevice {
     what: What,
     port: u8,
+    /// Its route string behind hubs (0 on the root port).
+    route: u32,
+    /// Its speed ID (a root port enables it at this speed, a hub says it).
+    speed: u32,
+    /// A hub's ports.
+    hub: Option<FakeHub>,
+    /// The slot context Address Device gave it: route string, speed,
+    /// root port, TT hub slot and port.
+    slot_ctx: Option<(u32, u32, u8, u8, u8)>,
     connected: bool,
     slot: u8,
     ep0: Cursor,
@@ -186,6 +276,10 @@ struct Model {
     /// Interrupt transfers completed (port, data) when the next Enable
     /// Slot runs: reports that come while a device is set up.
     inject: Vec<(u8, Vec<u8>)>,
+    /// Interrupter 0's IMAN and IMOD, and the USBSTS bits written.
+    iman: u32,
+    imod: u32,
+    sts_cleared: u32,
 }
 
 /// The USB Legacy Support capability and the firmware behind it.
@@ -253,6 +347,15 @@ impl Model {
         self.ev_pcs = 1;
     }
 
+    /// The hub above `at` (its index in `devices`) and `at`'s port on it
+    /// (from 0).
+    fn hub_of(&self, at: Loc) -> (usize, usize) {
+        let t = hub::tier(at.route) - 1;
+        let up = Loc { port: at.port, route: at.route & !(0xf << (4 * t)) };
+        let hub = self.devices.iter().position(|d| d.is(up) && d.hub.is_some()).expect("no hub");
+        (hub, (at.route >> (4 * t) & 0xf) as usize - 1)
+    }
+
     fn device(&mut self, slot: u8) -> &mut FakeDevice {
         self.devices.iter_mut().find(|d| d.slot == slot).expect("no device on the slot")
     }
@@ -266,8 +369,8 @@ impl Model {
 
     /// The device on `port` completes its oldest interrupt transfer with
     /// `data` (or fails it with `cc`).
-    fn complete(&mut self, phys: &Shared, port: u8, data: &[u8], cc: u32) {
-        let d = self.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
+    fn complete(&mut self, phys: &Shared, at: Loc, data: &[u8], cc: u32) {
+        let d = self.devices.iter_mut().find(|d| d.is(at)).unwrap();
         let (at, trb) = d.intr.next(phys).expect("no interrupt transfer queued");
         assert_eq!(trb_type(&trb), TRB_NORMAL);
         let len = (trb[2] & 0x1ffff) as usize;
@@ -296,7 +399,7 @@ impl Model {
             let cc = match t {
                 TRB_ENABLE_SLOT => {
                     for (port, data) in core::mem::take(&mut self.inject) {
-                        self.complete(phys, port, &data, 1);
+                        self.complete(phys, port.into(), &data, 1);
                     }
                     // The lowest slot free.
                     match (1..=self.config as u8).find(|s| self.enabled & 1 << s == 0) {
@@ -320,15 +423,36 @@ impl Model {
                     assert_eq!(read(4), 0b11, "address: add flags");
                     assert_ne!(self.enabled & 1 << slot, 0, "address of slot {slot}, not enabled");
                     let port = (read(32 + 4) >> 16 & 0xff) as u8;
+                    let route = read(32) & 0xf_ffff;
+                    let speed = read(32) >> 20 & 0xf;
+                    let (tt_slot, tt_port) =
+                        ((read(32 + 8) & 0xff) as u8, (read(32 + 8) >> 8) as u8);
                     let deq = u64::from(read(64 + 8)) | u64::from(read(64 + 12)) << 32;
                     let mps0 = read(64 + 4) >> 16;
                     let out = phys.borrow_mut().read64(self.dcbaap + u64::from(slot) * 8);
                     assert_ne!(out, 0, "no output context for slot {slot}");
+                    let here = Loc { port, route };
+                    if route != 0 {
+                        // Through its hub's port, which must be enabled.
+                        let t = hub::tier(route) - 1;
+                        let up = Loc { port, route: route & !(0xf << (4 * t)) };
+                        let p = (route >> (4 * t) & 0xf) as usize - 1;
+                        let h = self
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.is(up))
+                            .and_then(|d| d.hub.as_mut())
+                            .expect("no hub above the device addressed");
+                        assert!(h.enabled[p], "a device addressed behind a hub port not enabled");
+                        h.unaddressed[p] = false;
+                    }
                     let d = self
                         .devices
                         .iter_mut()
-                        .find(|d| d.port == port && d.connected)
+                        .find(|d| d.is(here))
                         .expect("no device on the port");
+                    assert_eq!(speed, d.speed, "the slot context's speed");
+                    d.slot_ctx = Some((route, speed, port, tt_slot, tt_port));
                     d.slot = slot;
                     d.ep0 = Cursor::from(deq);
                     d.mps0 = mps0;
@@ -337,6 +461,18 @@ impl Model {
                 TRB_EVALUATE_CONTEXT => {
                     let mps0 = read(64 + 4) >> 16;
                     self.device(slot).mps0 = mps0;
+                    1
+                }
+                TRB_CONFIGURE_ENDPOINT if read(4) == 1 => {
+                    // A hub's slot context alone: Hub, its ports, TTT.
+                    let d = self.device(slot);
+                    let h = d.hub.as_mut().expect("a slot-only Configure Endpoint of no hub");
+                    assert_eq!(read(32) >> 27, u32::from(d.dci), "context entries kept");
+                    h.slot_ctx = Some((
+                        read(32) >> 26 & 1 != 0,
+                        (read(32 + 4) >> 24) as u8,
+                        (read(32 + 8) >> 16 & 3) as u8,
+                    ));
                     1
                 }
                 TRB_CONFIGURE_ENDPOINT if read(4).count_ones() == 4 => {
@@ -502,6 +638,37 @@ impl Model {
                                 _ => {}
                             }
                         }
+                        if let Some(h) = d.hub.as_mut() {
+                            let (feature, port) = ((d.setup[0] >> 16) as u16, d.setup[1] & 0xff);
+                            let p = (port as usize).wrapping_sub(1);
+                            match (d.setup[0] as u8, (d.setup[0] >> 8) as u8) {
+                                (0x23, 3) if feature == hub::PORT_POWER => {
+                                    h.powered[p] = true;
+                                    if h.attached[p].is_some() {
+                                        // A SuperSpeed port's link trains:
+                                        // enabled with no reset.
+                                        h.enabled[p] = h.usb3;
+                                        h.changed(p, 1);
+                                    }
+                                }
+                                (0x23, 3) if feature == hub::PORT_RESET => {
+                                    assert!(h.powered[p], "a reset of a port not powered");
+                                    h.resets[p] += 1;
+                                    if h.attached[p].is_some() {
+                                        h.enabled[p] = true;
+                                        h.unaddressed[p] = true;
+                                        h.changed(p, 1 << 4);
+                                    }
+                                }
+                                (0x23, 1) => {
+                                    let bit = h.change_bit(feature);
+                                    assert_ne!(h.change[p] & bit, 0, "a change cleared not set");
+                                    h.change[p] &= !bit;
+                                }
+                                (0x20, hub::SET_HUB_DEPTH) => h.depth = Some(feature),
+                                _ => {}
+                            }
+                        }
                         if d.setup[0] & 0x80 == 0 {
                             let request = d.setup[0];
                             d.requests.push((
@@ -524,6 +691,44 @@ impl Model {
                 [e[0], e[1], e[2], TRB_TRANSFER_EVENT << 10 | 1 << 16 | u32::from(slot) << 24],
             );
         }
+        self.hub_deliver(phys, slot);
+        // One device behind hubs at address 0 at a time (USB 2.0 9.1.2).
+        let unaddressed: usize = self
+            .devices
+            .iter()
+            .filter_map(|d| d.hub.as_ref())
+            .map(|h| h.unaddressed.iter().filter(|&&u| u).count())
+            .sum();
+        assert!(unaddressed <= 1, "{unaddressed} devices behind hubs reset and not addressed");
+    }
+
+    /// A hub on `slot` with changes not said yet completes its oldest
+    /// status change transfer with them (a hub NAKs that endpoint until
+    /// something changes: USB 2.0 11.12.4).
+    fn hub_deliver(&mut self, phys: &Shared, slot: u8) {
+        let Some(d) = self.devices.iter_mut().find(|d| d.slot == slot && d.connected) else {
+            return;
+        };
+        let Some(h) = d.hub.as_mut() else { return };
+        if h.pending == 0 || d.dci == 0 {
+            return;
+        }
+        let Some((at, trb)) = d.intr.next(phys) else { return };
+        let bits = core::mem::take(&mut h.pending);
+        let len = (trb[2] & 0x1ffff) as usize;
+        let data = bits.to_le_bytes();
+        let n = len.min(2);
+        phys.borrow_mut().write(param(&trb), &data[..n]);
+        let dci = d.dci;
+        self.event(
+            phys,
+            [
+                at as u32,
+                (at >> 32) as u32,
+                13 << 24 | (len - n) as u32,
+                TRB_TRANSFER_EVENT << 10 | u32::from(dci) << 16 | u32::from(slot) << 24,
+            ],
+        );
     }
 
     /// A stick's transfers on bulk endpoint DCI `dci`: each TRB a
@@ -617,6 +822,10 @@ impl FakeDevice {
         Self {
             what,
             port,
+            route: 0,
+            speed: SPEED_FULL,
+            hub: (what == What::Hub).then(|| FakeHub { ports: 4, ..FakeHub::default() }),
+            slot_ctx: None,
             connected: true,
             slot: 0,
             ep0: Cursor::default(),
@@ -647,6 +856,30 @@ impl FakeDevice {
     fn on(mut self, port: u8) -> Self {
         self.port = port;
         self
+    }
+
+    /// The same device at `loc` (behind hubs).
+    fn at(mut self, loc: Loc) -> Self {
+        (self.port, self.route) = (loc.port, loc.route);
+        self
+    }
+
+    /// The same device at another speed (a hub's: high speed, or a
+    /// SuperSpeed hub's ports).
+    fn speed(mut self, speed: u32) -> Self {
+        self.speed = speed;
+        if let Some(h) = self.hub.as_mut() {
+            h.usb3 = speed >= SPEED_SUPER;
+        }
+        self
+    }
+
+    fn loc(&self) -> Loc {
+        Loc { port: self.port, route: self.route }
+    }
+
+    fn is(&self, at: Loc) -> bool {
+        self.connected && self.loc() == at
     }
 
     /// An adapter's configurations: the first a vendor's (RNDIS-like,
@@ -787,6 +1020,21 @@ impl FakeDevice {
                 d
             }
             (0x80, 6, 0x0200) => self.config(),
+            // The hub's descriptor: per-port power and over-current, TT
+            // think time 01; 100 ms to power good.
+            (0xa0, 6, 0x2900) if self.hub.as_ref().is_some_and(|h| !h.usb3) => {
+                std::vec![9, 0x29, self.hub.as_ref().unwrap().ports, 0x29, 0, 50, 0, 0, 0xff]
+            }
+            (0xa0, 6, 0x2a00) if self.hub.as_ref().is_some_and(|h| h.usb3) => {
+                std::vec![12, 0x2a, self.hub.as_ref().unwrap().ports, 0x09, 0, 50, 0, 0, 0, 0, 0, 0]
+            }
+            (0xa0, 0, 0) if self.hub.is_some() => std::vec![0; 4],
+            (0xa3, 0, 0) if self.hub.is_some() => {
+                let h = self.hub.as_ref().unwrap();
+                let p = (self.setup[1] & 0xff) as usize - 1;
+                let (st, ch) = (h.status(p), h.change[p]);
+                [st.to_le_bytes(), ch.to_le_bytes()].concat()
+            }
             (0x80, 6, 0x0201) if net => self.config(),
             (0x80, 6, 0x0303) if net => {
                 assert_eq!(self.setup[1] & 0xffff, 0x0409, "the string's language");
@@ -823,6 +1071,15 @@ impl FakeDevice {
 impl Fake {
     fn new(devices: Vec<FakeDevice>) -> (Self, Rc<RefCell<Model>>) {
         let mut model = Model { devices, ..Model::default() };
+        // The devices behind hubs from the start: on their hubs' ports.
+        for i in 0..model.devices.len() {
+            let d = &model.devices[i];
+            if d.route != 0 {
+                let (at, speed) = (d.loc(), d.speed);
+                let (hub, p) = model.hub_of(at);
+                model.devices[hub].hub.as_mut().unwrap().attached[p] = Some(speed);
+            }
+        }
         for i in 0..4 {
             let connected = model.devices.iter().any(|d| d.port == i as u8 + 1 && d.connected);
             model.portsc[i] = PORT_PP | if connected { PORT_CCS | 1 << 17 } else { 0 };
@@ -864,6 +1121,8 @@ impl Platform for Fake {
                 }
             }
             o if o == OP + PAGESIZE => 1,
+            o if o == RT + IR0 + IMAN => m.iman,
+            o if o == RT + IR0 + IMOD => m.imod,
             o if o == OP + CONFIG => m.config,
             o if (OP + PORTSC..OP + PORTSC + 0x40).contains(&o) && o % 0x10 == 0 => {
                 m.portsc[(o - OP - PORTSC) / 0x10]
@@ -917,11 +1176,24 @@ impl Platform for Fake {
                 assert_eq!(value & PORT_PED, 0, "a write of PED disables the port");
                 *r &= !(value & PORT_CHANGES);
                 if value & PORT_PR != 0 && *r & PORT_CCS != 0 {
-                    *r |= PORT_PED | PORT_PRC | SPEED_FULL << 10;
+                    let port = i as u8 + 1;
+                    let speed = m
+                        .devices
+                        .iter()
+                        .find(|d| d.is(port.into()))
+                        .map_or(SPEED_FULL, |d| d.speed);
+                    let r = &mut m.portsc[i];
+                    *r = *r & !(0xf << 10) | PORT_PED | PORT_PRC | speed << 10;
                     m.port_event(&self.phys, i as u8 + 1);
                 }
             }
             o if o == RT + IR0 + ERSTSZ => m.erstsz = value,
+            o if o == RT + IR0 + IMAN => {
+                // IP is write 1 to clear, IE read and write.
+                m.iman = m.iman & !(value & IMAN_IP) & !IMAN_IE | value & IMAN_IE;
+            }
+            o if o == RT + IR0 + IMOD => m.imod = value,
+            o if o == OP + USBSTS => m.sts_cleared |= value,
             o if o == RT + IR0 + ERSTBA => set_lo(&mut m.erstba, value),
             o if o == RT + IR0 + ERSTBA + 4 => set_hi(&mut m.erstba, value),
             o if o == RT + IR0 + ERDP => set_lo(&mut m.erdp, value),
@@ -943,11 +1215,14 @@ impl Platform for Fake {
                         t == u32::from(NET_IN_DCI) || t == u32::from(NET_NOTIFY_DCI),
                         "a doorbell for DCI {t}"
                     ),
-                    t => assert_eq!(
-                        t,
-                        u32::from(m.device(slot).dci),
-                        "a doorbell for another endpoint"
-                    ),
+                    t => {
+                        assert_eq!(
+                            t,
+                            u32::from(m.device(slot).dci),
+                            "a doorbell for another endpoint"
+                        );
+                        m.hub_deliver(&self.phys, slot);
+                    }
                 }
             }
             o => panic!("write of {value:#x} to register {o:#x}"),
@@ -971,45 +1246,76 @@ struct Bus {
 }
 
 impl Bus {
-    /// The device on `port` completes its oldest interrupt transfer with
+    /// The device at `at` completes its oldest interrupt transfer with
     /// `data` (or fails it with `cc`).
-    fn complete(&self, port: u8, data: &[u8], cc: u32) {
-        self.m.borrow_mut().complete(&self.phys, port, data, cc);
+    fn complete(&self, at: impl Into<Loc>, data: &[u8], cc: u32) {
+        self.m.borrow_mut().complete(&self.phys, at.into(), data, cc);
     }
 
-    /// The device on `port` is unplugged: the port says so (no
+    /// The device at `at` is unplugged: its root port says so (no
     /// connection, disabled, the connection changed) with an event, as
-    /// QEMU's does; its transfers stay where they are.
-    fn unplug(&self, port: u8) {
+    /// QEMU's does, or its hub's port (C_PORT_CONNECTION, on its status
+    /// change endpoint); its transfers stay where they are.
+    fn unplug(&self, at: impl Into<Loc>) {
+        let at = at.into();
         let mut m = self.m.borrow_mut();
-        let d = m.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
+        let d = m.devices.iter_mut().find(|d| d.is(at)).unwrap();
         d.connected = false;
+        if at.route != 0 {
+            let (hub, p) = m.hub_of(at);
+            let h = m.devices[hub].hub.as_mut().unwrap();
+            h.attached[p] = None;
+            h.enabled[p] = false;
+            if h.powered[p] {
+                h.changed(p, 1 | if h.usb3 { 0 } else { 1 << 1 });
+            }
+            let slot = m.devices[hub].slot;
+            m.hub_deliver(&self.phys, slot);
+            return;
+        }
+        let port = at.port;
         let r = &mut m.portsc[usize::from(port - 1)];
         *r = *r & !(PORT_CCS | PORT_PED | 0xf << 10) | PORT_CSC;
         m.port_event(&self.phys, port);
     }
 
-    /// A device is plugged into `port`: connected, not yet enabled (a
-    /// USB 2 port: it is enabled by a reset).
+    /// A device is plugged in: on a root port, connected, not yet enabled
+    /// (a USB 2 port: it is enabled by a reset); behind a hub, its port's
+    /// connection changes (a SuperSpeed hub's enabled with no reset).
     fn plug(&self, device: FakeDevice) {
         let mut m = self.m.borrow_mut();
-        let port = device.port;
-        m.devices.retain(|d| d.port != port || d.connected || d.slot != 0);
+        let at = device.loc();
+        let speed = device.speed;
+        m.devices.retain(|d| d.loc() != at || d.connected || d.slot != 0);
         m.devices.push(device);
+        if at.route != 0 {
+            let (hub, p) = m.hub_of(at);
+            let h = m.devices[hub].hub.as_mut().unwrap();
+            h.attached[p] = Some(speed);
+            if h.powered[p] {
+                h.enabled[p] = h.usb3;
+                h.changed(p, 1);
+            }
+            let slot = m.devices[hub].slot;
+            m.hub_deliver(&self.phys, slot);
+            return;
+        }
+        let port = at.port;
         let r = &mut m.portsc[usize::from(port - 1)];
         *r = *r & !PORT_PED | PORT_CCS | PORT_CSC;
         m.port_event(&self.phys, port);
     }
 
-    fn report(&self, port: u8, data: &[u8]) {
-        self.complete(port, data, 1);
+    fn report(&self, at: impl Into<Loc>, data: &[u8]) {
+        self.complete(at, data, 1);
     }
 
-    /// The adapter on `port` completes its oldest bulk IN transfer with
+    /// The adapter at `at` completes its oldest bulk IN transfer with
     /// `data` (or fails it with `cc`).
-    fn receive_cc(&self, port: u8, data: &[u8], cc: u32) {
+    fn receive_cc(&self, at: impl Into<Loc>, data: &[u8], cc: u32) {
+        let at = at.into();
         let mut m = self.m.borrow_mut();
-        let d = m.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
+        let d = m.devices.iter_mut().find(|d| d.is(at)).unwrap();
         let (at, trb) = d.bulk_in.next(&self.phys).expect("no bulk IN transfer queued");
         assert_eq!(trb_type(&trb), TRB_NORMAL);
         let len = (trb[2] & 0x1ffff) as usize;
@@ -1028,15 +1334,16 @@ impl Bus {
         );
     }
 
-    fn receive(&self, port: u8, data: &[u8]) {
-        self.receive_cc(port, data, 1);
+    fn receive(&self, at: impl Into<Loc>, data: &[u8]) {
+        self.receive_cc(at, data, 1);
     }
 
-    /// The adapter on `port` stops or resumes reading its bulk OUT
+    /// The adapter at `at` stops or resumes reading its bulk OUT
     /// transfers (and reads those queued meanwhile).
-    fn pause_out(&self, port: u8, paused: bool) {
+    fn pause_out(&self, at: impl Into<Loc>, paused: bool) {
+        let at = at.into();
         let mut m = self.m.borrow_mut();
-        let d = m.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
+        let d = m.devices.iter_mut().find(|d| d.is(at)).unwrap();
         d.out_paused = paused;
         let slot = d.slot;
         if !paused {
@@ -1044,9 +1351,10 @@ impl Bus {
         }
     }
 
-    fn device<T>(&self, port: u8, f: impl FnOnce(&FakeDevice) -> T) -> T {
+    fn device<T>(&self, at: impl Into<Loc>, f: impl FnOnce(&FakeDevice) -> T) -> T {
+        let at = at.into();
         let m = self.m.borrow();
-        f(m.devices.iter().find(|d| d.port == port && d.connected).unwrap())
+        f(m.devices.iter().find(|d| d.is(at)).unwrap())
     }
 }
 
@@ -1071,7 +1379,7 @@ fn poll(x: &mut Xhci<Fake>) -> Vec<hid::Event> {
 fn both_devices_are_set_up() {
     let (x, bus) = start(both());
     let devices: Vec<_> = x.devices().collect();
-    assert_eq!(devices, [(1, "keyboard"), (2, "mouse")]);
+    assert_eq!(devices, [(Path::root(1), "keyboard"), (Path::root(2), "mouse")]);
     let m = bus.m.borrow();
     assert_eq!(m.config, 32.min(MAX_DEVICES as u32));
     let kb = &m.devices[0];
@@ -1155,7 +1463,7 @@ fn a_failed_transfer_stops_reading_the_device() {
 #[test]
 fn a_touch_screen_is_set_to_multiple_input_and_reports_contacts() {
     let (mut x, bus) = start(std::vec![FakeDevice::new(What::Touch, 1)]);
-    assert_eq!(x.devices().collect::<Vec<_>>(), [(1, "touch screen")]);
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(Path::root(1), "touch screen")]);
     {
         let m = bus.m.borrow();
         let d = &m.devices[0];
@@ -1185,7 +1493,10 @@ fn a_touch_screen_is_set_to_multiple_input_and_reports_contacts() {
         poll(&mut x),
         [touch(1, 0, 0, hid::Phase::Down), touch(2, 65535, 65535, hid::Phase::Down)]
     );
-    assert_eq!(x.touch_list().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>(), [(1, 6, 2)]);
+    assert_eq!(
+        x.touch_list().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>(),
+        [(Path::root(1), 6, 2)]
+    );
     // Unplugged with both down: both lifted.
     bus.unplug(1);
     settle(&mut x, |c| !c.is_empty());
@@ -1199,7 +1510,7 @@ fn a_device_that_stalls_is_left_out() {
     let mut devices = both();
     devices[0].stalls = true;
     let (mut x, bus) = start(devices);
-    assert_eq!(x.devices().collect::<Vec<_>>(), [(2, "mouse")]);
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(Path::root(2), "mouse")]);
     bus.report(2, &[0, 1, 1, 0]);
     assert_eq!(poll(&mut x).len(), 1);
 }
@@ -1329,7 +1640,7 @@ fn ntb(frames: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn an_ecm_adapter_is_set_up_in_its_cdc_configuration() {
     let (x, bus) = start(std::vec![net(cdc::Model::Ecm)]);
-    assert_eq!(x.devices().collect::<Vec<_>>(), [(1, "CDC-ECM")]);
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(Path::root(1), "CDC-ECM")]);
     assert_eq!(x.net_mac(), Some((MAC, cdc::Model::Ecm)));
     bus.device(1, |d| {
         // SET_CONFIGURATION 2, SET_INTERFACE 1 of interface 1, the
@@ -1394,7 +1705,7 @@ fn sends_stop_while_every_slot_is_in_flight() {
 #[test]
 fn an_ncm_adapter_sets_its_block_size() {
     let (x, bus) = start(std::vec![net(cdc::Model::Ncm)]);
-    assert_eq!(x.devices().collect::<Vec<_>>(), [(1, "CDC-NCM")]);
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(Path::root(1), "CDC-NCM")]);
     assert_eq!(x.net_mac(), Some((MAC, cdc::Model::Ncm)));
     bus.device(1, |d| {
         assert_eq!(d.requests, [(0x00, 9, 2), (0x21, 0x86, 0), (0x01, 11, 1), (0x21, 0x43, 0x0e)]);
@@ -1488,7 +1799,10 @@ fn a_keyboard_and_an_adapter_together() {
     let mut devices = std::vec![FakeDevice::new(What::Keyboard, 1)];
     devices.push(FakeDevice::new(What::Net(cdc::Model::Ecm), 2));
     let (mut x, bus) = start(devices);
-    assert_eq!(x.devices().collect::<Vec<_>>(), [(1, "keyboard"), (2, "CDC-ECM")]);
+    assert_eq!(
+        x.devices().collect::<Vec<_>>(),
+        [(Path::root(1), "keyboard"), (Path::root(2), "CDC-ECM")]
+    );
     bus.receive(2, &frame(60, 1));
     bus.report(1, &[0, 0, 0x04, 0, 0, 0, 0, 0]);
     assert_eq!(poll(&mut x), [hid::Event::Key { usage: 0x04, down: true }]);
@@ -1568,7 +1882,7 @@ fn an_adapter_unplugged_and_plugged_in_again_is_set_up_again() {
     assert_eq!(
         changes,
         [Change::Detached {
-            port: 1,
+            path: Path::root(1),
             id: 1,
             kind: "CDC-ECM",
             vendor: 0x1234,
@@ -1588,7 +1902,16 @@ fn an_adapter_unplugged_and_plugged_in_again_is_set_up_again() {
     bus.plug(net(cdc::Model::Ecm));
     let changes = settle(&mut x, attached);
     assert!(
-        matches!(changes[..], [Change::Attached { port: 1, id: 2, kind: "CDC-ECM", slot: 1, .. }]),
+        matches!(
+            changes[..],
+            [Change::Attached {
+                path: Path { port: 1, route: 0, .. },
+                id: 2,
+                kind: "CDC-ECM",
+                slot: 1,
+                ..
+            }]
+        ),
         "{changes:?}"
     );
     let again = x.net_adapter().expect("the adapter again");
@@ -1626,13 +1949,19 @@ fn a_device_unplugged_waits_out_no_debounce_and_one_plugged_in_does() {
     bus.plug(FakeDevice::new(What::Mouse, 2));
     let changes = settle(&mut x, attached);
     assert!(
-        matches!(changes[..], [Change::Attached { port: 2, kind: "mouse", .. }]),
+        matches!(
+            changes[..],
+            [Change::Attached { path: Path { port: 2, route: 0, .. }, kind: "mouse", .. }]
+        ),
         "{changes:?}"
     );
     assert!(!changes[0].is_net());
     bus.report(2, &[0b001, 1, 2, 0]);
     assert_eq!(poll(&mut x), [hid::Event::Pointer { dx: 1, dy: 2, buttons: 1, dz: 0 }]);
-    assert_eq!(x.devices().collect::<Vec<_>>(), [(1, "keyboard"), (2, "mouse")]);
+    assert_eq!(
+        x.devices().collect::<Vec<_>>(),
+        [(Path::root(1), "keyboard"), (Path::root(2), "mouse")]
+    );
 }
 
 #[test]
@@ -1689,7 +2018,7 @@ fn a_device_that_cannot_be_set_up_gives_its_slot_back_and_waits_to_be_unplugged(
     broken.stalls = true;
     bus.plug(broken);
     let changes = settle(&mut x, attached);
-    assert_eq!(changes, [Change::Failed { port: 1 }]);
+    assert_eq!(changes, [Change::Failed { path: Path::root(1) }]);
     assert_eq!(bus.m.borrow().commands, [TRB_ENABLE_SLOT, TRB_ADDRESS_DEVICE, TRB_DISABLE_SLOT]);
     assert_eq!(bus.m.borrow().enabled, 0);
     // Not tried again while it stays.
@@ -1700,7 +2029,10 @@ fn a_device_that_cannot_be_set_up_gives_its_slot_back_and_waits_to_be_unplugged(
     bus.unplug(1);
     bus.plug(FakeDevice::new(What::Keyboard, 1));
     let changes = settle(&mut x, attached);
-    assert!(matches!(changes[..], [Change::Attached { port: 1, kind: "keyboard", slot: 1, .. }]));
+    assert!(matches!(
+        changes[..],
+        [Change::Attached { path: Path { port: 1, route: 0, .. }, kind: "keyboard", slot: 1, .. }]
+    ));
     assert_eq!((x.stats.attached, x.stats.failed), (1, 1));
 }
 
@@ -1947,14 +2279,14 @@ fn a_usb_stick_is_set_up_read_and_written_through_its_bulk_endpoints() {
     let mut ids = [0u32; 4];
     assert_eq!(x.storage_ids(&mut ids), 1);
     let id = ids[0];
-    assert_eq!(x.storage_device(id), Some((2, 0x1234, 0x0006, 1)));
+    assert_eq!(x.storage_device(id), Some((Path::root(2), 0x1234, 0x0006, 1)));
     let (seen, lost) = x.seen();
     let seen: Vec<Seen> = seen.copied().collect();
     assert_eq!(lost, 0);
     assert_eq!(seen.len(), 2);
     assert_eq!(
         (seen[1].port, seen[1].kind, seen[1].interfaces[0]),
-        (2, Some("mass storage"), (8, 6, 0x50))
+        (Path::root(2), Some("mass storage"), (8, 6, 0x50))
     );
     // SET_CONFIGURATION 1.
     assert!(bus.device(2, |d| d.requests.contains(&(0x00, 9, 1))));
@@ -2011,13 +2343,322 @@ fn a_usb_stick_is_set_up_read_and_written_through_its_bulk_endpoints() {
     assert_eq!(x.storage_ids(&mut ids), 1);
 }
 
+/// Services the controller until no port waits on a time (the devices
+/// behind hubs set up); the changes.
+fn settle_hubs(x: &mut Xhci<Fake>) -> Vec<Change> {
+    let mut changes = Vec::new();
+    for _ in 0..50_000 {
+        let _ = x.service(|c| changes.push(c));
+        if !x.settling() {
+            return changes;
+        }
+    }
+    panic!("the hubs did not settle: {changes:?}");
+}
+
+fn hub_state<T>(bus: &Bus, at: impl Into<Loc>, f: impl FnOnce(&FakeHub) -> T) -> T {
+    bus.device(at, |d| f(d.hub.as_ref().unwrap()))
+}
+
 #[test]
-fn a_hub_is_seen_and_said_to_be_unsupported() {
-    let (x, _bus) = start(std::vec![FakeDevice::new(What::Hub, 1)]);
+fn a_hub_and_the_devices_behind_it_are_set_up() {
+    let (mut x, bus) = start(std::vec![
+        FakeDevice::new(What::Hub, 1),
+        FakeDevice::new(What::Keyboard, 1).at(at(1, &[1])),
+        FakeDevice::new(What::Mouse, 1).at(at(1, &[3])),
+    ]);
+    // At start the hub alone, its ports powered.
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(Path::root(1), "hub")]);
+    bus.device(1, |d| {
+        let power: Vec<_> = (1..=4).map(|p| (0x23, 3, hub::PORT_POWER, p)).collect();
+        let sent: Vec<_> = d.requests.iter().filter(|r| r.0 == 0x23 && r.1 == 3).collect();
+        assert_eq!(sent.len(), power.len(), "{:?}", d.requests);
+    });
+    hub_state(&bus, 1, |h| {
+        assert_eq!(
+            h.powered,
+            [
+                true, true, true, true, false, false, false, false, false, false, false, false,
+                false, false, false
+            ]
+        );
+        // The slot made a hub's: Hub, 4 ports; a full-speed hub has no TT.
+        assert_eq!(h.slot_ctx, Some((true, 4, 0)));
+    });
+    // Its ports read once their power is good: both devices set up, one
+    // port reset at a time (the model checks).
+    let changes = settle_hubs(&mut x);
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    let kb = Path { controller: 0, port: 1, route: 0x1 };
+    let mouse = Path { controller: 0, port: 1, route: 0x3 };
+    assert!(matches!(changes[0], Change::Attached { path, kind: "keyboard", .. } if path == kb));
+    assert!(matches!(changes[1], Change::Attached { path, kind: "mouse", .. } if path == mouse));
+    assert_eq!(std::format!("{kb}"), "1.1");
+    hub_state(&bus, 1, |h| assert_eq!(h.resets[..4], [1, 0, 1, 0]));
+    // Addressed through the hub: route string, root port, no TT.
+    bus.device(at(1, &[1]), |d| assert_eq!(d.slot_ctx, Some((0x1, SPEED_FULL, 1, 0, 0))));
+    bus.device(at(1, &[3]), |d| assert_eq!(d.slot_ctx, Some((0x3, SPEED_FULL, 1, 0, 0))));
+    // And read as on a root port.
+    bus.report(at(1, &[1]), &[0, 0, 0x04, 0, 0, 0, 0, 0]);
+    bus.report(at(1, &[3]), &[0b001, 1, 2, 0]);
+    let events = poll(&mut x);
+    assert!(events.contains(&hid::Event::Key { usage: 0x04, down: true }), "{events:?}");
+    assert!(events.contains(&hid::Event::Pointer { dx: 1, dy: 2, buttons: 1, dz: 0 }));
+    // The hardware report's list has the hub and both behind it.
     let (seen, _) = x.seen();
-    let seen: Vec<Seen> = seen.copied().collect();
-    assert_eq!(seen.len(), 1);
-    assert_eq!((seen[0].class, seen[0].kind), (9, None));
-    assert_eq!(seen[0].error, Some(Error::NoInterface));
+    let seen: Vec<_> = seen.map(|s| (std::format!("{}", s.port), s.kind)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("1".into(), Some("hub")),
+            ("1.1".into(), Some("keyboard")),
+            ("1.3".into(), Some("mouse"))
+        ]
+    );
+    // Nothing changes: nothing happens.
+    for _ in 0..100 {
+        let _ = x.service(|c| panic!("{c:?}"));
+    }
+    assert_eq!(x.strays(), 0);
+}
+
+#[test]
+fn devices_behind_a_high_speed_hub_use_its_transaction_translator() {
+    let (mut x, bus) = start(std::vec![
+        FakeDevice::new(What::Hub, 2).speed(SPEED_HIGH),
+        FakeDevice::new(What::Keyboard, 2).at(at(2, &[2])),
+        FakeDevice::new(What::Storage, 2).at(at(2, &[3])).speed(SPEED_HIGH),
+    ]);
+    let changes = settle_hubs(&mut x);
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    let hub_slot = bus.device(2, |d| d.slot);
+    // TT think time from the descriptor (01) in the hub's slot context.
+    hub_state(&bus, 2, |h| assert_eq!(h.slot_ctx, Some((true, 4, 1))));
+    // The full-speed keyboard through the hub's TT on its port; the
+    // high-speed stick needs none.
+    bus.device(at(2, &[2]), |d| assert_eq!(d.slot_ctx, Some((0x2, SPEED_FULL, 2, hub_slot, 2))));
+    bus.device(at(2, &[3]), |d| assert_eq!(d.slot_ctx, Some((0x3, SPEED_HIGH, 2, 0, 0))));
+    let mut ids = [0; 4];
+    assert_eq!(x.storage_ids(&mut ids), 1);
+    assert_eq!(
+        x.storage_device(ids[0]).map(|d| d.0),
+        Some(Path { controller: 0, port: 2, route: 3 })
+    );
+}
+
+#[test]
+fn two_hubs_nested() {
+    // A high-speed hub on port 1, a full-speed hub on its port 2, a
+    // keyboard and an adapter behind that.
+    let (mut x, bus) = start(std::vec![
+        FakeDevice::new(What::Hub, 1).speed(SPEED_HIGH),
+        FakeDevice::new(What::Hub, 1).at(at(1, &[2])),
+        FakeDevice::new(What::Keyboard, 1).at(at(1, &[2, 3])),
+        net(cdc::Model::Ecm).at(at(1, &[2, 1])),
+    ]);
+    let changes = settle_hubs(&mut x);
+    assert_eq!(changes.len(), 3, "{changes:?}");
+    let outer = bus.device(1, |d| d.slot);
+    // The inner hub (full speed) through the outer's TT on port 2, and so
+    // its devices too.
+    bus.device(at(1, &[2]), |d| assert_eq!(d.slot_ctx, Some((0x2, SPEED_FULL, 1, outer, 2))));
+    bus.device(at(1, &[2, 3]), |d| assert_eq!(d.slot_ctx, Some((0x32, SPEED_FULL, 1, outer, 2))));
+    bus.device(at(1, &[2, 1]), |d| assert_eq!(d.slot_ctx, Some((0x12, SPEED_FULL, 1, outer, 2))));
+    let kb = x.devices().find(|d| d.1 == "keyboard").unwrap().0;
+    assert_eq!(std::format!("{kb}"), "1.2.3");
+    // A USB 2.0 hub gets no SET_HUB_DEPTH.
+    hub_state(&bus, at(1, &[2]), |h| assert_eq!(h.depth, None));
+    // Frames each way through both hubs.
+    let f = frame(70, 3);
+    bus.receive(at(1, &[2, 1]), &f);
+    assert_eq!(receive(&mut x), Some(f));
+    assert!(x.net_send(&frame(60, 4)));
+    bus.device(at(1, &[2, 1]), |d| assert_eq!(d.sent, [frame(60, 4)]));
+    bus.report(at(1, &[2, 3]), &[0, 0, 0x05, 0, 0, 0, 0, 0]);
+    assert_eq!(poll(&mut x), [hid::Event::Key { usage: 0x05, down: true }]);
+    assert_eq!(x.strays(), 0);
+}
+
+#[test]
+fn a_device_plugged_in_and_unplugged_behind_a_hub() {
+    let (mut x, bus) = start(std::vec![FakeDevice::new(What::Hub, 1)]);
+    assert!(settle_hubs(&mut x).is_empty());
+    bus.plug(FakeDevice::new(What::Keyboard, 1).at(at(1, &[4])));
+    let changes = settle(&mut x, attached);
+    let kb = Path { controller: 0, port: 1, route: 4 };
+    assert!(matches!(changes[..], [Change::Attached { path, kind: "keyboard", .. }] if path == kb));
+    hub_state(&bus, 1, |h| assert_eq!(h.resets[3], 1));
+    bus.report(at(1, &[4]), &[0x02, 0, 0x04, 0, 0, 0, 0, 0]);
+    assert_eq!(poll(&mut x).len(), 2);
+    // Unplugged: torn down as on a root port, its keys let go of.
+    bus.unplug(at(1, &[4]));
+    let changes = settle(&mut x, |c| !c.is_empty());
+    assert!(matches!(changes[..], [Change::Detached { path, kind: "keyboard", .. }] if path == kb));
+    let released = poll(&mut x);
+    assert_eq!(released.len(), 2, "{released:?}");
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(Path::root(1), "hub")]);
+    assert_eq!(bus.m.borrow().commands.last(), Some(&TRB_DISABLE_SLOT));
+    // In again: set up again, as another device.
+    bus.plug(FakeDevice::new(What::Mouse, 1).at(at(1, &[4])));
+    let changes = settle(&mut x, attached);
+    assert!(matches!(changes[..], [Change::Attached { kind: "mouse", id: 3, .. }]), "{changes:?}");
+    assert_eq!(x.strays(), 0);
+}
+
+#[test]
+fn a_hub_unplugged_takes_its_devices_with_it() {
+    let (mut x, bus) = start(std::vec![
+        FakeDevice::new(What::Keyboard, 2),
+        FakeDevice::new(What::Hub, 1),
+        FakeDevice::new(What::Hub, 1).at(at(1, &[1])),
+        FakeDevice::new(What::Mouse, 1).at(at(1, &[1, 2])),
+        FakeDevice::new(What::Storage, 1).at(at(1, &[3])),
+    ]);
+    assert_eq!(settle_hubs(&mut x).len(), 3);
+    assert_eq!(bus.m.borrow().enabled.count_ones(), 5);
+    bus.unplug(1);
+    let changes = settle(&mut x, |c| c.len() >= 4);
+    // The deepest first: no slot is disabled above one still enabled.
+    let gone: Vec<_> = changes
+        .iter()
+        .map(|c| match c {
+            Change::Detached { path, kind, .. } => (std::format!("{path}"), *kind),
+            c => panic!("{c:?}"),
+        })
+        .collect();
+    assert_eq!(
+        gone,
+        [
+            ("1.1.2".into(), "mouse"),
+            ("1.1".into(), "hub"),
+            ("1.3".into(), "mass storage"),
+            ("1".into(), "hub")
+        ]
+    );
+    // Only the keyboard's slot is left.
+    assert_eq!(bus.m.borrow().enabled.count_ones(), 1);
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(Path::root(2), "keyboard")]);
     assert_eq!(x.storage_ids(&mut [0; 4]), 0);
+    assert_eq!(x.stats.detached, 4);
+}
+
+#[test]
+fn a_superspeed_hub_gets_its_depth_and_its_devices_need_no_reset() {
+    let (mut x, bus) = start(std::vec![
+        FakeDevice::new(What::Hub, 4).speed(SPEED_SUPER),
+        FakeDevice::new(What::Storage, 4).at(at(4, &[1])).speed(SPEED_SUPER),
+    ]);
+    assert_eq!(settle_hubs(&mut x).len(), 1);
+    hub_state(&bus, 4, |h| {
+        assert_eq!(h.depth, Some(0));
+        assert_eq!(h.slot_ctx, Some((true, 4, 0)));
+        // Its port enabled itself as its link trained.
+        assert_eq!(h.resets[0], 0);
+    });
+    bus.device(at(4, &[1]), |d| assert_eq!(d.slot_ctx, Some((0x1, SPEED_SUPER, 4, 0, 0))));
+}
+
+#[test]
+fn a_hub_that_stops_answering_is_no_longer_used() {
+    let (mut x, bus) = start(std::vec![FakeDevice::new(What::Hub, 1)]);
+    settle_hubs(&mut x);
+    bus.m.borrow_mut().devices[0].stalls = true;
+    bus.plug(FakeDevice::new(What::Keyboard, 1).at(at(1, &[2])));
+    for _ in 0..100 {
+        let _ = x.service(|c| panic!("{c:?}"));
+    }
+    // Marked so, and not looked at again (the state dump says it).
+    assert_eq!(x.device_list().map(|d| d.6).collect::<Vec<_>>(), [false]);
+    assert_eq!(x.stats.errors, 1);
+}
+
+#[test]
+fn ports_step_through_debounce_reset_and_set_up() {
+    let seen = |connected, changed, enabled| Observed { connected, changed, enabled, speed: 1 };
+    let ms = MS;
+    // Plugged in: debounced 100 ms, then reset (unless another reset is
+    // under way), enabled 10 ms after: set up.
+    let (s, gone, a) = step(Port::Empty, seen(true, true, false), 0, true);
+    assert_eq!((s, gone, a), (Port::Debounce { since: 0 }, None, Step::Plugged));
+    assert_eq!(step(s, seen(true, false, false), 50 * ms, true).2, Step::Nothing);
+    assert_eq!(step(s, seen(true, false, false), 100 * ms, false), (s, None, Step::Nothing));
+    let (s, _, a) = step(s, seen(true, false, false), 100 * ms, true);
+    assert_eq!((s, a), (Port::Resetting { since: 100 * ms }, Step::Reset));
+    assert_eq!(due(s, 100 * ms), Some(110 * ms));
+    assert_eq!(step(s, seen(true, false, true), 105 * ms, true).2, Step::Nothing);
+    assert_eq!(step(s, seen(true, false, true), 110 * ms, true).2, Step::Attach);
+    // A reset that never completes.
+    assert_eq!(
+        step(s, seen(true, false, false), 700 * ms, true),
+        (Port::Failed, None, Step::ResetTimeout)
+    );
+    // A device in use whose connection changed: gone, and the new one
+    // debounced.
+    let (s, gone, a) = step(Port::Device(3), seen(true, true, true), 900 * ms, true);
+    assert_eq!(
+        (s, gone, a),
+        (Port::Debounce { since: 900 * ms }, Some(Port::Device(3)), Step::Plugged)
+    );
+    // Unplugged.
+    assert_eq!(
+        step(Port::Device(3), seen(false, true, false), 0, true),
+        (Port::Empty, Some(Port::Device(3)), Step::Nothing)
+    );
+    // A USB 3 port that enabled itself: set up with no reset.
+    assert_eq!(
+        step(Port::Debounce { since: 0 }, seen(true, false, true), 100 * ms, true).2,
+        Step::Attach
+    );
+}
+
+#[test]
+fn paths_name_the_controller_the_root_port_and_the_hubs() {
+    assert_eq!(std::format!("{}", Path::root(3)), "3");
+    let p = Path { controller: 1, port: 2, route: 0x31 };
+    assert_eq!(std::format!("{p}"), "1-2.1.3");
+    assert_eq!(p.tier(), 2);
+    assert_eq!(Path::root(1).below(4), Some(Path { controller: 0, port: 1, route: 4 }));
+    assert_eq!(Path { controller: 0, port: 1, route: 0x1_1111 }.below(1), None);
+}
+
+#[test]
+fn a_second_controller_s_devices_carry_its_number() {
+    let (fake, m) = Fake::new(std::vec![FakeDevice::new(What::Keyboard, 1)]);
+    let phys = fake.phys.clone();
+    let x = Xhci::start_as(fake, REGS_LEN, 1).expect("start");
+    let _bus = Bus { m, phys };
+    assert_eq!(std::format!("{}", x.devices().next().unwrap().0), "1-1");
+    assert_eq!(x.device_list().next().map(|d| d.1), Some(1 << 16 | 1));
+}
+
+#[test]
+fn the_interrupter_is_enabled_and_acknowledged() {
+    let (mut x, bus) = start(both());
+    assert!(!x.interrupts());
+    assert_eq!(bus.m.borrow().usbcmd & CMD_INTE, 0, "polled until asked");
+    x.enable_interrupts();
+    {
+        let m = bus.m.borrow();
+        assert_eq!(
+            (m.iman & IMAN_IE, m.imod, m.usbcmd & CMD_INTE),
+            (IMAN_IE, MODERATION, CMD_INTE)
+        );
+    }
+    assert!(x.interrupts());
+    // An event waits until it is read.
+    assert!(!x.events_waiting());
+    bus.report(1, &[0, 0, 0x04, 0, 0, 0, 0, 0]);
+    assert!(x.events_waiting());
+    bus.m.borrow_mut().iman |= IMAN_IP;
+    x.acknowledge();
+    {
+        let m = bus.m.borrow();
+        assert_eq!(m.iman, IMAN_IE, "IP cleared, IE kept");
+        assert_ne!(m.sts_cleared & STS_EINT, 0);
+    }
+    let _ = x.service(|c| panic!("{c:?}"));
+    assert_eq!(x.take_activity(), ACTIVITY_HID);
+    assert_eq!(x.take_activity(), 0);
+    assert!(!x.events_waiting());
+    assert_eq!(poll(&mut x), [hid::Event::Key { usage: 0x04, down: true }]);
 }

@@ -368,7 +368,7 @@ alone prints the usage.
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
 | `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
-| `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
+| `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those (bare names: `a$,b$` matches nothing) |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `binaries [--build]` | check `user/binaries.txt` (what makes each checked-in binary export-tests does not) against the tree; `--build` runs every build script it names ("Checked-in binaries") |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -647,7 +647,8 @@ xtask that change how a scenario boots:
 | `UEFI_SCENARIOS` | boot by UEFI (the rest by BIOS) |
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
-| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`) |
+| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`); `usb_net_device` gives the layouts that differ: `usb_msi` (`msi=on,msix=off`), `usb_poll` (`msi=off,msix=off`), `usb_hub_net` (behind two `usb-hub`s, `port=1.2.3`), `usb_hub_hotplug` (behind one, `port=1.3`, and `USB_HUB_HOTPLUG_STEPS` plug it in there again) |
+| `USB_HUB_LAYOUTS` | USB devices behind QEMU's `usb-hub`: `usb_hub_input` (usb-kbd at `port=1.1`, usb-mouse at `port=1.2.1` behind a second hub) and, for the report scenarios, `HWREPORT_HUBS` (the same on a second `qemu-xhci`, `xhcih`, beside the stick's) |
 | `CARD_SCENARIOS` | a virtio-net card (netdev `n0`) on QEMU's user network at 10.0.2.0/24, the kernel's static address's, and nothing connecting to it (the driver's set-up alone: `arm_boot`; its link taken down by `LINK_STEPS`: `static_link_test`) |
 | `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`, `dhcp_renew`, `handover_dhcp_renew`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
 | `TWO_NIC_SCENARIOS` | two user networks: `n0` at 10.0.3.0/24 behind a virtio-net card, and `n1` at 10.0.4.0/24 with no device until the scenario's `LINK_STEPS` plug a `usb-net` into its `qemu-xhci` (`device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,...`); each has `xtask serve-page` at .100:80, and `n1` forwards 10.0.4.100:7 through `xtask relay` to a host port that comes back in to the guest's port 7 on `n1`, so the guest can connect to its own second card from outside (`multi_nic_test`) |
@@ -1065,6 +1066,16 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   the next default MAC address, so a NIC added again needs `mac=` to be
   the same adapter (and to get the same DHCP address from the user
   network's server); the netdev stays and the new device takes it.
+  Behind a hub, `device_add ...,port=1.3` puts it back on that hub port
+  (`usb_hub_hotplug`).
+- QEMU's USB, measured on 11.1.3 (black box: `-device <dev>,help` and
+  what the guest reads): `qemu-xhci` has 4 USB 3 ports then 4 USB 2
+  ones, so QEMU's `port=1` is the controller's port 5 and a path in the
+  log reads `5.2.3` for QEMU's `port=1.2.3`; `usb-hub` is a full-speed
+  hub of 8 ports without power switching (power good after 2 ms), so
+  QEMU boots no high-speed or SuperSpeed hub and no transaction
+  translator (those are host-tested); `qemu-xhci,msix=off` alone offers
+  no MSI either (`msi=on` must be said), so `usb_msi` sets both.
 - Each VM leases its own host port (`PortLease`: free for both
   protocols, below the host's ephemeral range so no outgoing connection
   takes it before QEMU binds it, never given to another VM of the same
@@ -1106,16 +1117,24 @@ image, what the image must hold afterwards).
   `nvme,serial=gala0`); such scenarios boot alone and not in gala-um.
   A driver change runs the scenarios of each controller
   (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`,
-  `persist_test,persist_nvme`, and `multi_disk_test`, which has all
-  three at once).
+  `persist_test,persist_nvme`, `disk_stress*` (eight threads at once,
+  by interrupt and with `diskpoll`), and `multi_disk_test` and
+  `multi_disk_controllers`, which have every controller and several
+  disks per controller at once). The `disk_stress*` scenarios print
+  their reads' microseconds and KiB/s, and the end-of-run `disk 0:`
+  line the most requests the disk had at once: read them, nothing
+  asserts them.
 - More than one disk: `EXTRA_DISKS` gives a disk scenario disks after
   its own (controller, size, setup, check; `<iso>.disk<n>.img`, sparse,
   deleted after a pass and kept after a failure as the first is). QEMU
   gets them in that order, each with drive `d<n>` (an AHCI one on a
-  controller `ahci<n>` of its own, an NVMe one with serial `gala<n>`),
-  and the kernel numbers virtio-blk first, then NVMe, then AHCI, each
-  in PCI order, so the scenario's expected lines can name each disk's
-  number. A machine snapshot keeps one disk: xtask refuses to take one
+  controller `ahci<n>` of its own, an NVMe one on `nvme<n>` with serial
+  `gala<n>`; `Controller::AhciPort(m, p)` puts one on port p of disk
+  m's AHCI controller, `Controller::NvmeNamespace(m, id)` makes it
+  namespace id of disk m's NVMe controller, `nvme-ns`), and the kernel
+  numbers virtio-blk first, then NVMe (each controller's namespaces by
+  id), then AHCI (each HBA's ports by number), controllers in PCI
+  order, so the scenario's expected lines can name each disk's number. A machine snapshot keeps one disk: xtask refuses to take one
   of such a scenario.
 - `setup` and `check` see an image of up to 64 MiB whole, of a larger
   one only its first MiB. A larger disk with a layout of its own (a GPT
@@ -1126,7 +1145,8 @@ image, what the image must hold afterwards).
   and `mtype` (dosfstools, mtools) on an EFI system partition; and the
   hardware report's `hwreport_uefi` and `hwreport_bios`, whose disk is
   a 2 GiB USB stick (`Controller::UsbStorage`: `usb-storage` on a
-  `qemu-xhci` of its own, the machine's only USB controller) with the
+  `qemu-xhci` of its own, beside `HWREPORT_HUBS`' second one with a
+  keyboard and a mouse behind two hubs, which the report must list) with the
   scenario's report image written to its start (`hwreport_lay_out`,
   as `dd` writes one), booted with no CD, and whose check reads the
   report partition back (`fsck.fat -n`, `mtype`) and looks for the
@@ -3571,7 +3591,13 @@ kernel32 through `raw-dylib`), run under gala and under Windows
 - **testntdll is gala's stand-in ntdll**, shipped only in scenarios that
   list it in `EXTRA_MODULES`: a small loader (LdrLoadDll and friends),
   the exception/APC dispatchers and the stubs. Adding an export there
-  changes `user/bin/testntdll.dll`.
+  changes `user/bin/testntdll.dll`. Its startup loads kernel32 (and so
+  kernelbase) into every process, as Windows' does, so a scenario that
+  ships it ships kernel32 too without saying so (`extra_modules`), and
+  every program there, ntrt's included, has both loaded and kernel32's
+  DllMain run before its entry point: its unhandled exceptions reach
+  kernel32's UnhandledExceptionFilter (ARCHITECTURE "The module
+  graph").
 - **Write each expected output line with one WriteFile call**: the
   program's output and the kernel's log share the serial port, and a
   kernel log line ("process ... exited") can land between the pieces of
@@ -3844,6 +3870,22 @@ Two rules when you touch either side:
   `binaries` job reruns it, "Checked-in binaries").
   `user/msvcrt_test` builds against msvcrt's own stdio, and its main.c
   must also build with TinyCC's headers (the `tcc_self` scenario).
+  Pitfall (mingw-w64 x64, GCC 13 and its master alike): a function that
+  calls `setjmp` must not save an XMM register, that is keep a
+  floating-point value across a call. mingw's `setjmp` is `_setjmp(buf,
+  __builtin_frame_address(0))`, which makes GCC set the frame pointer
+  right after `push rbp`, and GCC then gives `.seh_savexmm` offsets
+  from the final rsp, where Microsoft defines them from the frame
+  register less its offset ("x64 exception handling", "Unwind operation
+  code"). Windows' longjmp unwinds to that frame with RtlUnwindEx, so the
+  unwinder reads the register from above the frame (for main, past the
+  stack's top unless something else is mapped there: the read faults,
+  and the dispatcher faults again on every walk through main until the
+  stack runs out, msvcrt_test's crash in most windows jobs); gala's longjmp does not
+  unwind, so only real Windows shows it. Check a new one with
+  `llvm-readobj --unwind` (no `SAVE_XMM128` in a function whose
+  `FrameRegister` is set by `SET_FPREG` before its pushes) or keep the
+  setjmp in a small function of its own, as msvcrt_test's `jump_checks`.
 - **C++ exception tests**: `user/cxx_eh_test` is C++ built with clang
   for x86_64-pc-windows-msvc and lld-link (`build.sh`, import libraries
   from .def files with llvm-dlltool), no CRT, against Microsoft's
@@ -3980,8 +4022,9 @@ numbers, 0x7f.., fail there).
   on the ISO). Without it the kernel refuses a program with imports
   (`wow64: <name> imports DLLs, and there is no ...`); with it, every
   32-bit program starts through it (its exceptions and APCs need it).
-  One on kernel32 ships `("<scenario>", "x86/kernel32.dll",
-  "Windows/SysWOW64")` as well (`wow64_k32_test`). Check imports with
+  The 32-bit kernel32 comes with it (`extra_modules`: its startup
+  loads kernel32 into every process, as the 64-bit one does), and
+  kernelbase with that. Check imports with
   `llvm-readobj --coff-imports`.
 - Imports on x86 are `#[link(name = "...", kind = "raw-dylib",
   import_name_type = "undecorated")]` (without it a stdcall import is
@@ -7027,7 +7070,10 @@ sweep about 3,500). A failed run's whole log is in
 `target/failed/fault-<program>-<rule>-<seed>.log`. In QEMU: the
 `failpoint_*` boot scenarios, `pagefile_fail` (`pageout:nth:1`: the
 page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
-`unix_wait:spin:30` widens every AF_UNIX wait on one CPU), or `failpoint=heap:every:97 failseed=7` on
+`unix_wait:spin:30` widens every AF_UNIX wait on one CPU),
+`usb_serial_slow_gone` (`serial_gone:delay:300` holds a serial port's
+letting go, so a program that sees its adapter gone too early finds it
+still in SERIALCOMM every time), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 
