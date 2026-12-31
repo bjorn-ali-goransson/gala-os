@@ -135,6 +135,26 @@ pub unsafe extern "C" fn strcpy_s(to: *mut u8, size: usize, from: *const u8) -> 
     }
 }
 
+/// (In assembly: the compiler would make a loop into a call of itself.)
+///
+/// # Safety
+/// `text` ends with a zero.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "C" fn strlen(text: *const u8) -> usize {
+    core::arch::naked_asm!(
+        "mov rax, rcx",
+        "2:",
+        "cmp byte ptr [rax], 0",
+        "je 3f",
+        "inc rax",
+        "jmp 2b",
+        "3:",
+        "sub rax, rcx",
+        "ret",
+    )
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wcsncmp(a: *const u16, b: *const u16, count: usize) -> i32 {
     for n in 0..count {
