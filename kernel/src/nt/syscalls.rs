@@ -788,6 +788,20 @@ impl Call<'_> {
         Ok(Timeout::from_nt(value))
     }
 
+    /// A timeout in milliseconds passed by value (gala's window waits;
+    /// `u32::MAX`: INFINITE), kept across a kernel handover as `timeout`
+    /// keeps a `PLARGE_INTEGER` one.
+    fn timeout_ms(&self, ms: u32) -> Timeout {
+        if let Some(deadline) = thread::take_restart_deadline() {
+            return deadline.map_or(Timeout::Infinite, Timeout::Tick);
+        }
+        if ms == u32::MAX {
+            Timeout::from_nt(None)
+        } else {
+            Timeout::from_nt(Some(-(i64::from(ms) * 10_000)))
+        }
+    }
+
     /// The process a process handle names (the current process for
     /// NtCurrentProcess()), if the handle grants `access`.
     fn dup_process(&self, h: u64, access: u32) -> Result<KArc<Process>, NtStatus> {
@@ -3048,12 +3062,11 @@ fn gala_window_send(call: &mut Call<'_>) -> NtStatus {
 fn gala_window_send_wait(call: &mut Call<'_>) -> NtStatus {
     let (id, ms) = (arg!(call, 0), arg!(call, 1) as i64);
     let pid = call.process.id as u32;
+    // A negative or huge count waits as long as it says (as before), not
+    // for ever: only INFINITE's u32 value is that.
+    let timeout = call.timeout_ms(ms.clamp(0, i64::from(u32::MAX - 1)) as u32);
     if let Some(e) = call.process.desk.windows.sent_event(pid, id) {
-        let waited = wait::wait_for(
-            core::slice::from_ref(&e),
-            false,
-            wait::Timeout::from_nt(Some(-ms * 10_000)),
-        );
+        let waited = wait::wait_for(core::slice::from_ref(&e), false, timeout);
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
         }
@@ -3118,7 +3131,6 @@ fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
 fn gala_window_wait_idle(call: &mut Call<'_>) -> NtStatus {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
-    const INFINITE: u32 = u32::MAX;
     let (handle, ms) = (arg!(call, 0), arg!(call, 1) as u32);
     let target = tri!(call.dup_process(handle, PROCESS_QUERY_LIMITED_INFORMATION));
     let pid = target.id as u32;
@@ -3128,13 +3140,9 @@ fn gala_window_wait_idle(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::NOT_SUPPORTED;
     }
     let windows = &target.desk.windows;
+    let timeout = call.timeout_ms(ms);
     let (event, already) = tri!(windows.idle_event(pid));
     if !already {
-        let timeout = if ms == INFINITE {
-            wait::Timeout::from_nt(None)
-        } else {
-            wait::Timeout::from_nt(Some(-(i64::from(ms) * 10_000)))
-        };
         let waited = wait::wait_for(core::slice::from_ref(&event), false, timeout);
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
@@ -5124,6 +5132,12 @@ pub fn restartable(number: u32) -> bool {
             | NT_WAIT_FOR_KEYED_EVENT
             | NT_RELEASE_KEYED_EVENT
             | NT_READ_FILE
+            // A wait for a sent message's reply and one for a process to
+            // be input idle: each waits, then looks at the registry, which
+            // the handover carries (ARCHITECTURE "Desktops across a
+            // handover").
+            | GALA_WINDOW_SEND_WAIT
+            | GALA_WINDOW_WAIT_IDLE
     )
 }
 

@@ -178,6 +178,14 @@ impl Clipboard {
         ))
     }
 
+    /// Whether it holds anything a kernel handover would lose (it is
+    /// not carried yet, ROADMAP RS B5): a format, an owner, an opener or
+    /// a format listener. A clipboard nobody used is no reason to refuse.
+    pub fn in_use(&self) -> bool {
+        let s = self.0.lock();
+        s.open.is_some() || s.owner.is_some() || !s.formats.is_empty() || !s.listeners.is_empty()
+    }
+
     /// OpenClipboard(`hwnd`) by thread `tid` of `pid`: STATUS_ACCESS_DENIED
     /// while another thread has it open, or this one with another window
     /// (an open with the same window again succeeds). The opener on

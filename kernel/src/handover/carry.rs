@@ -31,6 +31,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::desktop;
 use super::programs::{
     self, ApcRec, EventRec, ExitedThreadRec, FileRec, FileSectionRec, HandleRec, ImageSectionRec,
     MutantRec, ObjectHead, PacketRec, PageKind, PageRec, PipeEndRec, PipeRec, ProcessRec,
@@ -52,6 +53,7 @@ use crate::nt::section::ImageLayout;
 use crate::nt::status::NtStatus;
 use crate::nt::thread::{Resume, UserApc};
 use crate::nt::wait::Dispatcher;
+use crate::nt::winsta::CarriedConnection;
 use crate::nt::{
     afd, file, keyed_event, keyed_mutex, kuser, namespace, pipe, section, syscalls, thread, vad,
 };
@@ -119,6 +121,9 @@ struct ProcessState {
     pages: Vec<PageRec>,
     views: Vec<ViewRec>,
     handles: Vec<HandleRec>,
+    /// Its connection to a window station and desktops, unless it has
+    /// none (`winsta::Connection`, as a new process has it).
+    ui: Option<CarriedConnection<ObjectRef>>,
 }
 
 /// The programs, collected with their threads stopped (`collect`).
@@ -139,6 +144,9 @@ pub struct Programs {
     /// object id; None and empty when no program holds a socket.
     net: Option<tcp::CarriedStack>,
     sockets: Vec<SocketRec>,
+    /// The sessions' desktops (None when no session has one,
+    /// `handover::desktop`).
+    desktops: Option<desktop::Desktops<ObjectRef>>,
 }
 
 impl Programs {
@@ -440,6 +448,7 @@ fn collect_stopped(
         frames: Vec::new(),
         net: None,
         sockets: Vec::new(),
+        desktops: None,
     };
     // The network stops before anything is written down: from here no
     // frame is taken and nothing acknowledged that the record would not
@@ -465,6 +474,9 @@ fn collect_stopped(
         let state = collect_process(&mut p, process)?;
         p.processes.try_push(state)?;
     }
+    // The desktops, whose events and surfaces' sections are carried with
+    // the programs' objects.
+    collect_desktops(&mut p)?;
     // Every object reached: what it needs (objects it names get ids too,
     // so the list grows while it is walked), and its frames.
     let mut i = 0;
@@ -617,6 +629,8 @@ fn needs(object: &ObjectRef) -> Result<Vec<ObjectRef>, AllocError> {
                 out.try_push(thread)?;
             }
         }
+        // Its window station (checked with it).
+        ObjectBody::Desktop(d) => out.try_push(d.station.clone())?,
         // Its completion port, selected event, requests' events and
         // completion routines' threads.
         ObjectBody::Socket(e) => {
@@ -771,7 +785,103 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
             attributes: e.attributes,
         })?;
     }
-    Ok(ProcessState { process: process.clone(), pages, views: view_recs, handles })
+    // Its window station connection (as a new process's: none to carry).
+    let ui = process.ui.carry().map_err(|_| Refusal::NoMemory)?;
+    let ui = if ui.origin == crate::nt::winsta::Origin::Logon
+        && ui.spec.is_empty()
+        && ui.inherited.is_none()
+        && ui.resolved.is_none()
+        && ui.station_handle == 0
+        && ui.desktop_handle == 0
+        && ui.threads.is_empty()
+    {
+        None
+    } else {
+        for o in ui.objects() {
+            id_of(&mut p.objects, o)?;
+        }
+        Some(ui)
+    };
+    Ok(ProcessState { process: process.clone(), pages, views: view_recs, handles, ui })
+}
+
+/// Every session's desktop that has anything (`handover::desktop`), its
+/// objects given ids; why one cannot be carried now.
+fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
+    let desks = crate::nt::session::desks().map_err(|_| Refusal::NoMemory)?;
+    let mut carried = Vec::new();
+    for desk in &desks {
+        let counts = desk.windows.counts();
+        let (hooks, events) = desk.hooks.counts();
+        let shell = desk.shell.carry().map_err(|why| {
+            if why == "out of memory" { Refusal::NoMemory } else { Refusal::Kernel(why) }
+        })?;
+        let empty = counts == Default::default() && hooks == 0 && events == 0;
+        if empty && shell.as_ref().is_none_or(|s| s.state.windows.is_empty()) {
+            continue;
+        }
+        let windows = desk.windows.carry().map_err(|_| Refusal::NoMemory)?;
+        let hooks = desk.hooks.carry().map_err(|_| Refusal::NoMemory)?;
+        for (_, o) in &windows.listeners {
+            id_of(&mut p.objects, o)?;
+        }
+        for (_, _, o) in &windows.idle {
+            id_of(&mut p.objects, o)?;
+        }
+        for m in &windows.sent {
+            id_of(&mut p.objects, &m.done)?;
+        }
+        for s in &windows.surfaces {
+            id_of(&mut p.objects, &s.section)?;
+        }
+        if let Some(s) = &shell {
+            for (_, o) in &s.state.listeners {
+                id_of(&mut p.objects, o)?;
+            }
+        }
+        let on_screen = shell.as_ref().map_or(0, |s| s.state.windows.len());
+        let released = shell.as_ref().map_or(0, |s| s.state.swallowed.len());
+        crate::info!(
+            "handover: carrying session {}'s desktop: {on_screen} window(s) on the screen, {} in \
+             the registry, {} posted and {} sent message(s), {} input message(s) waiting, {} \
+             key(s) released",
+            desk.session,
+            windows.windows.len(),
+            windows.posted.len(),
+            windows.sent.len(),
+            shell.as_ref().map_or(0, |s| s.state.input.len()),
+            released
+        );
+        carried
+            .try_push(desktop::Desk {
+                session: desk.session,
+                windows,
+                hooks,
+                shell,
+                handovers: crate::nt::desktop::handovers().saturating_add(1),
+            })
+            .map_err(|_| Refusal::NoMemory)?;
+    }
+    if carried.is_empty() {
+        return Ok(());
+    }
+    let mut wallpaper = Vec::new();
+    wallpaper.try_extend_from_slice(crate::nt::desktop::wallpaper_name().as_bytes())?;
+    let console = crate::nt::session::active_console();
+    let on_screen = carried.iter().any(|d| {
+        d.session == console
+            && d.shell
+                .as_ref()
+                .is_some_and(|s| s.presenter.0 == crate::nt::desktop::Kind::Console as u32)
+    });
+    p.desktops = Some(desktop::Desktops {
+        next_hwnd: crate::nt::window::next_hwnd_index(),
+        console,
+        wallpaper,
+        on_screen,
+        desks: carried,
+    });
+    Ok(())
 }
 
 /// The process whose handle reaches `object` (for a refusal's message).
@@ -880,11 +990,14 @@ fn check_object(
         ObjectBody::Key(_) => return Err(refuse("an open registry key")),
         ObjectBody::Job(_) => return Err(refuse("a job object")),
         ObjectBody::Token(_) => {}
-        // Window stations and desktops are carried by nobody yet (ROADMAP
-        // RS B5): a process that asked user32 for one holds a handle.
-        ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) => {
-            return Err(refuse("a window station or desktop handle"));
+        // Window stations and desktops go by name (WINDOW_STATIONS); a
+        // station's clipboard is not carried yet.
+        ObjectBody::WindowStation(st) => {
+            if st.clipboard.in_use() {
+                return Err(refuse("the clipboard's contents (not carried yet)"));
+            }
         }
+        ObjectBody::Desktop(_) => {}
         // The service control manager's handles are not carried yet.
         ObjectBody::ScManager(_) | ObjectBody::Service(_) => {
             return Err(refuse("a service control manager handle"));
@@ -1076,12 +1189,44 @@ impl Programs {
             }
             w.end_entry(e)?;
         }
+        self.write_desktops(w)?;
         record::write_ranges_flagged(
             w,
             tag::USER_FRAMES,
             record::REQUIRED,
             frame_ranges(&self.frames),
         )
+    }
+
+    /// DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS, each only when
+    /// there is such state (a record without them goes to a kernel that
+    /// predates them).
+    fn write_desktops(&self, w: &mut Writer) -> Result<(), AllocError> {
+        let id = |o: &ObjectRef| self.id(o);
+        if let Some(d) = &self.desktops {
+            desktop::write(w, d, id)?;
+        }
+        let mut named = Vec::new();
+        for (i, o) in self.objects.iter().enumerate() {
+            if let Some(n) = crate::nt::winsta::named(o).map_err(|_| AllocError)? {
+                named.try_push((i as u32 + 1, n))?;
+            }
+        }
+        if !named.is_empty() {
+            programs::section(w, tag::WINDOW_STATIONS)?;
+            for (id, n) in &named {
+                desktop::write_station(w, *id, n)?;
+            }
+        }
+        if self.processes.iter().any(|s| s.ui.is_some()) {
+            programs::section(w, tag::WINSTA_CONNECTIONS)?;
+            for s in &self.processes {
+                if let Some(ui) = &s.ui {
+                    desktop::write_connection(w, s.process.id, ui, id)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn write_objects(&self, w: &mut Writer) -> Result<(), AllocError> {
@@ -1724,6 +1869,11 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let body = if input { ObjectBody::ConsoleInput } else { ObjectBody::ConsoleOutput };
         objects.set(id, new_object(body)?)
     })?;
+    // Window stations and desktops: this kernel's, by name.
+    each(rec, tag::WINDOW_STATIONS, |mut e| {
+        let (id, named) = desktop::read_station(&mut e).map_err(no_memory)?;
+        objects.set(id, crate::nt::winsta::find_named(&named)?)
+    })?;
     // Sockets (milestone (e)): the stack's own state, then the endpoints
     // with their kernel sockets; their requests once the processes and
     // threads they name are there.
@@ -1756,6 +1906,13 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         processes.try_push(process).map_err(no_memory)
     })?;
     let find = |pid: u64| processes.iter().find(|p| p.id == pid).cloned();
+    each(rec, tag::WINSTA_CONNECTIONS, |mut e| {
+        let (pid, c) = desktop::read_connection(&mut e)?;
+        let process = find(pid).ok_or(NtStatus::INVALID_CID)?;
+        let c = c.map(|id| objects.get(id).cloned().ok_or(NtStatus::INVALID_HANDLE))?;
+        process.ui.adopt(c);
+        Ok(())
+    })?;
     each(rec, tag::PROCESS_OBJECTS, |mut e| {
         let (id, pid) = programs::read_process_object(&mut e);
         let p = find(pid).ok_or(NtStatus::INVALID_CID)?;
@@ -1947,6 +2104,16 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         crate::nt::timer::adopt(t)?;
     }
 
+    // The desktops, before any thread runs: their windows, messages and
+    // input, shown again.
+    if let Some(r) = rec.section(tag::DESKTOPS) {
+        restore_desktops(r, &objects).map_err(|status| Failed {
+            section: tag::DESKTOPS,
+            index: 0,
+            status,
+        })?;
+    }
+
     // Go. The pause is published first: a thread may run on another CPU
     // as soon as it starts and ask GalaHandoverPause at once (a sleep
     // that spanned the handover is already due).
@@ -1964,6 +2131,51 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         RESUMED.lock().try_push(p.clone()).map_err(no_memory)?;
     }
     Ok((processes.len(), live.len(), pause_ms))
+}
+
+/// DESKTOPS: each session's registry, hooks and desktop given back (the
+/// desktop made live and shown whole), HWNDs going on from where the
+/// writer's were, the same wallpaper.
+fn restore_desktops(r: Reader<'_>, objects: &Objects) -> Result<(), NtStatus> {
+    let d = desktop::read(r)?;
+    crate::nt::window::continue_hwnds_from(d.next_hwnd);
+    let wallpaper = core::str::from_utf8(&d.wallpaper).unwrap_or("");
+    if !wallpaper.is_empty() && wallpaper != crate::nt::desktop::wallpaper_name() {
+        crate::info!("handover: the desktop's wallpaper is {wallpaper}, as before");
+        crate::nt::desktop::choose_wallpaper(Some(wallpaper));
+    }
+    let get = |id: u32| objects.get(id).cloned().ok_or(NtStatus::INVALID_HANDLE);
+    for desk in d.desks {
+        let at = crate::nt::session::ensure(desk.session)?;
+        let windows = desk.windows.map(get)?;
+        let (registered, posted, sent) =
+            (windows.windows.len(), windows.posted.len(), windows.sent.len());
+        at.windows.adopt(windows)?;
+        at.hooks.adopt(desk.hooks)?;
+        crate::nt::desktop::note_handovers(desk.handovers);
+        let on_screen = match desk.shell {
+            Some(s) => crate::nt::desktop::adopt(&at.shell, s.map(get)?)?,
+            None => 0,
+        };
+        crate::info!(
+            "handover: session {}'s desktop resumed: {on_screen} window(s) on the screen, \
+             {registered} in the registry, {posted} posted and {sent} sent message(s)",
+            desk.session
+        );
+        if programs::version_of(tag::DESKTOPS) >= 2 {
+            crate::info!(
+                "handover: session {}'s desktop has come through {} handover(s){}",
+                desk.session,
+                desk.handovers.max(1),
+                if desk.handovers == 0 {
+                    " (counted from here: an older DESKTOPS version)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Notes how long the programs were stopped (GalaHandoverPause), up to

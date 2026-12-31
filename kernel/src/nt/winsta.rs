@@ -606,6 +606,134 @@ impl Connection {
     }
 }
 
+/// A window station or desktop object by name, as a kernel handover
+/// carries it: its session, its station's name and, for a desktop, its
+/// own. Stations are permanent objects every session makes again
+/// (`make_session`, `logon_station`), so the next kernel finds or makes
+/// the same one.
+pub struct Named {
+    pub session: u32,
+    pub station: Vec<u16>,
+    pub desktop: Option<Vec<u16>>,
+}
+
+/// `o`'s names, if it is a window station or desktop.
+pub fn named(o: &ObjectRef) -> Result<Option<Named>, NtStatus> {
+    if let Some(s) = station_of(o) {
+        return Ok(Some(Named { session: s.session, station: owned(&s.name)?, desktop: None }));
+    }
+    let Some(d) = desktop_of(o) else { return Ok(None) };
+    let s = station_of(&d.station).ok_or(NtStatus::OBJECT_TYPE_MISMATCH)?;
+    Ok(Some(Named { session: s.session, station: owned(&s.name)?, desktop: Some(owned(&d.name)?) }))
+}
+
+/// The station or desktop `n` names, in this kernel: the session made if
+/// it is not yet, a logon session's station made if it is not
+/// (`logon_station` makes them on first use as well).
+pub fn find_named(n: &Named) -> Result<ObjectRef, NtStatus> {
+    super::session::ensure(n.session)?;
+    let interactive = same(&n.station, &w(INTERACTIVE)[..INTERACTIVE.len()]);
+    let station = match station_by_name(n.session, &n.station) {
+        Ok(s) => s,
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND) if !interactive => {
+            make_station(n.session, &n.station, false)?.0
+        }
+        Err(e) => return Err(e),
+    };
+    match &n.desktop {
+        None => Ok(station),
+        Some(name) => station_of(&station)
+            .and_then(|s| s.desktop(name))
+            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND),
+    }
+}
+
+/// A process's connection as data (a kernel handover), objects as `O`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedConnection<O> {
+    pub origin: Origin,
+    pub spec: Vec<u16>,
+    pub inherited: Option<O>,
+    /// None: not resolved; Ok(station, desktop); Err(why not).
+    pub resolved: Option<Result<(O, O), NtStatus>>,
+    pub station_handle: u64,
+    pub desktop_handle: u64,
+    pub threads: Vec<(u64, u64, O)>,
+}
+
+impl<O> CarriedConnection<O> {
+    /// The same with every object turned into a `P`.
+    pub fn map<P>(
+        self,
+        mut f: impl FnMut(O) -> Result<P, NtStatus>,
+    ) -> Result<CarriedConnection<P>, NtStatus> {
+        let inherited = self.inherited.map(&mut f).transpose()?;
+        let resolved = match self.resolved {
+            None => None,
+            Some(Err(e)) => Some(Err(e)),
+            Some(Ok((s, d))) => Some(Ok((f(s)?, f(d)?))),
+        };
+        let mut threads = Vec::new();
+        for (tid, handle, o) in self.threads {
+            threads.try_push((tid, handle, f(o)?)).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(CarriedConnection {
+            origin: self.origin,
+            spec: self.spec,
+            inherited,
+            resolved,
+            station_handle: self.station_handle,
+            desktop_handle: self.desktop_handle,
+            threads,
+        })
+    }
+
+    /// Every object it names.
+    pub fn objects(&self) -> impl Iterator<Item = &O> {
+        let resolved = match &self.resolved {
+            Some(Ok((s, d))) => [Some(s), Some(d)],
+            _ => [None, None],
+        };
+        self.inherited
+            .iter()
+            .chain(resolved.into_iter().flatten())
+            .chain(self.threads.iter().map(|t| &t.2))
+    }
+}
+
+impl Connection {
+    /// The connection as data (a kernel handover).
+    pub fn carry(&self) -> Result<CarriedConnection<ObjectRef>, NtStatus> {
+        let s = self.0.lock();
+        let mut threads = Vec::new();
+        for (tid, handle, o) in &s.threads {
+            threads.try_push((*tid, *handle, o.clone())).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(CarriedConnection {
+            origin: s.origin,
+            spec: owned(&s.spec)?,
+            inherited: s.inherited.clone(),
+            resolved: s.resolved.clone(),
+            station_handle: s.station_handle,
+            desktop_handle: s.desktop_handle,
+            threads,
+        })
+    }
+
+    /// Takes a carried connection (the next kernel's process, before it
+    /// runs).
+    pub fn adopt(&self, c: CarriedConnection<ObjectRef>) {
+        let mut s = self.0.lock();
+        s.origin = c.origin;
+        s.spec = c.spec;
+        s.inherited = c.inherited;
+        s.resolved = c.resolved;
+        s.station_handle = c.station_handle;
+        s.desktop_handle = c.desktop_handle;
+        s.threads = c.threads;
+    }
+}
+
 /// Whether token object `token` is an interactive logon's (it holds the
 /// INTERACTIVE group, S-1-5-4), and its logon session's LUID.
 fn logon_of(token: &ObjectRef) -> (bool, u64) {

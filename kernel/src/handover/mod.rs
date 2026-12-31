@@ -36,6 +36,7 @@
 //! pending requests are carried (`sockets` has the formats).
 
 pub mod carry;
+pub mod desktop;
 pub mod elf;
 pub mod programs;
 pub mod record;
@@ -386,6 +387,15 @@ pub fn carried_lease(info: &BootInfo) -> Option<crate::net::dhcp::Carried> {
 
 /// After the files are there (`nt::init`, boot modules, `persist`): the
 /// programs the previous kernel handed over resume.
+/// Whether the previous kernel had the console's desktop on the screen
+/// (DESKTOPS): the screen keeps its last frame through this boot until
+/// the desktop is shown again, instead of the boot splash
+/// (ARCHITECTURE "Desktops across a handover").
+pub fn desktop_on_screen(info: &BootInfo) -> bool {
+    let Some(r) = &info.handover else { return false };
+    r.record.section(record::tag::DESKTOPS).is_some_and(desktop::on_screen)
+}
+
 pub fn resume_programs(info: &BootInfo) {
     if let Some(r) = &info.handover {
         carry::restore(&r.record);

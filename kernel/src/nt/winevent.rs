@@ -89,6 +89,16 @@ struct State {
     next: u32,
 }
 
+/// A session's hooks as data (a kernel handover): each hook's id, pid,
+/// tid, range, process and thread filter and flags, the events waiting
+/// and the next id.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Carried {
+    pub hooks: Vec<[u32; 8]>,
+    pub waiting: Vec<Record>,
+    pub next: u32,
+}
+
 /// One session's WinEvent hooks and waiting events (ROADMAP RS step
 /// B2): an event raised in a session reaches only that session's hooks.
 pub struct Hooks(IrqMutex<State>);
@@ -102,6 +112,36 @@ impl Default for Hooks {
 impl Hooks {
     pub const fn new() -> Hooks {
         Hooks(IrqMutex::new(State { hooks: Vec::new(), waiting: Vec::new(), next: 1 }))
+    }
+
+    /// The hooks as data (a kernel handover).
+    pub fn carry(&self) -> Result<Carried, NtStatus> {
+        let nomem = |_| NtStatus::NO_MEMORY;
+        let s = self.0.lock();
+        let mut hooks = Vec::new();
+        for h in &s.hooks {
+            hooks
+                .try_push([h.id, h.pid, h.tid, h.min, h.max, h.of_pid, h.of_tid, h.flags])
+                .map_err(nomem)?;
+        }
+        let mut waiting = Vec::new();
+        waiting.try_extend_from_slice(&s.waiting).map_err(nomem)?;
+        Ok(Carried { hooks, waiting, next: s.next })
+    }
+
+    /// Takes carried hooks (the next kernel, before the programs go on).
+    pub fn adopt(&self, c: Carried) -> Result<(), NtStatus> {
+        let mut hooks = Vec::new();
+        for [id, pid, tid, min, max, of_pid, of_tid, flags] in c.hooks {
+            hooks
+                .try_push(Hook { id, pid, tid, min, max, of_pid, of_tid, flags })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        let mut s = self.0.lock();
+        s.hooks = hooks;
+        s.waiting = c.waiting;
+        s.next = c.next.max(1);
+        Ok(())
     }
 
     /// (hooks, waiting events): the state dump's figures.

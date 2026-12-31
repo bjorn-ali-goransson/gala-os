@@ -303,7 +303,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it); next the programs a desktop runs (console windows, registry keys), then real machines taking handover requests |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -1734,9 +1734,13 @@ already have (mstsc, the Windows App, FreeRDP).
    elevate through UAC); a tray icon while an offer is open; the
    helper's view following their window's size and the screen's
    (Deactivate-Reactivate) instead of ending on a size change.
-5. B5: sessions across a kernel handover (session, desktop and window
-   state carried; the window registry is refused today), remote clients
-   reconnecting after it.
+5. B5: sessions across a kernel handover. Done: a session's window
+   registry, hooks, window state and shasha's own, its window stations
+   and the processes' connections (`handover_desk`, ARCHITECTURE
+   "Desktops across a handover"); a non-console session's Test or Remote
+   frame is attached again. Next: console windows and registry keys (R9
+   "Next" 2), remote clients reconnecting after it (rdpsrv reads the new
+   frame; its TCP connection is carried as any program's).
 6. Later: several desktops per session, a secure desktop; H.264 in
    RDP's graphics pipeline (an encoder and its licence); remote shasha,
    gala's own protocol (the server owning window state, the client the
@@ -9274,7 +9278,13 @@ with busy programs on gala's DLLs, blocked in waits and I/O
 newer build with a changed state format and back
 (`handover_upgrade`, `handover_upgrade_uefi`,
 `handover_downgrade_refused`); (e) with open TCP and UDP connections
-(`handover_net`, `handover_net_uefi`). What cannot be carried makes the
+(`handover_net`, `handover_net_uefi`); (f) with a desktop: windows and
+their pixels, the window registry with messages posted and sent in
+flight, timers, hooks, input queued and keys held (released once), the
+pointer, the start menu's recent programs and the tray, window stations
+and processes' connections to them, the screen kept through the pause
+on a framebuffer (`handover_desk`, `handover_desk_upgrade`,
+`handover_desk_downgrade_refused`, `handover_desk_screen`). What cannot be carried makes the
 handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
@@ -9285,9 +9295,17 @@ handover refuse cleanly with the reason.
    port, APC); console windows and conhost sessions; jobs; registry keys;
    program-made object directories and links; writable file views; a
    handle to the AFD device.
-2. Carry what is neither carried nor refused today: byte-range locks, a
-   pipe client's security context, the window registry, the desktop
-   (shasha), volatile registry keys (RS B5 for the window state).
+2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
+   "Refused"), in this order: console windows, conhost sessions and
+   threads in console reads (Command Prompt), then open registry keys
+   (Task Manager, Explorer) -- the two that keep a typical desktop from
+   being carried today; the clipboard; a Linux program's windows (the
+   Wayland server's connections); the Wi-Fi agent's state; no blank
+   screen on virtio-gpu (the next kernel resets the device). Then real
+   machines take handover requests (today only `handover=` boots do:
+   `syscalls::allow_handover_requests`), which R8's updater needs to
+   run by itself. Also neither carried nor refused today: byte-range
+   locks, a pipe client's security context, volatile registry keys.
 3. Image pages as frames across a loader change (refused today; the
    layout digest catches a difference only after the point of no
    return, so a newer loader must keep the layout until then).
@@ -9299,7 +9317,8 @@ handover refuse cleanly with the reason.
 6. R8's rest (Secure Boot). The updater's handover (`gala system
    update apply`, scenario `update_handover`) is R9's first user: it
    is offered only where the boot takes handover requests, which a
-   machine with a desktop cannot until item 2 carries the desktop.
+   machine with a desktop cannot until item 2 carries what its programs
+   hold (console windows, registry keys) and real machines take them.
 7. The user-mode half: versioned system images behind an atomic
    pointer, processes restarted one at a time. Done: on an installed
    disk a release's boot files go into a release directory beside the
@@ -9317,7 +9336,8 @@ handover refuse cleanly with the reason.
 system image and its kernel and every connection and session goes on.
 
 **Design**: ARCHITECTURE "Kernel handover", "Programs across a
-handover", "Versions and negotiation", "Sockets across a handover";
+handover", "Versions and negotiation", "Sockets across a handover",
+"Desktops across a handover";
 WORKFLOW "Debugging a kernel handover (R9)".
 
 ### SN. Snapshots: whole machines, then single programs

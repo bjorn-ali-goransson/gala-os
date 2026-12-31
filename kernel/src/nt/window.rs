@@ -1102,6 +1102,289 @@ impl Windows {
     }
 }
 
+/// A registry as data, for a kernel handover (ARCHITECTURE "Desktops
+/// across a handover"): every field the next kernel needs, objects as `O`
+/// (`ObjectRef` here, their ids in the record, `handover::desktop`).
+/// Surfaces' generations are not carried: the next kernel hands out its
+/// own, so a mapper's next GetDC maps the section again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Carried<O> {
+    pub windows: Vec<Info>,
+    pub posted: Vec<Posted>,
+    pub listeners: Vec<(u32, O)>,
+    /// (pid, idle, event).
+    pub idle: Vec<(u32, bool, O)>,
+    pub sent: Vec<CarriedSent<O>>,
+    pub next_sent: u64,
+    pub queues: Vec<(u32, u32)>,
+    /// (pid, hwnd, message).
+    pub filters: Vec<(u32, u64, u32)>,
+    pub surfaces: Vec<CarriedSurface<O>>,
+}
+
+/// A sent message as data (`Sent`'s fields, its reply event as `O`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedSent<O> {
+    pub id: u64,
+    pub from_pid: u32,
+    pub from_tid: u32,
+    pub to_pid: u32,
+    pub to_tid: u32,
+    pub hwnd: u64,
+    pub message: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+    pub data: Vec<u8>,
+    pub out_max: u32,
+    pub flags: u32,
+    pub queued_at: u64,
+    pub taken: bool,
+    pub reply: Option<(i64, Vec<u8>)>,
+    pub failed: bool,
+    pub abandoned: bool,
+    pub done: O,
+}
+
+/// A surface as data.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedSurface<O> {
+    pub pid: u32,
+    pub hwnd: u64,
+    pub section: O,
+    pub offset: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<O> Carried<O> {
+    /// The same with every object turned into a `P` (ids into objects
+    /// and back); the first error stops it.
+    pub fn map<P>(
+        self,
+        mut f: impl FnMut(O) -> Result<P, NtStatus>,
+    ) -> Result<Carried<P>, NtStatus> {
+        let no_room = || NtStatus::NO_MEMORY;
+        let mut listeners = Vec::new();
+        for (pid, o) in self.listeners {
+            listeners.try_push((pid, f(o)?)).map_err(|_| no_room())?;
+        }
+        let mut idle = Vec::new();
+        for (pid, set, o) in self.idle {
+            idle.try_push((pid, set, f(o)?)).map_err(|_| no_room())?;
+        }
+        let mut sent = Vec::new();
+        for m in self.sent {
+            let done = f(m.done)?;
+            let m = CarriedSent {
+                id: m.id,
+                from_pid: m.from_pid,
+                from_tid: m.from_tid,
+                to_pid: m.to_pid,
+                to_tid: m.to_tid,
+                hwnd: m.hwnd,
+                message: m.message,
+                wparam: m.wparam,
+                lparam: m.lparam,
+                data: m.data,
+                out_max: m.out_max,
+                flags: m.flags,
+                queued_at: m.queued_at,
+                taken: m.taken,
+                reply: m.reply,
+                failed: m.failed,
+                abandoned: m.abandoned,
+                done,
+            };
+            sent.try_push(m).map_err(|_| no_room())?;
+        }
+        let mut surfaces = Vec::new();
+        for s in self.surfaces {
+            let section = f(s.section)?;
+            let s = CarriedSurface {
+                pid: s.pid,
+                hwnd: s.hwnd,
+                section,
+                offset: s.offset,
+                width: s.width,
+                height: s.height,
+            };
+            surfaces.try_push(s).map_err(|_| no_room())?;
+        }
+        Ok(Carried {
+            windows: self.windows,
+            posted: self.posted,
+            listeners,
+            idle,
+            sent,
+            next_sent: self.next_sent,
+            queues: self.queues,
+            filters: self.filters,
+            surfaces,
+        })
+    }
+}
+
+/// The next HWND's index (all sessions), for a kernel handover: the next
+/// kernel goes on from it, so no value is handed out twice.
+pub fn next_hwnd_index() -> u64 {
+    NEXT_HWND.load(Ordering::Relaxed)
+}
+
+/// The next kernel goes on handing out HWNDs from `index` (never lower
+/// than its own counter).
+pub fn continue_hwnds_from(index: u64) {
+    NEXT_HWND.fetch_max(index, Ordering::Relaxed);
+}
+
+impl Windows {
+    /// The registry as data (a kernel handover, with every program
+    /// stopped). Out of memory: NO_MEMORY.
+    pub fn carry(&self) -> Result<Carried<ObjectRef>, NtStatus> {
+        let nomem = |_| NtStatus::NO_MEMORY;
+        let r = self.0.lock();
+        let mut windows = Vec::new();
+        windows.try_extend_from_slice(&r.windows).map_err(nomem)?;
+        let mut posted = Vec::new();
+        posted.try_extend_from_slice(&r.posted).map_err(nomem)?;
+        let mut listeners = Vec::new();
+        for (pid, e) in &r.listeners {
+            listeners.try_push((*pid, e.clone())).map_err(nomem)?;
+        }
+        let mut idle = Vec::new();
+        for i in &r.idle {
+            idle.try_push((i.pid, i.idle, i.event.clone())).map_err(nomem)?;
+        }
+        let mut sent = Vec::new();
+        for m in &r.sent {
+            let mut data = Vec::new();
+            data.try_extend_from_slice(&m.data).map_err(nomem)?;
+            let reply = match &m.reply {
+                Some((result, out)) => {
+                    let mut o = Vec::new();
+                    o.try_extend_from_slice(out).map_err(nomem)?;
+                    Some((*result, o))
+                }
+                None => None,
+            };
+            sent.try_push(CarriedSent {
+                id: m.id,
+                from_pid: m.from_pid,
+                from_tid: m.from_tid,
+                to_pid: m.to_pid,
+                to_tid: m.to_tid,
+                hwnd: m.hwnd,
+                message: m.message,
+                wparam: m.wparam,
+                lparam: m.lparam,
+                data,
+                out_max: m.out_max,
+                flags: m.flags,
+                queued_at: m.queued_at,
+                taken: m.taken,
+                reply,
+                failed: m.failed,
+                abandoned: m.abandoned,
+                done: m.done.clone(),
+            })
+            .map_err(nomem)?;
+        }
+        let mut queues = Vec::new();
+        queues.try_extend_from_slice(&r.queues).map_err(nomem)?;
+        let mut filters = Vec::new();
+        for f in &r.filters {
+            filters.try_push((f.pid, f.hwnd, f.message)).map_err(nomem)?;
+        }
+        let mut surfaces = Vec::new();
+        for s in &r.surfaces {
+            surfaces
+                .try_push(CarriedSurface {
+                    pid: s.pid,
+                    hwnd: s.hwnd,
+                    section: s.section.clone(),
+                    offset: s.offset,
+                    width: s.width,
+                    height: s.height,
+                })
+                .map_err(nomem)?;
+        }
+        Ok(Carried {
+            windows,
+            posted,
+            listeners,
+            idle,
+            sent,
+            next_sent: r.next_sent,
+            queues,
+            filters,
+            surfaces,
+        })
+    }
+
+    /// Takes a carried registry (the next kernel, before the programs'
+    /// threads start): what it held replaces what this one holds (nothing:
+    /// it is a new session's).
+    pub fn adopt(&self, c: Carried<ObjectRef>) -> Result<(), NtStatus> {
+        let nomem = |_| NtStatus::NO_MEMORY;
+        let mut sent = Vec::new();
+        for m in c.sent {
+            sent.try_push(Sent {
+                id: m.id,
+                from_pid: m.from_pid,
+                from_tid: m.from_tid,
+                to_pid: m.to_pid,
+                to_tid: m.to_tid,
+                hwnd: m.hwnd,
+                message: m.message,
+                wparam: m.wparam,
+                lparam: m.lparam,
+                data: m.data,
+                out_max: m.out_max,
+                flags: m.flags,
+                queued_at: m.queued_at,
+                taken: m.taken,
+                reply: m.reply,
+                failed: m.failed,
+                abandoned: m.abandoned,
+                done: m.done,
+            })
+            .map_err(nomem)?;
+        }
+        let mut idle = Vec::new();
+        for (pid, set, event) in c.idle {
+            idle.try_push(Idle { pid, idle: set, event }).map_err(nomem)?;
+        }
+        let mut filters = Vec::new();
+        for (pid, hwnd, message) in c.filters {
+            filters.try_push(Filter { pid, hwnd, message }).map_err(nomem)?;
+        }
+        let mut surfaces = Vec::new();
+        for s in c.surfaces {
+            surfaces
+                .try_push(Surface {
+                    pid: s.pid,
+                    hwnd: s.hwnd,
+                    section: s.section,
+                    offset: s.offset,
+                    width: s.width,
+                    height: s.height,
+                    generation: SURFACE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                })
+                .map_err(nomem)?;
+        }
+        let mut r = self.0.lock();
+        r.windows = c.windows;
+        r.posted = c.posted;
+        r.listeners = c.listeners;
+        r.idle = idle;
+        r.sent = sent;
+        r.next_sent = c.next_sent.max(1);
+        r.queues = c.queues;
+        r.filters = filters;
+        r.surfaces = surfaces;
+        Ok(())
+    }
+}
+
 /// A message to send (GalaWindowSend): from thread `from_tid` of process
 /// `from_pid` to window `hwnd`, its marshaled input and the room for its
 /// output; `now` is the caller's clock (ms).

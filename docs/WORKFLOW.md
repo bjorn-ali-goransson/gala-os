@@ -570,7 +570,8 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 43 and 42 with the
+desktop's three). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -7667,7 +7668,8 @@ kernel banner; `smptest=late` is the in-guest, deterministic version.
 ### Debugging a kernel handover (R9)
 
 The handover's design: ARCHITECTURE "Kernel handover", "Programs across
-a handover", "Sockets across a handover", "Versions and negotiation".
+a handover", "Sockets across a handover", "Desktops across a handover",
+"Versions and negotiation".
 
 **The jump** (`cargo xtask boot-test handover_same`):
 
@@ -7730,6 +7732,35 @@ a handover", "Sockets across a handover", "Versions and negotiation".
   can be carried (`syscalls::restartable` and `restart_as`); a call with
   a side effect before its wait (signal-and-wait, alert-by-id) carries
   its blocked half as the plain wait.
+
+**Desktops** (`handover_desk`, ARCHITECTURE "Desktops across a
+handover"):
+
+- `handover: carrying session N's desktop: ...` (before the record) and
+  `handover: session N's desktop resumed: ...` (after it) give the
+  windows on the screen and in the registry, the messages and the input
+  carried; a count that differs between them is the place to look
+  (`collect_desktops`, `restore_desktops`). A refusal names the
+  desktop's state (`a mouse button held down on the desktop`, `the
+  clipboard's contents (not carried yet)`, ...): `desktop::carry_refusal`.
+- A window that comes back blank or at the wrong place: its pixels are
+  winstate's `client` in DESKTOPS (checked against its client size on
+  reading: `INVALID_PARAMETER` in `cannot resume the programs` with
+  section 48); the frame is drawn whole by `desktop::adopt`. A program
+  that draws nothing after it: its surface section's frames must be in
+  USER_FRAMES (the registry's surfaces are collected before the object
+  walk).
+- A message posted before the handover that never arrives, or arrives
+  twice: the registry's `posted` is carried as it is and the window's
+  queue event is the listener's (EVENTS); a SendMessage that never
+  returns: its sender is blocked in GalaWindowSendWait (restartable),
+  the sent message's `done` event is carried with it.
+- A key that stays down, or comes up twice: `State::held` (what went
+  down) and `swallowed` (what the handover released) in winstate; host
+  test `a_held_key_is_released_once`.
+- A test that compares the frame before and after (handover_desk_test)
+  reads it where the pointer is not: the pointer is drawn into a Test
+  frame, down and right of its hot spot.
 
 **Changing the record's format** (R9 (d)): change the section's writer
 and reader (fields at the end only), raise its version in

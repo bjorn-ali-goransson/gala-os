@@ -53,6 +53,9 @@ struct Splash {
     y: u64,
     lines: u64,
     filled: u64,
+    /// Nothing drawn: the screen keeps the picture it had (a kernel
+    /// handover from a desktop, until the desktop is shown again).
+    held: bool,
 }
 
 struct Screen {
@@ -126,7 +129,7 @@ impl Screen {
         self.mask(w.saturating_sub(ww) / 2, wy, ww, wh, WORDMARK.get(4..).unwrap_or(&[]), h);
         let (bx, by) = (w.saturating_sub(BAR_W) / 2, wy + wh + 48);
         self.fb.fill_rect(bx, by, BAR_W, 4, BAR_TRACK);
-        self.splash = Some(Splash { x: bx, y: by, lines: 0, filled: 0 });
+        self.splash = Some(Splash { x: bx, y: by, lines: 0, filled: 0, held: false });
     }
 
     /// Draws coverage `alpha` (w x h) at (x, y) in the splash's ink over
@@ -146,7 +149,7 @@ impl Screen {
 
     /// The splash's bar after one more log line.
     fn advance(&mut self) {
-        let Some(s) = self.splash.as_mut() else { return };
+        let Some(s) = self.splash.as_mut().filter(|s| !s.held) else { return };
         s.lines += 1;
         let target = (s.lines * BAR_W / BOOT_LINES).min(BAR_W * 9 / 10);
         if target > s.filled {
@@ -257,8 +260,10 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
 }
 
 /// Shows the console on `fb` from now on: the splash, or (`text`) the
-/// log under a header bar with `title`.
-pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool) {
+/// log under a header bar with `title`; with `hold`, nothing (the screen
+/// keeps the previous kernel's desktop until this one shows it again; a
+/// panic still shows the text).
+pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool, hold: bool) {
     let cell_w = get_raster_width(FONT, SIZE) as u64;
     let cell_h = SIZE.val() as u64;
     let cols = (fb.width().saturating_sub(2 * MARGIN) / cell_w).max(1);
@@ -280,6 +285,8 @@ pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool) {
     if text {
         screen.fb.fill(BACKGROUND);
         screen.header(title);
+    } else if hold {
+        screen.splash = Some(Splash { x: 0, y: 0, lines: 0, filled: 0, held: true });
     } else {
         screen.draw_splash();
     }

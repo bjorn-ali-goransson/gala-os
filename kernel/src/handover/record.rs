@@ -151,6 +151,19 @@ pub mod tag {
     /// file. The next kernel verifies it and runs as that release.
     /// Optional: a reader that skips it runs as the boot's release.
     pub const RELEASE: u32 = 40;
+    // Desktops (ROADMAP R9 "Next" 2, RS B5; `handover::desktop` has their
+    // formats). REQUIRED, written only when a session has a desktop with
+    // windows, a window station or desktop object is carried, or a
+    // process is connected to one. 41 to 47 are left to the release
+    // sections next to RELEASE.
+    /// Each session's window state: the window registry, the WinEvent
+    /// hooks, the window state shasha shows (windows and their last
+    /// pixels, input for programs) and its shell's own.
+    pub const DESKTOPS: u32 = 48;
+    /// Window station and desktop objects, by session and name.
+    pub const WINDOW_STATIONS: u32 = 49;
+    /// Each process's connection to its window station and desktops.
+    pub const WINSTA_CONNECTIONS: u32 = 50;
 }
 
 /// What a kept physical range is (KEPT section).

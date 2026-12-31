@@ -1,0 +1,376 @@
+use super::*;
+use crate::handover::record::{self, tag};
+use crate::nt::window::FLAG_VISIBLE;
+use crate::nt::winstate::{WM_KEYDOWN, WM_KEYUP};
+
+fn info(hwnd: u64, pid: u32) -> Info {
+    let mut i =
+        Info { hwnd, pid, tid: 7, style: 0x10cf_0000, flags: FLAG_VISIBLE, ..Info::default() };
+    i.rect = [100, 100, 500, 400];
+    i.class_len = 3;
+    i.class[..3].copy_from_slice(&[0x41, 0x42, 0x43]);
+    i.desktop = 1;
+    i
+}
+
+fn window(id: u32, owner: u64) -> CarriedWindow {
+    let (cw, ch) =
+        winstate::client_dims(400, 300, winstate::BORDER, winstate::BORDER + winstate::CAPTION);
+    let mut client = Vec::new();
+    for k in 0..cw * ch {
+        client.push(0x00ff_0000 | k);
+    }
+    CarriedWindow {
+        id,
+        owner,
+        x: 100,
+        y: -20,
+        w: 400,
+        h: 300,
+        visible: true,
+        minimized: false,
+        maximized: false,
+        docked: true,
+        client,
+        title: "Hi".encode_utf16().collect(),
+        program: "x.exe".encode_utf16().collect(),
+        popup: false,
+        frameless: false,
+        icon: alloc::vec![0xff00_00ff; winstate::ICON * winstate::ICON],
+        small_icon: Vec::new(),
+        unsnapped: Some((-5, 6, 70, 80)),
+        look: 9,
+        text_focus: true,
+    }
+}
+
+/// Every field set to something other than its default.
+fn sample() -> Desktops<u32> {
+    let windows = window::Carried {
+        windows: alloc::vec![info(0x10010, 12), info(0x10020, 12)],
+        posted: alloc::vec![Posted {
+            pid: 12,
+            tid: 0,
+            hwnd: 0x10010,
+            message: 0x8001,
+            wparam: 42,
+            lparam: 7
+        }],
+        listeners: alloc::vec![(12, 3)],
+        idle: alloc::vec![(12, true, 4)],
+        sent: alloc::vec![
+            CarriedSent {
+                id: 5,
+                from_pid: 20,
+                from_tid: 21,
+                to_pid: 12,
+                to_tid: 7,
+                hwnd: 0x10010,
+                message: 0x8002,
+                wparam: 5,
+                lparam: u64::MAX,
+                data: alloc::vec![1, 2, 3],
+                out_max: 16,
+                flags: window::SEND_CALLBACK,
+                queued_at: 12345,
+                taken: true,
+                reply: None,
+                failed: false,
+                abandoned: true,
+                done: 6,
+            },
+            CarriedSent {
+                id: 6,
+                from_pid: 20,
+                from_tid: 22,
+                to_pid: 12,
+                to_tid: 7,
+                hwnd: 0x10020,
+                message: 0x8003,
+                wparam: 0,
+                lparam: 0,
+                data: Vec::new(),
+                out_max: 0,
+                flags: 0,
+                queued_at: 1,
+                taken: true,
+                reply: Some((-10, alloc::vec![9, 9])),
+                failed: true,
+                abandoned: false,
+                done: 7,
+            },
+        ],
+        next_sent: 7,
+        queues: alloc::vec![(12, 7), (20, 21)],
+        filters: alloc::vec![(12, 0x10010, 0x4a)],
+        surfaces: alloc::vec![CarriedSurface {
+            pid: 12,
+            hwnd: 0x10010,
+            section: 8,
+            offset: 4096,
+            width: 398,
+            height: 267
+        }],
+    };
+    let hooks = winevent::Carried {
+        hooks: alloc::vec![[1, 12, 7, 3, 0x8005, 0, 0, 2]],
+        waiting: alloc::vec![winevent::Record {
+            pid: 12,
+            tid: 7,
+            hook: 1,
+            event: 0x8005,
+            hwnd: 0x10010,
+            object: -4,
+            child: 0,
+            thread: 21,
+            time: 99
+        }],
+        next: 2,
+    };
+    let state = winstate::Carried {
+        windows: alloc::vec![window(1, 12), window(2, 20)],
+        next_id: 3,
+        live: true,
+        screen: (1280, 800),
+        active: Some(1),
+        captured: Some(2),
+        popup_grab: None,
+        input: alloc::vec![InputEvent {
+            owner: 12,
+            window: 1,
+            message: WM_KEYDOWN,
+            wparam: 0x42,
+            lparam: 0x30_0001,
+            extra: 3
+        }],
+        listeners: alloc::vec![(12, 3)],
+        hovered: Some(1),
+        input_dropped: 2,
+        waiting: alloc::vec![(12, 555)],
+        kiosk: Some(0),
+        swallowed: alloc::vec![0x42],
+    };
+    let shell = CarriedShell {
+        state,
+        pointer: (640, 400),
+        recent: alloc::vec![b"Command Prompt".to_vec()],
+        tray: alloc::vec![CarriedIcon {
+            owner: 12,
+            hwnd: 0x10010,
+            uid: 1,
+            guid: Some([7; 16]),
+            callback: 0x8010,
+            version: 4,
+            hidden: false,
+            show_tip: true,
+            icon: alloc::vec![1, 2, 3],
+            tip: "tip".encode_utf16().collect(),
+        }],
+        tray_focus: Some((0x10010, 1)),
+        presenter: (2, 1280, 800),
+    };
+    Desktops {
+        next_hwnd: 77,
+        console: 1,
+        wallpaper: b"night".to_vec(),
+        on_screen: true,
+        desks: alloc::vec![
+            Desk {
+                session: 1,
+                windows,
+                hooks,
+                shell: Some(shell),
+                handovers: if version::writes(tag::DESKTOPS) >= 2 { 3 } else { 0 },
+            },
+            Desk {
+                session: 2,
+                windows: window::Carried {
+                    windows: Vec::new(),
+                    posted: Vec::new(),
+                    listeners: Vec::new(),
+                    idle: Vec::new(),
+                    sent: Vec::new(),
+                    next_sent: 1,
+                    queues: Vec::new(),
+                    filters: Vec::new(),
+                    surfaces: Vec::new(),
+                },
+                hooks: winevent::Carried::default(),
+                shell: None,
+                handovers: 0,
+            },
+        ],
+    }
+}
+
+fn written(d: &Desktops<u32>) -> Vec<u8> {
+    let mut w = Writer::new(1).unwrap();
+    write(&mut w, d, |&id| id).unwrap();
+    w.finish().unwrap()
+}
+
+#[test]
+fn desktops_round_trip() {
+    let d = sample();
+    let bytes = written(&d);
+    let rec = record::parse(&bytes).unwrap();
+    let back = read(rec.section(tag::DESKTOPS).unwrap()).unwrap();
+    assert_eq!(back, d);
+    assert!(on_screen(rec.section(tag::DESKTOPS).unwrap()));
+}
+
+/// The section's header says the version this build writes and the
+/// oldest reader that may take it: version 1 for the default build;
+/// `handover_next` writes 2 and needs a reader of 2 (the handovers
+/// field stands in for a change a reader must understand).
+#[test]
+fn desktops_say_who_may_read_them() {
+    let bytes = written(&sample());
+    let rec = record::parse(&bytes).unwrap();
+    let s = rec.sections().find_map(|s| s.ok().filter(|s| s.tag == tag::DESKTOPS)).unwrap();
+    assert_eq!(s.flags & record::REQUIRED, record::REQUIRED);
+    if version::NEXT {
+        assert_eq!((s.version, s.must_read), (2, 2));
+    } else {
+        assert_eq!((s.version, s.must_read), (1, 0));
+    }
+}
+
+/// A version 1 section (the default build's) is read by a version 2
+/// reader with the handovers it came through 0; a reader stops before
+/// fields it does not know (an entry's length says where the next one
+/// starts).
+#[test]
+fn an_older_desktops_section_is_read_with_defaults() {
+    let mut d = sample();
+    for desk in &mut d.desks {
+        desk.handovers = 0;
+    }
+    // Written as version 1 would be: no handovers field.
+    let mut w = Writer::new(1).unwrap();
+    w.section(tag::DESKTOPS, 1, record::REQUIRED).unwrap();
+    let mut body = Writer::new(1).unwrap();
+    write(&mut body, &d, |&id| id).unwrap();
+    let full = body.finish().unwrap();
+    let rec = record::parse(&full).unwrap();
+    let mut r = rec.section(tag::DESKTOPS).unwrap();
+    // Copy the entries, dropping a version 2 trailer if there is one.
+    while let Some(e) = r.entry() {
+        let data = e.rest();
+        let keep = if version::writes(tag::DESKTOPS) >= 2 && data.len() > 24 {
+            &data[..data.len() - 4]
+        } else {
+            data
+        };
+        // The header entry is never cut (it has no trailer).
+        let keep = if data.len() <= 24 { data } else { keep };
+        w.u32(keep.len() as u32).unwrap();
+        w.bytes(keep).unwrap();
+    }
+    let bytes = w.finish().unwrap();
+    let rec = record::parse(&bytes).unwrap();
+    let back = read(rec.section(tag::DESKTOPS).unwrap()).unwrap();
+    assert_eq!(back, d);
+}
+
+/// A window whose pixels do not fill its client area is damage, not a
+/// window drawn from the wrong rows.
+#[test]
+fn a_window_with_short_pixels_is_refused() {
+    let mut d = sample();
+    if let Some(s) = d.desks[0].shell.as_mut() {
+        s.state.windows[0].client.pop();
+    }
+    let bytes = written(&d);
+    let rec = record::parse(&bytes).unwrap();
+    assert_eq!(read(rec.section(tag::DESKTOPS).unwrap()), Err(NtStatus::INVALID_PARAMETER));
+}
+
+#[test]
+fn stations_and_connections_round_trip() {
+    let named = Named {
+        session: 1,
+        station: "WinSta0".encode_utf16().collect(),
+        desktop: Some("Default".encode_utf16().collect()),
+    };
+    let c = CarriedConnection {
+        origin: Origin::Parent(4),
+        spec: "winsta0\\default".encode_utf16().collect(),
+        inherited: Some(9),
+        resolved: Some(Ok((10, 11))),
+        station_handle: 0x40,
+        desktop_handle: 0x44,
+        threads: alloc::vec![(21, 0x48, 11)],
+    };
+    let failed = CarriedConnection {
+        origin: Origin::Set,
+        spec: Vec::new(),
+        inherited: None,
+        resolved: Some(Err(NtStatus::ACCESS_DENIED)),
+        station_handle: 0,
+        desktop_handle: 0,
+        threads: Vec::new(),
+    };
+    let mut w = Writer::new(1).unwrap();
+    w.section(tag::WINDOW_STATIONS, 1, record::REQUIRED).unwrap();
+    write_station(&mut w, 11, &named).unwrap();
+    w.section(tag::WINSTA_CONNECTIONS, 1, record::REQUIRED).unwrap();
+    write_connection(&mut w, 12, &c, |&id| id).unwrap();
+    write_connection(&mut w, 20, &failed, |&id| id).unwrap();
+    let bytes = w.finish().unwrap();
+    let rec = record::parse(&bytes).unwrap();
+    let mut s = rec.section(tag::WINDOW_STATIONS).unwrap();
+    let (id, back) = read_station(&mut s.entry().unwrap()).unwrap();
+    assert_eq!(
+        (id, back.session, &back.station, &back.desktop),
+        (11, 1, &named.station, &named.desktop)
+    );
+    let mut s = rec.section(tag::WINSTA_CONNECTIONS).unwrap();
+    assert_eq!(read_connection(&mut s.entry().unwrap()).unwrap(), (12, c));
+    assert_eq!(read_connection(&mut s.entry().unwrap()).unwrap(), (20, failed));
+    assert!(s.entry().is_none());
+}
+
+/// The desktop sections are written only when there is a desktop, and a
+/// kernel whose note predates them still takes a record without them.
+#[test]
+fn desktop_sections_are_required_only_when_present() {
+    for t in [tag::DESKTOPS, tag::WINDOW_STATIONS, tag::WINSTA_CONNECTIONS] {
+        let k = version::kind_of(t).unwrap();
+        assert!(k.required && k.programs && k.when_present, "{}", k.name);
+    }
+}
+
+/// A key held down when the programs stop gets its release queued for
+/// the window it went down in, and the device's own release later goes
+/// nowhere: the program sees exactly one WM_KEYUP. The live state is
+/// left as it was (a refused handover changes nothing).
+#[test]
+fn a_held_key_is_released_once() {
+    let mut s: winstate::State<()> = winstate::State::new(winstate::Shadow { reach: 0, drop: 0 });
+    s.screen = (1280, 800);
+    s.live = true;
+    let id = s.create(5, 0, 0, 200, 100, &[], 0).unwrap();
+    s.show(id, 5, true).unwrap();
+    s.activate(Some(id));
+    s.key_to_active(0x42, 0x30, false, true, false);
+    let c = s.carry().unwrap();
+    assert_eq!(s.held_keys().len(), 1, "the live state is not changed");
+    let ups: Vec<_> = c.input.iter().filter(|e| e.message == WM_KEYUP).collect();
+    assert_eq!(ups.len(), 1);
+    assert_eq!((ups[0].window, ups[0].wparam, ups[0].lparam >> 30), (id, 0x42, 3));
+    assert_eq!(c.swallowed, alloc::vec![0x42]);
+    // The next kernel: the release from the device goes nowhere, the
+    // next press and release are delivered.
+    let mut next: winstate::State<()> =
+        winstate::State::new(winstate::Shadow { reach: 0, drop: 0 });
+    let c = c.map(Ok).unwrap();
+    next.adopt(c).unwrap();
+    let before = next.input.len();
+    next.key_to_active(0x42, 0x30, false, false, false);
+    assert_eq!(next.input.len(), before);
+    next.key_to_active(0x42, 0x30, false, true, false);
+    next.key_to_active(0x42, 0x30, false, false, false);
+    let tail: Vec<u32> = next.input[before..].iter().map(|e| e.message).collect();
+    assert_eq!(tail, alloc::vec![WM_KEYDOWN, WM_KEYUP]);
+}

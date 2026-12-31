@@ -1185,6 +1185,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("remote", "user32.dll", "Windows/System32"),
     ("remote", "gdi32.dll", "Windows/System32"),
     ("rdp_server", "user/rdp_test/logs-placeholder.txt", "Users/Public/rdp_test"),
+    // A desktop session across a kernel handover (user/handover_desk_test).
+    ("handover_desk", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("handover_desk", "ntdll.dll", "Windows/System32"),
+    ("handover_desk", "kernel32.dll", "Windows/System32"),
+    ("handover_desk", "advapi32.dll", "Windows/System32"),
+    ("handover_desk", "secur32.dll", "Windows/System32"),
+    ("handover_desk", "bcryptprimitives.dll", "Windows/System32"),
+    ("handover_desk", "bcrypt.dll", "Windows/System32"),
+    ("handover_desk", "user32.dll", "Windows/System32"),
+    ("handover_desk", "gdi32.dll", "Windows/System32"),
     ("presenter_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("presenter_test", "ntdll.dll", "Windows/System32"),
     ("presenter_test", "kernel32.dll", "Windows/System32"),
@@ -4477,6 +4487,7 @@ const USER_PROGRAMS: &[&str] = &[
     "handover_test",
     "handover_k32_test",
     "handover_net_test",
+    "handover_desk_test",
     "loader_test",
     "getprocaddress_test",
     "smp_test",
@@ -5841,6 +5852,8 @@ const HANDOVER_BUILD_SCENARIOS: &[(&str, bool)] = &[
     ("handover_upgrade", false),
     ("handover_upgrade_uefi", false),
     ("handover_downgrade_refused", true),
+    ("handover_desk_upgrade", false),
+    ("handover_desk_downgrade_refused", true),
 ];
 
 /// Where the `handover_next` kernel goes (its own target directory).
@@ -8110,6 +8123,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_idle_uefi",
     "handover_k32_uefi",
     "handover_net_uefi",
+    "handover_desk_screen",
     "server_profile",
     "server_profile_windows",
     "gala_cli",
@@ -16400,6 +16414,107 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // R9 "Next" 2, RS B5: a desktop session across a kernel handover
+        // (user/handover_desk_test, as SYSTEM; the console session's
+        // desktop a Test frame). A window with a timer, a message posted
+        // to it and one sent to it by another program while it reads
+        // nothing, a key held down: after the handover the frame shows the
+        // same desktop, the posted message arrives once, the send gets its
+        // reply, the held key comes up (WM_KEYUP) once and the timer ticks
+        // on; keys and a click after it reach the window.
+        name: "handover_desk",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: window shown",
+            "handover_desk_test: message posted and sent",
+            "handover: carrying 3 process(es)",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: generation 1 (from generation 0)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: handed over, generation 1",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // handover_desk to the `handover_next` build (kernel-next), whose
+        // DESKTOPS is version 2 (a new field a reader must understand):
+        // it reads gala's version 1 with the field's default, and the
+        // desktop, its messages and input come across the same.
+        name: "handover_desk_upgrade",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  handover_image=kernel-next run=handover_desk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover: gala hands over to gala-next",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: this kernel is gala-next",
+            "handover: section DESKTOPS version 1 read as version 2 (new fields take their \
+             defaults)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover: session 1's desktop has come through 1 handover(s) (counted from here: \
+             an older DESKTOPS version)",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // Back from gala-next to gala (kernel-gala) with the desktop up:
+        // gala-next's record needs readers gala is not (PROCESSES 4, and
+        // DESKTOPS 2 behind it), so it refuses before stopping anything
+        // and the desktop goes on in gala-next untouched: the held key's
+        // release comes from the keyboard, input reaches the window.
+        name: "handover_desk_downgrade_refused",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  handover_image=kernel-gala run=handover_desk_test.exe args=refused",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover: refused: the next kernel (gala) reads",
+            "handover_desk_test: not handed over (refused)",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // handover_desk on the machine's screen (UEFI's framebuffer, the
+        // Console presenter): the next kernel attaches its console without
+        // drawing, so the screen keeps the desktop's last frame through
+        // the pause (no splash), then the desktop is drawn again in place.
+        // SCREEN_SCENARIOS reads the red window before and at the next
+        // kernel's first word about the screen. No input is injected (the
+        // Console presenter's desktop takes none from a program).
+        name: "handover_desk_screen",
+        cmdline: "qemu_exit as=system wallpaper=night handover=1 run=handover_desk_test.exe \
+                  args=screen",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "console: the screen keeps the desktop's last frame",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: messages, timer and held key came across",
+            "xtask: screen ok",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // R9 (d): a handover to a newer kernel build with a changed state
         // format (the `handover_next` build, shipped as the boot module
         // kernel-next: PROCESSES version 4 with a new field, the new WRITER
@@ -16419,7 +16534,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 40 section kinds; with programs)",
+             extended state 0xe7, 43 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -16470,14 +16585,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds; with programs)",
+             extended state 0xe7, 42 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds)",
+             extended state 0xe7, 42 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -22728,6 +22843,9 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_upgrade", "handover_k32_test"),
     ("handover_upgrade_uefi", "handover_k32_test"),
     ("handover_downgrade_refused", "handover_k32_test"),
+    ("handover_desk_upgrade", "handover_desk"),
+    ("handover_desk_downgrade_refused", "handover_desk"),
+    ("handover_desk_screen", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),
@@ -29906,6 +30024,25 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         },
     ),
     ("gui_test", GUI_TEST_SCREEN),
+    (
+        // handover_desk_test's red window, its client area from (101,
+        // 133) (user/handover_desk_test): shown before the handover, still
+        // there once the next kernel has its console (the screen kept, no
+        // splash). The click after it is the window's to see (the program
+        // ends right after, and QEMU with it).
+        "handover_desk_screen",
+        ScreenCheck {
+            marker: "handover_desk_test: window shown",
+            steps: &[
+                ScreenStep { after: "", input: &[], pixels: &[PixelCheck::At(121, 153, 0xff0000)] },
+                ScreenStep {
+                    after: "console: the screen keeps the desktop's last frame",
+                    input: &[],
+                    pixels: &[PixelCheck::At(121, 153, 0xff0000)],
+                },
+            ],
+        },
+    ),
     ("paint_thread_test", PAINT_THREAD_SCREEN),
     // The same program on an installed disk at the memory floor.
     ("memory_floor", PAINT_THREAD_SCREEN),

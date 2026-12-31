@@ -183,13 +183,24 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     let framebuffer = info.framebuffer.take();
     log_screen(crate::display::BOOT_SCREEN.lock().as_ref(), cmdline.flag("noscreen"));
     if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
+        let text = cmdline.flag("bootlog");
+        // A handover from a desktop on the screen: the screen keeps its
+        // last frame until the desktop is shown again (no splash between).
+        let hold = !text && handover::desktop_on_screen(&info);
         console::attach_framebuffer(
             fb,
             concat!("gala-os ", env!("CARGO_PKG_VERSION"), "  |  qal'a  |  Built in Saudi"),
             // `bootlog`: the log's text instead of the splash.
-            cmdline.flag("bootlog"),
+            text,
+            hold,
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
+        if hold {
+            info!(
+                "console: the screen keeps the desktop's last frame from the previous kernel \
+                 until the desktop is shown again (no splash)"
+            );
+        }
     }
 
     if summary.usable_bytes == 0 {
@@ -407,21 +418,8 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // C: is made: what is older is made again by the next kernel's boot (a
     // kernel handover reopens the programs' files).
     nt::file::mark_boot_done();
-    // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
-    handover::resume_programs(&info);
-    // `handover=<n>`: programs may ask for a handover (GalaRequestHandover).
-    let handover_requests = if handover::wanted(&cmdline) {
-        match nt::syscalls::allow_handover_requests() {
-            Ok(event) => Some(event),
-            Err(e) => {
-                error!("handover: cannot take requests: {e:?}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
+    // How desktops are shown, before the programs a handover carried go
+    // on: their desktops are shown again as they come back.
     // The desktop's wallpaper (`wallpaper=<name>`, else one at random).
     nt::desktop::choose_wallpaper(cmdline.value("wallpaper"));
     // `linux_mirror=<base URL>` (percent-encoded): the start menu's Linux
@@ -457,6 +455,21 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         nt::desktop::set_server_profile();
         info!("profile: server (no desktop, no console windows)");
     }
+    // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
+    handover::resume_programs(&info);
+    // `handover=<n>`: programs may ask for a handover (GalaRequestHandover).
+    let handover_requests = if handover::wanted(&cmdline) {
+        match nt::syscalls::allow_handover_requests() {
+            Ok(event) => Some(event),
+            Err(e) => {
+                error!("handover: cannot take requests: {e:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     nt::syscalls::set_trace(cmdline.flag("trace"));
     // `conpty=trace`: pseudo consoles log their VT traffic (nt::conhost).
     nt::conhost::set_tracing(cmdline.value("conpty") == Some("trace"));

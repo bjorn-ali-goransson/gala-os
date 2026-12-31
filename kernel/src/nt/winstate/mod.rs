@@ -488,6 +488,22 @@ pub struct State<X> {
     /// framed windows maximized when shown and kept so, nothing
     /// minimized; None outside kiosk mode.
     pub kiosk: Option<u64>,
+    /// Keys down that went to a window (`key_to_active`), with the
+    /// window: a kernel handover sends their WM_KEYUP before it goes
+    /// (`carry`), so no program is left with a key held for ever.
+    held: Vec<HeldKey>,
+    /// Keys whose WM_KEYUP a kernel handover sent already: the device's
+    /// own release, when it comes, goes nowhere (once).
+    swallowed: Vec<u8>,
+}
+
+/// A key held down and where it went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldKey {
+    pub vk: u8,
+    pub scan: u8,
+    pub extended: bool,
+    pub window: u32,
 }
 
 /// How long input may wait untaken before its program is "Not
@@ -545,6 +561,8 @@ impl<X: Default> State<X> {
             input_dropped: 0,
             waiting: Vec::new(),
             kiosk: None,
+            held: Vec::new(),
+            swallowed: Vec::new(),
         }
     }
 
@@ -1206,7 +1224,23 @@ impl<X: Default> State<X> {
     /// packs it (repeat 1, scan code, extended bit, context and transition
     /// bits). Nothing without an active window.
     pub fn key_to_active(&mut self, vk: u8, scan: u8, extended: bool, down: bool, alt: bool) {
+        // A release a kernel handover already sent (`carry`) goes nowhere.
+        if let Some(at) = self.swallowed.iter().position(|&k| k == vk) {
+            self.swallowed.swap_remove(at);
+            if !down {
+                return;
+            }
+        }
         let Some(id) = self.active else { return };
+        if down {
+            if !self.held.iter().any(|k| k.vk == vk) {
+                // Without the memory to note it, a handover sends no
+                // release for it (never a release that was not held).
+                let _ = self.held.try_push(HeldKey { vk, scan, extended, window: id });
+            }
+        } else {
+            self.held.retain(|k| k.vk != vk);
+        }
         let mut lparam = 1u64 | u64::from(scan) << 16 | u64::from(extended) << 24;
         if alt {
             lparam |= 1 << 29;
@@ -1584,6 +1618,250 @@ fn note_left(title: &[u16], how: &str) {
     }
     #[cfg(test)]
     let _ = (title, how);
+}
+
+/// A top-level window as data (a kernel handover): `Window` without the
+/// compositor's own data, which the next kernel draws again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedWindow {
+    pub id: u32,
+    pub owner: u64,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub visible: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub docked: bool,
+    pub client: Vec<u32>,
+    pub title: Vec<u16>,
+    pub program: Vec<u16>,
+    pub popup: bool,
+    pub frameless: bool,
+    pub icon: Vec<u32>,
+    pub small_icon: Vec<u32>,
+    pub unsnapped: Option<(i32, i32, u32, u32)>,
+    pub look: u32,
+    pub text_focus: bool,
+}
+
+/// A desktop's window state as data (a kernel handover, ARCHITECTURE
+/// "Desktops across a handover"), listeners' events as `O`. Not carried:
+/// the damage (the next kernel draws the desktop whole), the recent
+/// input notes (the state dump's; the next kernel's start empty) and the
+/// processes to wake (every owner with input waiting is woken).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Carried<O> {
+    pub windows: Vec<CarriedWindow>,
+    pub next_id: u32,
+    pub live: bool,
+    pub screen: (i64, i64),
+    pub active: Option<u32>,
+    pub captured: Option<u32>,
+    pub popup_grab: Option<u32>,
+    pub input: Vec<InputEvent>,
+    pub listeners: Vec<(u64, O)>,
+    pub hovered: Option<u32>,
+    pub input_dropped: u64,
+    pub waiting: Vec<(u64, u64)>,
+    pub kiosk: Option<u64>,
+    /// Keys whose WM_KEYUP is in `input` (sent by the handover) and whose
+    /// device release is to go nowhere.
+    pub swallowed: Vec<u8>,
+}
+
+impl<O> Carried<O> {
+    /// The same with every listener's event turned into a `P`.
+    pub fn map<P>(
+        self,
+        mut f: impl FnMut(O) -> Result<P, NtStatus>,
+    ) -> Result<Carried<P>, NtStatus> {
+        let mut listeners = Vec::new();
+        for (owner, o) in self.listeners {
+            listeners.try_push((owner, f(o)?)).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(Carried {
+            windows: self.windows,
+            next_id: self.next_id,
+            live: self.live,
+            screen: self.screen,
+            active: self.active,
+            captured: self.captured,
+            popup_grab: self.popup_grab,
+            input: self.input,
+            listeners,
+            hovered: self.hovered,
+            input_dropped: self.input_dropped,
+            waiting: self.waiting,
+            kiosk: self.kiosk,
+            swallowed: self.swallowed,
+        })
+    }
+}
+
+/// Why a desktop's window state cannot be carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotCarried {
+    /// A process's windows are served by a kernel thread (the Wayland
+    /// server's), which a handover does not carry.
+    Served(u64),
+    NoMemory,
+}
+
+fn copy<T: Copy>(v: &[T]) -> Result<Vec<T>, NotCarried> {
+    let mut out = Vec::new();
+    out.try_extend_from_slice(v).map_err(|_| NotCarried::NoMemory)?;
+    Ok(out)
+}
+
+impl<X: Default> State<X> {
+    /// The state as data, with the keys held released: each one's
+    /// WM_KEYUP (WM_SYSKEYUP for Alt) queued for the window it went down
+    /// in, as Windows sends when input is taken away, so no program waits
+    /// for ever for a release the next kernel never sees. The live state
+    /// is left as it is (a refused handover changes nothing).
+    pub fn carry(&self) -> Result<Carried<ObjectRef>, NotCarried> {
+        let nomem = |_| NotCarried::NoMemory;
+        let mut windows = Vec::new();
+        for w in &self.windows {
+            windows
+                .try_push(CarriedWindow {
+                    id: w.id,
+                    owner: w.owner,
+                    x: w.x,
+                    y: w.y,
+                    w: w.w,
+                    h: w.h,
+                    visible: w.visible,
+                    minimized: w.minimized,
+                    maximized: w.maximized,
+                    docked: w.docked,
+                    client: copy(&w.client)?,
+                    title: copy(&w.title)?,
+                    program: copy(&w.program)?,
+                    popup: w.popup,
+                    frameless: w.frameless,
+                    icon: copy(&w.icon)?,
+                    small_icon: copy(&w.small_icon)?,
+                    unsnapped: w.unsnapped,
+                    look: w.look,
+                    text_focus: w.text_focus,
+                })
+                .map_err(nomem)?;
+        }
+        let mut listeners = Vec::new();
+        for (owner, l) in &self.listeners {
+            match l {
+                Listener::Event(e) => listeners.try_push((*owner, e.clone())).map_err(nomem)?,
+                Listener::Server(_) => return Err(NotCarried::Served(*owner)),
+            }
+        }
+        let mut input = copy(&self.input)?;
+        let mut swallowed = copy(&self.swallowed)?;
+        for k in &self.held {
+            let Some(owner) = self.window(k.window).map(|w| w.owner) else { continue };
+            let message = if k.vk == VK_MENU { WM_SYSKEYUP } else { WM_KEYUP };
+            let lparam = 1u64 | u64::from(k.scan) << 16 | u64::from(k.extended) << 24 | 3 << 30;
+            input
+                .try_push(InputEvent {
+                    owner,
+                    window: k.window,
+                    message,
+                    wparam: u64::from(k.vk),
+                    lparam,
+                    extra: 0,
+                })
+                .map_err(nomem)?;
+            if !swallowed.contains(&k.vk) {
+                swallowed.try_push(k.vk).map_err(nomem)?;
+            }
+        }
+        Ok(Carried {
+            windows,
+            next_id: self.next_id,
+            live: self.live,
+            screen: self.screen,
+            active: self.active,
+            captured: self.captured,
+            popup_grab: self.popup_grab,
+            input,
+            listeners,
+            hovered: self.hovered,
+            input_dropped: self.input_dropped,
+            waiting: copy(&self.waiting)?,
+            kiosk: self.kiosk,
+            swallowed,
+        })
+    }
+
+    /// Takes a carried state (the next kernel, before the programs' threads
+    /// start): every owner with input waiting is to be woken
+    /// (`take_wakes`), its frames and captions drawn again.
+    pub fn adopt(&mut self, c: Carried<ObjectRef>) -> Result<(), NtStatus> {
+        let nomem = |_| NtStatus::NO_MEMORY;
+        let mut windows = Vec::new();
+        for w in c.windows {
+            windows
+                .try_push(Window {
+                    id: w.id,
+                    owner: w.owner,
+                    x: w.x,
+                    y: w.y,
+                    w: w.w,
+                    h: w.h,
+                    visible: w.visible,
+                    minimized: w.minimized,
+                    maximized: w.maximized,
+                    docked: w.docked,
+                    client: w.client,
+                    title: w.title,
+                    program: w.program,
+                    popup: w.popup,
+                    frameless: w.frameless,
+                    icon: w.icon,
+                    small_icon: w.small_icon,
+                    unsnapped: w.unsnapped,
+                    look: w.look,
+                    text_focus: w.text_focus,
+                    chrome: X::default(),
+                })
+                .map_err(nomem)?;
+        }
+        let mut listeners = Vec::new();
+        for (owner, e) in c.listeners {
+            listeners.try_push((owner, Listener::Event(e))).map_err(nomem)?;
+        }
+        let mut woken: Vec<u64> = Vec::new();
+        for e in &c.input {
+            if !woken.contains(&e.owner) {
+                woken.try_push(e.owner).map_err(nomem)?;
+            }
+        }
+        self.windows = windows;
+        self.next_id = c.next_id.max(1);
+        self.live = c.live;
+        self.screen = c.screen;
+        self.active = c.active;
+        self.captured = c.captured;
+        self.popup_grab = c.popup_grab;
+        self.input = c.input;
+        self.listeners = listeners;
+        self.woken = woken;
+        self.hovered = c.hovered;
+        self.input_dropped = c.input_dropped;
+        self.waiting = c.waiting;
+        self.kiosk = c.kiosk;
+        self.held = Vec::new();
+        self.swallowed = c.swallowed;
+        self.listing_changed = true;
+        Ok(())
+    }
+
+    /// The keys held down that went to windows (the state dump, tests).
+    pub fn held_keys(&self) -> &[HeldKey] {
+        &self.held
+    }
 }
 
 #[cfg(test)]

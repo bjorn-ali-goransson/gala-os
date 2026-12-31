@@ -3998,6 +3998,27 @@ fn console() -> Option<crate::mm::heap::KArc<super::session::Desk>> {
 
 /// The wallpaper picture chosen at boot (`choose_wallpaper`).
 static PICTURE: IrqMutex<Option<Picture>> = IrqMutex::new(None);
+/// Its name ("drawn": the drawn one), which a kernel handover carries so
+/// the next kernel shows the same one where it was chosen at random.
+static PICTURE_NAME: IrqMutex<&'static str> = IrqMutex::new("drawn");
+
+/// How many kernel handovers the desktops came through (DESKTOPS version
+/// 2, `handover_next`: the stand-in for a changed state format).
+static HANDOVERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn handovers() -> u32 {
+    HANDOVERS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The desktops came through `n` handovers (the carried count).
+pub fn note_handovers(n: u32) {
+    HANDOVERS.fetch_max(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The wallpaper's name (`choose_wallpaper`): "drawn" for the drawn one.
+pub fn wallpaper_name() -> &'static str {
+    *PICTURE_NAME.lock()
+}
 
 /// The wallpapers gala ships and their files (THIRD_PARTY.md).
 const WALLPAPERS: [(&str, &str); 4] = [
@@ -4013,6 +4034,8 @@ const WALLPAPERS: [(&str, &str); 4] = [
 /// any, the drawn one.
 pub fn choose_wallpaper(choice: Option<&str>) {
     if choice == Some("drawn") {
+        *PICTURE.lock() = None;
+        *PICTURE_NAME.lock() = "drawn";
         return;
     }
     let mut present = [("", ""); WALLPAPERS.len()];
@@ -4036,6 +4059,7 @@ pub fn choose_wallpaper(choice: Option<&str>) {
         Some(p) => {
             crate::info!("desktop: wallpaper {name} ({} x {})", p.w, p.h);
             *PICTURE.lock() = Some(p);
+            *PICTURE_NAME.lock() = name;
         }
         None => crate::warn!("desktop: cannot load wallpaper {name}"),
     }
@@ -4593,6 +4617,205 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
         ),
     );
     Ok(was)
+}
+
+/// A notification area icon as data (a kernel handover).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedIcon {
+    pub owner: u64,
+    pub hwnd: u64,
+    pub uid: u32,
+    pub guid: Option<[u8; 16]>,
+    pub callback: u32,
+    pub version: u32,
+    pub hidden: bool,
+    pub show_tip: bool,
+    pub icon: Vec<u32>,
+    pub tip: Vec<u16>,
+}
+
+/// A session's desktop as data, for a kernel handover (ARCHITECTURE
+/// "Desktops across a handover"): its window state and what of shasha's
+/// own the user would miss: the pointer's place, the programs started
+/// from the start menu (by name: the next build's list may differ), the
+/// notification area's icons, and what showed it when it was not the
+/// console's (the console's is the local presenter, the next kernel's
+/// `presenter=` or screen). Not carried: the start menu and the
+/// taskbar's menu (closed), the card and a balloon (gone), the keys held
+/// (released, `winstate::State::carry`), the Wi-Fi flyout.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedShell<O> {
+    pub state: super::winstate::Carried<O>,
+    pub pointer: (i64, i64),
+    /// Their names (PROGRAMS' `name`), most recent first.
+    pub recent: Vec<Vec<u8>>,
+    pub tray: Vec<CarriedIcon>,
+    pub tray_focus: Option<(u64, u32)>,
+    /// What showed it (Kind's number) and its frame's size.
+    pub presenter: (u32, u32, u32),
+}
+
+impl<O> CarriedShell<O> {
+    /// The same with every object turned into a `P`.
+    pub fn map<P>(
+        self,
+        f: impl FnMut(O) -> Result<P, NtStatus>,
+    ) -> Result<CarriedShell<P>, NtStatus> {
+        Ok(CarriedShell {
+            state: self.state.map(f)?,
+            pointer: self.pointer,
+            recent: self.recent,
+            tray: self.tray,
+            tray_focus: self.tray_focus,
+            presenter: self.presenter,
+        })
+    }
+}
+
+/// Why a desktop cannot be carried now: something under way that the
+/// next kernel would not know how to finish (`Shell::carry`).
+pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
+    if d.buttons != 0 || d.drag.is_some() || d.resize.is_some() {
+        return Some("a mouse button held down on the desktop");
+    }
+    if d.touches.down.iter().any(Option::is_some) {
+        return Some("a finger on the touch screen");
+    }
+    if d.consent.is_some() || d.consent_answer.is_some() {
+        return Some("UAC's consent prompt up");
+    }
+    if !d.installs.is_empty() || !d.installers.is_empty() || !d.progress.is_empty() {
+        return Some("an install under way from the start menu");
+    }
+    if d.launch.is_some() || d.linux_launch.is_some() || d.wifi.launch.is_some() {
+        return Some("a program the start menu is starting");
+    }
+    if d.wifi.agent.is_some() {
+        return Some("the Wi-Fi agent's state on the taskbar (not carried yet)");
+    }
+    None
+}
+
+impl Shell {
+    /// The desktop as data (every program stopped): None when it is not
+    /// live (it has no windows); Err with why it cannot be carried now.
+    pub fn carry(&self) -> Result<Option<CarriedShell<ObjectRef>>, &'static str> {
+        let nomem = "out of memory";
+        let d = self.d.lock();
+        if !d.s.live {
+            return Ok(None);
+        }
+        if let Some(why) = carry_refusal(&d) {
+            return Err(why);
+        }
+        let state = d.s.carry().map_err(|e| match e {
+            super::winstate::NotCarried::Served(_) => {
+                "a Linux program's windows (served by the Wayland server)"
+            }
+            super::winstate::NotCarried::NoMemory => nomem,
+        })?;
+        let mut recent = Vec::new();
+        for &i in d.recent.iter().filter(|&&i| i != usize::MAX) {
+            if let Some(p) = PROGRAMS.get(i) {
+                let mut name = Vec::new();
+                name.try_extend_from_slice(p.name.as_bytes()).map_err(|_| nomem)?;
+                recent.try_push(name).map_err(|_| nomem)?;
+            }
+        }
+        let mut tray = Vec::new();
+        for i in &d.tray.icons {
+            let mut icon = Vec::new();
+            icon.try_extend_from_slice(&i.icon).map_err(|_| nomem)?;
+            let mut tip = Vec::new();
+            tip.try_extend_from_slice(&i.tip).map_err(|_| nomem)?;
+            tray.try_push(CarriedIcon {
+                owner: i.owner,
+                hwnd: i.hwnd,
+                uid: i.uid,
+                guid: i.guid,
+                callback: i.callback,
+                version: i.version,
+                hidden: i.hidden,
+                show_tip: i.show_tip,
+                icon,
+                tip,
+            })
+            .map_err(|_| nomem)?;
+        }
+        let (w, h) = d.presenter.size().unwrap_or((0, 0));
+        Ok(Some(CarriedShell {
+            state,
+            pointer: d.pointer,
+            recent,
+            tray,
+            tray_focus: d.tray.focus,
+            presenter: (d.presenter.kind() as u32, w, h),
+        }))
+    }
+}
+
+/// Takes a carried desktop (the next kernel, before the programs' threads
+/// start): its windows, their pixels and input, then made live as
+/// `ensure_live` makes a desktop live (the console's shown by the local
+/// presenter, with the keyboard and mouse), shown whole, and, for another
+/// session, given back a frame of the kind and size that showed it. The
+/// owners with input waiting are woken. Returns how many windows it has.
+pub fn adopt(shell: &Shell, c: CarriedShell<ObjectRef>) -> Result<usize, NtStatus> {
+    let nomem = |_| NtStatus::NO_MEMORY;
+    let (kind, fw, fh) = c.presenter;
+    let windows = c.state.windows.len();
+    let wakes = {
+        let mut d = shell.d.lock();
+        d.s.adopt(c.state)?;
+        // Made live here, at its presenter's size; the windows keep
+        // their places (set_screen keeps them).
+        d.s.live = false;
+        ensure_live(shell, &mut d)?;
+        let (sw, sh) = d.s.screen;
+        d.pointer = (c.pointer.0.clamp(0, (sw - 1).max(0)), c.pointer.1.clamp(0, (sh - 1).max(0)));
+        let mut recent = [usize::MAX; 4];
+        for (slot, name) in recent.iter_mut().zip(&c.recent) {
+            if let Some(i) = PROGRAMS.iter().position(|p| p.name.as_bytes() == name.as_slice()) {
+                *slot = i;
+            }
+        }
+        d.recent = recent;
+        let mut icons = Vec::new();
+        for i in c.tray {
+            icons
+                .try_push(tray::Icon {
+                    owner: i.owner,
+                    hwnd: i.hwnd,
+                    uid: i.uid,
+                    guid: i.guid,
+                    callback: i.callback,
+                    version: i.version,
+                    hidden: i.hidden,
+                    show_tip: i.show_tip,
+                    icon: i.icon,
+                    tip: i.tip,
+                })
+                .map_err(nomem)?;
+        }
+        d.tray.icons = icons;
+        d.tray.focus = c.tray_focus;
+        d.tray_changed();
+        d.taskbar_dirty = true;
+        d.refresh();
+        let (w, h) = d.s.screen;
+        d.s.damage.clear();
+        redraw(&mut d, Rect { x: 0, y: 0, w, h });
+        d.take_wakes()
+    };
+    signal(wakes);
+    let other = shell.session != super::session::active_console();
+    match Kind::from_number(u64::from(kind)) {
+        Some(k @ (Kind::Test | Kind::Remote)) if other && fw > 0 && fh > 0 && !is_bare() => {
+            attach(shell, k, Some((fw, fh)))?;
+        }
+        _ => {}
+    }
+    Ok(windows)
 }
 
 /// Serializes console switches (lock order: before any desktop's lock).
