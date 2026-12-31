@@ -214,6 +214,18 @@ Lines that tools and agents rely on:
   `section: pid N: view protection P refused: ...` for a caching
   modifier at map time: the answer is the program's, the line says why
   it got it.
+- `loader: x.exe (pid 4): kernel32.dll loaded for the process by its
+  startup, not by an import (...)`: ntdll's startup loaded kernel32 into
+  a process whose executable does not import it, as Windows does into
+  every process but a native one (`GalaStartupModule`; ARCHITECTURE "The
+  module graph"; scenario `noimport_test`), which is why a program that
+  imports nothing finds kernel32 and kernelbase in PEB.Ldr; a warning
+  `loader: x.exe (pid N): kernel32.dll, which the startup loads for the
+  process (...), did not load (status S): the process ends` when that
+  load fails (an image without kernel32, a kernel32 whose own imports do
+  not bind), beside the loader's `missing dll` or `load failed` row that
+  names the DLL. A process whose executable imports kernel32 itself
+  gets no line.
 - `process x.exe (pid 4, session 1): starting at ..., personality nt`
   (with `, 32-bit x86 (WOW64)` for a 32-bit program; `wow64:` lines say
   which wow64.dll is used, or why a 32-bit program cannot start, e.g.
@@ -2792,16 +2804,21 @@ the process still runs (scenario `cxx_throw`, and ODT's setup.exe in
   as 12 frames to the stack's end with four of WWLIB's own handlers
   asked and declining, which is what moved ROADMAP OF's blocker from
   "our unwinder" to "what MSO decided to raise".
-- `vectored handlers: none registered; no top-level filter is set`, or
-  `vectored handlers: 2 asked before the frames, 1 after, none taking
+- `vectored handlers: none registered; a top-level filter is set (asked
+  after this report)`, or `vectored handlers: 2 asked before the frames, 1 after, none taking
   it; a top-level filter is set (asked after this report)`: the handlers
   outside the frames. A program that registered none leaves the same
   frames behind as one whose handlers all declined, and which of the two
   it is decides where to look -- whether to read the frames' own code or
   to look for a handler somewhere else entirely. The filter is asked
   only after this report is written, so the line says there is one, not
-  what it did. Scenarios `crash_raise` (nothing registered anywhere) and
-  `crash_vectored` (two vectored handlers, a continue handler, each
+  what it did. Every process but a native one has one, kernel32's
+  UnhandledExceptionFilter (ntdll's startup loads kernel32, as Windows'
+  does: ARCHITECTURE "The module graph"), whether or not the program set
+  a filter of its own behind it with SetUnhandledExceptionFilter, which
+  the line does not tell apart; `no top-level filter is set` is a native
+  process's. Scenarios `crash_raise` (nothing registered by the program)
+  and `crash_vectored` (two vectored handlers, a continue handler, each
   passing it on).
 - The exception's parameters, when nothing below explains them (an
   access violation, a delay load and a C++ throw have lines of their

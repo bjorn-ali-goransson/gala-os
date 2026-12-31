@@ -4362,6 +4362,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f5a, 0x7f5b | GalaRequestHandover, GalaHandoverPause | "Kernel handover" |
 | 0x7f5c | GalaUnhandledException | OBSERVABILITY "Crash reports (programs)" |
 | 0x7f5d | GalaHandledException | OBSERVABILITY "Handled exceptions" |
+| 0x7f5f | GalaStartupModule | "The module graph" (kernel32 loaded for the process, not by an import) |
 | 0x7f5e | GalaUpdate | "The updater" |
 | 0x7fa0-0x7fa5 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum | "Window stations and desktops" |
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
@@ -7741,19 +7742,37 @@ function, so each crate's `build.rs` pins the name on the link command
 line (`/INCLUDE:__imp_<function>`); the linker drops an import whose only
 reference is a static it also drops.
 
-kernel32 imports kernelbase, as Windows' does, so kernelbase is in every
-process that has kernel32 (on Windows every process but a native one:
-winpthreads names its threads with
+kernel32 is in every process but a native one (subsystem NATIVE), as on
+Windows, whose process startup loads it whatever the executable imports:
+ntdll's startup loads it before the executable's imports
+(`load_kernel32` in user/testntdll; "ntdll: the loader"), so a program
+whose import table is empty (gala's ntrt test programs) finds it too,
+and its DllMain has run before the program's entry point (it gives ntdll
+its UnhandledExceptionFilter: `noimport_test`). kernel32 imports
+kernelbase, as Windows' does, so kernelbase is in every process that has
+kernel32 (winpthreads names its threads with
 GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),
 "SetThreadDescription")): after kernel32 in load order and initialized
-before it, so a program that imports kernel32 sees itself, ntdll,
-kernel32 and kernelbase first in load order (`kernel32_test`). gala's
-kernel32 does call it: its QueryUnbiasedInterruptTime is kernelbase's
+before it, so every such program sees itself, ntdll, kernel32 and
+kernelbase first in load order, imports or not (`kernel32_test`,
+`noimport_test`). gala's kernel32 does call it: its
+QueryUnbiasedInterruptTime is kernelbase's
 QueryUnbiasedInterruptTimePrecise, the one reading of the interrupt time
-in user mode. Unlike Windows, a program that imports nothing (most of
-gala's ntrt test programs) gets ntdll alone: gala's loader maps what the
-import tables name and does not load kernel32 into every process (ROADMAP
-KB).
+in user mode. The 32-bit ntdll does the same with SysWOW64's kernel32 in
+a WOW64 process; the 64-bit ntdll's startup does not run there (the
+main thread starts in wow64.dll), so a WOW64 process has no 64-bit
+kernel32, as on Windows. A process whose executable does not import
+kernel32 itself says so in the log (`loader: x.exe (pid N): kernel32.dll
+loaded for the process by its startup, not by an import`,
+`GalaStartupModule`, 0x7f5f), and a failed load ends the process as a
+missing import does, with a warning naming the startup's load beside the
+loader's `missing dll` or `load failed` row. Because of that load an
+image with gala's ntdll and no kernel32 is one in which no program
+starts, so `extra_modules` adds kernel32 wherever a scenario ships ntdll
+(the 32-bit one wherever it ships the 32-bit ntdll), and gala in
+WebAssembly's page bundle carries it for every program (`program_dlls`).
+gala has no native programs, so the native case (ntdll alone, from the
+executable's optional header Subsystem 1) has no test yet.
 
 gala has no 32-bit rpcrt4 yet, so the 32-bit (SysWOW64) builds go without
 it and a 32-bit program finds no rpcrt4 in the graph until that DLL is
@@ -7783,7 +7802,9 @@ reads like a gap in the DLL and not a gap in the list.
 `user/testntdll` (`loader_test`, `import_test`, `tls_test`).
 
 - **Startup**: `LdrInitializeThunk` creates the process heap first
-  (PEB.ProcessHeap, +0x30), binds the executable's imports, runs TLS
+  (PEB.ProcessHeap, +0x30), loads kernel32 (and with it kernelbase)
+  unless the executable is a native one ("The module graph"), binds the
+  executable's imports, runs TLS
   callbacks and DLL entry points, and ends with NtContinue(TestAlert), so
   APCs queued during initialization run before the entry point. DllMain
   gets a non-NULL lpvReserved (the initial CONTEXT) for DLLs loaded with
