@@ -4,7 +4,8 @@ The design reference: per subsystem what it is, where the code is, how it
 works, its invariants and its limits. Goals and scope are in
 `PROJECT_BRIEF.md`, status and plans in `ROADMAP.md`, how to work in
 `WORKFLOW.md`; the security model is `SECURITY.md`, logging and events
-`OBSERVABILITY.md`, gala-um `GALA_UM.md`.
+`OBSERVABILITY.md`, gala-um `GALA_UM.md`,
+gala micro `GALA_MICRO.md`.
 
 ## Layout
 
@@ -72,6 +73,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   <dll>/                gala's system DLLs ("gala's system DLLs" below)
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
+micro/                  gala micro: a kernel of its own for a microcontroller (docs/GALA_MICRO.md) [unsafe allowed in src/board]
 kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
 kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
 wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]

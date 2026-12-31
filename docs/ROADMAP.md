@@ -8128,8 +8128,8 @@ Next, in this order:
    would mean that the controller gives data before the event that
    encrypts it.
 3. **Speed**: Edit draws a key in more than a second.
-4. **The documents**: `docs/GALA_MICRO.md` with the design and the limits,
-   and gala micro's part of ARCHITECTURE, WORKFLOW and OBSERVABILITY.
+4. **The documents**: `docs/GALA_MICRO.md` has the design, the commands and
+   the log; it changes with the translator.
 5. **The website's section** (`micro` in `web/src/content.ts`) says what
    the emulator shows; a real board and the image change it.
 6. **The web version**, once the above is done (the owner): the same

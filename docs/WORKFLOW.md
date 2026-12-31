@@ -2143,6 +2143,17 @@ first when the cache has none (about 8 minutes on 4 CPUs).
   move to the same version, `lx-expect --record` records the Linux
   transcript, and `llama_win_vulkan` must give its tokens.
 
+### gala micro
+
+The kernel for microcontrollers (`micro/`) has its own tests: on the host
+(`cargo test -p gala_micro -p x64emu`), in QEMU (`cargo xtask micro-test`)
+and in an emulator of the Raspberry Pi Pico 2 W's chip (`cargo xtask
+micro-test --rp2350`, `cargo xtask micro-demo`). `cargo xtask test` does
+not run them; CI's job `micro` does. docs/GALA_MICRO.md has the commands
+and what they need. A change of `kernel/x64emu` reaches it too. To compare
+speeds, compare the `worked` lines of `micro-test --rp2350 edit`: the
+emulator gives the same times in every run.
+
 ### gala-um
 
 gala-um runs the real NT layer (the kernel crate with `--features
