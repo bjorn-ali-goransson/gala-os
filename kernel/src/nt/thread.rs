@@ -2729,11 +2729,15 @@ mod tests {
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 while !done.load(Ordering::Acquire) {
-                    if let Some((number, read)) = call.get() {
-                        assert_eq!(read.to_words(), regs(u64::from(number)).to_words());
+                    let found = call.get();
+                    if let Some((number, read)) = &found {
+                        assert_eq!(read.to_words(), regs(u64::from(*number)).to_words());
                         met.fetch_add(1, Ordering::Relaxed);
                     }
                     looks.fetch_add(1, Ordering::Release);
+                    if found.is_some() {
+                        std::thread::yield_now(); // the writer may wait for the look
+                    }
                 }
             });
             for n in 1..=LONG * 64 {
