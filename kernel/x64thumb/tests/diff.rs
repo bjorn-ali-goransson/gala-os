@@ -353,7 +353,8 @@ fn a_loop_stays_in_generated_code() {
     let s = &b.jit.stats;
     println!("{} cycles, {s:?}", b.cycles);
     assert!(s.left.iter().sum::<u32>() < 60, "{s:?}");
-    assert!(b.cycles < 90_000 * 12, "{} cycles", b.cycles);
+    // (Half of these instructions reach memory, each through its checks.)
+    assert!(b.cycles < 90_000 * 20, "{} cycles", b.cycles);
 }
 
 #[test]

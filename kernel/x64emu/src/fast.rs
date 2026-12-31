@@ -15,12 +15,12 @@
 //!
 //! Compatibility mode and single steps (TF) are `run`'s alone.
 
-use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDX, RSP};
+use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDI, RDX, RSI, RSP};
 use crate::decode::{
     ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_here, decode_in,
 };
 use crate::exec::{Linear, run, step_counted};
-use crate::flags::{CF, Flags, OF, Op, STATUS, TF, parity};
+use crate::flags::{CF, DF, Flags, OF, Op, STATUS, TF, parity};
 use crate::single;
 
 /// Memory nothing else changes while the interpreter runs: one processor
@@ -112,6 +112,9 @@ pub enum Kind {
     PushM,
     PopR,
     Leave,
+    /// MOVS and STOS without a prefix: `op` is log2 of the size.
+    Movs,
+    Stos,
     Jcc,
     Jmp,
     Call,
@@ -495,6 +498,12 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
             0x90..=0x97 => (kind, reg, rm) = (by(XchgRR4, XchgRR8)?, 0, i.op_reg().into()),
             0x98 => kind = by(Cwde, Cdqe)?,
             0x99 => kind = by(Cdq, Cqo)?,
+            0xa4 | 0xa5 | 0xaa | 0xab
+                if i.rep == 0 && i.seg == Seg::None && i.pfx & ADDRSIZE == 0 =>
+            {
+                kind = if i.op < 0xaa { Movs } else { Stos };
+                op = if low { 0 } else { size.ilog2() };
+            }
             0xa8 | 0xa9 => {
                 (kind, rm, op, value) = (nby(TestRIN, TestRI4, TestRI8)?, 0, wide, imm);
             }
@@ -1471,6 +1480,28 @@ fn rare<B: Local>(c: &mut Cpu, bus: &mut B, d: Fields, high: u32) -> Option<()> 
                 _ => (d.reg(), load_n!()),
             };
             set_n!(to, v & d.mask_n());
+        }
+        Movs | Stos => {
+            if c.flags.bits & DF != 0 {
+                return None;
+            }
+            let (from, to) = (gpr!(RSI), gpr!(RDI));
+            macro_rules! one {
+                ($t:ty) => {{
+                    let v = if d.kind == Movs { load!($t, from) } else { gpr!(RAX) as $t };
+                    *get!(bus.at_mut::<{ size_of::<$t>() }>(to)) = v.to_le_bytes();
+                }};
+            }
+            match d.op() {
+                0 => one!(u8),
+                1 => one!(u16),
+                2 => one!(u32),
+                _ => one!(u64),
+            }
+            gpr!(RDI) = to.wrapping_add(1 << d.op());
+            if d.kind == Movs {
+                gpr!(RSI) = from.wrapping_add(1 << d.op());
+            }
         }
         Leave => {
             let bp = gpr!(RBP);

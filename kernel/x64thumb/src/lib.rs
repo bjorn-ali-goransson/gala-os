@@ -105,6 +105,20 @@ pub struct Stats {
     pub refused: u32,
 }
 
+/// The instructions done before a BL in a block, the place of the one it
+/// belongs to, and the flags there.
+type Found = (u16, u16, Pend);
+
+#[derive(Clone, Copy)]
+struct Known {
+    /// Behind the BL, while `Jit::generation` is this.
+    from: u32,
+    generation: u32,
+    found: Found,
+}
+
+const KNOWN: usize = 4;
+
 #[repr(C, align(16))]
 pub struct Jit {
     pub ctx: Context,
@@ -127,6 +141,9 @@ pub struct Jit {
     pages: [u32; 8],
     /// Counts the times blocks went.
     generation: u32,
+    /// What `until` found last, for a program that comes back to a page
+    /// that is never at hand (the clock in KUSER_SHARED_DATA).
+    known: [Option<Known>; KNOWN],
     scratch: Scratch,
     pub stats: Stats,
 }
@@ -233,6 +250,7 @@ impl Jit {
             empty: 0,
             pages: [0; 8],
             generation: 0,
+            known: [None; KNOWN],
             scratch: Scratch::NEW,
             stats: Stats {
                 blocks: 0,
@@ -808,12 +826,18 @@ fn generated<H: Host>(cpu: &mut Cpu, bus: &mut H, left: &mut i32) -> Result<Afte
                     continue;
                 }
             }
-            let Some((sofar, place, flags)) = until(bus, rip, most, frame, start, at) else {
+            let slot = from as usize / 2 % KNOWN;
+            let known = bus.jit().and_then(|(jit, _)| jit.known[slot]);
+            let known = known.filter(|k| k.from == from && k.generation == generation);
+            let found = known.map(|k| k.found);
+            let found = found.or_else(|| until(bus, rip, most, frame, start, at));
+            let Some((sofar, place, flags)) = found else {
                 // (Its instructions are there: `written` sees to that.)
                 return Err(Exit::Budget);
             };
             let Some((jit, _)) = bus.jit() else { return Ok(After::Nothing) };
             jit.stats.refused += 1;
+            jit.known[slot] = Some(Known { from, generation, found: (sofar, place, flags) });
             flags.keep(&mut jit.ctx);
             (sofar, place, 0)
         };
@@ -855,7 +879,7 @@ fn until<H: Host>(
     frame: usize,
     start: usize,
     at: usize,
-) -> Option<(u16, u16, Pend)> {
+) -> Option<Found> {
     let n = decode(bus, rip, most.min(LONGEST), true)?;
     let (jit, _) = bus.jit()?;
     let mut until = Until { at: at - start, found: None };

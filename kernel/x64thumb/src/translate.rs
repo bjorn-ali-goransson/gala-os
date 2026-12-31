@@ -333,7 +333,7 @@ fn leaves(d: &Fields) -> bool {
 fn native(d: &Fields, need: bool) -> bool {
     use Kind::*;
     match d.kind {
-        Slow | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => false,
+        Slow | Movs | Stos | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => false,
         AluRR4 | AluRR8 | AluRI4 | AluRI8 | AluRM4 | AluRM8 => !need || !matches!(d.op(), 2 | 3),
         AluMR4 | AluMR8 | AluMI4 | AluMI8 | AluRRN | AluRIN | AluRMN | AluMRN | AluMIN => {
             !matches!(d.op() & 7, 2 | 3)
@@ -1940,7 +1940,7 @@ impl<'a> T<'a> {
                 self.elsewhere(reg);
             }
             // `native` says no.
-            Slow | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => return self.odd(d),
+            Slow | Movs | Stos | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => return self.odd(d),
         }
         self.done += 1;
         true
