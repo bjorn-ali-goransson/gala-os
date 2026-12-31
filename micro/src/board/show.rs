@@ -43,7 +43,7 @@ pub fn run((pool, cache): Memory<'_>) -> ! {
             terminal.write(CLEAN);
             let mut bar = Bar::new(&mut terminal, 520).log_apart();
             // The bar shows the pool as nobody's meanwhile.
-            bar.memory("nothing", 0, pool.len());
+            bar.memory("", 0, pool.len());
             caption(&mut bar, scene.caption, before.take());
             if bar.stopped() {
                 return false;

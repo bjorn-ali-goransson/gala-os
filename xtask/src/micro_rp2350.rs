@@ -120,6 +120,7 @@ pub fn demo(args: &[String]) -> Result {
         }
     }
     let programs = micro::programs(vec!["edit".into(), "busybox".into()])?;
+    micro::check_edit()?;
     let dir = target_dir().join("micro");
     fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
     let file = dir.join("gala-micro-demo.uf2");
@@ -160,7 +161,7 @@ const DEMO_END: &str = "micro: demo: the round is over";
 
 /// What a person must see in a round, one after the other.
 const DEMO_SHOWS: &[&str] = &[
-    "Next: Edit",
+    "Next: Microsoft Edit",
     "This file was in flash.",
     "program.",
     "Save",

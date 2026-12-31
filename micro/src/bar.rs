@@ -293,7 +293,11 @@ impl<'p, P: Platform> Bar<'p, P> {
         for i in 0..GAUGE {
             let _ = row.write_str(if i < full { "#" } else { "." });
         }
-        let _ = write!(row, "] {name} uses {} KB", kib(self.used));
+        let _ = row.write_str("]");
+        // Between the programs there is none.
+        if !name.is_empty() {
+            let _ = write!(row, " {name} uses {} KB", kib(self.used));
+        }
         let text = core::str::from_utf8(&row.text).unwrap_or("");
         let last = ROWS + 1;
         // Absolute rows and plain letters, whatever the program has set

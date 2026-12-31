@@ -82,7 +82,7 @@ pub const SCENES: &[Scene] = &[
             "A small kernel that runs x64 programs on a microcontroller",
             "with 520 KB of RAM. The last row shows what is free.",
             "",
-            "Next: Edit, a Windows program, built from Microsoft's source",
+            "Next: Microsoft Edit, a Windows program, Microsoft's own file",
             "",
             "It types by itself. Press any key in it, and it is yours.",
         ],

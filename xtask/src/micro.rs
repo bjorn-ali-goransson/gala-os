@@ -162,10 +162,8 @@ pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
             let built = || root().join("target/micro/busybox");
             (file.unwrap_or_else(built), ": micro/busybox.sh builds it")
         } else if name == EDIT {
-            let file = std::env::var_os("GALA_EDIT_EXE").map(PathBuf::from);
-            let there = || root().join("target/micro/edit.exe");
             let how = ": Microsoft Edit's, of github.com/microsoft/edit/releases (GALA_EDIT_EXE)";
-            (file.unwrap_or_else(there), how)
+            (edit_file(), how)
         } else {
             (root().join(format!("user/bin/{name}.exe")), "")
         };
@@ -174,6 +172,29 @@ pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
         }
     }
     Ok(programs)
+}
+
+fn edit_file() -> PathBuf {
+    let there = || root().join("target/micro/edit.exe");
+    std::env::var_os("GALA_EDIT_EXE").map_or_else(there, PathBuf::from)
+}
+
+/// The `edit.exe` of Microsoft's signed release 2.1.0 for x64.
+const EDIT_SHA256: &str = "4b168d48bbf3b3691e0c858c56b1d3eb974c13fe4cbbeeffa55ddc98673e8f87";
+
+/// The demonstration tells people that Edit is Microsoft's own file: it is
+/// made with no other. (`micro-test` takes any build of Edit.)
+pub fn check_edit() -> Result {
+    let file = edit_file();
+    let bytes = std::fs::read(&file).map_err(|e| format!("reading {file:?}: {e}"))?;
+    let found = tuf::hex(&crate::sha256::digest(&bytes));
+    if found != EDIT_SHA256 {
+        return Err(format!(
+            "micro-demo: {file:?} is not the edit.exe of Microsoft's release 2.1.0 for x64: \
+             SHA-256 {found}, not {EDIT_SHA256}"
+        ));
+    }
+    Ok(())
 }
 
 /// Failures the command must notice, and the kernel explain: one build,

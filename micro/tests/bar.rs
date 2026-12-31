@@ -19,6 +19,13 @@ fn shows_the_free_ram() {
 }
 
 #[test]
+fn names_no_program_when_none_runs() {
+    let mut t = Screen::new(ROWS + 1);
+    Bar::new(&mut t, 520).memory("", 0, 100);
+    assert_eq!(t.text(24), " FREE RAM 400 KB of 520 KB [#####...............]");
+}
+
+#[test]
 fn a_real_program_scrolls_above_it() {
     let exe = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/bin/thread_test.exe");
     let exe = std::fs::read(exe).unwrap();
