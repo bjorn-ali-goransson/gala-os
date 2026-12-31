@@ -62,6 +62,7 @@ mod lx_expect;
 mod mesa;
 mod micro;
 mod micro_rp2350;
+mod micro_web;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
@@ -4961,6 +4962,9 @@ commands:
   micro-demo   write target/micro/gala-micro-demo.uf2, on which Edit, vi and
                Mines run by themselves for ever, and run a round of it in the emulator:
                micro-demo [--only=text|mines] [--no-screen] [--no-run]
+  micro-web    the same for a browser, as the website publishes it (module, loader,
+               programs, licences, manifest.json; vi if micro/busybox.sh was run):
+               micro-web <dir>
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
@@ -5181,6 +5185,7 @@ fn main() -> ExitCode {
         Some("mesa") => mesa::cli(&args[1..]),
         Some("micro-test") => micro::cli(&args[1..]),
         Some("micro-demo") => micro_rp2350::demo(&args[1..]),
+        Some("micro-web") => micro_web::page(&args[1..]),
         Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),

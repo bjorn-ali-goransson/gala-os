@@ -1,3 +1,4 @@
+import { createContext, useContext } from "react";
 import {
   browser,
   componentGroups,
@@ -11,6 +12,8 @@ import {
   linuxPrograms,
   liveCapabilities,
   micro,
+  microPage,
+  microSteps,
   planned,
   repoTools,
   report,
@@ -28,7 +31,7 @@ import {
 import { CoverageBody } from "./Coverage";
 import { RoadmapBody } from "./Roadmap";
 import { Flow, LayerStack, Progress, TestLoop, WindowPaths } from "./Diagrams";
-import { Both, LangProvider, localize, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
+import { Both, LangProvider, localize, microPath, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
 import { Section } from "./Section";
 
 
@@ -107,8 +110,20 @@ function MicroSection() {
   const lang = useLang();
   const t = useT();
   const m = localize(lang, micro);
+  const page = useContext(MicroPublished);
   return (
     <Section id="micro" title={m.title} intro={m.intro}>
+      {page && (
+        <div className="try-teaser">
+          <div>
+            <h3>{t(microPage.title)}</h3>
+            <p>{t(microPage.teaser)}</p>
+          </div>
+          <a className="btn" href={microPath[lang]}>
+            {t(microPage.link)}
+          </a>
+        </div>
+      )}
       <div className="shots micro-shots">
         {m.shots.map((s) => (
           <figure key={s.src}>
@@ -132,7 +147,7 @@ function MicroSection() {
       <div className="twocol">
         <div>
           <h3>{t("Where it stands")}</h3>
-          <Progress steps={m.steps} />
+          <Progress steps={localize(lang, microSteps(page))} />
         </div>
         <div>
           <div className="usb-needs">
@@ -242,10 +257,15 @@ function ReportPart() {
 }
 
 /** The page in `lang`. */
-export function App({ lang }: { lang: Lang }) {
+/** Whether gala micro's page is part of this site (prerender.mjs). */
+const MicroPublished = createContext(false);
+
+export function App({ lang, micro }: { lang: Lang; micro: boolean }) {
   return (
     <LangProvider lang={lang}>
-      <Page />
+      <MicroPublished.Provider value={micro}>
+        <Page />
+      </MicroPublished.Provider>
     </LangProvider>
   );
 }

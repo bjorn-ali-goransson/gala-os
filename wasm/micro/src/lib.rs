@@ -48,8 +48,16 @@ unsafe extern "C" {
     /// The next event of the pointer's: button and movement as in xterm's
     /// reports, x and y in the monitor's pixels, and whether it is pressed.
     fn pointer(to: *mut [u32; 4]) -> u32;
-    /// These rows of the picture changed (RGBA), and this is its text.
-    fn present(pixels: *const u32, first: usize, rows: usize, text: *const u8, len: usize);
+    /// These rows of the picture changed (RGBA), and this is its text;
+    /// `windows`: a program's window is up, which has a pointer of its own.
+    fn present(
+        pixels: *const u32,
+        first: usize,
+        rows: usize,
+        windows: bool,
+        text: *const u8,
+        len: usize,
+    );
     fn log(text: *const u8, len: usize);
     /// The kernel failed; the module traps next.
     fn died(text: *const u8, len: usize);
@@ -93,8 +101,8 @@ struct Tab {
     pixels: Vec<u32>,
     text: String,
     drawn: u64,
-    /// Something ran since the last frame.
-    dirty: bool,
+    /// When the last sleep ended.
+    woke: u64,
     /// The cursor does not blink.
     still: bool,
     /// Pages that hold tiles, the pool's last first, and where the last
@@ -146,7 +154,7 @@ impl Tab {
             pixels: vec![0; dvi::WIDTH * dvi::HEIGHT],
             text: String::new(),
             drawn: 0,
-            dirty: true,
+            woke: 0,
             still,
             tiles: (0, core::ptr::null_mut()),
             modes: Modes::default(),
@@ -155,7 +163,7 @@ impl Tab {
 
     /// A frame of the monitor's, line by line as its processor draws it.
     fn draw(&mut self, now: u64) {
-        (self.drawn, self.dirty) = (now, false);
+        self.drawn = now;
         let picture = SCREEN.has_picture();
         let (count, end) = self.tiles;
         let tiles: &[AtomicU32] = if count == 0 {
@@ -193,7 +201,8 @@ impl Tab {
             // SAFETY: both live across the call, which reads them.
             unsafe {
                 let text = self.text.as_bytes();
-                present(self.pixels.as_ptr(), first, last + 1 - first, text.as_ptr(), text.len());
+                let rows = last + 1 - first;
+                present(self.pixels.as_ptr(), first, rows, picture, text.as_ptr(), text.len());
             }
         }
     }
@@ -281,19 +290,20 @@ impl Platform for Tab {
         // SAFETY: `log` reads the bytes and is done with them.
         unsafe { log(bytes.as_ptr(), bytes.len()) };
     }
+    /// Never sleeps longer than to the next frame without having drawn what
+    /// there is: programs draw in the picture without a word.
     fn idle(&mut self, until: Option<u64>) {
         let now = self.now();
-        if now >= self.drawn + FRAME {
+        let next = if now >= self.drawn + FRAME {
             self.draw(now);
-        }
-        let blink = SCREEN.cursor().is_some() && !self.still && !SCREEN.has_picture();
-        let next = [
-            until,
-            self.dirty.then_some(self.drawn + FRAME),
-            blink.then_some((now / BLINK + 1) * BLINK),
-        ];
-        let next = next.into_iter().flatten().min();
+            let blinks = SCREEN.cursor().is_some() && !self.still && !SCREEN.has_picture();
+            blinks.then_some((now / BLINK + 1) * BLINK)
+        } else {
+            Some(self.drawn + FRAME)
+        };
+        let next = until.into_iter().chain(next).min();
         wait(next.map_or(f64::INFINITY, |t| t.saturating_sub(now) as f64 / MS));
+        self.woke = self.now();
     }
     fn read(&mut self, buf: &mut [u8]) -> usize {
         // SAFETY: `read` writes at most the buffer's length.
@@ -302,12 +312,11 @@ impl Platform for Tab {
             n => n.min(buf.len()),
         }
     }
-    /// Asked at each thread's turn: here a program that does not wait shows
-    /// its frames.
+    /// Asked at each thread's turn: here a program that has not slept for a
+    /// frame's time shows it.
     fn stopped(&mut self) -> bool {
-        self.dirty = true;
         let now = self.now();
-        if now >= self.drawn + FRAME {
+        if now >= self.drawn.max(self.woke) + FRAME {
             self.draw(now);
         }
         wanted() != 0

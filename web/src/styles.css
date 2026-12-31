@@ -1856,3 +1856,153 @@ button.btn:disabled {
 .try [hidden] {
   display: none !important;
 }
+
+/* gala micro's page (Micro.tsx, micro.ts). */
+.micro-page {
+  padding-block: 1rem 4rem;
+}
+.micro-page [hidden] {
+  display: none !important;
+}
+.micro-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.micro-page h1 {
+  margin: 1.5rem 0 0.5rem;
+  font-size: clamp(1.6rem, 5vw, 2.25rem);
+}
+.micro-page section {
+  max-width: 44rem;
+  margin-top: 2.5rem;
+}
+.micro-page li {
+  margin-block: 0.4rem;
+}
+.micro-lede {
+  max-width: 44rem;
+  color: var(--ink-soft);
+}
+.micro-stage {
+  max-width: 60rem;
+  margin: 1.5rem auto 0;
+}
+/* The monitor: left to right in every language. */
+.micro-screen {
+  position: relative;
+  direction: ltr;
+  aspect-ratio: 4 / 3;
+  width: min(100%, 960px, max(280px, (100dvh - 9rem) * 4 / 3));
+  margin-inline: auto;
+  border-radius: 6px;
+  background: #000;
+}
+.micro-screen canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.micro-screen canvas:focus-visible,
+.micro-screen:has(#field:focus) {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+/* What a phone's keyboard types into, unseen: 16 pixels, or the phone
+   zooms to it. */
+#field {
+  position: absolute;
+  inset-inline-start: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  font-size: 16px;
+  pointer-events: none;
+}
+.micro-start {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 1rem;
+  color: #c9d3e4;
+  font-size: 0.875rem;
+  text-align: center;
+}
+.micro-start p {
+  margin: 0;
+}
+.micro-start progress {
+  width: min(20rem, 80%);
+  accent-color: var(--accent);
+}
+.micro-status,
+.micro-help {
+  margin: 0.75rem 0;
+  min-height: 1.4em;
+  color: var(--ink-soft);
+  font-size: 0.875rem;
+  text-align: center;
+}
+.micro-status.bad {
+  padding: 0.6rem 0.9rem;
+  border-inline-start: 4px solid var(--building);
+  border-radius: 6px;
+  background: var(--building-soft);
+  color: var(--ink);
+  text-align: start;
+}
+.micro-choose,
+.micro-touch {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+}
+.micro-page .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.micro-touch {
+  margin-bottom: 0.75rem;
+}
+.micro-touch .btn {
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0.35rem 0.6rem;
+}
+@media not (any-pointer: coarse) {
+  .micro-touch {
+    display: none;
+  }
+}
+/* While a phone's keyboard is up, the screen stays in sight. */
+@media (any-pointer: coarse) {
+  .micro-screen:has(#field:focus) {
+    position: sticky;
+    top: 0.25rem;
+    z-index: 1;
+  }
+}
+.micro-log pre {
+  max-height: 24rem;
+  overflow: auto;
+  margin: 0.75rem 0 0;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 0.75rem;
+  white-space: pre-wrap;
+}

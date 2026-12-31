@@ -5,13 +5,15 @@
 // dist/ar/try/index.html, with its service worker beside each. Also
 // writes the two files crawlers read alongside them, sitemap.xml and
 // llms.txt, both generated here so they cannot drift from the page.
+// gala micro's page (/micro/, /ar/micro/) comes the same way, if its bundle
+// is there; if not, nothing of the site says there is such a page.
 // Run after `vite build` (client), `vite build --ssr` (server) and
-// fetch-page.mjs (the page bundle in dist/try/).
+// fetch-page.mjs (the page bundles in dist/try/ and dist/micro/).
 //
 // The build fails when the Arabic page looked up a text that src/ar.ts
 // does not translate, naming each: the Arabic page never quietly shows
 // English, nor falls behind a change to the English.
-import { readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, writeFileSync, rmSync, mkdirSync, copyFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -22,7 +24,7 @@ const tryTemplatePath = resolve(here, "dist/try/index.html");
 const tryTemplate = readFileSync(tryTemplatePath, "utf8");
 
 // pathToFileURL: a bare absolute path is not an importable URL on Windows.
-const { render, renderTry, head, tryHead, missing, llmsText } = await import(
+const { render, renderTry, renderMicro, head, tryHead, microHead, missing, llmsText } = await import(
   pathToFileURL(resolve(here, "dist-ssr/entry-server.js")).href
 );
 
@@ -65,10 +67,27 @@ function page(lang, template, h, body) {
   return once(html, /<!--app-html-->/, body, "<!--app-html--> placeholder");
 }
 
-const english = page("en", template, head("en"), render("en"));
-const arabic = page("ar", template, head("ar"), render("ar"));
+// What gala micro's page can run, by its bundle; null: there is no page.
+const microManifest = resolve(here, "dist/micro/manifest.json");
+const micro = existsSync(microManifest) ? JSON.parse(readFileSync(microManifest, "utf8")) : null;
+if (micro) {
+  // BusyBox is GPL-2.0, and musl's notice goes with it: never without.
+  const has = (name) => micro.files.some((f) => f.name === name);
+  if (has("busybox") && !(has("licence-busybox.txt") && has("licence-musl.txt"))) {
+    throw new Error("dist/micro has BusyBox without its licence or musl's notice (cargo xtask micro-web)");
+  }
+}
+// The home page's script finds it here, to make the same page.
+const published = (html) => (micro ? once(html, /<html /, '<html data-micro="" ', "<html>") : html);
+
+const english = published(page("en", template, head("en"), render("en", !!micro)));
+const arabic = published(page("ar", template, head("ar"), render("ar", !!micro)));
 const tryEnglish = page("en", tryTemplate, tryHead("en"), renderTry("en"));
 const tryArabic = page("ar", tryTemplate, tryHead("ar"), renderTry("ar"));
+const microTemplate = readFileSync(resolve(here, "dist/micro/index.html"), "utf8");
+const microPages = micro
+  ? ["en", "ar"].map((lang) => page(lang, microTemplate, microHead(lang), renderMicro(lang, micro)))
+  : [];
 const untranslated = missing();
 if (untranslated.length > 0) {
   throw new Error(
@@ -85,6 +104,21 @@ writeFileSync(resolve(here, "dist/ar/try/index.html"), tryArabic);
 // A service worker's scope is at most its own directory, so the Arabic
 // page has its own copy (public/try/coi-sw.js is the one source).
 copyFileSync(resolve(here, "dist/try/coi-sw.js"), resolve(here, "dist/ar/try/coi-sw.js"));
+
+if (micro) {
+  mkdirSync(resolve(here, "dist/ar/micro"), { recursive: true });
+  writeFileSync(resolve(here, "dist/micro/index.html"), microPages[0]);
+  writeFileSync(resolve(here, "dist/ar/micro/index.html"), microPages[1]);
+  for (const to of ["dist/micro", "dist/ar/micro"]) {
+    copyFileSync(resolve(here, "dist/try/coi-sw.js"), resolve(here, to, "coi-sw.js"));
+  }
+  // The scripts, too (src/micro.ts says why).
+  for (const name of ["micro.mjs", "micro-worker.mjs"]) {
+    copyFileSync(resolve(here, "dist/micro", name), resolve(here, "dist/ar/micro", name));
+  }
+} else {
+  rmSync(resolve(here, "dist/micro"), { recursive: true });
+}
 
 // One URL per language, each naming the other. `lastmod` is the build
 // date rather than a date written by hand, which would be wrong the
@@ -107,6 +141,7 @@ ${links}
 const urls = [
   ...entries(head("en").alternates, (lang) => (lang === "en" ? "1.0" : "0.9")),
   ...entries(tryHead("en").alternates, (lang) => (lang === "en" ? "0.8" : "0.7")),
+  ...(micro ? entries(microHead("en").alternates, (lang) => (lang === "en" ? "0.8" : "0.7")) : []),
 ].join("\n");
 writeFileSync(
   resolve(here, "dist/sitemap.xml"),
@@ -117,7 +152,7 @@ ${urls}
 `,
 );
 
-const llms = llmsText();
+const llms = llmsText(!!micro);
 writeFileSync(resolve(here, "dist/llms.txt"), llms);
 
 // The SSR bundle is a build artifact, not something to publish.
@@ -126,5 +161,6 @@ rmSync(resolve(here, "dist-ssr"), { recursive: true, force: true });
 console.log(
   `prerendered ${english.length} bytes into dist/index.html and ${arabic.length} into dist/ar/index.html, ` +
     `${tryEnglish.length} into dist/try/index.html and ${tryArabic.length} into dist/ar/try/index.html, ` +
+    `${micro ? `${microPages[0].length} into dist/micro/index.html, ` : "no dist/micro, "}` +
     `${llms.length} bytes into dist/llms.txt, sitemap lastmod ${lastmod}`,
 );

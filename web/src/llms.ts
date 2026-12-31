@@ -15,6 +15,8 @@ import {
   linuxPrograms,
   liveCapabilities,
   micro,
+  microPage,
+  microSteps,
   planned,
   repoTools,
   report,
@@ -37,7 +39,7 @@ function programs(out: string[], list: Program[]) {
   out.push("");
 }
 
-export function llmsText(): string {
+export function llmsText(page: boolean): string {
   const out: string[] = [];
 
   out.push("# gala");
@@ -103,10 +105,14 @@ export function llmsText(): string {
   out.push("");
   out.push(micro.intro);
   out.push("");
+  if (page) {
+    out.push(`${microPage.lede} https://gala-os.com/micro/`);
+    out.push("");
+  }
   for (const s of micro.shots) out.push(`- **${s.title}**: ${s.caption}`);
   for (const p of micro.points) out.push(`- **${p.title}**: ${p.body}`);
   out.push("");
-  for (const s of micro.steps) {
+  for (const s of microSteps(page)) {
     const detail = s.detail ? `: ${s.detail}` : "";
     out.push(`- ${s.label} (${statusLabel[s.status].toLowerCase()})${detail}`);
   }

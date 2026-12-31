@@ -208,8 +208,9 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
   };
   thread.onmessage = ({ data }) => {
     if (data.frame) {
-      const { first, rows, pixels, text } = data.frame;
+      const { first, rows, pixels, windows, text } = data.frame;
       context.putImageData(new ImageData(new Uint8ClampedArray(pixels), WIDTH, rows), 0, first);
+      canvas.style.cursor = windows ? "none" : "";
       state.frames++;
       if (text !== state.text) on.text?.((state.text = text));
     } else if (data.log !== undefined) {
@@ -223,6 +224,10 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
   };
   thread.onerror = (e) => died(e.message || "its Worker did not start");
   thread.postMessage({ module, programs, buffer, still, first });
+
+  const over = new AbortController();
+  const listen = (target, name, what, options) =>
+    target.addEventListener(name, what, { ...options, signal: over.signal });
 
   const encoder = new TextEncoder();
   const send = (text) => wire.type(encoder.encode(text));
@@ -261,30 +266,33 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
     if (text) send(text.replace(/\r\n?|\n/g, "\r"));
     e.preventDefault();
   };
-  canvas.addEventListener("keydown", keydown);
-  canvas.addEventListener("paste", paste);
+  listen(canvas, "keydown", keydown);
+  listen(canvas, "paste", paste);
   if (field) {
     // A phone's keyboard says little in its key events: what it did to the
-    // field says it. A space stays there, for it to have one to delete.
+    // field says it, while it composes a word too. The field always has
+    // something to delete.
+    const START = "\u00a0\u00a0";
+    let had = START;
     const empty = () => {
-      field.value = " ";
-      field.setSelectionRange(1, 1);
+      field.value = had = START;
+      field.setSelectionRange(START.length, START.length);
+    };
+    const typed = (e) => {
+      const has = field.value;
+      let same = 0;
+      while (same < had.length && has[same] === had[same]) same++;
+      for (let n = same; n < had.length; n++) press({ key: "Backspace" });
+      for (const key of has.slice(same)) press({ key: key === "\n" ? "Enter" : key === "\u00a0" ? " " : key });
+      had = has;
+      if (!e.isComposing) empty();
     };
     empty();
-    field.addEventListener("keydown", keydown);
-    field.addEventListener("paste", paste);
-    field.addEventListener("focus", empty);
-    field.addEventListener("input", (e) => {
-      if (e.isComposing) return;
-      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") press({ key: "Enter" });
-      else if (e.inputType.startsWith("delete")) press({ key: "Backspace" });
-      else for (const key of e.data ?? field.value.slice(1)) press({ key });
-      empty();
-    });
-    field.addEventListener("compositionend", (e) => {
-      for (const key of e.data ?? "") press({ key });
-      empty();
-    });
+    listen(field, "keydown", keydown);
+    listen(field, "paste", paste);
+    listen(field, "focus", empty);
+    listen(field, "input", typed);
+    listen(field, "compositionend", empty);
   }
 
   // The pointer. A finger's tap is a click, held longer the right button's.
@@ -303,7 +311,7 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
   };
   let button = null;
   let finger = null;
-  canvas.addEventListener("pointerdown", (e) => {
+  listen(canvas, "pointerdown", (e) => {
     const at = place(e);
     if (e.pointerType === "touch") {
       if (!e.isPrimary) return;
@@ -320,7 +328,7 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
     canvas.setPointerCapture(e.pointerId);
     wire.point(button, ...at, true);
   });
-  canvas.addEventListener("pointermove", (e) => {
+  listen(canvas, "pointermove", (e) => {
     if (e.pointerType !== "touch") {
       wire.point(button === null ? 35 : 32 + button, ...place(e), true);
     } else if (finger && Math.hypot(e.clientX - finger.x, e.clientY - finger.y) > FAR) {
@@ -339,11 +347,12 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
       button = null;
     }
   };
-  canvas.addEventListener("pointerup", up);
-  canvas.addEventListener("pointercancel", up);
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  listen(canvas, "pointerup", up);
+  listen(canvas, "pointercancel", up);
+  listen(canvas, "contextmenu", (e) => e.preventDefault());
   let turned = 0;
-  canvas.addEventListener(
+  listen(
+    canvas,
     "wheel",
     (e) => {
       // The page scrolls until the screen was asked for.
@@ -358,7 +367,7 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
   );
 
   const visibility = () => wire.hide(document.hidden);
-  document.addEventListener("visibilitychange", visibility);
+  listen(document, "visibilitychange", visibility);
   visibility();
 
   return {
@@ -368,5 +377,10 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
     held,
     /** The demonstration, or program `n` + 2. */
     ask: (what) => wire.ask(what),
+    /** Ends it, and what it listens to: `mount` starts another. */
+    stop() {
+      over.abort();
+      thread.terminate();
+    },
   };
 }

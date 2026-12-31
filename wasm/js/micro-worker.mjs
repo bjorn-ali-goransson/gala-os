@@ -18,9 +18,9 @@ export async function load({ module, programs, wire, post }) {
     running: (what) => post({ running: what }),
     read: (to, room) => wire.read(bytes(to, room)),
     pointer: (to) => wire.pointer(new Uint32Array(memory.buffer, to, 4)),
-    present(at, first, rows, textAt, len) {
+    present(at, first, rows, windows, textAt, len) {
       const pixels = bytes(at + first * 640 * 4, rows * 640 * 4).slice().buffer;
-      post({ frame: { first, rows, pixels, text: say(textAt, len) } }, [pixels]);
+      post({ frame: { first, rows, pixels, windows: windows !== 0, text: say(textAt, len) } }, [pixels]);
     },
     log(at, len) {
       line += say(at, len);

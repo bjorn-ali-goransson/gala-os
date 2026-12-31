@@ -1110,7 +1110,7 @@ export const ar: Record<string, string> = {
     "لوحة Mines الأكبر، 30 في 16، لا تتسع لها الذاكرة؛ أما 16 في 16 فتتسع.",
   "A move in Mines takes between a tenth and half a second, in the emulator.":
     "تستغرق النقلة في Mines بين عُشر ثانية ونصف ثانية، في المحاكي.",
-  "There is no mouse yet: a Bluetooth keyboard or the script plays.":
+  "The board has no mouse yet: a Bluetooth keyboard or the script plays.":
     "لا فأرة بعد: تلعب لوحة مفاتيح Bluetooth أو النص البرمجي.",
   "There is no image to download yet.":
     "لا توجد صورة للتنزيل بعد.",
@@ -1306,4 +1306,87 @@ export const ar: Record<string, string> = {
     "خيوط النواة تتشارك ذاكرة واحدة، ولا تسمح المتصفحات بذلك إلا في صفحة معزولة عن المصادر الأخرى (cross-origin isolated). وعلى الخادم أن يطلب ذلك بترويستين، وGitHub Pages التي تخدم هذا الموقع لا تستطيع إرسالهما. لذلك تثبّت الصفحة عامل خدمة (service worker) صغيرًا يضيفهما إلى ملفات هذه الصفحة وحدها، ثم تُعيد تحميلها مرة واحدة. ولا يشمل إلا هذه الصفحة، لا شيء غيرها على gala-os.com.",
   "In a web browser":
     "في متصفح الويب",
+  // gala micro's page (Micro.tsx).
+  "gala micro in your browser":
+    "gala micro في متصفحك",
+  "Try gala micro":
+    "جرّب gala micro",
+  "The kernel for the $7 chip, in a browser tab: type into Microsoft Edit and play Mines in the RAM the chip has.":
+    "النواة المصنوعة للشريحة ذات الدولارات السبعة، في لسان المتصفح: اكتب في Microsoft Edit والعب Mines في حدود ذاكرة الشريحة.",
+  "gala micro, the kernel that runs Windows and Linux programs on a $7 chip, compiled for the browser: use Microsoft Edit and play Mines in the 416 KB of RAM the chip has for them.":
+    "gala micro، النواة التي تشغّل برامج Windows وLinux على شريحة بسبعة دولارات، مصرّفةً للمتصفح: استخدم Microsoft Edit والعب Mines في 416 كيلوبايت من الذاكرة، وهي ما تتيحه الشريحة لهما.",
+  "The kernel for a $7 chip, in a browser tab: Microsoft Edit and Mines in 416 KB of RAM.":
+    "نواة لشريحة بسبعة دولارات، في لسان المتصفح: Microsoft Edit وMines في 416 كيلوبايت من الذاكرة.",
+  "Microsoft Edit on gala micro's monitor, with the free RAM on the last row.":
+    "برنامج Microsoft Edit على شاشة gala micro، والذاكرة الحرة في السطر الأخير.",
+  "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser. A demonstration runs by itself until you press a key in it or click it.":
+    "هذا gala micro نفسه، النواة التي تشغّل برامج Windows وLinux دون أي تعديل على Raspberry Pi Pico 2 W، مصرّفةً للمتصفح. يعمل عرض توضيحي من تلقاء نفسه إلى أن تضغط مفتاحًا فيه أو تنقر عليه.",
+  "gala micro's screen":
+    "شاشة gala micro",
+  "Start gala micro":
+    "شغّل gala micro",
+  "Downloads {size} when you start it.":
+    "ينزّل {size} عند التشغيل.",
+  "Keys":
+    "المفاتيح",
+  "Keyboard":
+    "لوحة المفاتيح",
+  "Demonstration":
+    "العرض التوضيحي",
+  "Restart":
+    "إعادة التشغيل",
+  "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.":
+    "انقر على الشاشة لتكتب فيها. مفتاح Tab يذهب إلى البرنامج، وShift+Esc يغادر الشاشة.",
+  "What the screen shows":
+    "ما تعرضه الشاشة",
+  "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.":
+    "في Edit، يحفظ Ctrl+S الملف، وينهيه Ctrl+Q، ويفتح Alt+F أو الفأرة القوائم. وإذا احتفظ المتصفح بمفتاح لنفسه (Ctrl+W وCtrl+N) فاستخدم القوائم.",
+  "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.":
+    "في vi، اضغط i لتكتب، ثم Esc عند الانتهاء، ثم ‎:wq وEnter للحفظ والإنهاء.",
+  "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.":
+    "في Mines، انقر على مربع لتفتحه، وانقر عليه بالزر الأيمن لتضع راية. وتؤدي مفاتيح الأسهم وEnter والمسافة الغرض نفسه.",
+  "On a phone, tap for a click and hold for a right click. The Keyboard button opens the keyboard.":
+    "على الهاتف، المس للنقر، واضغط مطولًا للنقر بالزر الأيمن. ويفتح زر «لوحة المفاتيح» لوحة المفاتيح.",
+  "The same code as on the chip":
+    "الشيفرة نفسها التي على الشريحة",
+  "The kernel, the terminal, the windows and the drawing of the picture are the code that the board's image has. Only what touches the hardware is the browser's: the clock, the keyboard, the mouse and the monitor.":
+    "النواة والطرفية والنوافذ ورسم الصورة هي الشيفرة التي في صورة اللوحة نفسها. ولا يتولى المتصفح إلا ما يلامس العتاد: الساعة ولوحة المفاتيح والفأرة والشاشة.",
+  "Programs get the same 104 pages of RAM as on the board, 416 KB, so the last row of the screen is true for the chip as well.":
+    "تحصل البرامج على الصفحات الـ104 نفسها من الذاكرة كما على اللوحة، أي 416 كيلوبايت، فالسطر الأخير من الشاشة صحيح للشريحة أيضًا.",
+  "The speed is not the chip's. Here your device interprets the programs' x64 code, and most devices are faster. The board translates it to its own code, and takes about a tenth of a second to show a key in Edit and up to half a second for a move in Mines, in the emulator of the chip.":
+    "أما السرعة فليست سرعة الشريحة. فهنا يفسّر جهازك شيفرة x64 التي في البرامج، ومعظم الأجهزة أسرع. أما اللوحة فتترجمها إلى شيفرتها، وتستغرق نحو عُشر ثانية لإظهار حرف في Edit وما يصل إلى نصف ثانية لنقلة في Mines، في محاكي الشريحة.",
+  "Nothing you type leaves your browser. The files live in the tab's memory, and are gone when you restart or close it.":
+    "لا يغادر متصفحك شيء مما تكتبه. والملفات في ذاكرة اللسان، وتزول عند إعادة التشغيل أو إغلاقه.",
+  "What it runs, and the licences":
+    "ما يشغّله، والرخص",
+  "Microsoft Edit 2.1.0, Microsoft's own file, unmodified":
+    "Microsoft Edit 2.1.0، ملف Microsoft نفسه، دون أي تعديل",
+  "Mines, from Simon Tatham's Portable Puzzle Collection, unmodified":
+    "Mines، من مجموعة Simon Tatham's Portable Puzzle Collection، دون أي تعديل",
+  "The Spleen font":
+    "خط Spleen",
+  "vi is BusyBox 1.36.1":
+    "برنامج vi هو BusyBox 1.36.1",
+  "The musl C library, linked into BusyBox":
+    "مكتبة C المسماة musl، المضمّنة في BusyBox",
+  "licence":
+    "الرخصة",
+  "source code":
+    "الشيفرة المصدرية",
+  "gala is not affiliated with Microsoft.":
+    "لا صلة لـgala بشركة Microsoft.",
+  "Copy the log":
+    "انسخ السجل",
+  "Copied":
+    "نُسخ",
+  "Starting…":
+    "جارٍ التشغيل…",
+  "{program} is running.":
+    "يعمل الآن: {program}.",
+  "The program has ended. Choose another one, or the demonstration.":
+    "انتهى البرنامج. اختر برنامجًا آخر أو العرض التوضيحي.",
+  "gala micro stopped: {why} Press Restart to start it again; the log says more.":
+    "توقف gala micro: {why} اضغط «إعادة التشغيل» لتشغيله من جديد؛ وفي السجل المزيد.",
+  "gala micro could not start: {why}":
+    "تعذّر تشغيل gala micro: {why}",
 };

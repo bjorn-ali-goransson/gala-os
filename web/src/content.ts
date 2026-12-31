@@ -1002,7 +1002,6 @@ export const micro: {
   intro: string;
   shots: Shot[];
   points: { title: string; body: string }[];
-  steps: Step[];
   needs: string[];
   limits: string[];
 } = {
@@ -1044,14 +1043,6 @@ export const micro: {
       body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.",
     },
   ],
-  steps: [
-    { label: "Windows and Linux programs", status: "works", detail: "in an emulator of the chip" },
-    { label: "Programs with windows", status: "works", detail: "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator" },
-    { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
-    { label: "A Bluetooth keyboard", status: "works", detail: "pairs and types into Edit and vi, in the emulator" },
-    { label: "A real Pico 2 W", status: "planned" },
-    { label: "In your browser", status: "planned", detail: "the same demonstration, typed by you" },
-  ],
   needs: [
     "A Raspberry Pi Pico 2 W, powered over USB.",
     "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.",
@@ -1063,11 +1054,89 @@ export const micro: {
     "Edit takes about a tenth of a second to show what is typed, in the emulator.",
     "A move in Mines takes between a tenth and half a second, in the emulator.",
     "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.",
-    "There is no mouse yet: a Bluetooth keyboard or the script plays.",
+    "The board has no mouse yet: a Bluetooth keyboard or the script plays.",
     "The keyboard has to be paired again after the power was off.",
     "There is no image to download yet.",
   ],
 };
+
+/** Where it stands. `page`: gala micro's page is part of this site. */
+export function microSteps(page: boolean): Step[] {
+  return [
+    { label: "Windows and Linux programs", status: "works", detail: "in an emulator of the chip" },
+    { label: "Programs with windows", status: "works", detail: "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator" },
+    { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
+    { label: "A Bluetooth keyboard", status: "works", detail: "pairs and types into Edit and vi, in the emulator" },
+    { label: "A real Pico 2 W", status: "planned" },
+    {
+      label: "In your browser",
+      status: page ? "works" : "planned",
+      detail: "the same demonstration, typed by you",
+    },
+  ];
+}
+
+/** gala micro's page (/micro/, Micro.tsx and micro.ts). */
+export const microPage = {
+  title: "gala micro in your browser",
+  /** The home page's link to it. */
+  link: "Try gala micro",
+  teaser: "The kernel for the $7 chip, in a browser tab: type into Microsoft Edit and play Mines in the RAM the chip has.",
+  lede: "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser. A demonstration runs by itself until you press a key in it or click it.",
+  start: "Start gala micro",
+  download: "Downloads {size} when you start it.",
+  screen: "gala micro's screen",
+  /** For who does not see the screen; `keys` is on it, too. */
+  screenText: "What the screen shows",
+  keysHelp: "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.",
+  choose: "Programs",
+  demonstration: "Demonstration",
+  restart: "Restart",
+  keyboard: "Keyboard",
+  touchKeys: "Keys",
+  showLog: "Show the kernel's log",
+  hideLog: "Hide the kernel's log",
+  copyLog: "Copy the log",
+  copied: "Copied",
+  home: "What is gala?",
+  aboutTitle: "The same code as on the chip",
+  about: [
+    "The kernel, the terminal, the windows and the drawing of the picture are the code that the board's image has. Only what touches the hardware is the browser's: the clock, the keyboard, the mouse and the monitor.",
+    "Programs get the same 104 pages of RAM as on the board, 416 KB, so the last row of the screen is true for the chip as well.",
+    "The speed is not the chip's. Here your device interprets the programs' x64 code, and most devices are faster. The board translates it to its own code, and takes about a tenth of a second to show a key in Edit and up to half a second for a move in Mines, in the emulator of the chip.",
+    "Nothing you type leaves your browser. The files live in the tab's memory, and are gone when you restart or close it.",
+  ],
+  howTitle: "How to use it",
+  how: [
+    "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.",
+    "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.",
+    "On a phone, tap for a click and hold for a right click. The Keyboard button opens the keyboard.",
+  ],
+  viHow: "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.",
+  licencesTitle: "What it runs, and the licences",
+  licences: {
+    edit: "Microsoft Edit 2.1.0, Microsoft's own file, unmodified",
+    mines: "Mines, from Simon Tatham's Portable Puzzle Collection, unmodified",
+    spleen: "The Spleen font",
+    gala: "gala micro",
+    busybox: "vi is BusyBox 1.36.1",
+    musl: "The musl C library, linked into BusyBox",
+  },
+  licence: "licence",
+  source: "source code",
+  notAffiliated: "gala is not affiliated with Microsoft.",
+  messages: {
+    downloading: "Downloading: {got} of {total}",
+    starting: "Starting…",
+    running: "{program} is running.",
+    ended: "The program has ended. Choose another one, or the demonstration.",
+    died: "gala micro stopped: {why} Press Restart to start it again; the log says more.",
+    failed: "gala micro could not start: {why}",
+  },
+};
+
+/** The source of the BusyBox that the page runs. */
+export const busyboxSource = "https://github.com/bjorn-ali-goransson/gala-os/tree/busybox-source";
 
 // ---------------------------------------------------------------------------
 // Downloads: the nightly images (.github/workflows/images.yml, WORKFLOW

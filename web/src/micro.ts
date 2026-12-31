@@ -1,0 +1,236 @@
+// The script of gala micro's page (/micro/, /ar/micro/; Micro.tsx is its
+// markup). It downloads nothing until the visitor presses Start; then it
+// makes the page cross-origin isolated (isolate.ts), downloads the module
+// and the programs, and starts gala micro through the loader of the
+// published bundle (micro.mjs, wasm/js/micro.mjs in the repository).
+// The kernel's log goes to the console and to the page's own pane.
+import "./styles.css";
+import { forget, isolate, resumed } from "./isolate";
+import type { MicroTexts } from "./Micro";
+import { downloads, megabytes, programs, type MicroManifest } from "./micro-bundle";
+
+// The bundle, the same for both languages' pages.
+const BUNDLE = "/micro/";
+// But for its scripts, which each page has a copy of: a Worker is under
+// the service worker of its script's directory, not of its page's.
+const LOADER = new URL("micro.mjs", document.baseURI).href;
+const DEMONSTRATION = 1;
+
+type Key = { key: string };
+type Held = { ctrlKey: boolean; altKey: boolean };
+type Machine = {
+  state: { frames: number; text: string; running: number; died: string | null };
+  press(key: Key): boolean;
+  held: Held;
+  ask(what: number): void;
+  stop(): void;
+};
+type Loader = {
+  missingFeatures(): string[];
+  download(
+    base: string,
+    files: { name: string; bytes: number }[],
+    progress: (got: number, total: number) => void,
+  ): Promise<Uint8Array[]>;
+  mount(o: {
+    canvas: HTMLCanvasElement;
+    field: HTMLInputElement;
+    module: Uint8Array;
+    programs: (Uint8Array | null)[];
+    still: boolean;
+    first: number;
+    on: {
+      log(text: string): void;
+      text(screen: string): void;
+      running(what: number): void;
+      died(why: string): void;
+      leave(): void;
+      held(held: Held): void;
+    };
+  }): Machine;
+};
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const texts = JSON.parse($("micro-text").textContent ?? "{}") as MicroTexts;
+const m = texts.messages;
+const fill = (s: string, values: Record<string, string>) =>
+  s.replace(/\{(\w+)\}/g, (all, k: string) => values[k] ?? all);
+
+const startButton = $<HTMLButtonElement>("start");
+const startPanel = $("start-panel");
+const progress = $<HTMLProgressElement>("progress");
+const status = $("status");
+const canvas = $<HTMLCanvasElement>("screen");
+const field = $<HTMLInputElement>("field");
+const touch = $("touch");
+const restart = $<HTMLButtonElement>("restart");
+const logPane = $("log");
+const logToggle = $<HTMLButtonElement>("logtoggle");
+const logCopy = $<HTMLButtonElement>("logcopy");
+const choices = [...document.querySelectorAll<HTMLButtonElement>("[data-what]")];
+
+const lines: string[] = [];
+function log(text: string) {
+  lines.push(text);
+  if (lines.length > 4000) lines.splice(0, lines.length - 4000);
+  if (!logPane.hidden) showLog();
+}
+function showLog() {
+  logPane.textContent = lines.join("");
+  logPane.scrollTop = logPane.scrollHeight;
+}
+/** A line of the page's own. */
+function note(text: string) {
+  console.log(`web: ${text}`);
+  log(`web: ${text}\n`);
+}
+
+function cannot(why: string) {
+  startButton.hidden = progress.hidden = true;
+  status.textContent = `${m.cannot} ${why}`;
+  status.classList.add("bad");
+  note(`cannot run: ${why}`);
+}
+
+let machine: Machine | null = null;
+let again: ((what: number) => void) | null = null;
+let chosen = DEMONSTRATION;
+
+/** The program the visitor sees marked, and what the page says of it. */
+function show(what: number) {
+  if (what) chosen = what;
+  for (const b of choices) b.setAttribute("aria-pressed", String(Number(b.dataset.what) === what));
+  const name = what === DEMONSTRATION ? texts.demonstration : programs[what - 2]?.name;
+  status.textContent = what ? fill(m.running, { program: name ?? "" }) : m.ended;
+}
+
+async function start() {
+  startButton.disabled = true;
+  const isolated = await isolate("micro", m, () => (status.textContent = m.isolating));
+  if (isolated === false) return;
+  if (isolated !== true) return cannot(isolated);
+  forget("micro");
+  try {
+    const loader = (await import(/* @vite-ignore */ LOADER)) as Loader;
+    const missing = loader.missingFeatures();
+    if (missing.length) return cannot(fill(m.missing, { what: missing.join(", ") }));
+    const answer = await fetch(`${BUNDLE}manifest.json`, { cache: "no-cache" });
+    if (!answer.ok) throw new Error(`manifest.json: ${answer.status}`);
+    const manifest = (await answer.json()) as MicroManifest;
+    const files = downloads(manifest);
+    progress.hidden = false;
+    const got = await loader.download(BUNDLE, files, (bytes, total) => {
+      progress.max = total;
+      progress.value = bytes;
+      status.textContent = fill(m.downloading, { got: megabytes(bytes), total: megabytes(total) });
+    });
+    const file = (name: string) => got[files.findIndex((f) => f.name === name)] ?? null;
+    const module = file("gala_micro_web.wasm");
+    if (!module) throw new Error("manifest.json lists no module");
+    note(`gala micro of commit ${manifest.commit}, ${got.reduce((n, f) => n + f.length, 0)} bytes`);
+    status.textContent = m.starting;
+    again = (first) => {
+      machine?.stop();
+      status.classList.remove("bad");
+      machine = loader.mount({
+        canvas,
+        field,
+        module,
+        programs: programs.map((p) => file(p.file)),
+        still: matchMedia("(prefers-reduced-motion: reduce)").matches,
+        first,
+        on: {
+          log,
+          text: (screen) => ($("text").textContent = screen),
+          running: show,
+          died(why) {
+            status.textContent = fill(m.died, { why });
+            status.classList.add("bad");
+            log(`web: it stopped: ${why}\n`);
+          },
+          leave() {
+            (choices.find((b) => Number(b.dataset.what) === chosen) ?? restart).focus();
+          },
+          held: showHeld,
+        },
+      });
+      // For the page's check (check-micro.mjs), and a person's console.
+      Object.assign(window, { micro: machine });
+    };
+    startPanel.hidden = true;
+    canvas.hidden = false;
+    canvas.tabIndex = 0;
+    touch.hidden = false;
+    for (const b of [...choices, restart]) b.disabled = false;
+    again(DEMONSTRATION);
+    canvas.focus({ preventScroll: true });
+  } catch (e) {
+    const why = (e as Error).message;
+    progress.hidden = true;
+    startButton.disabled = false;
+    status.textContent = fill(m.failed, { why });
+    status.classList.add("bad");
+    note(`could not start: ${(e as Error).stack ?? e}`);
+  }
+}
+
+for (const b of choices) {
+  b.addEventListener("click", () => {
+    const what = Number(b.dataset.what);
+    if (machine?.state.died) again?.(what);
+    else machine?.ask(what);
+    canvas.focus({ preventScroll: true });
+  });
+}
+restart.addEventListener("click", () => {
+  again?.(chosen);
+  canvas.focus({ preventScroll: true });
+});
+
+// The keys a phone's keyboard does not have. They leave the focus where it
+// is, so that the keyboard stays.
+function showHeld(held: Held) {
+  for (const b of touch.querySelectorAll<HTMLButtonElement>("[data-held]")) {
+    b.setAttribute("aria-pressed", String(b.dataset.held === "Ctrl" ? held.ctrlKey : held.altKey));
+  }
+}
+touch.addEventListener("pointerdown", (e) => {
+  if ((e.target as HTMLElement).id !== "keyboard") e.preventDefault();
+});
+touch.addEventListener("mousedown", (e) => e.preventDefault());
+touch.addEventListener("click", (e) => {
+  const b = (e.target as HTMLElement).closest("button");
+  if (!b || !machine) return;
+  if (b.id === "keyboard") {
+    field.focus({ preventScroll: true });
+  } else if (b.dataset.held) {
+    const which = b.dataset.held === "Ctrl" ? "ctrlKey" : "altKey";
+    machine.held[which] = !machine.held[which];
+    showHeld(machine.held);
+  } else if (b.dataset.key) {
+    machine.press({ key: b.dataset.key });
+  }
+});
+
+logToggle.addEventListener("click", () => {
+  const open = logPane.hidden;
+  logPane.hidden = !open;
+  logToggle.setAttribute("aria-expanded", String(open));
+  logToggle.textContent = open ? texts.hideLog : texts.showLog;
+  if (open) showLog();
+});
+logCopy.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(lines.join(""));
+    logCopy.textContent = texts.copied;
+    setTimeout(() => (logCopy.textContent = texts.copyLog), 2000);
+  } catch {
+    // The browser does not let a page copy: the log is there to select.
+    if (logPane.hidden) logToggle.click();
+    getSelection()?.selectAllChildren(logPane);
+  }
+});
+
+startButton.addEventListener("click", () => void start());
+if (resumed("micro")) void start();
+else if (!("serviceWorker" in navigator) && !globalThis.crossOriginIsolated) cannot(m.noWorker);
