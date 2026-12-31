@@ -5423,6 +5423,19 @@ pub fn install_started(session: u32, program: &'static Program, pid: Option<u64>
     tell_quiet(&mut d);
     not_watched(watched, pid);
     redraw_damage(&mut d);
+    drop(d);
+    gone_already(&desk.shell, pid);
+}
+
+/// An installer may end (a DLL it needs is missing, say) before its pid is
+/// watched: `process_ended` then told nobody. Asked once it is watched, so
+/// one of the two always sees it.
+fn gone_already(shell: &Shell, pid: Option<u64>) {
+    let Some(pid) = pid.filter(|&p| !super::process::is_running(p)) else { return };
+    let mut d = shell.d.lock();
+    d.installers_gone(&[pid]);
+    tell_quiet(&mut d);
+    redraw_damage(&mut d);
 }
 
 /// What an install that went quiet leaves behind: a log line and a
@@ -5470,6 +5483,8 @@ pub fn linux_install_started(session: u32, name: linux::Name, pid: Option<u64>) 
     tell_quiet(&mut d);
     not_watched(watched, pid);
     redraw_damage(&mut d);
+    drop(d);
+    gone_already(&desk.shell, pid);
 }
 
 /// The catalog entry whose package is `id`: winget's ids, matched without

@@ -17892,6 +17892,9 @@ session's is shown by nothing unless GalaSession attaches a presenter
     `out`, which faults in user mode - so the desktop keeps what is to
     be told (`Quieted`, as it keeps `launch`) and the module's free
     functions drain it (`tell_quiet`).
+    An installer may end before its pid is watched (a DLL it needs is
+    missing): once it is, the desktop asks whether it still runs
+    (`gone_already`).
   - **An install that ends is told above the notification area**, since
     the tile it ran on is out of sight as soon as the menu is closed:
     the program's name over "Installed. Its tile starts it now." (a

@@ -630,6 +630,11 @@ pub fn running() -> Result<Vec<KArc<Process>>, AllocError> {
     Ok(out)
 }
 
+/// Whether process `pid` has not ended.
+pub fn is_running(pid: u64) -> bool {
+    PROCESSES.lock().iter().any(|p| p.id == pid && *p.exit_time.lock() == 0)
+}
+
 /// The state dump's process lines: each running process's commit charge
 /// and its pool and handle quotas (`process: pid P (x.exe) commit N KiB, R reservations, G regions;
 /// paged U/L (peak P) ...`).
