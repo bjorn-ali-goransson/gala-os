@@ -4,8 +4,8 @@
 //! says when to look, by a posted message: Windows' own timer messages, as
 //! its paint messages, come only once no input is left, so a moving mouse
 //! would hold the picture back. Closing the window
-//! ends the machine, as pulling a PC's plug does: nothing in it is saved
-//! (it has no disk yet).
+//! ends the machine, as pulling a PC's plug does: what the guest had not
+//! written to its disk is lost.
 //!
 //! While the window has the focus its keys are the guest's, Alt+F4 and
 //! F10 too; what Windows keeps for itself (Alt+Tab, Ctrl+Alt+Del) stays

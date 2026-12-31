@@ -7522,6 +7522,10 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
   XState configuration; InterruptTime, SystemTime and TickCount (1 ms
   ticks, multiplier `1 << 24`) are rewritten on every timer tick using
   the KSYSTEM_TIME protocol (High2Time, LowPart, High1Time).
+  Invariant: a wait until a time of its own, which may end between two
+  ticks, brings the page to that time before the program goes on
+  (`kuser::reach`; a GPU wait's timeout in `gpu_calls`): it would
+  otherwise read the last tick's clock and find that it woke early.
 - **System time** comes from Limine's boot timestamp plus the TSC clock
   (or from `clock=`/`replay=`); the time zone is UTC. The performance
   counter runs at 10 MHz; SystemQueryPerformanceCounterInformation (124)

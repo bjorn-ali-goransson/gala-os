@@ -10798,8 +10798,8 @@ machine together. It reads the image tree's limine.conf, checks every
 file's BLAKE2B as Limine does, loads the kernel and its modules and
 enters the kernel in the Limine protocol's state; the machine is RAM,
 local APICs (the hypervisor's), ACPI tables and the few I/O ports the
-kernel touches. gala's drivers poll, so no interrupt controller is
-modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
+kernel touches, and virtio disks and a network card. They raise no
+interrupt (the drivers poll), so no interrupt controller is modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
 runners have KVM) and WHP on Windows.
 
 **Steps** (each test first):

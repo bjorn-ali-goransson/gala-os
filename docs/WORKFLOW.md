@@ -377,7 +377,7 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala", "Remote desktop into a running gala") |
 | `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
-| `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no disk or network yet: ARCHITECTURE "galavm"; a screen check's steps run, input included); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
+| `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; `--list` names those it takes, and why not the others: ARCHITECTURE "galavm"; a screen check's steps run, input included; disks and the network as the scenario has them under QEMU); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux, with `--window` its desktop in a window (a tree with a desktop and programs to start: `target/galavm/cmd_prompt-tree`, which `galavm-test --release cmd_prompt` leaves; `desktop_at_boot-tree` has the desktop alone, its tiles start nothing; without `--release` the kernel is a test build, whose drawing is slow); `--rdp 127.0.0.1:3390` serves it to Remote Desktop clients (on Linux too; user `gala`, the password printed, or GALAVM_RDP_PASSWORD's, or `--rdp-password-file`'s first line; `0.0.0.0:3390` for other computers) (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
@@ -6023,6 +6023,11 @@ user/uia_chromium_test, built by its build.sh) prints each step with
 its time (`uia_chromium_test: link found (147659 ms)`); when the link
 is not found it prints the window's element tree four levels deep
 (`uia_chromium_test: tree <control type> "<name>"`) before failing.
+
+`cargo xtask galavm-test --release chromium_site` opens a real site in
+Chromium's window, `https://example.com/` or the one `XTASK_SITE` names,
+over the host's internet. It is there to be looked at and for its ledger
+rows: nothing ends it but `XTASK_TIMEOUT`, so its verdict says nothing.
 
 `cargo xtask boot-test chromium_version` (PENDING; PREBUILT `chromium`:
 370 MB download, ~430 MB unpacked, a 430 MB ISO per run: delete
