@@ -4607,9 +4607,12 @@ always on and cheap:
   device was there, was refused, or was numbered otherwise.
 - **Disk completions and queues**: each NVMe and AHCI controller's
   line says how its completions are noticed (`completions by MSI-X`,
-  `by MSI`, or `polled` with why: `no MSI capability (its INTx line's
-  routing is in the ACPI _PRT, which gala does not read)`, `no MSI-X`,
-  `(diskpoll)`), each disk's line its queue depth (`queue depth 8
+  `by MSI`, `by INTx` with the route and the I/O APIC entry: `no MSI
+  capability: completions by INTx, 00:03 INTA -> GSI 10 (level, active
+  high, link LNKC): GSI 10 (I/O APIC 0 pin 10), vector 0x4a, ...`, or
+  `polled` with why: `no MSI capability, and the firmware's _PRT routes
+  no INTA for it`, `no MSI-X`, `(diskpoll)`; `diskintx` takes the line
+  even where MSI is there), each disk's line its queue depth (`queue depth 8
   (NCQ)`, `queue depth 8, MSI-X entry 2`). A completion only the
   1-second watchdog found warns `disk N: a completion found after 1000
   ms without its interrupt (K so far; the controller took I

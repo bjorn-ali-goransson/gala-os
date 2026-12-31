@@ -18,8 +18,19 @@
 //! is only delivered while someone handles it. Its handler ends it
 //! (`apic::eoi`).
 //!
+//! A PCI function's interrupt line (INTx, its GSI from the ACPI `_PRT`:
+//! `acpi::pci_interrupt`) is routed by `route_line`: level-triggered and
+//! shareable, so its handler masks the entry before it ends the
+//! interrupt and calls every driver on it, and each driver unmasks it
+//! (`line_serviced`) once it has taken its device's news (cleared what
+//! made the device assert the line); unmasked earlier, a level line
+//! still asserted would be delivered again at once. A GSI that is an
+//! ISA interrupt's keeps that interrupt's vector; any other borrows one
+//! from the MSI vectors (`msi::allocate`).
+//!
 //! The log says what was found and each route (`ioapic:` lines); a
-//! route's driver counts its interrupts (nt::serial's state dump).
+//! route's driver counts its interrupts (nt::serial's state dump, the
+//! disks' `line_taken`).
 
 use super::{apic, interrupts, paging, port::Port, smp};
 use crate::boot::acpi::{self, AcpiError, IoApics, MAX_IOAPICS};
@@ -57,6 +68,11 @@ pub enum IoApicError {
     Destination(u32),
     /// Not an ISA interrupt (0-15).
     NotIsa(u8),
+    /// A PCI line already shared by `SHARERS` drivers, or `LINES` lines
+    /// routed.
+    Full(u32),
+    /// No vector left to lend (`msi::allocate`).
+    NoVector,
 }
 
 impl fmt::Display for IoApicError {
@@ -70,6 +86,11 @@ impl fmt::Display for IoApicError {
                 write!(f, "the boot CPU's APIC id {id} needs interrupt remapping")
             }
             IoApicError::NotIsa(irq) => write!(f, "{irq} is not an ISA interrupt"),
+            IoApicError::Full(gsi) => write!(
+                f,
+                "GSI {gsi} cannot take one more driver ({SHARERS} per line, {LINES} lines at most)"
+            ),
+            IoApicError::NoVector => f.write_str("no vector left to lend"),
         }
     }
 }
@@ -276,4 +297,179 @@ pub fn set_enabled(route: &Route, on: bool) {
 /// APIC's EOI reaches the I/O APIC for a level one).
 pub fn end_of_interrupt() {
     apic::eoi();
+}
+
+/// A PCI interrupt line (INTx) routed through the I/O APIC
+/// (`route_line`): level-triggered and shareable, so its entry is masked
+/// when it is delivered and unmasked by its driver once the device no
+/// longer asserts it (`line_serviced`); otherwise a level line still
+/// asserted after the EOI would be delivered again at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub gsi: u32,
+    pub vector: u8,
+    pub ioapic: u8,
+    pub pin: u32,
+    pub level: bool,
+    pub active_low: bool,
+    pub destination: u32,
+}
+
+impl fmt::Display for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "GSI {} (I/O APIC {} pin {}), vector {:#x}, {}, active {}, to APIC id {}",
+            self.gsi,
+            self.ioapic,
+            self.pin,
+            self.vector,
+            if self.level { "level" } else { "edge" },
+            if self.active_low { "low" } else { "high" },
+            self.destination
+        )
+    }
+}
+
+/// Drivers sharing one line at most.
+const SHARERS: usize = 4;
+/// Lines routed at most.
+const LINES: usize = 16;
+
+struct Routed {
+    line: Line,
+    chip: usize,
+    callbacks: [Option<fn()>; SHARERS],
+    taken: u64,
+    /// Masked by `on_line` and not yet serviced.
+    masked: bool,
+}
+
+/// The PCI lines routed. Lock order: ROUTED, then STATE (an entry is
+/// masked and unmasked under ROUTED, so `masked` says the truth).
+static ROUTED: IrqMutex<[Option<Routed>; LINES]> =
+    IrqMutex::named("ioapic.lines", [const { None }; LINES]);
+
+/// Routes GSI `gsi` (a PCI interrupt line, from the ACPI `_PRT`) to the
+/// boot CPU; `callback` runs in its interrupt, after the entry is masked
+/// and the interrupt ended. A line already routed (another function on
+/// the same GSI) gains the callback and keeps its vector. Its entry stays
+/// masked until `line_serviced`.
+pub fn route_line(
+    gsi: u32,
+    level: bool,
+    active_low: bool,
+    callback: fn(),
+) -> Result<Line, IoApicError> {
+    let destination = smp::boot_cpu_apic_id();
+    if destination > 0xff {
+        return Err(IoApicError::Destination(destination));
+    }
+    let mut routed = ROUTED.lock();
+    if let Some(r) = routed.iter_mut().flatten().find(|r| r.line.gsi == gsi) {
+        let slot = r.callbacks.iter_mut().find(|c| c.is_none()).ok_or(IoApicError::Full(gsi))?;
+        *slot = Some(callback);
+        let line = r.line;
+        drop(routed);
+        crate::info!("ioapic: {line} shared by one more driver");
+        return Ok(line);
+    }
+    let free = routed.iter().position(Option::is_none).ok_or(IoApicError::Full(gsi))?;
+    let mut guard = STATE.lock();
+    if guard.is_none() {
+        *guard = Some(bring_up());
+    }
+    let state = match guard.as_ref() {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => return Err(*e),
+        None => return Err(IoApicError::None),
+    };
+    let (chip, pin) = state.madt.pin_of(gsi, |i| state.pins(i)).ok_or(IoApicError::NoPin(gsi))?;
+    // An ISA interrupt's GSI keeps its ISA vector; any other borrows one
+    // of the vectors MSIs are lent from.
+    let vector = match (0..16u8).find(|&irq| state.madt.isa(irq).gsi == gsi) {
+        Some(irq) => ISA_VECTOR_BASE + irq,
+        None => super::msi::allocate(None).map_err(|_| IoApicError::NoVector)?.vector,
+    };
+    let line = Line {
+        gsi,
+        vector,
+        ioapic: state.madt.apics()[chip].id,
+        pin,
+        level,
+        active_low,
+        destination,
+    };
+    routed[free] = Some(Routed {
+        line,
+        chip,
+        callbacks: [Some(callback), None, None, None],
+        taken: 0,
+        masked: true,
+    });
+    interrupts::set_handler(vector, on_line);
+    let low = u32::from(vector)
+        | if active_low { ENTRY_ACTIVE_LOW } else { 0 }
+        | if level { ENTRY_LEVEL } else { 0 }
+        | ENTRY_MASKED;
+    state.write(chip, REG_REDIRECTION + 2 * pin + 1, destination << 24);
+    state.write(chip, REG_REDIRECTION + 2 * pin, low);
+    drop(guard);
+    drop(routed);
+    crate::info!("ioapic: {line} (a PCI line, masked until its driver enables it)");
+    Ok(line)
+}
+
+/// A routed line's interrupt: its entry masked (a level line), the
+/// interrupt ended, every driver on it called.
+fn on_line(frame: &mut interrupts::TrapFrame) {
+    let vector = frame.vector as u8;
+    let callbacks = {
+        let mut routed = ROUTED.lock();
+        let Some(r) = routed.iter_mut().flatten().find(|r| r.line.vector == vector) else {
+            drop(routed);
+            end_of_interrupt();
+            return;
+        };
+        r.taken += 1;
+        if r.line.level {
+            r.masked = true;
+            mask_pin(r.chip, r.line.pin, true);
+        }
+        r.callbacks
+    };
+    end_of_interrupt();
+    for c in callbacks.into_iter().flatten() {
+        c();
+    }
+}
+
+/// Masks or unmasks entry `pin` of I/O APIC `chip` (under ROUTED).
+fn mask_pin(chip: usize, pin: u32, masked: bool) {
+    let guard = STATE.lock();
+    let Some(Ok(state)) = guard.as_ref() else { return };
+    let reg = REG_REDIRECTION + 2 * pin;
+    let low = state.read(chip, reg);
+    state.write(chip, reg, if masked { low | ENTRY_MASKED } else { low & !ENTRY_MASKED });
+}
+
+/// Unmasks a routed line if it is masked: its driver enabled it, or took
+/// what the device asserted it for (a level line, masked when
+/// delivered). Every driver calls it after each look at its device, so a
+/// line masked by an interrupt that came after the look is unmasked by
+/// the next one (a driver's waits look at the device before sleeping).
+/// A line shared is unmasked by the first driver to look: one whose
+/// device still asserts it takes it again at once.
+pub fn line_serviced(line: &Line) {
+    let mut routed = ROUTED.lock();
+    let Some(r) = routed.iter_mut().flatten().find(|r| r.line.gsi == line.gsi) else { return };
+    if r.masked {
+        r.masked = false;
+        mask_pin(r.chip, r.line.pin, false);
+    }
+}
+
+/// The interrupts a routed line has taken.
+pub fn line_taken(line: &Line) -> u64 {
+    ROUTED.lock().iter().flatten().find(|r| r.line.gsi == line.gsi).map_or(0, |r| r.taken)
 }

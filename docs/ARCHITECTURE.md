@@ -3319,10 +3319,13 @@ routing (`acpi` boot phase).
   segment 0 only); Sleep on the scheduler, Stall on the calibrated
   clock. A refused access is an error for that field access and a
   warning once per address space and reason.
+- **Who uses the routes**: the AHCI driver's INTx (Disk, "Interrupts
+  and completions"), on x86-64 through `arch::ioapic::route_line`.
 - **Limits**: one interpreter, loaded once (no Load/LoadTable, no
   tables added later); devices behind PCI-to-PCI bridges are not routed
-  (only the root bridges' `_PRT`); a PCI segment other than 0 is
-  refused.
+  (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
+  bridge swizzle); a PCI segment other than 0 is refused; aarch64's
+  routes are read but no driver takes a GIC line from them.
 
 ## UEFI runtime services
 
@@ -16322,16 +16325,26 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   is left masked: admin commands are polled at setup and reset), an
   AHCI HBA's MSI (`arch::msix::Msi`, one message: GHC.IE and each
   driven port's PxIE for D2H, SDB, DMA setup, PIO setup and the error
-  bits). Both go through interrupt remapping when the IOMMU's is on
-  ("DMA remapping (AMD-Vi)"). The interrupt's callback (one per
+  bits), else (or with `diskintx`, QEMU's HBA always having MSI) an
+  AHCI HBA's INTx line: its pin's GSI from the firmware's `_PRT`
+  (`acpi::pci_interrupt`, "ACPI in the kernel") routed through the I/O
+  APIC (`arch::ioapic::route_line`: level-triggered, shareable, its
+  entry masked by its handler before the EOI; `disk::service` unmasks it
+  after each look at the ports, once their PxIS and IS are cleared, so
+  a line still asserted is never taken again before its news are, and
+  one masked by an interrupt after a look is unmasked by the next look,
+  which every wait makes before it sleeps), Interrupt Disable cleared in
+  the command register. MSI and MSI-X go through interrupt remapping
+  when the IOMMU's is on ("DMA remapping (AMD-Vi)"); an INTx line
+  reaches the I/O APIC, whose own interrupts are left unremapped. The interrupt's callback (one per
   controller, `on_interrupt_of::<C>`) counts it and wakes every thread
   waiting on that controller; the woken threads look at the device
   themselves, under its lock. Where no interrupt can be set up the
   controller's completions are polled and the line says why (`no MSI
-  capability (its INTx line's routing is in the ACPI _PRT, which gala
-  does not read)`, `no MSI-X`, `its MSI could not be set up`, aarch64's
-  `allocate` failing); `diskpoll` on the command line polls every
-  controller (`completions polled (diskpoll)`), the comparison the
+  capability, and the firmware's _PRT routes no INTA for it`, `no
+  MSI-X`, `its MSI could not be set up`, aarch64's `allocate` failing,
+  `INTx lines are not routed on this architecture`); `diskpoll` on the
+  command line polls every controller (`completions polled (diskpoll)`), the comparison the
   `disk_stress_*_poll` scenarios print. virtio-blk is polled (one
   request at a time).
 - **Requests in flight** (`disk::request`): each disk has up to
@@ -16603,14 +16616,15 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- Limits: no INTx (an AHCI HBA without MSI is polled: its line's
-  routing is in the ACPI _PRT, which gala does not read); interrupts on
+- Limits: INTx for AHCI only, on x86-64 only, and only for an HBA on a
+  root bus (a `_PRT` entry of its own: behind a PCI-to-PCI bridge it is
+  polled); NVMe and virtio-blk have no INTx path; interrupts on
   aarch64 (no MSI target: polled); virtio-blk polled with one request
   at a time; at most 8 requests per disk, 8 namespaces per NVMe
   controller and 8 ports per HBA; all interrupts to the boot CPU;
   numbers are given at boot (no hot plug); 512-byte sectors only (a 4Kn
   disk or namespace is refused, logged); no ATAPI or port multipliers.
-- TODO: INTx through the _PRT, 4Kn disks (through the file systems and
+- TODO: 4Kn disks (through the file systems and
   the geometry IOCTLs' BytesPerSector), USB mass storage (a USB stick
   as a disk), the owner's laptop's disk.
 

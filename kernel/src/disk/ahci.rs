@@ -1168,6 +1168,7 @@ impl<M> core::fmt::Display for Outstanding<'_, M> {
 
 #[cfg(not(test))]
 mod kernel {
+    use super::super::Interrupt;
     use super::{Ahci, Error, REGS_LEN};
     use crate::arch::mmio::Mmio;
     use crate::arch::msix::{Msi, MsixError};
@@ -1199,24 +1200,22 @@ mod kernel {
         found
     }
 
-    /// The HBA's MSI, raising `callback`; None (its completions polled,
-    /// logged with why) without one.
-    fn interrupt(f: &Function, callback: fn()) -> Option<Msi> {
-        if super::super::FORCE_POLL.load(core::sync::atomic::Ordering::Relaxed) {
+    /// The HBA's interrupt, raising `callback`: its MSI, else (or with
+    /// `diskintx`) its INTx line where the firmware's `_PRT` routes it;
+    /// None (its completions polled, logged with why) without either.
+    fn interrupt(f: &Function, callback: fn()) -> Option<Interrupt> {
+        use core::sync::atomic::Ordering::Relaxed;
+        if super::super::FORCE_POLL.load(Relaxed) {
             info!("disk: AHCI at {}: completions polled (diskpoll)", f.address);
             return None;
         }
+        if super::super::FORCE_INTX.load(Relaxed) {
+            info!("disk: AHCI at {}: INTx (diskintx): MSI not used", f.address);
+            return line(f, callback, "MSI not used (diskintx)");
+        }
         match Msi::new(f, Some(callback)) {
-            Ok(msi) => Some(msi),
-            Err(MsixError::NoCapability) => {
-                // Its INTx line would need the ACPI _PRT to find its I/O
-                // APIC input, which gala does not read.
-                warn!(
-                    "disk: AHCI at {}: no MSI capability (its INTx line's routing is in the ACPI _PRT, which gala does not read); its completions are polled",
-                    f.address
-                );
-                None
-            }
+            Ok(msi) => Some(Interrupt::Msi(msi)),
+            Err(MsixError::NoCapability) => line(f, callback, "no MSI capability"),
             Err(e) => {
                 warn!(
                     "disk: AHCI at {}: its MSI could not be set up ({e:?}); its completions are polled",
@@ -1227,10 +1226,56 @@ mod kernel {
         }
     }
 
+    /// The HBA's INTx line, routed through the I/O APIC to the GSI the
+    /// ACPI `_PRT` gives its pin (`acpi::pci_interrupt`); None, logged
+    /// with why (`why` says why MSI is not used), where there is none.
+    #[cfg(target_arch = "x86_64")]
+    fn line(f: &Function, callback: fn(), why: &str) -> Option<Interrupt> {
+        let a = f.address;
+        let Some(pin) = f.interrupt_pin() else {
+            warn!("disk: AHCI at {a}: {why}, and no INTx pin; its completions are polled");
+            return None;
+        };
+        let Some(route) = crate::acpi::pci_interrupt(a.bus, a.device, pin) else {
+            warn!(
+                "disk: AHCI at {a}: {why}, and the firmware's _PRT routes no INT{} for it (no AML, no entry, or behind a bridge); its completions are polled",
+                char::from(b'A' + pin)
+            );
+            return None;
+        };
+        match crate::arch::ioapic::route_line(route.gsi, route.level, route.active_low, callback) {
+            Ok(line) => {
+                f.enable_intx();
+                info!("disk: AHCI at {a}: {why}: completions by INTx, {route}: {line}");
+                Some(Interrupt::Line(line))
+            }
+            Err(e) => {
+                warn!(
+                    "disk: AHCI at {a}: {why}, and its INTx ({route}) cannot be routed ({e}); its completions are polled"
+                );
+                None
+            }
+        }
+    }
+
+    /// No INTx here: aarch64's GIC lines from the DSDT's `_PRT` are not
+    /// routed yet (ROADMAP HW step 5).
+    #[cfg(not(target_arch = "x86_64"))]
+    fn line(f: &Function, _callback: fn(), why: &str) -> Option<Interrupt> {
+        warn!(
+            "disk: AHCI at {}: {why}, and INTx lines are not routed on this architecture; its completions are polled",
+            f.address
+        );
+        None
+    }
+
     /// Sets AHCI HBA `f` (one of `find`'s) up with its ATA disks, its
     /// completions raising `callback` when MSI can be had; an HBA that has
     /// none says why in the log.
-    pub fn probe(f: &Function, callback: fn()) -> Option<(Ahci<KernelPlatform>, Option<Msi>)> {
+    pub fn probe(
+        f: &Function,
+        callback: fn(),
+    ) -> Option<(Ahci<KernelPlatform>, Option<Interrupt>)> {
         // In a domain of its own before it can reach memory.
         let iommu = KernelPlatform::attach(f);
         f.enable_memory_and_dma();
@@ -1241,9 +1286,9 @@ mod kernel {
                 return None;
             }
         };
-        let msi = interrupt(f, callback);
-        match Ahci::start(KernelPlatform::new(regs, iommu), msi.is_some()) {
-            Ok(dev) => Some((dev, msi)),
+        let irq = interrupt(f, callback);
+        match Ahci::start(KernelPlatform::new(regs, iommu), irq.is_some()) {
+            Ok(dev) => Some((dev, irq)),
             Err(Error::NoDisk) => {
                 info!("disk: AHCI at {}: no ATA disk", f.address);
                 None

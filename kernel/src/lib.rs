@@ -276,6 +276,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // `diskpoll`: the disks' completions are polled, not taken by
     // interrupt (the comparison for the scenarios' numbers).
     disk::FORCE_POLL.store(cmdline.flag("diskpoll"), Ordering::Relaxed);
+    // `diskintx`: an AHCI HBA's completions by its INTx line, not its
+    // MSI (the line's path under test; QEMU's HBA always has MSI).
+    disk::FORCE_INTX.store(cmdline.flag("diskintx"), Ordering::Relaxed);
     disk::init();
     // `display=virtio`: the screen is virtio-gpu (default `fb`: the
     // bootloader's framebuffer); `gputrace` logs every command and

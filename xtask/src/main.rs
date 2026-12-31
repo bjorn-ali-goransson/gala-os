@@ -12848,6 +12848,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // disk_stress_ahci with the HBA's INTx line instead of its MSI
+        // (`diskintx`; QEMU's ich9-ahci always has MSI): the line's GSI
+        // from the DSDT's _PRT (acpi::pci_interrupt), routed through the
+        // I/O APIC level-triggered, masked while the driver takes the
+        // ports' news and unmasked after (ioapic::route_line).
+        name: "disk_stress_ahci_intx",
+        cmdline: "qemu_exit diskintx as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "INTx (diskintx): MSI not used",
+            "-> GSI ",
+            "ioapic: GSI ",
+            "port driven, completions by INTx",
+            "queue depth 8 (NCQ): disk 0",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions INTx, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same INTx on i440fx (PC_MACHINE_SCENARIOS): the _PRT names
+        // a link device (LNKA-LNKD), whose _CRS gives an ISA IRQ the
+        // MADT overrides to level, active high.
+        name: "disk_test_ahci_intx_pc",
+        cmdline: "qemu_exit diskintx as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "INTx (diskintx): MSI not used",
+            ", link LNK",
+            "port driven, completions by INTx",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // disk_stress_ahci with completions polled (`diskpoll`): the
         // numbers to compare with the interrupt's.
         name: "disk_stress_ahci_poll",
@@ -21739,6 +21775,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("multi_disk_controllers", "multi_disk_test"),
     ("disk_stress_ahci", "disk_stress"),
     ("disk_stress_ahci_poll", "disk_stress"),
+    ("disk_stress_ahci_intx", "disk_stress"),
+    ("disk_test_ahci_intx_pc", "disk_test"),
     ("disk_stress_nvme", "disk_stress"),
     ("disk_stress_nvme_poll", "disk_stress"),
     ("wlan_persist", "wlan_connect_test"),
@@ -31497,7 +31535,7 @@ fn add_iommu(cmd: &mut Command, scenario: &str) {
 }
 
 /// Scenarios on QEMU's i440fx machine (`pc`) instead of q35.
-const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports", "acpi_pc"];
+const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports", "acpi_pc", "disk_test_ahci_intx_pc"];
 
 /// The size of ivshmem-plain's 64-bit BAR: a Radeon AI PRO R9700's VRAM
 /// with resizable BAR (ARCHITECTURE "AMD compute driver"), backed by RAM
@@ -31561,6 +31599,8 @@ const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("multi_disk_controllers", Controller::Nvme),
     ("disk_stress_ahci", Controller::Ahci),
     ("disk_stress_ahci_poll", Controller::Ahci),
+    ("disk_stress_ahci_intx", Controller::Ahci),
+    ("disk_test_ahci_intx_pc", Controller::Ahci),
     ("disk_stress_nvme", Controller::Nvme),
     ("disk_stress_nvme_poll", Controller::Nvme),
     ("hwreport_uefi", Controller::UsbStorage),
@@ -31820,6 +31860,24 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: disk_stress_setup,
         check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_ahci_intx",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_test_ahci_intx_pc",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
         earlier_boots: &[],
         earlier_fail: false,
     },

@@ -10805,9 +10805,11 @@ owner's laptop):
    AHCI NCQ), from several threads at once (`disk_stress_test`); every
    NVMe namespace and every AHCI port with an ATA disk, on every
    controller (`multi_disk_controllers`); the controllers quiesced at a
-   handover. Left: the owner's laptop's disk (its controller's line is
-   the first check: `completions by MSI-X`, `queue depth 8`), INTx for
-   an AHCI HBA without MSI (gala reads no ACPI _PRT), 4Kn formats
+   handover; an AHCI HBA without MSI by its INTx line, routed by the
+   ACPI `_PRT` (`disk_stress_ahci_intx` on q35, `disk_test_ahci_intx_pc`
+   through i440fx's link devices; `diskintx`). Left: the owner's
+   laptop's disk (its controller's line is the first check:
+   `completions by MSI-X`, `queue depth 8`), 4Kn formats
    (refused today) through the file systems and the geometry IOCTLs,
    interrupts on aarch64 (no MSI target).
 2. Input: item USB's xHCI and HID keyboards and mice, done in QEMU;
@@ -10825,9 +10827,10 @@ owner's laptop):
    at boot on a thread of their own, `\_PIC`, the devices initialized,
    `_OSI` answered as Windows 11, every root bridge's `_PRT` read
    (ARCHITECTURE "ACPI in the kernel"; `acpi_q35`, `acpi_pc`,
-   `arm_acpi`, each with no AML error on QEMU's tables). Next, in this
-   order: (b) `_PRT` for PCI INTx through the I/O APIC (step 1's AHCI
-   without MSI); (c) `_S5` power-off and the FADT's reset register; (d)
+   `arm_acpi`, each with no AML error on QEMU's tables); (b) done: PCI
+   INTx through the I/O APIC from the `_PRT` (step 1's AHCI without
+   MSI; `disk_stress_ahci_intx`, `disk_test_ahci_intx_pc`). Next, in
+   this order: (c) `_S5` power-off and the FADT's reset register; (d)
    the power button (SCI, PM1 fixed events), the lid and the battery
    into GetSystemPowerStatus; (e) the backlight (`_BCL`/`_BCM`/`_BQC`)
    and S3.
