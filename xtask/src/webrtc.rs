@@ -142,6 +142,15 @@ pub fn echo(root: &Path) -> Result {
 
 // ---- The connect page, built and served --------------------------------
 
+/// `cargo xtask wasm-bindgen`: fetches the pinned wasm-bindgen CLI and
+/// prints its path, for a job that builds the website without xtask's
+/// page build (ci.yml's micro job: `WASM_BINDGEN=$(cargo xtask
+/// wasm-bindgen)`).
+pub fn print_wasm_bindgen() -> Result {
+    println!("{}", wasm_bindgen()?.display());
+    Ok(())
+}
+
 /// wasm-bindgen's CLI, the pinned release (PREBUILT "wasm-bindgen"),
 /// unpacked once into target/prebuilt/wasm-bindgen/.
 fn wasm_bindgen() -> Result<std::path::PathBuf> {

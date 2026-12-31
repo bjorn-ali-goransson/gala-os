@@ -834,6 +834,10 @@ jobs:
         run: |
           cargo clippy -p gala_micro_web --target wasm32-unknown-unknown -- -D warnings
           cargo xtask micro-web target/micro/web
+          # The build makes the connect page's WebAssembly too, with the
+          # pinned wasm-bindgen CLI (xtask/src/pins/prebuilt.rs).
+          WASM_BINDGEN="$(cargo xtask wasm-bindgen)"
+          export WASM_BINDGEN
           cd web
           npm ci
           GALA_PAGE_DIR=none GALA_MICRO_DIR=../target/micro/web npm run build

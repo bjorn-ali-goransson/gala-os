@@ -6787,6 +6787,11 @@ a browser") is tested at three depths:
   it, in headless Chromium (`xtask/webrtc/connect-check.mjs`), against
   galaremote's offer on the host: a wrong code refused, the right one,
   the owner's yes (automatic), the page's first RDP bytes on the bridge.
+- **`cargo xtask wasm-bindgen`**: fetches the pinned wasm-bindgen CLI
+  (`xtask/src/pins/prebuilt.rs`) and prints its path. A job that runs
+  `npm run build` in `web/` itself (ci.yml's micro job) sets
+  `WASM_BINDGEN` from it: the build makes the connect page's
+  WebAssembly, and `build-connect.mjs` refuses to run without the CLI.
 - **The remote_* scenarios**: `remote_session` (gala in QEMU, xtask's
   PCP router on the host at 10.0.2.2:53510, the QR code read off the
   screen with `rqrr`, the page driven through pairing, `sendkey y`, the

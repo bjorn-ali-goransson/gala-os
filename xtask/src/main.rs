@@ -5115,6 +5115,7 @@ fn main() -> ExitCode {
         // gala-um first: it fails in seconds, before minutes of boots.
         Some("webrtc-echo") => webrtc::echo(&root()),
         Some("remote-page") => webrtc::remote_page(&root()),
+        Some("wasm-bindgen") => webrtc::print_wasm_bindgen(),
         Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full"))
             .and_then(|()| binaries::check(&root(), &exported_files())),
         Some("test") => lint::cli(&root(), false)
