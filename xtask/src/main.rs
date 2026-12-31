@@ -6290,7 +6290,8 @@ fn make_iso_unchecked(
         }
         Some((f, _)) => {
             let tree = if *f == RELEASE_IMAGE_FEED {
-                make_release_image_feeds(name.strip_prefix("test-").unwrap_or(name), release)?
+                let scenario = name.strip_prefix("test-").unwrap_or(name);
+                make_release_image_feeds(scenario, release, aarch64_image(name))?
             } else {
                 PathBuf::from(&f[RELEASE_PREFIX.len()..])
             };
@@ -6399,9 +6400,10 @@ fn make_iso_unchecked(
             make_wsl_rootfs()?;
         }
         // The update scenarios' feeds and the root the image ships
-        // (UPDATE_SCENARIOS), offering this image's kernel as release 4.
+        // (UPDATE_SCENARIOS), offering this image's kernel as release 4
+        // (the other machine's build beside it).
         if *file == UPDATE_ROOT {
-            make_update_feeds(name, &boot.join("kernel"))?;
+            make_update_feeds(name, &boot.join("kernel"), aarch64_image(name), release)?;
         }
         // The release an installer copies (IN step 4), of the image's
         // architecture.
@@ -8988,6 +8990,11 @@ const ARM64_TWINS: &[&str] = &[
     "handover_net",
     "handover_net_self",
     "handover_same",
+    // The updater on aarch64 (ROADMAP R8): the image a local feed's
+    // release, every release both machines' trees; the updater takes
+    // aarch64's (user/update_test).
+    "update_release_image",
+    "update_release_image_handover",
     "gui_test",
     "start_menu",
     "desktop_at_boot",
@@ -17107,7 +17114,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 3 verified",
-            ": refused: boot/kernel: SHA-256 ",
+            ": refused: x86_64/boot/kernel: SHA-256 ",
             "update_test: tampered: refused, nothing staged or changed",
             "update_test: ok",
         ],
@@ -17201,19 +17208,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // ROADMAP R8: the image as a feed's release, made as the
         // downloadable image is (`iso --release-tree`; RELEASE_IMAGE_FEED):
-        // the release tree of a local feed's release 2 (`release-tree
-        // --feed`, `make_release_image_feeds`), whose kernel and system
+        // this machine's release tree of a local feed's release 2
+        // (`release-tree --feed`, `make_release_image_feeds`: every
+        // release carries both machines' trees), whose kernel and system
         // files the image carries byte for byte, whose release number its
         // manifest says, and whose root and feed URL it ships. `gala
-        // system update check` with nothing given finds it current; from
-        // the feed one release later it fetches release 3 and the kernel
-        // stages it (no `handover=`: it stays staged).
+        // system update check` with nothing given finds it current,
+        // taking this machine's files alone; release 3 without this
+        // machine's tree is refused; from the feed one release later it
+        // fetches release 3 and the kernel stages it (no `handover=`: it
+        // stays staged). Its aarch64 twin, arm_update_release_image, does
+        // the same with aarch64's tree (ARM64_TWINS).
         name: "update_release_image",
         cmdline: "qemu_exit as=admin run=update_test.exe args=image",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 2 verified",
             "update_test: image: release 2 runs and is current (the root and feed it ships)",
+            "has no files for ",
+            "update_test: image: a release lacking this machine is refused, nothing staged",
             "update: release 3 staged by pid ",
             "update: release 3 stays staged: this boot takes no handover requests",
             "update_test: image: the next release, 3, is found and staged",
@@ -17223,10 +17236,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // update_release_image's image where the boot takes handover
         // requests: `gala system update apply` from the feed one release
-        // later stages release 3 (a whole release tree, as release.yml
-        // publishes), the handover runs its kernel with gala.exe carried
-        // across, and the updater checks and commits it over the image's
-        // release 2 (the disk's floor stays 2: the boot files' release).
+        // later stages release 3 (this machine's whole release tree, as
+        // release.yml publishes), the handover runs its kernel with
+        // gala.exe carried across, and the updater checks and commits it
+        // over the image's release 2 (the disk's floor stays 2: the boot
+        // files' release). Its aarch64 twin hands over to aarch64's.
         name: "update_release_image_handover",
         cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
                   args=system%20update%20apply%20--feed%20http://10.0.2.100/next/,image_after",
@@ -23669,7 +23683,13 @@ fn boot_tests(release: bool, filter: Option<&String>) -> Result {
     if selected.is_empty() {
         return Err("no boot test scenario matches the filter".into());
     }
-    if selected.iter().any(|s| is_aarch64_scenario(s.name)) {
+    // The update scenarios' feeds carry both machines' releases
+    // (`make_update_feeds`, `make_release_image_feeds`): aarch64's build
+    // too, whichever machine the scenario's is.
+    if selected
+        .iter()
+        .any(|s| is_aarch64_scenario(s.name) || UPDATE_SCENARIOS.contains(&scenario_base(s.name)))
+    {
         build_kernel_aarch64(release)?;
     }
     if snapshot::request().is_some() && selected.len() != 1 {
@@ -32576,17 +32596,35 @@ fn update_feed_dir(name: &str) -> PathBuf {
 }
 
 /// Makes scenario `name`'s update feeds (`feed::update_feeds`) around
-/// `kernel`, now (their timestamps last a day), and the root its image
-/// ships, written whole before it replaces the last one (another
-/// scenario's image may be reading it; its keys are the same).
-fn make_update_feeds(name: &str, kernel: &Path) -> Result {
+/// `kernel` (the image's, of aarch64 or x86-64 as `aarch64` says; the
+/// other machine's tree in each release is that machine's build, which
+/// the boot test builds for these scenarios), now (their timestamps last
+/// a day), and the root its image ships, written whole before it
+/// replaces the last one (another scenario's image may be reading it;
+/// its keys are the same).
+fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) -> Result {
     let scenario = image_scenario(name);
     let out = update_feed_dir(scenario);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs() as i64;
-    feed::update_feeds(&out, kernel, now)?;
+    let profile = if release { "release" } else { "debug" };
+    let (own, other, other_target) = if aarch64 {
+        ("aarch64", "x86_64", KERNEL_TARGET)
+    } else {
+        ("x86_64", "aarch64", KERNEL_TARGET_AARCH64)
+    };
+    // Beside the feeds (`update_feeds` starts by clearing `out`).
+    // `target/update` may not exist yet: on a fresh checkout this is the
+    // first file written there.
+    let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
+    if let Some(dir) = other_kernel.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    }
+    copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
+        .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
+    feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
     let shipped = root().join(UPDATE_ROOT);
     let tmp = shipped.with_extension(format!("{}.{scenario}.tmp", std::process::id()));
     fs::copy(out.join("update-root.json"), &tmp).map_err(|e| format!("{tmp:?}: {e}"))?;
@@ -32637,10 +32675,13 @@ fn host_page_env(cmd: &mut Command, log: &Path) -> Result {
     // held part-way until the screen check has seen the progress
     // (HELD_DOWNLOADS).
     // The update scenarios: their feeds, by path.
+    // An aarch64 twin's (`arm_<name>`) are its own, made by its image.
     let log_name = log.to_string_lossy();
     if let Some(name) =
         UPDATE_SCENARIOS.iter().filter(|n| log_name.contains(*n)).max_by_key(|n| n.len())
     {
+        let twin = format!("arm_{name}");
+        let name = if log_name.contains(&twin) { twin.as_str() } else { name };
         cmd.env("XTASK_SERVE_FEED", update_feed_dir(name).join("feeds"));
     }
     if log.to_string_lossy().contains("linux_menu") {
@@ -34594,60 +34635,95 @@ fn check_release_image(release: &str, image: &str) -> Result<usize> {
 const SCENARIO_FEEDS_URL: &str = "http://10.0.2.100/";
 
 /// Makes the local feeds of scenario `scenario` (`update_release_image`,
-/// `update_release_image_handover`: user/update_test) under
-/// `update_feed_dir`, as release.yml makes the live one, and returns the
-/// release tree its image is made from (`RELEASE_IMAGE_FEED`):
+/// `update_release_image_handover` and their aarch64 twins:
+/// user/update_test) under `update_feed_dir`, as release.yml makes the
+/// live one, every release carrying both machines' trees (`tuf::arch`),
+/// and returns the release tree of the image's machine (`aarch64`) its
+/// image is made from (`RELEASE_IMAGE_FEED`):
 /// - `feeds/live`: release 1 (the first publish, which writes root 1: a
-///   tree of the kernel alone, as `feed::update_feeds`' are), then release
-///   2, the tree `release-tree --feed` makes against it with the feed's
-///   URL as the guest reaches it (`trees/image`: the image's release;
-///   `stage_release_tree`, from the boot test's build);
+///   tree of each machine's kernel alone, as `feed::update_feeds`' are),
+///   then release 2, the trees `release-tree --feed` makes against it
+///   with the feed's URL as the guest reaches it (`trees/image/<arch>`:
+///   the image's release; `stage_release_tree`, from the boot test's
+///   build);
 /// - `feeds/next`: that feed one publish later, release 3 (`release-tree
-///   --feed` against it: the same build, so its kernel is release 2's,
-///   and the handover is to the same kernel, as `update_handover`'s).
+///   --feed` against it: the same build, so its kernels are release 2's,
+///   and the handover is to the same kernel, as `update_handover`'s);
+/// - `feeds/no-x86_64` and `feeds/no-aarch64`: that feed one publish
+///   later with release 3 lacking that machine's tree (the other's alone):
+///   the machine it lacks refuses it.
 ///
-/// Every publish is `feed publish`'s, the manifest checked, with the test
-/// feed keys; every tree is signed with the release key
+/// Every publish is `feed publish`'s, the manifests checked, with the
+/// test feed keys; every tree is signed with the release key
 /// (`trust::release_key`).
-fn make_release_image_feeds(scenario: &str, release: bool) -> Result<PathBuf> {
+fn make_release_image_feeds(scenario: &str, release: bool, aarch64: bool) -> Result<PathBuf> {
     let dir = update_feed_dir(scenario);
     let _ = fs::remove_dir_all(&dir);
-    let (live, next) = (dir.join("feeds/live"), dir.join("feeds/next"));
+    let feeds = dir.join("feeds");
+    let live = feeds.join("live");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs() as i64;
-    let first = dir.join("trees/first");
-    fs::create_dir_all(first.join("boot")).map_err(|e| format!("creating {first:?}: {e}"))?;
     let profile = if release { "release" } else { "debug" };
-    let kernel = target_dir().join(KERNEL_TARGET).join(profile).join("kernel");
-    copy_release_kernel(&kernel, &first.join("boot/kernel"))?;
-    trust::release_manifest(&first, 1, 1, &trust::release_key()?.0)?;
-    feed::publish_test_release(&first, &live, now)?;
+    let machines = [("x86_64", false, KERNEL_TARGET), ("aarch64", true, KERNEL_TARGET_AARCH64)];
+    let first = dir.join("trees/first");
+    for (arch, _, target) in machines {
+        let t = first.join(arch);
+        fs::create_dir_all(t.join("boot")).map_err(|e| format!("creating {t:?}: {e}"))?;
+        let kernel = target_dir().join(target).join(profile).join("kernel");
+        copy_release_kernel(&kernel, &t.join("boot/kernel"))?;
+        trust::release_manifest(&t, 1, 1, &trust::release_key()?.0)?;
+    }
+    feed::publish_test_release(&first, &live, now, true)?;
     let image = dir.join("trees/image");
     let url = format!("{SCENARIO_FEEDS_URL}live/");
-    stage_release_tree(release, false, &image, Some((&live, &url)))?;
-    feed::publish_test_release(&image, &live, now)?;
-    let mut files = Vec::new();
-    tree_files(&live, Path::new(""), &mut files)?;
-    fs::create_dir_all(&next).map_err(|e| format!("creating {next:?}: {e}"))?;
-    for f in &files {
-        let (from, to) = (live.join(f), next.join(f));
-        if from.is_dir() {
-            fs::create_dir_all(&to).map_err(|e| format!("creating {to:?}: {e}"))?;
-        } else {
-            copy(&from, &to)?;
-        }
+    for (arch, arm, _) in machines {
+        stage_release_tree(release, arm, &image.join(arch), Some((&live, &url)))?;
     }
-    let later = dir.join("trees/next");
-    let url = format!("{SCENARIO_FEEDS_URL}next/");
-    stage_release_tree(release, false, &later, Some((&next, &url)))?;
-    feed::publish_test_release(&later, &next, now)?;
+    feed::publish_test_release(&image, &live, now, true)?;
+    // A feed one publish later: a copy of live, then release 3.
+    let later = |name: &str, only: Option<&str>| -> Result<PathBuf> {
+        let feed = feeds.join(name);
+        copy_tree(&live, &feed)?;
+        let trees = dir.join("trees").join(name);
+        let url = format!("{SCENARIO_FEEDS_URL}{name}/");
+        for (arch, arm, _) in machines.iter().filter(|m| only.is_none_or(|o| o == m.0)) {
+            stage_release_tree(release, *arm, &trees.join(arch), Some((&feed, &url)))?;
+        }
+        feed::publish_test_release(&trees, &feed, now, only.is_none())?;
+        Ok(feed)
+    };
+    later("next", None)?;
+    later("no-x86_64", Some("aarch64"))?;
+    later("no-aarch64", Some("x86_64"))?;
+    let own = if aarch64 { "aarch64" } else { "x86_64" };
     eprintln!(
-        "xtask: {scenario}: feeds live (releases 1 and 2) and next (release 3) in {}; the image is release 2's",
+        "xtask: {scenario}: feeds live (releases 1 and 2), next (release 3), no-x86_64 and \
+         no-aarch64 (release 3 lacking that machine) in {}, every release both machines' but \
+         those; the image is release 2's {own} tree",
         dir.display()
     );
-    Ok(image)
+    Ok(image.join(own))
+}
+
+/// Copies the tree `from` to `to` (made; files and directories).
+fn copy_tree(from: &Path, to: &Path) -> Result {
+    let mut files = Vec::new();
+    tree_files(from, Path::new(""), &mut files)?;
+    fs::create_dir_all(to).map_err(|e| format!("creating {to:?}: {e}"))?;
+    for f in &files {
+        let (a, b) = (from.join(f), to.join(f));
+        if a.is_dir() {
+            fs::create_dir_all(&b).map_err(|e| format!("creating {b:?}: {e}"))?;
+        } else {
+            if let Some(d) = b.parent() {
+                fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
+            }
+            copy(&a, &b)?;
+        }
+    }
+    Ok(())
 }
 
 /// Disk-boot scenarios whose disk xtask lays out (`boot_disk`); the others
@@ -39204,11 +39280,26 @@ fn release_tree_cli(release: bool, args: &[String]) -> Result {
 
 /// What a release tree ships for the updater (`gala system update`,
 /// ARCHITECTURE "The updater"), written by `release_tree --feed` into a
-/// directory of the tree's own beside it (`<tree>.updater`: two trees
-/// made at once, as the release image scenarios' are, never share one):
-/// the feed's latest root (the updater's first trust) and the feed's URL.
+/// directory of the tree's own (`release_updater_dir`: two trees made at
+/// once, as the release image scenarios' are, never share one): the
+/// feed's latest root (the updater's first trust) and the feed's URL.
 const RELEASE_UPDATE_ROOT: &str = "update-root.json";
 const RELEASE_UPDATE_FEED: &str = "update-feed.txt";
+
+/// Where `release_tree --feed` writes the updater's files of the tree
+/// `dir` before they go into it: `target/release-updater/<the tree's
+/// absolute path, each character not a letter or digit as _>`. Not
+/// beside the tree: a release directory holds the machines' trees and
+/// nothing else (`feed publish`).
+fn release_updater_dir(dir: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name: String = abs
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    Ok(root().join("target/release-updater").join(name))
+}
 
 /// The release a tree made against `feed` is (its latest release + 1, or
 /// 1 for an empty feed) and its rollback floor: the release itself, so a
@@ -39280,8 +39371,7 @@ fn stage_release_tree(
         signing = next_release(feed)?;
         let root_file = feed::latest_root(feed)?
             .ok_or_else(|| format!("{}: an empty feed has no root to ship", feed.display()))?;
-        let dir_name = dir.file_name().map_or("tree".into(), |n| n.to_string_lossy());
-        let updater = dir.with_file_name(format!("{dir_name}.updater"));
+        let updater = release_updater_dir(dir)?;
         let _ = fs::remove_dir_all(&updater);
         fs::create_dir_all(&updater).map_err(|e| format!("creating {updater:?}: {e}"))?;
         let out = updater.join(RELEASE_UPDATE_ROOT);

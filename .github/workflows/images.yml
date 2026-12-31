@@ -1,26 +1,18 @@
 name: Images
 
-# Downloadable boot images (WORKFLOW "Downloadable images"): nightly, main's
-# latest commit whose CI passed, the aarch64 desktop demo (`cargo xtask iso
-# --arch aarch64`: UEFI, QEMU `virt`), uploaded to the R2 bucket under
-# images/latest/, overwriting the previous build (only the latest is
-# kept): the image with its SHA-256 and the commit it was built from, the
-# image first so the checksum never names a file not there yet. Public at
-# https://updates.gala-os.com/images/latest/. The x86_64 images
-# (gala-x86_64.iso and the hardware report's gala-report.iso) are not
-# built here: they are the update feed's latest release, made by
-# release.yml's publish from the very tree it publishes; the feed has no
-# aarch64 release, so this one is still release 1 of its own build's key.
-# The images are downloads only: no feed or manifest lists them, and the
-# installer takes the release from the image it runs on
-# (C:\gala\release.tar), the updater from the feed (release.yml).
-#
-# Beside them, the page bundle of "gala in your browser" (the `page` job;
-# WORKFLOW "The website"): `cargo xtask wasm-page`, the kernel compiled to
-# WebAssembly with the start menu's programs and the loader, uploaded under
+# The page bundle of "gala in your browser" (the `page` job; WORKFLOW "The
+# website"), nightly from main's latest commit whose CI passed: `cargo
+# xtask wasm-page`, the kernel compiled to WebAssembly with the start
+# menu's programs and the loader, uploaded to the R2 bucket under
 # web/latest/ (manifest.json last). The website's build takes it from
 # there: the website never builds the kernel, and this workflow never
 # publishes the website.
+#
+# The downloadable boot images (WORKFLOW "Downloadable images") are not
+# built here: gala-x86_64.iso, the hardware report's gala-report.iso and
+# gala-aarch64.iso are the update feed's latest release, made by
+# release.yml's publish from the very trees it publishes (one release,
+# both machines' trees) and uploaded to images/latest/.
 
 on:
   schedule:
@@ -41,174 +33,11 @@ permissions:
   actions: read
 
 env:
-  IMAGES_URL: https://updates.gala-os.com/images/latest
   # Where the website's build takes the page bundle from (web/fetch-page.mjs
   # has the same default).
   PAGE_URL: https://updates.gala-os.com/web/latest
 
 jobs:
-  image:
-    # The schedule (main), or a manual run from main.
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-26.04
-    # The bucket's credentials, as release.yml's.
-    environment: release
-    timeout-minutes: 90
-    # aarch64's alone: x86_64's images are release.yml's (above).
-    strategy:
-      matrix:
-        arch: [aarch64]
-    name: image (${{ matrix.arch }})
-    env:
-      # No incremental data (the host's xtask): smaller build caches.
-      CARGO_INCREMENTAL: "0"
-    steps:
-      # The commit to build: main's newest whose CI passed on a push (a red
-      # main never replaces a good image); none to build when the bucket's
-      # image is that commit's already.
-      - name: Main's latest green commit, unless already built
-        id: head
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          images="gala-${{ matrix.arch }}"
-          echo "IMAGES_BUILT=$images" >> "$GITHUB_ENV"
-          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
-            --event push --status success --limit 1 --json headSha --jq '.[0].headSha')
-          if [ -z "$sha" ]; then
-            echo "::error::no green CI run on main found"
-            exit 1
-          fi
-          echo "SHA=$sha" >> "$GITHUB_ENV"
-          behind=""
-          for f in $images; do
-            built=$(curl -sSfL "$IMAGES_URL/$f.commit" 2>/dev/null || true)
-            if [ "$built" != "$sha" ]; then
-              behind="$behind $f.iso (was ${built:-none})"
-            fi
-          done
-          if [ -z "$behind" ]; then
-            echo "current=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::$images: $sha's already, nothing to build"
-            echo "Not built: $images are already $sha's." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "current=true" >> "$GITHUB_OUTPUT"
-            echo "Building $sha:$behind." >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: steps.head.outputs.current == 'true'
-        with:
-          ref: ${{ env.SHA }}
-          persist-credentials: false
-      - name: Free disk space (the runner's Android, .NET and GHC toolchains; gala needs none)
-        if: steps.head.outputs.current == 'true'
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-      # The build (WORKFLOW "CI build caches"), per machine: the previous
-      # image build's; sources dated for cargo by restore-mtimes.sh.
-      - name: Restore the build cache
-        if: steps.head.outputs.current == 'true'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/x86_64-unknown-none
-            target/aarch64-unknown-none-softfloat
-            target/x86_64-pc-windows-msvc
-            target/aarch64-pc-windows-msvc
-            target/i686-pc-windows-msvc
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            target/release/deps
-            target/release/build
-            target/release/.fingerprint
-            target/cache-stamp
-          key: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.SHA }}
-          restore-keys: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Date the sources for cargo
-        if: steps.head.outputs.current == 'true'
-        run: .github/restore-mtimes.sh target/cache-stamp
-      - name: Install xorriso
-        if: steps.head.outputs.current == 'true'
-        run: .github/apt-install.sh xorriso
-      - name: Install toolchain
-        if: steps.head.outputs.current == 'true'
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Build the image
-        if: steps.head.outputs.current == 'true'
-        run: |
-          cargo xtask iso --release --arch "${{ matrix.arch }}"
-          mkdir -p out
-          cp "target/release/gala-${{ matrix.arch }}.iso" "out/gala-${{ matrix.arch }}.iso"
-          rm "target/release/gala-${{ matrix.arch }}.iso"
-          for f in $IMAGES_BUILT; do
-            (cd out && sha256sum "$f.iso" > "$f.iso.sha256")
-            echo "$SHA" > "out/$f.commit"
-            {
-              echo "### $f.iso"
-              echo "commit $SHA, $(stat -c %s "out/$f.iso") bytes"
-              echo '```'
-              cat "out/$f.iso.sha256"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          done
-      - name: Save the build cache
-        if: steps.head.outputs.current == 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/x86_64-unknown-none
-            target/aarch64-unknown-none-softfloat
-            target/x86_64-pc-windows-msvc
-            target/aarch64-pc-windows-msvc
-            target/i686-pc-windows-msvc
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            target/release/deps
-            target/release/build
-            target/release/.fingerprint
-            target/cache-stamp
-          key: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.SHA }}
-      - name: Upload (each image, then its checksum and commit)
-        if: steps.head.outputs.current == 'true'
-        # In the step, not the workflow's env: the R2 variables are the
-        # release environment's, which the workflow-level env cannot see
-        # (the endpoint came out as https://.r2.cloudflarestorage.com).
-        env:
-          AWS_ENDPOINT_URL: https://${{ vars.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          AWS_DEFAULT_REGION: auto
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          IMAGES: s3://${{ vars.R2_BUCKET }}/images/latest
-        run: |
-          if [ -z "${{ vars.R2_ACCOUNT_ID }}" ] || [ -z "${{ vars.R2_BUCKET }}" ]; then
-            echo "::error::R2_ACCOUNT_ID or R2_BUCKET is empty in this job (the release environment's variables)"
-            exit 1
-          fi
-          for f in $IMAGES_BUILT; do
-            aws s3 cp "out/$f.iso" "$IMAGES/$f.iso" --content-type application/x-iso9660-image --cache-control no-cache --no-progress
-            aws s3 cp "out/$f.iso.sha256" "$IMAGES/$f.iso.sha256" --content-type text/plain --cache-control no-cache --no-progress
-            aws s3 cp "out/$f.commit" "$IMAGES/$f.commit" --content-type text/plain --cache-control no-cache --no-progress
-          done
-      - name: Check the public downloads
-        if: steps.head.outputs.current == 'true'
-        run: |
-          for f in $IMAGES_BUILT; do
-            curl -sSfL -o "check.iso" "$IMAGES_URL/$f.iso"
-            curl -sSfL "$IMAGES_URL/$f.iso.sha256" | sed "s/$f.iso/check.iso/" | sha256sum -c -
-            test "$(curl -sSfL "$IMAGES_URL/$f.commit")" = "$SHA"
-            rm check.iso
-            echo "$IMAGES_URL/$f.iso" >> "$GITHUB_STEP_SUMMARY"
-          done
-
   # The page bundle of gala-os.com/try/ (`cargo xtask wasm-page`): main's
   # latest green commit, unless the published bundle is that commit's
   # already. No QEMU and no Windows targets: the module (about a minute
@@ -284,7 +113,7 @@ jobs:
       - name: Upload (the files, then manifest.json)
         if: steps.head.outputs.current == 'true'
         # In the step, not the workflow's env: the R2 variables are the
-        # release environment's (see the image job's upload).
+        # release environment's, which the workflow-level env cannot see.
         env:
           AWS_ENDPOINT_URL: https://${{ vars.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           AWS_DEFAULT_REGION: auto

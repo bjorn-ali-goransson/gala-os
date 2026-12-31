@@ -9,7 +9,9 @@
 //!    floor for rollbacks) and against its signed parent; each one taken
 //!    is saved at once.
 //! 3. The release's files the store lacks, by content (SHA-256), each
-//!    checked against the signed targets before it is kept.
+//!    checked against the signed targets before it is kept: every file,
+//!    or one machine's ([`crate::arch`]: a release with none for it is
+//!    refused before any is fetched).
 //!
 //! Nothing a check refuses is saved. Every step is an `Event` for the
 //! caller's log (gala's event stream).
@@ -58,6 +60,10 @@ pub enum Event {
     Fetched { path: String, bytes: u64 },
     /// A file of the release the store holds already.
     Kept { path: String },
+    /// The machine's files of the release: how many and their size, and
+    /// where they are among the targets (`<arch>/`, or at their paths in
+    /// a release from before per-architecture releases).
+    Machine { arch: String, prefix: String, files: usize, bytes: u64, of: usize },
 }
 
 impl fmt::Display for Event {
@@ -71,6 +77,16 @@ impl fmt::Display for Event {
                 write!(f, "{path}: {bytes} bytes fetched and checked")
             }
             Event::Kept { path } => write!(f, "{path}: kept already"),
+            Event::Machine { arch, prefix, files, bytes, of } if prefix.is_empty() => write!(
+                f,
+                "{arch}: {files} of the release's {of} files ({bytes} bytes) are this \
+                 machine's, at their paths (a release from before per-architecture releases)"
+            ),
+            Event::Machine { arch, prefix, files, bytes, of } => write!(
+                f,
+                "{arch}: {files} of the release's {of} files ({bytes} bytes) are this \
+                 machine's, under {prefix}"
+            ),
         }
     }
 }
@@ -84,6 +100,9 @@ pub enum Error {
     Missing { file: String },
     /// The store could not keep something.
     Store(String),
+    /// The release (whose metadata checked out and is kept) has no files
+    /// for this machine: none of it is fetched.
+    NotFor(crate::arch::NotFor),
 }
 
 impl fmt::Display for Error {
@@ -92,6 +111,7 @@ impl fmt::Display for Error {
             Error::Refused { file, refusal } => write!(f, "{file}: refused: {refusal}"),
             Error::Missing { file } => write!(f, "{file}: not in the feed"),
             Error::Store(e) => write!(f, "store: {e}"),
+            Error::NotFor(e) => write!(f, "{e}"),
         }
     }
 }
@@ -105,14 +125,23 @@ pub struct Outcome {
     pub newer: bool,
     /// Files fetched this time (the rest were kept already).
     pub fetched: usize,
-    /// The release's files and their total size.
+    /// The release's files and their total size (the machine's, when
+    /// one was asked for).
     pub files: usize,
     pub bytes: u64,
     /// The versions trusted now: root, timestamp, snapshot, targets.
     pub versions: [u64; 4],
     /// The release's files as the signed targets list them (each kept in
-    /// the store by its SHA-256).
+    /// the store by its SHA-256): every target, or the machine's files by
+    /// their paths in its tree (`boot/kernel`).
     pub targets: BTreeMap<String, crate::Target>,
+    /// The machine asked for and where its files are among the targets
+    /// (`<arch>/`; empty in a release from before per-architecture
+    /// releases); None when every file was taken.
+    pub machine: Option<(String, String)>,
+    /// The machines the release carries (empty: one from before
+    /// per-architecture releases).
+    pub architectures: Vec<String>,
 }
 
 fn refused(file: &str, refusal: Refusal) -> Error {
@@ -124,12 +153,15 @@ fn fetch(remote: &mut dyn Remote, file: &str, max: u64) -> Result<Vec<u8>, Error
 }
 
 /// Runs one update at time `now` (seconds since 1970), starting from
-/// `shipped_root` when the store has no root.
+/// `shipped_root` when the store has no root, for machine `arch` (its
+/// files alone; [`crate::arch`]), or for every file of the release
+/// (None: `cargo xtask feed check`).
 pub fn update(
     remote: &mut dyn Remote,
     store: &mut dyn Store,
     shipped_root: &[u8],
     now: i64,
+    arch: Option<&str>,
     log: &mut dyn FnMut(&Event),
 ) -> Result<Outcome, Error> {
     let save = |store: &mut dyn Store, role: &str, bytes: &[u8]| {
@@ -211,19 +243,37 @@ pub fn update(
         .map_err(|r| refused("snapshot", r))?;
     crate::not_expired("targets", targets.expires, Some(now)).map_err(|r| refused("targets", r))?;
 
+    // The machine's files (its tree), or every file.
+    let (wanted, machine) = match arch {
+        None => (targets.files.clone(), None),
+        Some(arch) => {
+            let mine = crate::arch::files(targets, arch).map_err(Error::NotFor)?;
+            log(&Event::Machine {
+                arch: mine.arch.clone(),
+                prefix: mine.prefix.clone(),
+                files: mine.files.len(),
+                bytes: mine.bytes(),
+                of: targets.files.len(),
+            });
+            (mine.files, Some((mine.arch, mine.prefix)))
+        }
+    };
+    let prefix = machine.as_ref().map_or("", |(_, p)| p.as_str());
+
     // 3. The files the store lacks.
     let mut fetched = 0;
-    for (path, target) in &targets.files {
+    for (file_path, target) in &wanted {
+        let path = format!("{prefix}{file_path}");
         if store.has_blob(&target.sha256) {
-            log(&Event::Kept { path: path.clone() });
+            log(&Event::Kept { path });
             continue;
         }
         let file = target.blob_path();
         let bytes = fetch(remote, &file, target.length)?;
-        client.check_target(path, &bytes).map_err(|r| refused(&file, r))?;
+        client.check_target(&path, &bytes).map_err(|r| refused(&file, r))?;
         store.put_blob(&target.sha256, &bytes).map_err(Error::Store)?;
         fetched += 1;
-        log(&Event::Fetched { path: path.clone(), bytes: target.length });
+        log(&Event::Fetched { path, bytes: target.length });
     }
     let versions = [
         client.root.version,
@@ -231,14 +281,16 @@ pub fn update(
         client.snapshot.as_ref().map_or(0, |s| s.version),
         targets.version,
     ];
-    let bytes = targets.files.values().map(|t| t.length).sum();
+    let bytes = wanted.values().map(|t| t.length).sum();
     Ok(Outcome {
         release: targets.release,
         newer,
         fetched,
-        files: targets.files.len(),
+        files: wanted.len(),
         bytes,
         versions,
-        targets: targets.files.clone(),
+        targets: wanted,
+        machine,
+        architectures: targets.architectures.clone(),
     })
 }

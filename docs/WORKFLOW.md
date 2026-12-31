@@ -1048,9 +1048,17 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   there, each answer's status logged): their update feeds, which xtask
   makes with the image (`feed::update_feeds` into
   `target/update/<scenario>/feeds`, with the image's kernel as release
-  4; `target/update/update-root.json` is the root the image ships). A
+  4 and the other machine's build as its tree beside it; an aarch64
+  twin's are `target/update/arm_<scenario>/feeds`;
+  `target/update/update-root.json` is the root the image ships). A
   feed for a new case goes in `update_feeds`, whose host test checks
-  that each refuses as it says.
+  that each refuses as it says. They take room (about 200 MB a
+  scenario, 400 MB each release image one); `rm -rf target/update`
+  between runs is safe, each image makes its own again. Pitfall: a
+  cargo command that rebuilds xtask while those scenarios boot (`cargo
+  xtask lint`, `cargo clippy -p xtask`) replaces the binary QEMU runs
+  as `serve-page`: the run fails with `xtask's path ".../xtask
+  (deleted)" cannot go in a -netdev option`.
 
 - A net scenario gets a virtio-net card on QEMU's user network with a
   host port forwarded to guest port 7 (TCP and UDP, the same port number
@@ -2857,8 +2865,8 @@ code `xtask/src/trust.rs`).
   kernel trusts Y`.
 - **The manifest** `/boot/gala.manifest` lists every file in `/boot`
   (size, SHA-256), signed as release 1 with floor 1; an image made
-  from a release tree (`iso --release-tree`, the downloadable x86_64
-  images) is signed as that release ("The update feed"). A scenario that
+  from a release tree (`iso --release-tree`, the downloadable images)
+  is signed as that release ("The update feed"). A scenario that
   needs another release or a file left out goes in
   `trust::SCENARIO_SIGNING` (or `EARLIER_SIGNING` for the earlier boots
   of a disk scenario).
@@ -2913,13 +2921,11 @@ code `xtask/src/trust.rs`).
 
 ### CI build caches
 
-The boot shards (`ci.yml`) and the image builds (`images.yml`) restore
-the Rust build (the cargo registry; `target/`'s per-triple directories,
+The boot shards (`ci.yml`) restore the Rust build (the cargo registry; `target/`'s per-triple directories,
 `target/next` and the host's deps, build scripts and fingerprints;
 `target/cache-stamp`) before any cargo command, and save it from main's
 pushes only (one boot shard; pull requests read it), keyed
-`gala-target-boot-<hash>-<sha>` and `gala-target-images-<arch>-<hash>-<sha>`, the newest
-restored by prefix. The key's prefix holds the hash of
+`gala-target-boot-<hash>-<sha>`, the newest restored by prefix. The key's prefix holds the hash of
 `rust-toolchain.toml` (`gala-target-boot-<hash>-<sha>`): what a crate
 compiles to depends on the toolchain's components as well as its version,
 and cargo's fingerprints do not see components, so a cache from another
@@ -2983,50 +2989,42 @@ whatever serves it.
 
 ### Downloadable images
 
-The x86_64 images are the update feed's latest release (ROADMAP R8):
-release.yml's `publish` job, once it has published a release and checked
-the public feed, makes them from the very tree it published, `cargo xtask
-iso --release --release-tree target/release-tree` (the desktop demo,
-`gala-x86_64.iso`) and `cargo xtask iso --release --report --release-tree
-target/release-tree` (the hardware report's, `gala-report.iso`;
-"Bootable images and USB sticks"), and uploads each to the R2 bucket's
-`images/latest/` (public at `https://updates.gala-os.com/images/latest/`),
-then its `.sha256` and `.commit`, overwriting the previous build (only the
-latest is kept), `Cache-Control: no-cache` so the domain's cache
-revalidates, and downloads each back to check it. Such an image's kernel
-and system files are the tree's byte for byte, its manifest says the
-release's number (signed with the release key), it ships the feed's root
-and URL, and its `C:\gala\release.tar` (what `gala setup` installs;
-ROADMAP IN step 4, so its start menu has "Install gala") is the tree
-itself: a machine installed from the stick runs that release and finds
-itself current on the feed (ARCHITECTURE "The update feed", "The
-downloadable images are a release"). xtask refuses an image whose sealed
-config does not carry the release's kernel and modules with their hashes
-(`<name>: not release N's image: ...`). An image that failed to build
-leaves the release published and the previous image in place; the job
-summary lists each image's size and SHA-256. The report image is a
-separate download, never a system image: nothing chooses images by
-listing the bucket (the installer takes the release from
-`C:\gala\release.tar` on the image it runs on, the updater from the
-feed, which lists no images), and the website links it under its own
-name (`reportImage`). The job installs xorriso, mtools (the report's
-FAT32 partition) and Go (the demo's Go programs), and its timeout covers
-building every program from cold.
+The images are the update feed's latest release (ROADMAP R8): release.yml's
+`publish` job, once it has published a release (both machines' trees,
+"The update feed") and checked the public feed, makes them from the very
+trees it published: `cargo xtask iso --release --release-tree
+target/release-tree/x86_64` (the desktop demo, `gala-x86_64.iso`), `cargo
+xtask iso --release --report --release-tree target/release-tree/x86_64`
+(the hardware report's, `gala-report.iso`; "Bootable images and USB
+sticks") and `cargo xtask iso --release --arch aarch64 --release-tree
+target/release-tree/aarch64` (`gala-aarch64.iso`, UEFI, QEMU `virt`), and
+uploads each to the R2 bucket's `images/latest/` (public at
+`https://updates.gala-os.com/images/latest/`), then its `.sha256` and
+`.commit`, overwriting the previous build (only the latest is kept),
+`Cache-Control: no-cache` so the domain's cache revalidates, and
+downloads each back to check it. Such an image's kernel and system files
+are its machine's tree byte for byte, its manifest says the release's
+number (signed with the release key), it ships the feed's root and URL,
+and its `C:\gala\release.tar` (what `gala setup` installs; ROADMAP IN
+step 4, so its start menu has "Install gala") is the tree itself: a
+machine installed from the stick runs that release and finds itself
+current on the feed (ARCHITECTURE "The update feed", "The downloadable
+images are a release"). xtask refuses an image whose sealed config does
+not carry the release's kernel and modules with their hashes (`<name>:
+not release N's image: ...`). An image that failed to build leaves the
+release published and the previous image in place; the job summary lists
+each image's size and SHA-256. The report image is a separate download,
+never a system image: nothing chooses images by listing the bucket (the
+installer takes the release from `C:\gala\release.tar` on the image it
+runs on, the updater from the feed, which lists no images), and the
+website links it under its own name (`reportImage`). The job installs
+xorriso, mtools (the report's FAT32 partition) and Go (the demo's Go
+programs), and its timeout covers building every program from cold for
+both machines. `.github/workflows/images.yml` builds no image: its one
+job is the page bundle (below).
 
-`.github/workflows/images.yml` builds aarch64's: nightly (02:23 UTC) and
-on a manual run from main, main's newest commit whose CI passed on a
-push (`gh run list`; a red main never replaces a good image), unless the
-bucket's `.commit` names it already (a quiet night builds nothing),
-`cargo xtask iso --release --arch aarch64`, uploaded the same way as
-`gala-aarch64.iso`. The feed has no aarch64 release, so its
-`release.tar` is made from the image's own build (`release_tar`, about
-24 MiB): release 1 of the build's own key with no updater configuration
-(ROADMAP R8 "Next"). A newer run cancels an older one still running. It
-runs in the `release` environment, with `release.yml`'s R2 variables and
-secrets.
-
-A change to the image names changes the workflows' lists of them
-(release.yml's loops, images.yml's `images`), README's download list and
+A change to the image names changes release.yml's lists of them (its
+build, upload and check loops), README's download list and
 `content.ts` together. The x86_64 image booted in QEMU by UEFI with an
 empty virtio disk beside the CD (`-drive if=virtio,format=raw,file=disk.img`;
 gala has no IDE driver, and the installed disk boots by UEFI only,
@@ -3049,17 +3047,27 @@ website's build reads it ("The website").
 `cargo xtask feed` writes and checks the update feed (R8; ARCHITECTURE
 "The update feed"; `xtask/src/feed.rs` over `user/tuf`):
 
-- `cargo xtask feed publish <files dir> <feed dir> [--release N]
-  [--floor F]`: a release of every file under `<files dir>` (paths
-  relative to it). The first publish writes `1.root.json`. A tree with
-  a `boot/gala.manifest` is the release its manifest says: the manifest
-  must verify with the release key (`GALA_RELEASE_KEY`, else the test
-  key) and be signed by the same key as the previous release (targets'
-  `custom.release_key`), and `--release`/`--floor` must agree with it.
-  A tree without one: the release number defaults to the last one plus
-  1, the floor to the last floor. A release or floor below the last is
-  refused. Blobs already in the feed are kept (and must hash to their
-  name).
+- `cargo xtask feed publish <release dir> <feed dir> [--release N]
+  [--floor F]`: one release of every machine's tree, `<release
+  dir>/x86_64` and `<release dir>/aarch64` (each a `release-tree`
+  output; nothing else in `<release dir>`): each file listed as
+  `<arch>/<path in the tree>`, x86_64's again at `<path>` for the
+  updaters from before, the machines in targets'
+  `custom.architectures` (ARCHITECTURE "The update feed", Machines).
+  The first publish writes `1.root.json`. The release is the one its
+  trees' manifests (`boot/gala.manifest`) say: each must verify with
+  the release key (`GALA_RELEASE_KEY`, else the test key), be signed by
+  the same key as the previous release (targets' `custom.release_key`),
+  and say the same release and floor as the other's (`x86_64's tree is
+  release 8 ... but aarch64's is release 9`: build both against the
+  same pulled feed); `--release`/`--floor` must agree with them. A
+  release or floor below the last is refused, as are a missing
+  machine's tree and one tree given alone (`one tree, but a release is
+  one tree per machine`). Blobs already in the feed are kept (and must
+  hash to their name); a file both trees have is one blob. The feed's
+  test feeds (`feed::update_feeds` and this module's tests) also publish
+  a tree laid out as before or a release lacking a machine; `feed
+  publish` never does.
 - `cargo xtask feed release-keygen`: a new release key (the seed on
   standard output, its id on standard error); `cargo xtask feed
   release-key <feed dir>`: the release key id the feed's latest release
@@ -3073,7 +3081,12 @@ website's build reads it ("The website").
 - `cargo xtask feed check <feed> [--over <source>] [--root <trusted
   root.json>]`: the feed as gala's client sees it now, every blob
   hashed; prints the versions and release, or the first refusal
-  (`timestamp.json: refused: timestamp: expired at ...`). `<feed>` is a
+  (`timestamp.json: refused: timestamp: expired at ...`), then each
+  machine's files as its updater takes them (`aarch64: 82 files, ...
+  bytes, under aarch64/: what its updater takes`, or `aarch64: none:
+  release N has no files for aarch64: ...`), after checking the layout
+  (`tuf::arch::check`: x86_64's files at their own paths are its tree,
+  each listed machine has `boot/gala.manifest` and `boot/kernel`). `<feed>` is a
   directory or an http(s) URL (read with curl); `--over` reads what the
   directory lacks from a second source (a work directory over the
   bucket: the feed as it will be once pushed).
@@ -3085,28 +3098,35 @@ website's build reads it ("The website").
   usual environment (`AWS_ENDPOINT_URL`, credentials).
 - `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]
   [--feed <feed dir> --feed-url <URL>]`:
-  the files of a release (kernel, system DLLs, Limine, sealed config,
-  manifest; no test programs), what CI publishes (x86_64's). aarch64's
-  holds the aarch64 kernel, the DLLs' ARM64 builds and
+  one machine's files of a release (kernel, system DLLs, Limine, sealed
+  config, manifest; no test programs); CI publishes both machines'
+  (`target/release-tree/x86_64`, `target/release-tree/aarch64`).
+  aarch64's holds the aarch64 kernel, the DLLs' ARM64 builds and
   `EFI/BOOT/BOOTAA64.EFI`; it is what an aarch64 image's
   `C:\gala\release.tar` holds. With `--feed` (a pulled feed) it is the
   feed's next release with that number as its floor, and ships the
   feed's latest root and the URL for the updater
   (`Windows/System32/gala/update-root.json`, `update-feed.txt`, written
-  in `<dir>.updater/` beside the tree).
+  first in `target/release-updater/<the tree's path>/`, not beside the
+  tree: a release directory holds the trees alone). Both trees made
+  against the same pulled feed are the same release.
 - `cargo xtask iso [--report] --release-tree <dir>`: an image that is
   the release in `<dir>` (a `release-tree` output): its kernel and system
   files copied from the tree, its manifest the tree's release number and
   floor, the tree as `C:\gala\release.tar`; what release.yml publishes
-  as the downloadable images ("Downloadable images"). The tree's
+  as the downloadable images ("Downloadable images"; `--arch aarch64`
+  with aarch64's tree). The tree's
   manifest must verify with the release key xtask signs with
   (`GALA_RELEASE_KEY`, else the test key): locally, `release-tree
   --feed` and `iso --release-tree` in one shell. The scenarios
-  `update_release_image` and `update_release_image_handover` make such
-  an image from a local feed (`target/update/<scenario>/feeds/live`,
-  releases 1 and 2, the image's tree in `trees/image`; `feeds/next`,
-  the same feed with release 3) and serve both at
-  `http://10.0.2.100/{live,next}/`. Pitfall: those trees are staged from
+  `update_release_image` and `update_release_image_handover` (and their
+  aarch64 twins, `arm_`) make such an image from a local feed
+  (`target/update/<scenario>/feeds/live`, releases 1 and 2 of both
+  machines' trees, the image's in `trees/image/<arch>`; `feeds/next`,
+  the same feed with release 3; `feeds/no-x86_64` and
+  `feeds/no-aarch64`, release 3 lacking that machine) and serve them at
+  `http://10.0.2.100/<feed>/`; every update scenario's boot test builds
+  aarch64's kernel and DLLs as well, whatever its own machine. Pitfall: those trees are staged from
   the boot test's build (`stage_release_tree`), never by `release_tree`,
   whose build strips the kernel file in place (`drop_debug_relocations`)
   while other scenarios' images are copying it (`llvm-objcopy` then
@@ -3118,9 +3138,10 @@ website's build reads it ("The website").
   `.pub`). A new `target/trust/` means a new root: start a new feed
   directory. Signing a feed whose root lists other keys is refused.
 - **CI** (`.github/workflows/release.yml`, environment `release`):
-  `publish` after CI passes on main (main's head only; it then makes
-  the downloadable x86_64 images from the tree it published,
-  "Downloadable images"), `refresh` every
+  `publish` after CI passes on main (main's head only): both machines'
+  release trees from that commit against the pulled feed, one `feed
+  publish`, then the downloadable images from those trees
+  ("Downloadable images"); `refresh` every
   6 hours, `renew-root` on the 3rd of each month; each pulls from the
   public URL (`FEED_URL`, the one place it is written), signs, checks,
   pushes to `s3://$R2_BUCKET` through R2's S3 endpoint, and checks the
