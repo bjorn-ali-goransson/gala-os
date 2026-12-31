@@ -1,0 +1,19 @@
+[package]
+name = "webrtc_stun"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# STUN for an ICE-lite agent (ROADMAP RS, the remote session from a
+# browser; ARCHITECTURE "Remote sessions from a browser"): messages
+# parsed and built (RFC 8489), MESSAGE-INTEGRITY (HMAC-SHA1) and
+# FINGERPRINT (CRC-32), and the answer an ICE-lite agent gives a
+# connectivity check (RFC 8445). no_std with alloc, host-tested against
+# RFC 5769's test vectors (`cargo test -p webrtc_stun`).
+[lib]
+bench = false
+
+[dependencies]
+hmac = { version = "0.12", default-features = false }
+sha1 = { version = "0.10", default-features = false }

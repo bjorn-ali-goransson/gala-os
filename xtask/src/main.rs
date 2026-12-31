@@ -67,6 +67,7 @@ mod stub_audit;
 mod telemetry;
 mod vmtime;
 mod wasm;
+mod webrtc;
 mod wpt;
 mod wsl_rootfs;
 mod x64emu_check;
@@ -5093,6 +5094,7 @@ fn main() -> ExitCode {
         Some("build") => build(release, "gala-os", "").map(drop),
         Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
         // gala-um first: it fails in seconds, before minutes of boots.
+        Some("webrtc-echo") => webrtc::echo(&root()),
         Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full"))
             .and_then(|()| binaries::check(&root(), &exported_files())),
         Some("test") => lint::cli(&root(), false)
