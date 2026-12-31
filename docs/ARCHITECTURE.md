@@ -17398,7 +17398,12 @@ carries their data (Write records).
   partial last sector) and flushes. When the area is full, `compact`
   writes a snapshot with the next generation into the other area,
   flushes, and only then switches the superblock. **Invariant: a crash
-  leaves one of the two logs complete.** Mounting reads the area in
+  leaves one of the two logs complete.** The snapshot is taken as the
+  whole log (`RamFs::snapshot_as_log`): the records made since the sync
+  took its records are in it and are dropped in the same hold of the
+  file system, so the next sync does not append them after it a second
+  time (the records are absolute, so the state would come out the same,
+  but the log would carry them twice). Mounting reads the area in
   whole sectors from a sector boundary, dropping what it used only up
   to the sector the next record starts in, so the last partial sector
   (which the next append rewrites) is always in hand whatever offset the

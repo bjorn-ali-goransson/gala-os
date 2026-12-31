@@ -1085,8 +1085,11 @@ fn sync(cause: Cause) {
     if result == Err(VolumeError::Full) {
         ops = None;
         // A boot file of the volume's that changed carries its pages,
-        // read in first (no page leaves memory while a sync runs).
-        result = match file::with_pages(|fs| fs.snapshot()) {
+        // read in first (no page leaves memory while a sync runs). The
+        // records made since the take above are in the snapshot: they go
+        // in the same hold (`snapshot_as_log`), or they would be appended
+        // after it and replayed over it.
+        result = match file::with_pages(|fs| fs.snapshot_as_log()) {
             Ok(snapshot) => volume.compact(&snapshot),
             Err(_) => Err(VolumeError::NoMemory),
         };
