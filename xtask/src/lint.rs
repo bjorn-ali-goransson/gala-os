@@ -64,6 +64,14 @@ const WAIT_SITES: &[(&str, &str)] = &[
     // The IOMMU's event thread: EVENT_PENDING set by the unit's
     // interrupt before its wake, tested after prepare_wait.
     ("iommu/mod.rs", "event_thread"),
+    // A USB controller's thread: `Signal::pending` set by the
+    // controller's interrupt before its wake, tested after prepare_wait.
+    ("usb/mod.rs", "service_thread"),
+    // A stick's transfer (`KernelPipe::transfer`): the waiter stored in
+    // `Signal::stick` before prepare_wait, which the controller's thread
+    // wakes after the transfer's event is read; the transfer's state is
+    // looked at after prepare_wait, under the controller's lock.
+    ("usb/mod.rs", "transfer"),
     // The Wayland server's thread: it is on every socket's waiters (each
     // change wakes it) and looks at their readiness again after
     // prepare_wait.
@@ -72,6 +80,11 @@ const WAIT_SITES: &[(&str, &str)] = &[
     // (`tcp::Owner::thread`: the net thread wakes it on each change), and
     // the readiness is looked at again after prepare_wait.
     ("web/bridge.rs", "until"),
+    // A disk request's wait: its slot's waiter is set before the request
+    // is posted, the slot's state looked at under the controller's lock
+    // after prepare_wait (the interrupt wakes every waiter of the
+    // controller), a deadline of WATCHDOG_MS.
+    ("disk/mod.rs", "wait_for_slot"),
     // The selftest of preemption between prepare_wait and wait: its
     // waiter waits for nothing (it takes the wait back itself).
     ("selftest.rs", "waiter"),

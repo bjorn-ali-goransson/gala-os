@@ -22,6 +22,11 @@
 //!   waiter still runs, and the timer preempts it between `prepare` and
 //!   its second look (ARCHITECTURE "Threads and scheduling", preempted
 //!   waits; scenario `onecpu_lx_unix_wait`);
+//! - `failpoint=serial_gone:delay:300`: nothing fails, each serial port
+//!   whose adapter went waits 300 ms between being claimed for letting
+//!   go and its names' removal (`nt::serial::let_go`): a program that
+//!   sees the adapter gone in that window must still find the names
+//!   gone (scenario `usb_serial_slow_gone`);
 //! - several, comma-separated: `failpoint=heap:every:97,disk_io:nth:3`.
 //!
 //! Points: `heap` (the kernel heap's global allocator: every fallible
@@ -29,7 +34,8 @@
 //! allocator), `disk_io` (each virtio-blk request), `net_tx` (each packet
 //! sent: it is dropped, as a lost packet), `pageout` (each write of a
 //! batch of pages to the page file: the disk fails it, `nt::pagefile`),
-//! `unix_wait` (each AF_UNIX wait that would block; `spin` only).
+//! `unix_wait` (each AF_UNIX wait that would block; `spin` only),
+//! `serial_gone` (each serial port let go; `delay` only).
 //!
 //! The rules apply only while armed (`arm`/`disarm`): the kernel arms them
 //! while the `start=`/`run=` programs run, gala-um while its program runs,
@@ -58,13 +64,21 @@ pub enum Point {
     NetTx = 3,
     PageOut = 4,
     UnixWait = 5,
+    SerialGone = 6,
 }
 
-const POINTS: usize = 6;
+const POINTS: usize = 7;
 
 impl Point {
-    pub const ALL: [Point; POINTS] =
-        [Point::Heap, Point::Frame, Point::DiskIo, Point::NetTx, Point::PageOut, Point::UnixWait];
+    pub const ALL: [Point; POINTS] = [
+        Point::Heap,
+        Point::Frame,
+        Point::DiskIo,
+        Point::NetTx,
+        Point::PageOut,
+        Point::UnixWait,
+        Point::SerialGone,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -74,6 +88,7 @@ impl Point {
             Point::NetTx => "net_tx",
             Point::PageOut => "pageout",
             Point::UnixWait => "unix_wait",
+            Point::SerialGone => "serial_gone",
         }
     }
 
@@ -93,7 +108,7 @@ pub enum Mode {
     Random(u64),
     /// Nothing fails; each occurrence waits n milliseconds first (added
     /// latency, live mocking R7). Only for points whose callers may
-    /// sleep: `disk_io`.
+    /// sleep: `disk_io`, `serial_gone`.
     Delay(u64),
     /// Nothing fails; each occurrence spins n milliseconds with interrupts
     /// on, at the places the caller chooses (a window widened for the
@@ -130,10 +145,15 @@ pub fn parse(spec: &str) -> Result<Config, ParseError> {
         let n: u64 = n.parse().map_err(|_| ParseError::BadNumber)?;
         let mode = match mode {
             _ if point == Point::UnixWait && mode != "spin" => return Err(ParseError::UnknownMode),
+            _ if point == Point::SerialGone && mode != "delay" => {
+                return Err(ParseError::UnknownMode);
+            }
             "every" if n > 0 => Mode::Every(n),
             "nth" if n > 0 => Mode::Nth(n),
             "random" if n <= 1000 => Mode::Random(n),
-            "delay" if point != Point::DiskIo => return Err(ParseError::UnknownMode),
+            "delay" if point != Point::DiskIo && point != Point::SerialGone => {
+                return Err(ParseError::UnknownMode);
+            }
             "delay" if n <= 10_000 => Mode::Delay(n),
             "spin" if point != Point::UnixWait => return Err(ParseError::UnknownMode),
             "spin" if (1..=1000).contains(&n) => Mode::Spin(n),
@@ -412,6 +432,9 @@ mod tests {
         assert_eq!(parse("disk_io:spin:30"), Err(ParseError::UnknownMode));
         assert_eq!(parse("unix_wait:every:3"), Err(ParseError::UnknownMode));
         assert_eq!(parse("unix_wait:delay:3"), Err(ParseError::UnknownMode));
+        let c = parse("serial_gone:delay:300").unwrap();
+        assert_eq!(c[Point::SerialGone as usize], Some(Mode::Delay(300)));
+        assert_eq!(parse("serial_gone:every:2"), Err(ParseError::UnknownMode));
         assert_eq!(parse("unix_wait:spin:0"), Err(ParseError::BadNumber));
         assert_eq!(parse("unix_wait:spin:1001"), Err(ParseError::BadNumber));
         assert!(!decide(Mode::Spin(5), Point::UnixWait, 1, 0));

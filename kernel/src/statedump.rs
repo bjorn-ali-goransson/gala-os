@@ -62,6 +62,8 @@ pub fn full_dump() {
     // and the USB controller's ports and devices.
     crate::net::tcp::dump();
     crate::usb::dump();
+    // Each disk's requests on the device and the threads waiting on them.
+    crate::disk::dump();
     // The IOMMUs: each unit's state, each domain's device and pages, the
     // faults (the event logs read first).
     crate::iommu::dump();

@@ -262,6 +262,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // its port costs an exit a byte; aarch64 writes a file by semihosting).
     #[cfg(target_arch = "x86_64")]
     virtio_console::init();
+    // `diskpoll`: the disks' completions are polled, not taken by
+    // interrupt (the comparison for the scenarios' numbers).
+    disk::FORCE_POLL.store(cmdline.flag("diskpoll"), Ordering::Relaxed);
     disk::init();
     // `display=virtio`: the screen is virtio-gpu (default `fb`: the
     // bootloader's framebuffer); `gputrace` logs every command and
@@ -894,6 +897,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         );
     }
     net::log_stats();
+    disk::log_stats();
     display::log_stats();
     sound::log_stats();
     #[cfg(metal)]

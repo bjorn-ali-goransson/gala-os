@@ -963,6 +963,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("mbr_partition_test", "ntdll.dll", "Windows/System32"),
     ("mbr_partition_test", "kernel32.dll", "Windows/System32"),
     ("multi_disk_test", "ntdll.dll", "Windows/System32"),
+    ("disk_stress", "ntdll.dll", "Windows/System32"),
+    ("disk_stress", "kernel32.dll", "Windows/System32"),
     ("multi_disk_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "ntdll.dll", "Windows/System32"),
     ("persist_test", "kernel32.dll", "Windows/System32"),
@@ -4481,6 +4483,7 @@ const USER_PROGRAMS: &[&str] = &[
     "partition_test",
     "mbr_partition_test",
     "multi_disk_test",
+    "disk_stress_test",
     "rtl_test",
     "gui_test",
     "paint_thread_test",
@@ -6350,6 +6353,8 @@ const REPORT_CMDLINE: &str = "hwreport bootlog run=hello.exe";
 /// The hardware report scenarios' (HWREPORT_SCENARIOS).
 const HWREPORT_SCENARIO_CMDLINE: &str = "qemu_exit hwreport run=hello.exe";
 const HWREPORT_EXPECT: &[&str] = &[
+    // The stick's controller and HWREPORT_HUBS'.
+    "usb: 2 xHCI controllers in use",
     "usb: mass storage on port ",
     "hwreport: the report's volume is on the stick on port ",
     "hwreport: GALA-REPORT/report-1.txt written (",
@@ -6441,6 +6446,13 @@ fn hwreport_check_text(report: &str) -> Result {
         ("the xHCI driver's claim", ", driver: xhci"),
         ("the USB section", "[usb]"),
         ("the stick", " interfaces 08.06.50: mass storage"),
+        // HWREPORT_HUBS' controller (the first in PCI order) with its
+        // hubs and what is behind them, and the stick on the second.
+        ("the hub", "  port 5 full (12 Mb/s) 0409:55aa class 09 interfaces 09.00.00: hub"),
+        ("the keyboard behind it", "  port 5.1 full (12 Mb/s) "),
+        ("the nested hub", "  port 5.2 full (12 Mb/s) 0409:55aa class 09 interfaces 09.00.00: hub"),
+        ("the mouse behind both", "  port 5.2.1 full (12 Mb/s) "),
+        ("the stick on the second controller", "  port 1-1 super (5 Gb/s) "),
         ("the storage section", "[storage]"),
         ("the display section", "[display]"),
         ("the input section", "[input]"),
@@ -7921,6 +7933,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "hook_match_test",
     "paint_thread_test",
     "usb_input",
+    "usb_hub_input",
     "touch",
     "usb_tablet",
     "virtio_gpu",
@@ -8036,6 +8049,35 @@ enum NetClient {
     RdpDesktop,
 }
 
+/// usb_input's keys and clicks: a key, Shift+key, a click at screen
+/// (300, 250) and a wheel notch, each after the program has taken the one
+/// before. Relative moves stay within one USB report each (QEMU splits a
+/// move beyond +-127 into several): from the middle of the screen (640,
+/// 400) to (300, 250).
+const USB_INPUT_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "usbinput_test: ready",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+        },
+        ScreenStep { after: "usbinput_test: typed a", input: &["sendkey shift-a"], pixels: &[] },
+        ScreenStep {
+            after: "usbinput_test: typed A",
+            input: &[
+                "mouse_move -120 -75",
+                "mouse_move -120 -75",
+                "mouse_move -100 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[],
+        },
+        ScreenStep { after: "usbinput_test: clicked", input: &["mouse_move 0 0 1"], pixels: &[] },
+    ],
+};
+
 /// Scenarios that get a virtio-net card on QEMU's user-mode network, with
 /// host port `<free port>` forwarded to the guest's TCP port 7, the serial
 /// line after which the guest accepts connections there, and the client
@@ -8044,6 +8086,9 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_hub_net", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_msi", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_poll", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_usb", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_intremap", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
@@ -9408,6 +9453,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if USB_TABLET_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]);
     }
+    if let Some((_, devices)) = USB_HUB_LAYOUTS.iter().find(|l| l.0 == iso_scenario(iso)) {
+        cmd.args(*devices);
+    }
     if TOUCH_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "virtio-multitouch-pci"]);
     }
@@ -10451,6 +10499,58 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // usb_net with the adapter behind two of QEMU's usb-hubs, the
+        // second on the first's port 2 (`usb_net_device`): each hub's
+        // ports powered and read from its status change endpoint, the
+        // adapter reset through its hub's port and addressed with its
+        // route string (ARCHITECTURE "USB", hubs).
+        name: "usb_hub_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": its events are serviced from its MSI-X interrupt",
+            "usb: port 5: a USB full-speed hub ",
+            "usb: hub 5: its ports are powered; their status read",
+            "usb: port 5.2: a USB full-speed hub ",
+            "usb: hub 5.2: port 3: connected, enabled, powered; changed: enable, reset",
+            "usb: port 5.2.3: device 0525:a4a2 on slot 3, route 0x00032, root port 5",
+            "usb: CDC-ECM on port 5.2.3",
+            "usb: the devices behind hubs settled in ",
+            "net: usb CDC-ECM",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // usb_net on a controller without MSI-X (`msix=off`): its events
+        // come on its MSI.
+        name: "usb_msi",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": its events are serviced from its MSI interrupt",
+            "usb: CDC-ECM on port",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // usb_net on a controller with neither MSI-X nor MSI: its events
+        // polled, which the log says with the reason.
+        name: "usb_poll",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": no interrupt (the controller has neither MSI-X nor MSI); its events are polled every 10 ms",
+            "usb: CDC-ECM on port",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
         // N1b: Winsock over gala's ws2_32 and AFD: loopback checks, then
         // (`serve`) an echo server on port 7 for xtask's client.
         // The far ends of `sshd_forward` without ssh: both ends of a
@@ -11198,6 +11298,33 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // usb_serial with each port's letting go held 300 ms between its
+        // claim and its names' removal (`failpoint=serial_gone:delay:300`):
+        // the program sees the adapter gone (ClearCommError failing)
+        // only once SERIALCOMM, SetupAPI and the DOS name no longer have
+        // it, however late the removal comes (ARCHITECTURE "Serial
+        // ports", unplugged).
+        name: "usb_serial_slow_gone",
+        cmdline: "qemu_exit events=usb,serial failpoint=serial_gone:delay:300 run=serial_test.exe args=COM3%20hotplug",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: serial: FTDI on port",
+            "serial_test: unplugging COM3",
+            "serial: COM3: its adapter is gone: its names go first, then its requests fail",
+            "serial: COM3: letting go held 300 ms (failpoint serial_gone)",
+            "serial: COM3: \\Device\\USBSER000 removed from SERIALCOMM",
+            "removed from the Plug and Play tree",
+            "serial: COM3: \\Device\\USBSER000 and \\??\\COM3 unlinked",
+            "serial: COM3: the device is gone",
+            "serial_test: info after the unplug ClearCommError fails with 22",
+            "serial_test: COM3 gone; plugging it back",
+            "serial_test: info answer GALA SERIAL AGAIN\\x0a",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "failpoint: serial_gone 1 checked, 1 delayed by 300 ms",
+        ],
+    },
+    Scenario {
         // WF layer 2: wlanapi as a program sees it, over the simulated
         // adapter (`wlan=sim`: kernel/src/nt/wlan/). Read-only: open,
         // enumerate, query, scan and its notification, lists, close.
@@ -11443,6 +11570,31 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "usb: CDC-ECM on port",
             "net: usb CDC-ECM adapter adopted",
             "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "nic_hotplug_test: back with 10.0.3.15/24 on interface 2",
+            "nic_hotplug_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // nic_hotplug_test with the adapter behind a hub, on its port 3
+        // (`usb_net_device`, USB_HUB_HOTPLUG_STEPS): the hub's status
+        // change endpoint says it went and came back; the device behind
+        // it torn down (its slot disabled) and set up again.
+        name: "usb_hub_hotplug",
+        cmdline: "qemu_exit net=dhcp events=usb,net run=nic_hotplug_test.exe args=hotplug",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port 5.3",
+            "nic_hotplug_test: lease 10.0.3.15/24 on interface 2",
+            "nic_hotplug_test: lease 10.0.3.15/24; unplugging the adapter",
+            "usb: hub 5: port 3: not connected, powered; changed: connection, enable",
+            "usb: port 5.3: device unplugged",
+            "net: the card is gone",
+            "nic_hotplug_test: adapter gone; plugging it back",
+            "usb: hub 5: port 3: connected, powered; changed: connection",
+            "usb: port 5.3: device plugged in",
+            "usb: CDC-ECM on port 5.3",
+            "net: usb CDC-ECM adapter adopted",
             "nic_hotplug_test: back with 10.0.3.15/24 on interface 2",
             "nic_hotplug_test: ok",
             "exited with status 0x00000000",
@@ -12097,6 +12249,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // usb_input with the keyboard behind one of QEMU's usb-hubs and
+        // the mouse behind a second on its port 2 (USB_HUB_LAYOUTS): the
+        // same keys and clicks, read through both hubs.
+        name: "usb_hub_input",
+        cmdline: "qemu_exit wallpaper=night run=usbinput_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: port 5: a USB full-speed hub ",
+            "usb: port 5.2: a USB full-speed hub ",
+            "usb: port 5.1: read as a keyboard",
+            "usb: port 5.2.1: read as a mouse",
+            "input: usb reports read at ",
+            "usbinput_test: ready",
+            "usbinput_test: typed a",
+            "usbinput_test: typed A",
+            "usbinput_test: clicked",
+            "usbinput_test: wheel",
+            "usbinput_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // Touch (ROADMAP RB step 3, USB step 7): taps and two fingers
         // from QEMU's virtio-multitouch-pci (TOUCH_SCENARIOS), driven
         // through QMP's input-send-event (QMP_INPUT_SCENARIOS,
@@ -12543,6 +12717,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // HW step 1, every disk: multi_disk_test's four marked disks
+        // where a machine has several per controller (EXTRA_DISKS): A and
+        // B namespaces 1 and 2 of one NVMe controller, C and D ports 0
+        // and 1 of one AHCI controller, beside two unmarked disks (a
+        // second NVMe controller, port 3 of the AHCI one). The kernel
+        // numbers NVMe controllers first, each one's namespaces by id,
+        // then AHCI controllers, each one's ports by number, controllers
+        // in PCI order. As SYSTEM.
+        name: "multi_disk_controllers",
+        cmdline: "qemu_exit as=system run=multi_disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "2 namespaces driven, completions by MSI-X",
+            "namespace 2, 49152 sectors (24 MiB), queue depth 8, MSI-X entry 2: disk 1",
+            "3 ports driven, completions by MSI",
+            "port 3 (AHCI 1.0), QEMU HARDDISK",
+            "disk: 6 disks: 0 NVMe (16 MiB), 1 NVMe (24 MiB), 2 NVMe (8 MiB), 3 AHCI (32 MiB), 4 AHCI (40 MiB), 5 AHCI (8 MiB)",
+            "multi_disk_test: disk A is PhysicalDrive0",
+            "multi_disk_test: disk B is PhysicalDrive1",
+            "multi_disk_test: disk C is PhysicalDrive3",
+            "multi_disk_test: disk D is PhysicalDrive4",
+            "multi_disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // R1 invariant 4: disk_test with the device reset under the
         // driver at the third request; the driver sets it up again and
         // posts the request again (DISK_SCENARIOS checks the sectors).
@@ -12593,6 +12793,77 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "disk: NVMe at ",
             "disk: the device was reset or gave up; setting it up again",
             "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // HW step 1: disk_stress_test, eight threads reading and writing
+        // the disk at once, on virtio-blk (queue depth 1, polled): the
+        // baseline the other controllers' numbers are read against.
+        name: "disk_stress",
+        cmdline: "qemu_exit as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "(16 MiB), polled, queue depth 1: disk 0",
+            "disk_stress_test: 1 thread: 512 reads of 4 KiB",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions polled, queue depth 1",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress on AHCI: completions by MSI, NCQ (READ/WRITE FPDMA
+        // QUEUED) eight deep.
+        name: "disk_stress_ahci",
+        cmdline: "qemu_exit as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "port driven, completions by MSI",
+            "queue depth 8 (NCQ): disk 0",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions MSI, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress_ahci with completions polled (`diskpoll`): the
+        // numbers to compare with the interrupt's.
+        name: "disk_stress_ahci_poll",
+        cmdline: "qemu_exit diskpoll as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "completions polled (diskpoll)",
+            "disk_stress_test: ok",
+            "disk 0: completions polled, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress on NVMe: completions by MSI-X (an entry per
+        // namespace's completion queue), eight commands outstanding.
+        name: "disk_stress_nvme",
+        cmdline: "qemu_exit as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "namespace driven, completions by MSI-X",
+            "queue depth 8, MSI-X entry 1: disk 0",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions MSI-X, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress_nvme with completions polled (`diskpoll`).
+        name: "disk_stress_nvme_poll",
+        cmdline: "qemu_exit diskpoll as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "completions polled (diskpoll)",
+            "disk_stress_test: ok",
+            "disk 0: completions polled, queue depth 8",
             "exited with status 0x00000000",
         ],
     },
@@ -21074,6 +21345,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             " 1b36:000d (xhci): domain ",
             ": translated (4-level tables at 0x",
             "; its interrupts remapped through the table at 0x",
+            " (xhci): interrupt remapped: IRTE 0 of domain ",
+            ": its events are serviced from its MSI-X interrupt",
             "usb: CDC-ECM on port",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
@@ -21116,8 +21389,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // its domain's table (`pcitest=msix`: each answer's interrupt
         // counted, one held while masked), then net_echo over virtio-net
         // with xHCI's keyboard and mouse beside it (USB_INPUT_SCENARIOS),
-        // every one of them translated with its interrupts remapped (gala's
-        // drivers poll: their tables hold no entry, and nothing faults).
+        // every one of them translated with its interrupts remapped: the
+        // xHCI controller's MSI-X entry through an IRTE of its domain's
+        // table, virtio-net's table holding none (its driver polls).
         name: "amd_iommu_intremap",
         cmdline: "qemu_exit pcitest=msix net_echo",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -21134,6 +21408,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed (0 page(s) still mapped), its interrupt table with it (1 entry(ies) still routed)",
             "pcitest: msix: ok",
             " 1b36:000d (xhci): domain ",
+            " (xhci): interrupt remapped: IRTE 0 of domain ",
+            ": its events are serviced from its MSI-X interrupt",
+            "read as a keyboard",
             " 1af4:1041 (virtio-net): domain ",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
@@ -21298,6 +21575,7 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("usb_hub_input", "usb_input"),
     ("rdp_server", "rdp"),
     ("rdp_server", "rdp_server"),
     ("rdp_desktop", "rdp"),
@@ -21318,7 +21596,9 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("audio_mix", "audio_test"),
     ("audio_none", "audio_test"),
     ("usb_dhcp_link", "dhcp_link_test"),
+    ("usb_hub_hotplug", "nic_hotplug_test"),
     ("usb_serial", "serial_test"),
+    ("usb_serial_slow_gone", "serial_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("closewin_altf4", "closewin_test"),
@@ -21396,6 +21676,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_test_nvme", "disk_test"),
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
+    ("multi_disk_controllers", "multi_disk_test"),
+    ("disk_stress_ahci", "disk_stress"),
+    ("disk_stress_ahci_poll", "disk_stress"),
+    ("disk_stress_nvme", "disk_stress"),
+    ("disk_stress_nvme_poll", "disk_stress"),
     ("wlan_persist", "wlan_connect_test"),
     ("wifi_none", "wifi_cli"),
     ("wifi_trial", "wifi_cli"),
@@ -22715,6 +23000,14 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
     ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("usb_hub_net", "needs xHCI, QEMU's usb-hub and a USB network adapter"),
+    ("usb_msi", "needs xHCI and a USB network adapter"),
+    ("usb_poll", "needs xHCI and a USB network adapter"),
+    ("usb_hub_input", "needs a screen (QEMU's sendkey and mouse_move), xHCI and QEMU's usb-hub"),
+    (
+        "usb_hub_hotplug",
+        "needs xHCI, QEMU's usb-hub and a USB network adapter, unplugged through QEMU's monitor",
+    ),
     ("amd_iommu_usb", "needs xHCI and a USB network adapter, and QEMU's AMD-Vi IOMMU"),
     (
         "amd_iommu_serial",
@@ -22724,6 +23017,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
+    ("usb_serial_slow_gone", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
     (
         "lx_serial",
         "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
@@ -24457,7 +24751,7 @@ fn run_vm_once(
             let guestfwd = host_page_fwd(&mut cmd, &iso.with_extension("serve.log"))?;
             add_net_with(&mut cmd, port, guest_port(iso_scenario(iso)), &guestfwd);
         } else if USB_NET_SCENARIOS.contains(&iso_scenario(iso)) {
-            add_usb_net(&mut cmd, port, guest_port(iso_scenario(iso)));
+            add_usb_net(&mut cmd, iso_scenario(iso), port, guest_port(iso_scenario(iso)));
         } else {
             add_net_to(&mut cmd, port, guest_port(iso_scenario(iso)));
         }
@@ -28466,43 +28760,12 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     (
         // A key, Shift+key, a click at screen (300, 250) and a wheel notch,
         // each after the program has taken the one before, from QEMU's
-        // usb-kbd and usb-mouse (user/usbinput_test). Relative moves stay
-        // within one USB report each (QEMU splits a move beyond +-127
-        // into several): from the middle of the screen (640, 400) to
-        // (300, 250).
+        // usb-kbd and usb-mouse (user/usbinput_test, USB_INPUT_SCREEN).
         "usb_input",
-        ScreenCheck {
-            marker: "usbinput_test: ready",
-            steps: &[
-                ScreenStep {
-                    after: "",
-                    input: &["sendkey a"],
-                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
-                },
-                ScreenStep {
-                    after: "usbinput_test: typed a",
-                    input: &["sendkey shift-a"],
-                    pixels: &[],
-                },
-                ScreenStep {
-                    after: "usbinput_test: typed A",
-                    input: &[
-                        "mouse_move -120 -75",
-                        "mouse_move -120 -75",
-                        "mouse_move -100 0",
-                        "mouse_button 1",
-                        "mouse_button 0",
-                    ],
-                    pixels: &[],
-                },
-                ScreenStep {
-                    after: "usbinput_test: clicked",
-                    input: &["mouse_move 0 0 1"],
-                    pixels: &[],
-                },
-            ],
-        },
+        USB_INPUT_SCREEN,
     ),
+    // The same behind hubs (USB_HUB_LAYOUTS).
+    ("usb_hub_input", USB_INPUT_SCREEN),
     (
         // Taps and two fingers on QEMU's virtio-multitouch-pci, each step
         // once the program has taken the one before (user/touch_test),
@@ -30364,8 +30627,102 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] =
-    &["usb_net", "usb_dhcp_link", "nic_hotplug_test", "amd_iommu_usb"];
+const USB_NET_SCENARIOS: &[&str] = &[
+    "usb_net",
+    "usb_dhcp_link",
+    "nic_hotplug_test",
+    "amd_iommu_usb",
+    "usb_hub_net",
+    "usb_hub_hotplug",
+    "usb_msi",
+    "usb_poll",
+];
+
+/// The USB adapter of a `USB_NET_SCENARIOS` scenario and the controller
+/// it is on: `USB_NET_DEVICE`, or the layouts that try the controller's
+/// interrupt (MSI instead of MSI-X, neither) and the hubs.
+fn usb_net_device(scenario: &str) -> &'static [&'static str] {
+    match scenario {
+        // MSI-X off, MSI on (with `msix=off` alone QEMU's qemu-xhci
+        // offers neither: measured on 11.1.3).
+        "usb_msi" => &[
+            "-device",
+            "qemu-xhci,id=xhci,msi=on,msix=off",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,mac=52:54:00:12:34:56",
+        ],
+        // Neither: the events polled, which the log says.
+        "usb_poll" => &[
+            "-device",
+            "qemu-xhci,id=xhci,msi=off,msix=off",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,mac=52:54:00:12:34:56",
+        ],
+        // Behind two hubs, the second on the first's port 2.
+        "usb_hub_net" => &[
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1.2",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,port=1.2.3,mac=52:54:00:12:34:56",
+        ],
+        // Behind a hub, on its port 3 (USB_HUB_HOTPLUG_STEPS plug it in
+        // there again).
+        "usb_hub_hotplug" => &[
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,port=1.3,mac=52:54:00:12:34:56",
+        ],
+        _ => &USB_NET_DEVICE,
+    }
+}
+
+/// Scenarios whose USB devices sit behind QEMU's usb-hub (a full-speed
+/// hub of 8 ports, `port=` naming the hub ports on the way; QEMU's port 1
+/// of a qemu-xhci is the controller's port 5, its first USB 2 port, the
+/// four USB 3 ones coming first): the
+/// keyboard behind one hub and the mouse behind two; for the hardware
+/// report a second controller beside the stick's, with the same.
+const USB_HUB_LAYOUTS: &[(&str, &[&str])] = &[
+    (
+        "usb_hub_input",
+        &[
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1",
+            "-device",
+            "usb-kbd,bus=xhci.0,port=1.1",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1.2",
+            "-device",
+            "usb-mouse,bus=xhci.0,port=1.2.1",
+        ],
+    ),
+    ("hwreport_uefi", HWREPORT_HUBS),
+    ("hwreport_bios", HWREPORT_HUBS),
+];
+
+/// The report scenarios' second xHCI controller: a keyboard behind a hub,
+/// a mouse behind a second hub on its port 2.
+const HWREPORT_HUBS: &[&str] = &[
+    "-device",
+    "qemu-xhci,id=xhcih",
+    "-device",
+    "usb-hub,bus=xhcih.0,port=1",
+    "-device",
+    "usb-kbd,bus=xhcih.0,port=1.1",
+    "-device",
+    "usb-hub,bus=xhcih.0,port=1.2",
+    "-device",
+    "usb-mouse,bus=xhcih.0,port=1.2.1",
+];
 
 /// QEMU's usb-net on netdev `n0`, on its own xHCI controller: device
 /// `nic0`, with the MAC address QEMU gives its first card (one added
@@ -30379,22 +30736,22 @@ const USB_NET_DEVICE: [&str; 4] = [
 
 /// add_net_to with the user network behind a USB Ethernet adapter on
 /// its own xHCI controller.
-fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
+fn add_usb_net(cmd: &mut Command, scenario: &str, port: u16, guest: u16) {
     cmd.arg("-netdev")
         .arg(format!(
             "user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{guest},hostfwd=udp:127.0.0.1:{port}-:{guest}"
         ))
-        .args(USB_NET_DEVICE);
+        .args(usb_net_device(scenario));
 }
 
 /// Scenarios booted on a machine with no i8042 (`-machine
 /// q35,i8042=off`): every read of port 0x64 is 0xff, as on a machine
 /// whose keyboard and mouse are USB alone.
-const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_tablet"];
+const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_hub_input", "usb_tablet"];
 
 /// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
-/// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
-/// between (the kernel drives none).
+/// an xHCI controller (ROADMAP HW step 2), on its root ports
+/// (USB_HUB_LAYOUTS has them behind hubs).
 const USB_INPUT_SCENARIOS: &[&str] = &["usb_input", "amd_iommu_intremap"];
 
 /// Scenarios whose pointer is QEMU's usb-tablet (an absolute pointer, a
@@ -30434,6 +30791,7 @@ const DHCP_SCENARIOS: &[&str] = &[
     "dhcp_link_test",
     "usb_dhcp_link",
     "nic_hotplug_test",
+    "usb_hub_hotplug",
     "netprofm_dhcp",
     "handover_dhcp",
     "dhcp_renew",
@@ -30450,7 +30808,9 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_dhcp_link", DHCP_LINK_STEPS),
     ("static_link_test", STATIC_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
+    ("usb_hub_hotplug", USB_HUB_HOTPLUG_STEPS),
     ("usb_serial", USB_SERIAL_STEPS),
+    ("usb_serial_slow_gone", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
 ];
 
@@ -30500,7 +30860,7 @@ const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial", "amd_iommu_seria
 /// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
 /// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
 /// whose chardev is xtask's serial peer (`SerialPeer`).
-const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial", "lx_usb_serial"];
+const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial", "usb_serial_slow_gone", "lx_usb_serial"];
 
 /// The adapter of USB_SERIAL_SCENARIOS on the peer's chardev: device
 /// `ser0` (`USB_SERIAL_STEPS` unplugs it and plugs it in again).
@@ -30716,6 +31076,17 @@ const NIC_HOTPLUG_STEPS: &[(&str, &str)] = &[
     ),
 ];
 
+/// nic_hotplug_test's steps with the adapter behind a hub
+/// (`usb_net_device`): unplugged from the hub's port 3, plugged in there
+/// again.
+const USB_HUB_HOTPLUG_STEPS: &[(&str, &str)] = &[
+    ("nic_hotplug_test: lease 10.0.3.15/24; unplugging the adapter", "device_del nic0"),
+    (
+        "nic_hotplug_test: adapter gone; plugging it back",
+        "device_add usb-net,id=nic0,netdev=n0,bus=xhci.0,port=1.3,mac=52:54:00:12:34:56",
+    ),
+];
+
 /// user/dhcp_link_test's steps: the link down under a lease, then back.
 const DHCP_LINK_STEPS: &[(&str, &str)] = &[
     ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
@@ -30750,7 +31121,7 @@ fn monitor_command(socket: &Path, command: &str) -> Result<String> {
 fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
     cmd.args(["-netdev", "user,id=n0,net=10.0.3.0/24"]);
     if USB_NET_SCENARIOS.contains(&scenario) {
-        cmd.args(USB_NET_DEVICE);
+        cmd.args(usb_net_device(scenario));
     } else {
         cmd.args(["-device", "virtio-net-pci,netdev=n0"]);
     }
@@ -31107,6 +31478,11 @@ enum Controller {
     /// has the CD).
     Ahci,
     Nvme,
+    /// An ATA disk on port `.1` of the AHCI controller disk `.0` added
+    /// (an extra disk's: EXTRA_DISKS).
+    AhciPort(usize, u8),
+    /// Namespace `.1` (`nvme-ns`) of the NVMe controller disk `.0` added.
+    NvmeNamespace(usize, u32),
     /// A USB stick (`usb-storage`) on its own xHCI controller: the
     /// hardware report's stick (HWREPORT_SCENARIOS).
     UsbStorage,
@@ -31122,6 +31498,11 @@ const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("amd_iommu_nvme", Controller::Nvme),
     ("disk_reset_nvme", Controller::Nvme),
     ("persist_nvme", Controller::Nvme),
+    ("multi_disk_controllers", Controller::Nvme),
+    ("disk_stress_ahci", Controller::Ahci),
+    ("disk_stress_ahci_poll", Controller::Ahci),
+    ("disk_stress_nvme", Controller::Nvme),
+    ("disk_stress_nvme_poll", Controller::Nvme),
     ("hwreport_uefi", Controller::UsbStorage),
     ("hwreport_bios", Controller::UsbStorage),
 ];
@@ -31161,7 +31542,13 @@ fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool,
             .arg("-device")
             .arg(format!("ide-hd,drive=d{n},bus=ahci{n}.0{index}")),
         Controller::Nvme => {
-            cmd.arg("-device").arg(format!("nvme,serial=gala{n},drive=d{n}{index}"))
+            cmd.arg("-device").arg(format!("nvme,id=nvme{n},serial=gala{n},drive=d{n}{index}"))
+        }
+        Controller::AhciPort(of, port) => {
+            cmd.arg("-device").arg(format!("ide-hd,drive=d{n},bus=ahci{of}.{port}{index}"))
+        }
+        Controller::NvmeNamespace(of, nsid) => {
+            cmd.arg("-device").arg(format!("nvme-ns,drive=d{n},bus=nvme{of},nsid={nsid}"))
         }
         // A stick on a USB 3 port, as one plugged into a laptop's.
         Controller::UsbStorage => cmd
@@ -31232,6 +31619,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: |_| {},
         check: partition_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Disk A of multi_disk_controllers' six (the others: EXTRA_DISKS).
+        name: "multi_disk_controllers",
+        size: 16 << 20,
+        host_mib: None,
+        setup: |i| multi_disk_mark(i, b'A'),
+        check: multi_disk_unpartitioned,
         earlier_boots: &[],
         earlier_fail: false,
     },
@@ -31336,6 +31733,51 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: disk_test_setup,
         check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_ahci_poll",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_nvme_poll",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
         earlier_boots: &[],
         earlier_fail: false,
     },
@@ -31993,7 +32435,69 @@ const EXTRA_DISKS: &[(&str, &[ExtraDisk])] = &[
             },
         ],
     ),
+    (
+        // Disk 0 (A) is namespace 1 of NVMe controller nvme0
+        // (DISK_CONTROLLERS).
+        "multi_disk_controllers",
+        &[
+            // B: namespace 2 of the same controller.
+            ExtraDisk {
+                controller: Controller::NvmeNamespace(0, 2),
+                size: 24 << 20,
+                setup: |i| multi_disk_mark(i, b'B'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        1 << 20,
+                        b"written by multi_disk_test to disk B's partition 1",
+                    )
+                },
+            },
+            // C: port 0 of AHCI controller ahci2.
+            ExtraDisk {
+                controller: Controller::Ahci,
+                size: 32 << 20,
+                setup: |i| multi_disk_mark(i, b'C'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        2 << 20,
+                        b"written by multi_disk_test to disk C's partition 1",
+                    )
+                },
+            },
+            // D: port 1 of ahci2.
+            ExtraDisk {
+                controller: Controller::AhciPort(2, 1),
+                size: 40 << 20,
+                setup: |i| multi_disk_mark(i, b'D'),
+                check: multi_disk_unpartitioned,
+            },
+            // Unmarked (the program leaves them alone): a second NVMe
+            // controller, and port 3 of ahci2 (port 2 empty).
+            ExtraDisk {
+                controller: Controller::Nvme,
+                size: 8 << 20,
+                setup: |_| {},
+                check: untouched,
+            },
+            ExtraDisk {
+                controller: Controller::AhciPort(2, 3),
+                size: 8 << 20,
+                setup: |_| {},
+                check: untouched,
+            },
+        ],
+    ),
 ];
+
+/// A disk nothing may write: still zeros.
+fn untouched(image: &[u8]) -> Result {
+    match image.iter().position(|&b| b != 0) {
+        None => Ok(()),
+        Some(at) => Err(format!("a disk no program writes was written (byte {at})")),
+    }
+}
 
 /// A disk `gala setup` erased and installed onto (its first MiB): a
 /// protective MBR, a GPT whose entry 1 is an EFI system partition and
@@ -32092,6 +32596,35 @@ fn multi_disk_partitioned(image: &[u8], at: usize, text: &[u8]) -> Result {
 fn disk_test_setup(image: &mut [u8]) {
     let text = b"gala disk_test sector 1";
     image[512..512 + text.len()].copy_from_slice(text);
+}
+
+/// disk_stress_test's disk: its mark at the start of sector 0.
+fn disk_stress_setup(image: &mut [u8]) {
+    let text = b"gala disk_stress_test disk";
+    image[..text.len()].copy_from_slice(text);
+}
+
+/// What disk_stress_test leaves: its mark, generation 2 of its pattern in
+/// every 4 KiB block from 1 MiB to 9 MiB, and zeros elsewhere.
+fn disk_stress_check(image: &[u8]) -> Result {
+    let text = b"gala disk_stress_test disk";
+    if !image.starts_with(text) || image[text.len()..1 << 20].iter().any(|&b| b != 0) {
+        return Err("disk_stress_test's disk changed outside its region".into());
+    }
+    for (block, data) in image[1 << 20..9 << 20].chunks_exact(4096).enumerate() {
+        for (i, w) in data.chunks_exact(4).enumerate() {
+            let want = (block as u32) << 16 ^ 2 << 12 ^ (i as u32).wrapping_mul(0x9e37_79b9);
+            if u32::from_le_bytes([w[0], w[1], w[2], w[3]]) != want {
+                return Err(format!(
+                    "block {block} of disk_stress_test's region does not hold its second pattern"
+                ));
+            }
+        }
+    }
+    if image[9 << 20..].iter().any(|&b| b != 0) {
+        return Err("disk_stress_test's disk was written past its region".into());
+    }
+    Ok(())
 }
 
 /// A sector with `entries` (boot indicator, type, first LBA, sectors) in
