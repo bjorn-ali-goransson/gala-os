@@ -11,6 +11,10 @@ name: Release
 # builds the release tree after the pull: it is the feed's next release,
 # its manifest signed with the release key (GALA_RELEASE_KEY, the same
 # bucket) that its kernel trusts, and it ships the feed's latest root.
+# Once the release is published, the same job makes the downloadable
+# x86_64 images from that very tree (`iso --release-tree`, WORKFLOW
+# "Downloadable images"), so the images and the release.tar they install
+# are the feed's latest release, and uploads them to images/latest/.
 
 on:
   workflow_run:
@@ -68,9 +72,13 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && inputs.job == 'publish')
     runs-on: ubuntu-26.04
     environment: release
-    timeout-minutes: 60
+    # The release (minutes), then the downloadable image, which builds
+    # every program from cold (images.yml's builds take up to an hour).
+    timeout-minutes: 150
     env:
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      # No incremental data (the host's xtask), as images.yml's.
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -118,6 +126,73 @@ jobs:
       - name: Check the public feed
         if: steps.head.outputs.current == 'true'
         run: cargo xtask feed check "$FEED_URL"
+      # The downloadable x86_64 images are this release (ROADMAP R8;
+      # WORKFLOW "Downloadable images"): the desktop image and the hardware
+      # report's, each made from the tree just published, its
+      # kernel and system files that tree's byte for byte (xtask checks the
+      # sealed configs against each other), its manifest the release's
+      # number signed with the release key, the feed's root and URL
+      # shipped, and the tree itself as C:\gala\release.tar. A machine
+      # installed from it finds itself current on the feed and takes every
+      # later release. After the push: a failed image leaves the release
+      # published and the previous image in place.
+      - name: Free disk space (the runner's Android, .NET and GHC toolchains; gala needs none)
+        if: steps.head.outputs.current == 'true'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      # mtools: the hardware report image's FAT32 partition (`report_volume`).
+      - name: Install xorriso and mtools
+        if: steps.head.outputs.current == 'true'
+        run: .github/apt-install.sh xorriso mtools
+      - name: Install Go (the image's Go programs; pinned in xtask GO_TOOLCHAIN)
+        if: steps.head.outputs.current == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.24.7"
+          cache: false
+      - name: Build the downloadable images (this release's)
+        if: steps.head.outputs.current == 'true'
+        run: |
+          mkdir -p out
+          cargo xtask iso --release --release-tree target/release-tree
+          cp target/release/gala-demo.iso out/gala-x86_64.iso
+          rm target/release/gala-demo.iso
+          cargo xtask iso --release --report --release-tree target/release-tree
+          cp target/release/gala-report.iso out/gala-report.iso
+          rm target/release/gala-report.iso
+          for f in gala-x86_64 gala-report; do
+            (cd out && sha256sum "$f.iso" > "$f.iso.sha256")
+            echo "$SHA" > "out/$f.commit"
+            {
+              echo "### $f.iso (this release's)"
+              echo "commit $SHA, $(stat -c %s "out/$f.iso") bytes"
+              echo '```'
+              cat "out/$f.iso.sha256"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Upload the images (each image, then its checksum and commit)
+        if: steps.head.outputs.current == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          IMAGES="$FEED_BUCKET/images/latest"
+          for f in gala-x86_64 gala-report; do
+            aws s3 cp "out/$f.iso" "$IMAGES/$f.iso" --content-type application/x-iso9660-image --cache-control no-cache --no-progress
+            aws s3 cp "out/$f.iso.sha256" "$IMAGES/$f.iso.sha256" --content-type text/plain --cache-control no-cache --no-progress
+            aws s3 cp "out/$f.commit" "$IMAGES/$f.commit" --content-type text/plain --cache-control no-cache --no-progress
+          done
+      - name: Check the public downloads
+        if: steps.head.outputs.current == 'true'
+        run: |
+          url="$FEED_URL/images/latest"
+          for f in gala-x86_64 gala-report; do
+            curl -sSfL -o check.iso "$url/$f.iso"
+            curl -sSfL "$url/$f.iso.sha256" | sed "s/$f.iso/check.iso/" | sha256sum -c -
+            test "$(curl -sSfL "$url/$f.commit")" = "$SHA"
+            rm check.iso
+            echo "$url/$f.iso" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   refresh:
     if: >-

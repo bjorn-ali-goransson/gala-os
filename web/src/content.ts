@@ -82,12 +82,12 @@ export const componentGroups: ComponentGroup[] = [
         name: "Signed system images",
         path: "kernel/src/trust",
         status: "works",
-        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order. The images offered for download are still each signed with a key made for that build and numbered release 1, so their floor does not yet refuse an older one.",
+        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order. The x86_64 images offered for download are the feed's latest release, signed and numbered the same way; the aarch64 image is still signed with a key made for its build and numbered release 1, so its floor does not yet refuse an older one.",
       },
       {
         name: "Over-the-air updates",
         status: "building",
-        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. The x86_64 images for download are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.",
       },
       {
         name: "Secure Boot",
@@ -999,8 +999,9 @@ export const shots: Shot[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Downloads: the nightly images (.github/workflows/images.yml, WORKFLOW
-// "Downloadable images"). Each file has `.sha256` and `.commit` beside it.
+// Downloads (WORKFLOW "Downloadable images"): the x86_64 images are the
+// update feed's latest release (.github/workflows/release.yml), the aarch64
+// one nightly (images.yml). Each file has `.sha256` and `.commit` beside it.
 
 export const imagesUrl = "https://updates.gala-os.com/images/latest";
 
@@ -1044,8 +1045,8 @@ export const images: Image[] = [
 
 /**
  * The hardware report image (README "First boot on hardware"; xtask
- * `iso --report`, REPORT_CMDLINE): built nightly by images.yml from the
- * same build as gala-x86_64.iso and published beside it, with its own
+ * `iso --report`, REPORT_CMDLINE): made by release.yml from the same
+ * release as gala-x86_64.iso and published beside it, with its own
  * `.sha256` and `.commit`. Not one of `images`: it is for a USB stick
  * only, and what to do with it is `report` (the USB section).
  */
@@ -1092,7 +1093,7 @@ export const report: { title: string; intro: string; steps: UsbStep[]; holds: st
 
 /** What a downloaded image does when it boots (xtask DEMO_CMDLINE*). */
 export const imageDemo =
-  "Each image is a developer build of main's latest commit that passed every test, rebuilt nightly. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.";
+  "Each image is a developer build of main's latest commit that passed every test: the x86_64 one is the update feed's latest release, made anew with each release, and the aarch64 one is rebuilt nightly. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.";
 
 // ---------------------------------------------------------------------------
 // gala in the browser (ROADMAP WA; docs/GALA_WEB.md "The published page"):

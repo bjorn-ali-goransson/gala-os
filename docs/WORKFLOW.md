@@ -2775,7 +2775,8 @@ hardware report"). Booted from a stick it was written to, the kernel
 writes `GALA-REPORT/report-<n>.txt` into that partition; README "First
 boot on hardware" has the steps, and the website's USB section the same
 for people who download it (`report` in `web/src/content.ts`). CI
-publishes it nightly as `gala-report.iso` ("Downloadable images"). Each
+publishes it with each release as `gala-report.iso` ("Downloadable
+images"). Each
 build gets a new volume id, so a stick written with an older report
 image is not written to by a newer kernel looking for its own; every
 stick written from one download shares that build's id. `--report` takes no command line,
@@ -2818,7 +2819,9 @@ code `xtask/src/trust.rs`).
   checkout's manifests: `manifest: ... refused: signed by key X, this
   kernel trusts Y`.
 - **The manifest** `/boot/gala.manifest` lists every file in `/boot`
-  (size, SHA-256), signed as release 1 with floor 1. A scenario that
+  (size, SHA-256), signed as release 1 with floor 1; an image made
+  from a release tree (`iso --release-tree`, the downloadable x86_64
+  images) is signed as that release ("The update feed"). A scenario that
   needs another release or a file left out goes in
   `trust::SCENARIO_SIGNING` (or `EARLIER_SIGNING` for the earlier boots
   of a disk scenario).
@@ -2943,48 +2946,62 @@ whatever serves it.
 
 ### Downloadable images
 
-`.github/workflows/images.yml`: nightly (02:23 UTC) and on a manual run
-from main, main's newest commit whose CI passed on a push (`gh run
-list`; a red main never replaces a good image), unless the bucket's
-`.commit` names it already (a quiet night builds nothing): the desktop
-demo is built for each machine
-(`cargo xtask iso --release --arch x86_64|aarch64`) and uploaded to the R2
-bucket's `images/latest/` (public at
-`https://updates.gala-os.com/images/latest/`): `gala-<arch>.iso`, then its
-`.sha256` and `.commit`, overwriting the previous build (only the latest
-is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
-Each image carries the release `gala setup` installs, of its own
-machine, `C:\gala\release.tar` (made from the image's own build, about
-24 MiB; `release_tar`; ROADMAP IN step 4), so its start menu has
-"Install gala". The x86_64 job also builds the hardware report
-image from the same build (`cargo xtask iso --release --report`;
-"Bootable images and USB sticks") and uploads it the same way, as
-`gala-report.iso` with its `.sha256` and `.commit`: its commit check
-looks at both of the job's images and rebuilds both when either is
-behind (the night after a new image is added, the other is current
-but the new one missing). It is a separate download, never a system
-image: nothing chooses images by listing the bucket (the installer
-takes the release from `C:\gala\release.tar` on the image it runs on,
-the updater from the feed, which lists no images), and the website
-links it under its own name (`reportImage`). The job installs mtools
-for its FAT32 partition. A change to the image names changes the
-workflow's lists of them (`images` in its first step), README's download
-list and `content.ts` together. The x86_64 image booted in
-QEMU by UEFI with an empty virtio disk beside the CD (`-drive
-if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
-installed disk boots by UEFI only, ROADMAP IN step 3), the image
-installs itself onto that disk from the desktop (UAC's prompt, then
-the installer's window; `install_from_menu`).
-A newer run cancels an older one still running, and each job downloads
-its image back and checks the checksum. It runs in the `release` environment, with
-`release.yml`'s R2 variables and secrets. The aarch64 demo is
-`DEMO_CMDLINE_AARCH64` (the desktop on virtio-gpu, hello.exe); a
-downloadable image's command line names no file of the machine that
-built it (no `events_host`: no semihosting host need answer). The website's "Try it" section links
-them, with the QEMU commands that boot them (`images` in
-`web/src/content.ts`; a change to the image names or the demo changes it
-too).
-The same workflow's `page` job publishes the page bundle of "gala in
+The x86_64 images are the update feed's latest release (ROADMAP R8):
+release.yml's `publish` job, once it has published a release and checked
+the public feed, makes them from the very tree it published, `cargo xtask
+iso --release --release-tree target/release-tree` (the desktop demo,
+`gala-x86_64.iso`) and `cargo xtask iso --release --report --release-tree
+target/release-tree` (the hardware report's, `gala-report.iso`;
+"Bootable images and USB sticks"), and uploads each to the R2 bucket's
+`images/latest/` (public at `https://updates.gala-os.com/images/latest/`),
+then its `.sha256` and `.commit`, overwriting the previous build (only the
+latest is kept), `Cache-Control: no-cache` so the domain's cache
+revalidates, and downloads each back to check it. Such an image's kernel
+and system files are the tree's byte for byte, its manifest says the
+release's number (signed with the release key), it ships the feed's root
+and URL, and its `C:\gala\release.tar` (what `gala setup` installs;
+ROADMAP IN step 4, so its start menu has "Install gala") is the tree
+itself: a machine installed from the stick runs that release and finds
+itself current on the feed (ARCHITECTURE "The update feed", "The
+downloadable images are a release"). xtask refuses an image whose sealed
+config does not carry the release's kernel and modules with their hashes
+(`<name>: not release N's image: ...`). An image that failed to build
+leaves the release published and the previous image in place; the job
+summary lists each image's size and SHA-256. The report image is a
+separate download, never a system image: nothing chooses images by
+listing the bucket (the installer takes the release from
+`C:\gala\release.tar` on the image it runs on, the updater from the
+feed, which lists no images), and the website links it under its own
+name (`reportImage`). The job installs xorriso, mtools (the report's
+FAT32 partition) and Go (the demo's Go programs), and its timeout covers
+building every program from cold.
+
+`.github/workflows/images.yml` builds aarch64's: nightly (02:23 UTC) and
+on a manual run from main, main's newest commit whose CI passed on a
+push (`gh run list`; a red main never replaces a good image), unless the
+bucket's `.commit` names it already (a quiet night builds nothing),
+`cargo xtask iso --release --arch aarch64`, uploaded the same way as
+`gala-aarch64.iso`. The feed has no aarch64 release, so its
+`release.tar` is made from the image's own build (`release_tar`, about
+24 MiB): release 1 of the build's own key with no updater configuration
+(ROADMAP R8 "Next"). A newer run cancels an older one still running. It
+runs in the `release` environment, with `release.yml`'s R2 variables and
+secrets.
+
+A change to the image names changes the workflows' lists of them
+(release.yml's loops, images.yml's `images`), README's download list and
+`content.ts` together. The x86_64 image booted in QEMU by UEFI with an
+empty virtio disk beside the CD (`-drive if=virtio,format=raw,file=disk.img`;
+gala has no IDE driver, and the installed disk boots by UEFI only,
+ROADMAP IN step 3), the image installs itself onto that disk from the
+desktop (UAC's prompt, then the installer's window; `install_from_menu`).
+The aarch64 demo is `DEMO_CMDLINE_AARCH64` (the desktop on virtio-gpu,
+hello.exe); a downloadable image's command line names no file of the
+machine that built it (no `events_host`: no semihosting host need
+answer). The website's "Try it" section links them, with the QEMU
+commands that boot them (`images` in `web/src/content.ts`; a change to
+the image names or the demo changes it too).
+images.yml's `page` job publishes the page bundle of "gala in
 your browser" (`cargo xtask wasm-page`) to `web/latest/` the same way:
 main's latest green commit, skipped when `web/latest/manifest.json`
 names it already, the files then manifest.json, read back as the
@@ -3038,7 +3055,25 @@ website's build reads it ("The website").
   `C:\gala\release.tar` holds. With `--feed` (a pulled feed) it is the
   feed's next release with that number as its floor, and ships the
   feed's latest root and the URL for the updater
-  (`Windows/System32/gala/update-root.json`, `update-feed.txt`).
+  (`Windows/System32/gala/update-root.json`, `update-feed.txt`, written
+  in `<dir>.updater/` beside the tree).
+- `cargo xtask iso [--report] --release-tree <dir>`: an image that is
+  the release in `<dir>` (a `release-tree` output): its kernel and system
+  files copied from the tree, its manifest the tree's release number and
+  floor, the tree as `C:\gala\release.tar`; what release.yml publishes
+  as the downloadable images ("Downloadable images"). The tree's
+  manifest must verify with the release key xtask signs with
+  (`GALA_RELEASE_KEY`, else the test key): locally, `release-tree
+  --feed` and `iso --release-tree` in one shell. The scenarios
+  `update_release_image` and `update_release_image_handover` make such
+  an image from a local feed (`target/update/<scenario>/feeds/live`,
+  releases 1 and 2, the image's tree in `trees/image`; `feeds/next`,
+  the same feed with release 3) and serve both at
+  `http://10.0.2.100/{live,next}/`. Pitfall: those trees are staged from
+  the boot test's build (`stage_release_tree`), never by `release_tree`,
+  whose build strips the kernel file in place (`drop_debug_relocations`)
+  while other scenarios' images are copying it (`llvm-objcopy` then
+  fails on a half-written kernel).
 - Keys: `GALA_FEED_KEYS` (one `<role> <64 hex>` line each for `root-1`,
   `root-2`, `root-3`, `targets`, `snapshot`, `timestamp`) when set;
   otherwise test keys made on first use in `target/trust/feed-root-{1,2,3}`,
@@ -3046,7 +3081,9 @@ website's build reads it ("The website").
   `.pub`). A new `target/trust/` means a new root: start a new feed
   directory. Signing a feed whose root lists other keys is refused.
 - **CI** (`.github/workflows/release.yml`, environment `release`):
-  `publish` after CI passes on main (main's head only), `refresh` every
+  `publish` after CI passes on main (main's head only; it then makes
+  the downloadable x86_64 images from the tree it published,
+  "Downloadable images"), `refresh` every
   6 hours, `renew-root` on the 3rd of each month; each pulls from the
   public URL (`FEED_URL`, the one place it is written), signs, checks,
   pushes to `s3://$R2_BUCKET` through R2's S3 endpoint, and checks the

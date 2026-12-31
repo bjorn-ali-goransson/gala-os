@@ -301,7 +301,7 @@ has a section under "Open items".
 | R5 | Deterministic simulation in gala-um | done | `cargo xtask sim-test`; one refinement open |
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
-| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); a periodic run and Secure Boot next |
+| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); the x86_64 downloads are the feed's latest release; a periodic run and Secure Boot next |
 | R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
@@ -9046,7 +9046,20 @@ and an update's floor raised only after the updater's self-check
    (TUF's refusals), `_otherkey`, `_floor` (the kernel's), each refused
    with nothing staged or changed; `update_staged` (no handover on that
    boot: it stays staged); `update_handover` (taken, carried, checked,
-   committed). Next:
+   committed). Done, the downloadable images are the feed's latest
+   release: release.yml's publish makes `gala-x86_64.iso` and
+   `gala-report.iso` from the very tree it publishes (`cargo xtask iso
+   --release-tree`, ARCHITECTURE "The update feed"): the tree's kernel
+   and system files byte for byte (xtask checks the sealed configs
+   against each other), the release's number signed with the release
+   key, the feed's root and `https://updates.gala-os.com` shipped, and
+   the tree itself as `C:\gala\release.tar`, so a machine installed
+   from the stick runs that release and finds itself current on the
+   feed from its first boot. Scenarios `update_release_image` (an image
+   made so from a local feed's release finds itself current with the
+   root and URL it ships, then stages the next release once the feed
+   has it) and `update_release_image_handover` (hands over to that
+   whole release tree and commits it). Next:
    - Run it by itself: a service that runs `gala system update apply`
      as SYSTEM every 6 hours (and at boot), once R9 carries a running
      desktop across a handover (R9 "Next" 2) and real machines take
@@ -9056,12 +9069,10 @@ and an update's floor raised only after the updater's self-check
      user-mode half (R9 "Next" 7), and until then a cold boot runs the
      installed release again (which is why a commit keeps the floor at
      or below the boot files' release).
-   - The downloadable images and the installer's `release.tar`
-     (`images.yml`, `make_release_tar`) are still signed with the
-     building runner's test key as release 1 and ship no updater
-     configuration: they must be the feed's latest release (its tree,
-     its root and URL) for item HW's laptop to take every release by
-     itself.
+   - aarch64's releases on the feed (the owner: a feed of its own, or
+     both machines' trees in one release): the feed publishes x86-64's
+     only, so `gala-aarch64.iso` (images.yml) is still release 1 of its
+     build's own key and ships no updater configuration.
    - Root keys offline and a key rotation (`feed` can only renew root
      with the same keys today).
    - A staged rollout field in targets (a share of machines by
@@ -10614,9 +10625,11 @@ volume instead).
       `installer_modules`), so `gala setup` has a release to copy;
       aarch64's is `release-tree --arch aarch64` (the aarch64 kernel,
       the DLLs' ARM64 builds, `EFI/BOOT/BOOTAA64.EFI`, `net=dhcp
-      display=virtio`). Open: the update feed publishes x64's release
-      only (`release.yml`), so an installed aarch64 gala has no feed to
-      update from.
+      display=virtio`). The downloadable x86_64 images carry the update
+      feed's latest release, the tree release.yml published (`iso
+      --release-tree`, R8), so an installed gala updates from the feed.
+      Open: the update feed publishes x64's release only (`release.yml`),
+      so an installed aarch64 gala has no feed to update from.
    b. Done: a way to start it from the desktop. The start menu's
       "Install gala" tile (on an image with the release) asks UAC, then
       opens the graphical installer elevated (pick a disk, type ERASE;

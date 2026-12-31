@@ -15556,12 +15556,13 @@ first boots on hardware report back without a serial cable.
   run=hello.exe`: the screen shows the log, and a Windows program runs.
   The downloadable system images (`gala-x86_64.iso`, `gala-aarch64.iso`)
   are not report images and never write to their stick; the report
-  image is published beside them as `gala-report.iso` (`images.yml`,
-  one volume id per nightly build: every stick written from that
+  image is published beside them as `gala-report.iso` (`release.yml`,
+  one volume id per release: every stick written from that
   download carries it, and still no other disk does). It carries the
-  same `C:\gala\release.tar` as the others, so its "Install gala"
-  installs the same release; no feed or manifest lists images, so the
-  updater (the feed) never sees it.
+  same `C:\gala\release.tar` as `gala-x86_64.iso`, both made by
+  release.yml from the release it published ("The update feed"), so its
+  "Install gala" installs that release; no feed or manifest lists
+  images, so the updater (the feed) never sees it.
 - **Which disk** (`hwreport::machine::locate`): only USB mass-storage
   devices are looked at, and only the one with a partition (from its
   MBR, and from its GPT where the MBR has a protective entry:
@@ -31954,12 +31955,41 @@ updater checks them with the same `Client` ("The updater").
   same), its manifest signed with the release key, and ships the
   updater's configuration: the feed's latest root as
   `Windows/System32/gala/update-root.json` and the URL as
-  `update-feed.txt`. Without it, release 1 with the building machine's
-  key and no updater configuration. `feed publish` of a tree with a
+  `update-feed.txt` (written beside the tree, in `<tree>.updater/`, so
+  two trees made at once never share them). Without it, release 1 with
+  the building machine's key and no updater configuration. `feed publish` of a tree with a
   manifest verifies it with the release key, refuses another key than
   the previous release's (`custom.release_key`) and `--release` or
   `--floor` that disagree with it, and numbers the release as the
   manifest does.
+- **The downloadable images are a release** (`cargo xtask iso
+  --release-tree <tree>`, `ReleaseImage` in xtask; the boot module entry
+  `release=<tree>`): release.yml's publish makes `gala-x86_64.iso` and
+  the hardware report's `gala-report.iso` from the very tree it has just
+  published, so what a machine installs from the stick is the feed's
+  latest release and its updater finds itself current from the first
+  boot. Such an image takes from the tree its kernel and every boot
+  module of the release (the system DLLs, the root store, the fonts,
+  `update-root.json`, `update-feed.txt`), copied as they are in place of
+  the image's own builds of them; its manifest has the release number
+  and floor of the tree's (verified with the release key), signed with
+  the release key over the image's own `/boot` (the release's files and
+  the image's programs and `release.tar`); and its `C:\gala\release.tar`
+  is the tree, packed as it is. Invariant: **an image that says it is
+  release N carries release N's kernel and system files byte for
+  byte**; xtask checks it once the image is sealed
+  (`check_release_image`: the same kernel BLAKE2B, every module of the
+  release's config there with its module string and BLAKE2B, no other
+  file of its name in its directory; else `not release N's image: ...`),
+  and Limine checks the same hashes at every boot. The release's own
+  manifest and the image's differ (they list different files) and are
+  both release N's: the kernel compares release numbers and floors, and
+  takes a handover's image by its own entry in whichever manifest it is
+  checked against. Scenarios `update_release_image` and
+  `update_release_image_handover` (a local feed's release 2 made by
+  `release-tree --feed`, `make_release_image_feeds`; the feed one
+  release later offers release 3). aarch64's image is not a release
+  (the feed publishes x86-64's only): release 1 of its own build's key.
 - **Publishing** (`.github/workflows/release.yml`, jobs in the
   environment `release`, one run at a time: `concurrency: feed`). Each
   job starts from an empty directory: `feed pull <public URL>` fetches
@@ -32014,7 +32044,10 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 `_otherkey`, `_floor`, `update_staged` and `update_handover`
 (user/update_test, against feeds xtask makes with the `feed publish`
 machinery and serves from the host: `feed::update_feeds`,
-`XTASK_SERVE_FEED`).
+`XTASK_SERVE_FEED`), and `update_release_image` and
+`update_release_image_handover` (the image a local feed's release, as
+the downloadable image is, with nothing given to the updater but what
+the image ships: "The update feed").
 
 - **What it trusts**: the root the image ships
   (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
