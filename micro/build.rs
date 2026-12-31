@@ -23,6 +23,10 @@ fn main() {
     println!("cargo:rerun-if-changed=sections.ld");
     println!("cargo:rerun-if-changed={board}/hot.ld");
 
+    if env::var_os("CARGO_FEATURE_BLUETOOTH").is_some() {
+        radio();
+    }
+
     // The programs of `programs.txt`, or those GALA_MICRO_PROGRAMS names
     // (separated by commas): `user/bin/<name>.exe`,
     // or for `busybox` target/micro/busybox (busybox.sh), and for `edit`
@@ -79,6 +83,50 @@ fn main() {
         Err(_) => "const NTDLL: Option<&[u8]> = None;\n".to_string(),
     };
     fs::write(Path::new(&var("OUT_DIR")).join("programs.rs"), out).expect("writing programs.rs");
+}
+
+/// The radio's firmware, `WLAN`, `BLUETOOTH` and `NVRAM`, from where xtask
+/// fetches it to. The chip takes the last, a text file of settings, with a
+/// zero after each line instead, and one more at the end.
+fn radio() {
+    let here = env::var("CARGO_MANIFEST_DIR").expect("cargo sets it");
+    let file = |name: &str| {
+        let file = format!("{here}/../target/prebuilt/{name}");
+        assert!(
+            Path::new(&file).is_file(),
+            "gala micro's radio: there is no {file} (`cargo xtask micro-test --rp2350` fetches it)"
+        );
+        println!("cargo:rerun-if-changed={file}");
+        file
+    };
+    let text = fs::read_to_string(file("cyw43-nvram/nvram_rp2040.txt")).expect("the settings");
+    let mut nvram = String::new();
+    for line in text.lines().map(|l| l.split('#').next().unwrap_or("").trim_end()) {
+        if !line.is_empty() {
+            nvram += line;
+            nvram.push('\0');
+        }
+    }
+    nvram.push('\0');
+    while nvram.len() % 4 != 0 {
+        nvram.push('\0');
+    }
+    let mut out = String::new();
+    let mut add = |name: &str, len: usize, bytes: String| {
+        out += &format!(
+            "#[unsafe(link_section = \".programs\")]\nstatic {name}: [u8; {len}] = {bytes};\n"
+        );
+    };
+    for (name, path) in
+        [("WLAN", "cyw43-firmware/43439A0.bin"), ("BLUETOOTH", "cyw43-btfw/43439A0_btfw.bin")]
+    {
+        let path = file(path);
+        let len = fs::metadata(&path).expect("the firmware").len() as usize;
+        add(name, len, format!("*include_bytes!({path:?})"));
+    }
+    add("NVRAM", nvram.len(), format!("{:?}", nvram.as_bytes()));
+    let dir = env::var("OUT_DIR").expect("cargo sets it");
+    fs::write(Path::new(&dir).join("radio.rs"), out).expect("writing radio.rs");
 }
 
 /// font/spleen-8x16.bdf as `CODES`, the characters in order, and `BITS`,

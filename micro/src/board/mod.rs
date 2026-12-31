@@ -516,6 +516,8 @@ fn trip() {
     match what {
         #[cfg(feature = "rp2350")]
         Some("echo") => chip::echo(),
+        #[cfg(feature = "bluetooth")]
+        Some("bluetooth") => chip::cyw43::show(),
         Some("panic") => panic!("on purpose"),
         Some("stack") => {
             #[allow(unconditional_recursion)]

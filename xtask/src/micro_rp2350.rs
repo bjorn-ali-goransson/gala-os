@@ -33,7 +33,11 @@ const EMULATOR: &str = "github.com/akhenakh/rp2350sim";
 const EMULATOR_COMMIT: &str = "1587281e62e7fea244b7b2e253374d15c1f619c4";
 
 /// What gala adds to it: HSTX's pace, and cores that wait apart.
-const EMULATOR_PATCH: &str = include_str!("../rp2350sim/hstx-pace.patch");
+/// The monitor's pace; the radio's model as the chip is.
+const EMULATOR_PATCH: &str = concat!(
+    include_str!("../rp2350sim/hstx-pace.patch"),
+    include_str!("../rp2350sim/cyw43.patch"),
+);
 
 const FLASH: u32 = 0x1000_0000;
 const FLASH_SIZE: usize = 4 << 20;
@@ -82,6 +86,7 @@ pub fn cli(args: &[String]) -> Result {
 
     let emulator = emulator()?;
     type_a_line(&emulator, &dir)?;
+    radio(&emulator, &dir)?;
     let run = run(&emulator, &file, STOPPED, 600, &[])?;
     if let Err(why) = verdict(&run, &programs) {
         let symbols = micro::Sizes::read(&file.with_extension("elf"))?.symbols;
@@ -237,6 +242,48 @@ fn type_a_line(emulator: &Path, dir: &Path) -> Result {
         .map_err(|why| format!("{why}; the boot's log: {}{}", run.path.display(), run.report))
 }
 
+/// The emulator's Pico 2 W: with the radio, and no network behind it.
+const WITH_RADIO: &[&str] = &["-cyw43439", "-cyw43439-pins", "pico2w", "-cyw43439-no-net"];
+
+/// The radio starts, resets, tells its address and hears the emulator's
+/// peer. A board without one says so and goes on without.
+fn radio(emulator: &Path, dir: &Path) -> Result {
+    let programs = ["hello".to_string()];
+    let file = dir.join("gala-micro-rp2350-radio.uf2");
+    make(&programs, Some("bluetooth"), "rp2350,bluetooth", &file)?;
+    let shows = |more: &[&str], says: &[&str]| -> Result {
+        let run = run(emulator, &file, STOPPED, 600, more)?;
+        verdict(&run, &programs)
+            .and_then(|()| {
+                let mut lines = run.log.lines();
+                match says.iter().find(|s| !lines.any(|l| l.contains(**s))) {
+                    Some(missing) => Err(format!("the board's radio: no line says `{missing}`")),
+                    None => Ok(()),
+                }
+            })
+            .map_err(|why| {
+                format!("{why}; the boot's log: {}{}", run.path.display(), run.report)
+            })?;
+        for line in run.log.lines().filter(|l| l.starts_with("micro: radio: ")) {
+            println!("  {}", line.trim_start_matches("micro: "));
+        }
+        Ok(())
+    };
+    shows(&[], &["micro: radio: none: its test register: 0x0, not 0xfeedbead"])?;
+    let packets = file.with_extension("pcapng");
+    let packets = packets.to_str().ok_or("the target directory's name is not UTF-8")?;
+    let more = [WITH_RADIO, &["-cyw43439-ble-log", packets]].concat();
+    shows(
+        &more,
+        &[
+            "micro: radio: started",
+            "micro: radio: reset; its address is c0:de:12:34:56:22",
+            "micro: radio: heard c0:de:12:34:56:78",
+            " 0 dropped, 0 torn, 0 late",
+        ],
+    )
+}
+
 /// Builds the image and writes it as a UF2 file: its size.
 fn make(programs: &[String], fault: Option<&str>, features: &str, file: &Path) -> Result<usize> {
     let elf = build(programs, fault, features)?;
@@ -251,8 +298,22 @@ fn make(programs: &[String], fault: Option<&str>, features: &str, file: &Path) -
     Ok(image.len())
 }
 
+/// What an image with the radio holds (micro/build.rs), of
+/// target/prebuilt, and the notice that goes with it.
+const RADIO_FIRMWARE: [&str; 4] = [
+    "cyw43-firmware/43439A0.bin",
+    "cyw43-btfw/43439A0_btfw.bin",
+    "cyw43-nvram/nvram_rp2040.txt",
+    "cyw43-licence/LICENSE-permissive-binary-license-1.0.txt",
+];
+
 fn build(programs: &[String], fault: Option<&str>, features: &str) -> Result<Vec<u8>> {
     let mut cargo = cargo();
+    if features.contains("bluetooth") {
+        for file in RADIO_FIRMWARE {
+            crate::fetch_prebuilt(&format!("target/prebuilt/{file}"))?;
+        }
+    }
     cargo
         .args(["build", "--quiet", "--package=gala_micro", "--bin=gala-micro", "--profile=micro"])
         .args(["--features", features, "--target", TARGET, "--target-dir"])

@@ -19,6 +19,9 @@ rp2350 = []
 demo = ["rp2350"]
 # A monitor on the demonstration's GP12 to GP19 (src/dvi.rs).
 dvi = ["demo"]
+# The Pico 2 W's radio, for Bluetooth (src/board/rp2350/cyw43.rs). The image
+# then holds its firmware, which xtask fetches (THIRD_PARTY.md).
+bluetooth = ["rp2350"]
 
 [dependencies]
 x64emu = { path = "../kernel/x64emu" }

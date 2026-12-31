@@ -1,0 +1,264 @@
+diff --git a/internal/devices/ble/controller.go b/internal/devices/ble/controller.go
+index 32903ec..c82c1a0 100644
+--- a/internal/devices/ble/controller.go
++++ b/internal/devices/ble/controller.go
+@@ -28,6 +28,9 @@ const (
+ 	hciRoleCentral    byte = 0x00
+ 	hciRolePeripheral byte = 0x01
+ 
++	// gala: 30 ms between two advertisements; the least is 20.
++	advInterval = 30 * 1000 * rp2350.CyclesPerMicrosecond
++
+ 	incomingDelay = 5 * 1000 * rp2350.CyclesPerMicrosecond // 5 ms
+ )
+ 
+@@ -571,7 +574,7 @@ func (c *Controller) setScan(enable bool) {
+ 	c.scanDeadline.Cancel()
+ 	if enable {
+ 		c.sendAdvertisingReport()
+-		c.scanDeadline.Schedule(c.chip.Cycles + 100*rp2350.CyclesPerMicrosecond)
++		c.scanDeadline.Schedule(c.chip.Cycles + advInterval)
+ 	}
+ }
+ 
+@@ -580,7 +583,7 @@ func (c *Controller) scanTick() {
+ 		return
+ 	}
+ 	c.sendAdvertisingReport()
+-	c.scanDeadline.Schedule(c.chip.Cycles + 100*rp2350.CyclesPerMicrosecond)
++	c.scanDeadline.Schedule(c.chip.Cycles + advInterval)
+ }
+ 
+ func (c *Controller) sendAdvertisingReport() {
+diff --git a/internal/devices/cyw43439/bt.go b/internal/devices/cyw43439/bt.go
+index 29a8361..91db9bd 100644
+--- a/internal/devices/cyw43439/bt.go
++++ b/internal/devices/cyw43439/bt.go
+@@ -25,7 +25,8 @@ const (
+ 	btRAMBaseReg = 0x18000d68
+ 	btCtrlReg    = 0x18000c7c
+ 	btHostCtrl   = 0x18000d6c
+-	btFCChange   = 1 << 5 // I_HMB_FC_CHANGE in SDIO_INT_STATUS
++	btPower      = 0x19640894 // gala: BT2WLAN_PWRUP_ADDR
++	btFCChange   = 1 << 5     // I_HMB_FC_CHANGE in SDIO_INT_STATUS
+ 
+ 	btRingSize = 0x1000
+ 	btBufSize  = 0x2000
+@@ -40,6 +41,9 @@ type btBus struct {
+ 	b2hIn    uint32
+ 	b2hOut   uint32
+ 	hostCtrl uint32
++	// gala: the processor has power, and has been given its patches.
++	power   bool
++	patched bool
+ }
+ 
+ func newBTBus(d *Device) *btBus {
+@@ -61,6 +65,7 @@ func (b *btBus) reset() {
+ 	b.mem = [btBufSize]byte{}
+ 	b.h2bIn, b.h2bOut, b.b2hIn, b.b2hOut = 0, 0, 0, 0
+ 	b.hostCtrl = 0
++	b.power, b.patched = false, false
+ 	if b.ctrl != nil {
+ 		// The controller registers its own chip-reset hook; Reset is
+ 		// idempotent and this path also covers a WL_REG_ON power cycle.
+@@ -69,7 +74,13 @@ func (b *btBus) reset() {
+ }
+ 
+ // ctrlBits is BT_CTRL_REG_ADDR: firmware ready and the BT core awake.
+-func (b *btBus) ctrlBits() uint32 { return 1<<24 | 1<<8 }
++// gala: once it can be.
++func (b *btBus) ctrlBits() uint32 {
++	if !b.power || !b.patched {
++		return 0
++	}
++	return 1<<24 | 1<<8
++}
+ 
+ func (b *btBus) read(full uint32, length int) ([]byte, bool) {
+ 	switch full {
+@@ -128,7 +139,12 @@ func (b *btBus) write(full uint32, data []byte) bool {
+ 	}
+ 	// The BT firmware download and the power-up word are accepted, not
+ 	// executed: the HCI controller is simulated above the bus.
+-	if full >= btFwBase && full < btFwBase+0x100000 {
++	if full >= btFwBase && full < btFwBase+0x700000 {
++		if full == btPower {
++			b.power = leValue(data) == 3
++		} else {
++			b.patched = b.power
++		}
+ 		return true
+ 	}
+ 	return false
+@@ -206,6 +222,7 @@ func (b *btBus) pushEvents() {
+ 	}
+ 	if queued > 0 {
+ 		b.d.intStatus |= btFCChange
++		b.d.release()
+ 	}
+ }
+ 
+diff --git a/internal/devices/cyw43439/cyw43439.go b/internal/devices/cyw43439/cyw43439.go
+index 2066f62..7f62bab 100644
+--- a/internal/devices/cyw43439/cyw43439.go
++++ b/internal/devices/cyw43439/cyw43439.go
+@@ -234,6 +234,8 @@ type Device struct {
+ 	pcapRing   []pcapFrame
+ 	pcapTotal  uint64
+ 	bt         *btBus
++	// gala: the Wi-Fi processor's memory, which the host reads back.
++	ram [512 << 10]byte
+ }
+ 
+ type pcapFrame struct {
+@@ -267,7 +269,7 @@ type coreState struct {
+ 
+ const (
+ 	spiTestPattern = 0xFEEDBEAD
+-	chipID43439    = 0x43439
++	chipID43439    = 43439 // gala: a decimal number, as the chip has it
+ 
+ 	// Bus function 0 registers.
+ 	spiBusControl  = 0x00
+@@ -468,6 +470,7 @@ func (d *Device) reset() {
+ 	d.linkUp = false
+ 	d.ssid = ""
+ 	d.fwBytes = 0
++	clear(d.ram[:])
+ 	d.dataSeq = 0
+ 	d.version++
+ 	d.mu.Unlock()
+@@ -478,7 +481,24 @@ func (d *Device) reset() {
+ 		d.bt.reset()
+ 	}
+ 	d.resetNetwork()
+-	d.bus.drive(true)
++	d.release()
++}
++
++// gala: calls is the level of WL_D between transfers, HOST_WAKE: high (the
++// polarity the host asks for) while an interrupt it has enabled is there.
++func (d *Device) calls() bool {
++	enabled := d.busRegs[spiIntEnable]
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	return enabled&(1<<13) != 0 && d.intStatus&d.intMask != 0 ||
++		enabled&(1<<5) != 0 && len(d.queue) > 0
++}
++
++// release: gala: no transfer runs, and the wire has the chip's word.
++func (d *Device) release() {
++	if d.bus != nil && !d.cs {
++		d.bus.drive(d.calls())
++	}
+ }
+ 
+ func (d *Device) enabledFromPins() {
+@@ -519,7 +539,7 @@ func (d *Device) setCS(level bool) {
+ 	d.cs = selected
+ 	if !selected {
+ 		d.phase = phaseIdle
+-		d.bus.drive(true)
++		d.release()
+ 		return
+ 	}
+ 	d.phase = phaseCommand
+@@ -663,11 +683,7 @@ func (d *Device) writeWords() int {
+ 		if n == 0 {
+ 			n = 1
+ 		}
+-		// bp_write's command includes one response-delay word; writen() does
+-		// not. Small backplane register writes use writen().
+-		if d.length > 4 {
+-			n++
+-		}
++		// gala: nothing but the data follows, whatever the length.
+ 		return n
+ 	default:
+ 		n := (d.length + 3) / 4
+@@ -716,6 +732,11 @@ func (d *Device) applyWrite(data []byte) {
+ 			d.log.Debug("cyw43439 bp write", slog.String("addr", fmt.Sprintf("%#x", d.fullAddr(d.addr))),
+ 				slog.String("data", fmt.Sprintf("% x", data)))
+ 		}
++		if m := d.memory(len(data)); m != nil {
++			copy(m, data)
++			d.fwBytes += len(data)
++			return
++		}
+ 		d.bpWrite(d.fullAddr(d.addr), data)
+ 	case 2, 3:
+ 		d.wlanWrite(data)
+@@ -727,10 +748,18 @@ func (d *Device) readResponse() []byte {
+ 	case 0:
+ 		return d.busRead(d.addr, d.length)
+ 	case 1:
+-		payload := d.bpRead(d.fullAddr(d.addr), d.length)
+-		// The F1 read path adds one response-delay word before the data.
+-		out := make([]byte, 4+len(payload))
+-		copy(out[4:], payload)
++		payload := d.memory(d.length)
++		if payload == nil {
++			payload = d.bpRead(d.fullAddr(d.addr), d.length)
++		}
++		// gala: the delay is what the host has set, in bytes; the reset
++		// value is one word.
++		delay := 4
++		if v, ok := d.busRegs[spiRespDelayF1]; ok {
++			delay = int(v&0xff) &^ 3
++		}
++		out := make([]byte, delay+len(payload))
++		copy(out[delay:], payload)
+ 		return out
+ 	case 2:
+ 		return d.wlanRead(d.length)
+@@ -786,13 +815,26 @@ func (d *Device) busWrite(addr uint32, data []byte) {
+ 		d.word32 = v&1 != 0
+ 	case spiRWTestReg:
+ 		d.testReg = v
+-	case spiIntStatus, spiIntEnable, spiRespDelayF0, spiRespDelayF1, spiRespDelayF2, spiRespDelayF3:
++	case spiIntStatus: // gala: a one takes it back
++		d.busRegs[addr] &^= v
++	case spiIntEnable, spiRespDelayF0, spiRespDelayF1, spiRespDelayF2, spiRespDelayF3:
+ 		d.busRegs[addr] = v
+ 	}
+ }
+ 
+ // ---- function 1: backplane ----
+ 
++// gala: memory is the part of the Wi-Fi processor's memory that the command
++// names through the window, or nil: the registers from 0x10000 on are not of
++// the window, though the same numbers are addresses of the memory.
++func (d *Device) memory(n int) []byte {
++	at := int(d.fullAddr(d.addr))
++	if d.addr >= 0x10000 || at+n > len(d.ram) {
++		return nil
++	}
++	return d.ram[at : at+n]
++}
++
+ func (d *Device) fullAddr(raw uint32) uint32 {
+ 	// Backplane accesses below 0x10000 are window-relative; 32-bit reads and
+ 	// writes set bit 15 (SBSDIO_SB_ACCESS_2_4B_FLAG) and the low 15 bits carry
+@@ -888,13 +930,20 @@ func (d *Device) bpWrite(full uint32, data []byte) {
+ 	}
+ }
+ 
++// gala: settings says whether the firmware finds its settings (NVRAM): the
++// memory's last word is their length in words, and its complement.
++func (d *Device) settings() bool {
++	v := binary.LittleEndian.Uint32(d.ram[len(d.ram)-4:])
++	return v != 0 && v>>16 == ^v&0xffff
++}
++
+ func (d *Device) coreWrite(core int, off, v uint32) {
+ 	switch off {
+ 	case coreIOCtrl:
+ 		d.cores[core].ioctrl = uint8(v)
+ 	case coreResetCtrl:
+ 		d.cores[core].resetctl = uint8(v)
+-		if core == 0 && v&coreAIRCReset == 0 && d.cores[0].ioctrl&coreSICFClock != 0 {
++		if core == 0 && v&coreAIRCReset == 0 && d.cores[0].ioctrl&coreSICFClock != 0 && d.settings() {
+ 			d.mu.Lock()
+ 			d.firmwareUp = true
+ 			d.mu.Unlock()

@@ -9,6 +9,9 @@
 //! GP12 to GP19 are for a monitor (a DVI connector, `screen`), and are not
 //! touched without the feature `dvi`.
 //!
+//! GP23, GP24, GP25 and GP29 are the Pico 2 W's radio (`cyw43`), and are not
+//! touched without the feature `bluetooth`.
+//!
 //! clk_sys runs at 150 MHz, what the chip is specified for. With a monitor
 //! it is 144 MHz: PLL_SYS makes the monitor's 126 MHz then, and PLL_USB
 //! both the processors' clock and, a third of it, USB's 48 MHz.
@@ -16,6 +19,8 @@
 //! Addresses, fields and the order of the steps are the RP2350 datasheet's
 //! and the pico-sdk's (THIRD_PARTY.md).
 
+#[cfg(feature = "bluetooth")]
+pub mod cyw43;
 #[cfg(feature = "dvi")]
 pub mod screen;
 mod usb;
@@ -345,6 +350,20 @@ pub fn idle(until: Option<u64>) {
     if usb::typed() || cfg!(feature = "demo") && usb::opened() {
         return;
     }
+    // Its call lasts until someone listens.
+    #[cfg(feature = "bluetooth")]
+    if cyw43::waits() {
+        return;
+    }
+    #[cfg(feature = "bluetooth")]
+    cyw43::wakes(true);
+    sleep(until);
+    #[cfg(feature = "bluetooth")]
+    cyw43::wakes(false);
+}
+
+/// Until then, or an interrupt, all masked.
+fn sleep(until: Option<u64>) {
     let until = if usb::open() {
         until
     } else {
