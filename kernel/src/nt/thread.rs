@@ -2724,7 +2724,7 @@ mod tests {
         // reader has looked twice more, so once from start to end within
         // it: that look finds it, however the two are scheduled.
         let (looks, met) = (AtomicU32::new(0), AtomicU32::new(0));
-        let done = AtomicBool::new(false);
+        let done = core::sync::atomic::AtomicBool::new(false);
         const LONG: u32 = 1000;
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
