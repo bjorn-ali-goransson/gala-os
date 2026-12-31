@@ -766,6 +766,10 @@ name = "dirchange_test"
 version = "0.1.0"
 
 [[package]]
+name = "disk_stress_test"
+version = "0.1.0"
+
+[[package]]
 name = "disk_test"
 version = "0.1.0"
 

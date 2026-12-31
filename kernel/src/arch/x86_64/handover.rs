@@ -529,6 +529,8 @@ pub fn quiesce_and_jump(p: &Prepared, record_phys: u64, others: &[(u32, u32)]) -
     }
     // No other CPU runs kernel code now; stop the devices' DMA.
     crate::arch::virtio::reset_all();
+    // The NVMe and AHCI controllers stopped (no DMA, no interrupt).
+    crate::disk::quiesce();
     // The IOMMUs off: the next kernel reuses their tables' memory.
     crate::iommu::shutdown();
     let kernel_root = paging::kernel_root();

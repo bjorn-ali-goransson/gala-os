@@ -502,8 +502,8 @@ export const ar: Record<string, string> = {
     "binder وبيئة تشغيل Android والرسوميات البرمجية، بدءًا بصور x86_64",
   "every system action described once, so AI clients can use it as a tool and the start menu can take requests in plain language":
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
-  "winmm's waveOut and DirectSound over WASAPI; USB hubs, and USB sticks as disks (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged; a stick is read and written for the hardware report)":
-    "waveOut في winmm وDirectSound فوق WASAPI؛ وموزّعات USB، وذواكر USB أقراصًا (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل؛ وتُقرأ الذاكرة ويُكتب إليها من أجل تقرير العتاد)",
+  "winmm's waveOut and DirectSound over WASAPI; USB sticks as disks (USB keyboards, mice and network adapters already work, behind hubs too, and can be plugged in and unplugged; a stick is read and written for the hardware report)":
+    "waveOut في winmm وDirectSound فوق WASAPI؛ وذواكر USB أقراصًا (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، خلف الموزّعات أيضًا، ويمكن توصيلها وفصلها أثناء التشغيل؛ وتُقرأ الذاكرة ويُكتب إليها من أجل تقرير العتاد)",
   "a tool on Windows shrinks its C: drive, the installer puts gala in the space freed, and the boot menu offers both systems":
     "أداة على Windows تقلّص محرك C: فيها، ويضع المثبّت gala في المساحة المحرَّرة، وتعرض قائمة الإقلاع النظامين كليهما",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":
@@ -830,8 +830,8 @@ export const ar: Record<string, string> = {
     "لم يُجرَّب gala بعدُ على حواسيب فعلية، وتقرير من حاسوبك أنفع ما يمكنك تقديمه له. تُقلع صورة تقرير العتاد كالصورة أعلاه، وتكتب ما وجده gala في الجهاز في ملف نصي على ذاكرة USB التي أقلع منها، فتقرؤه على حاسوب آخر وترسله.",
   "Write it to a USB stick":
     "اكتبها على ذاكرة USB",
-  "Download gala-report.iso and write it to a stick of 256 MB or more as above: it erases the stick. Put the stick in a USB port of the PC itself, not in a hub or a dock, which gala does not drive yet; a blue USB 3 port is fine.":
-    "نزّل gala-report.iso واكتبه على ذاكرة سعتها 256 ميغابايت أو أكثر كما في الأعلى: الكتابة تمحو الذاكرة. ضع الذاكرة في منفذ USB في الحاسوب نفسه، لا في موزّع ولا في قاعدة توصيل، فـ gala لا يشغّلهما بعد؛ ومنفذ USB 3 الأزرق مناسب.",
+  "Download gala-report.iso and write it to a stick of 256 MB or more as above: it erases the stick. Put the stick in a USB port of the PC itself if you can; a blue USB 3 port is fine. gala drives hubs too, but so far only in virtual machines.":
+    "نزّل gala-report.iso واكتبه على ذاكرة سعتها 256 ميغابايت أو أكثر كما في الأعلى: الكتابة تمحو الذاكرة. ضع الذاكرة في منفذ USB في الحاسوب نفسه إن استطعت؛ ومنفذ USB 3 الأزرق مناسب. يشغّل gala الموزّعات أيضًا، لكن في آلات افتراضية فقط حتى الآن.",
   "Start the PC from it":
     "شغّل الحاسوب منها",
   "With Secure Boot off, start the PC from the stick, by UEFI or by the legacy BIOS mode. The screen shows gala's log. When it says that the report is on the USB stick, the file is written (that can take a minute), and gala's desktop follows 20 seconds later. The file is written again every 30 seconds while the log grows, so you can turn the PC off at any time. If the boot stops before that line, wait a minute anyway: what was gathered so far is on the stick. If the screen says the report could not be written, take a photo of the screen instead.":
@@ -848,12 +848,12 @@ export const ar: Record<string, string> = {
     "أرسل تقريرًا عن العتاد على GitHub",
   "What the file holds: the processor, the firmware and the PC's maker, model and BIOS version, the memory, the ACPI tables, every PCI device with the driver gala has for it (or none), the USB devices, the disks, the screen, the keyboard and mouse, and gala's log of the boot. Serial numbers and network (MAC) addresses are left out.":
     "ما يحويه الملف: المعالج، والبرنامج الثابت مع الشركة المصنّعة للحاسوب وطرازه وإصدار BIOS، والذاكرة، وجداول ACPI، وكل جهاز PCI مع المُشغّل الذي لدى gala له (أو لا شيء)، وأجهزة USB، والأقراص، والشاشة، ولوحة المفاتيح والفأرة، وسجلّ gala للإقلاع. وتُستبعد الأرقام التسلسلية وعناوين الشبكة (MAC).",
-  "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":
-    "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala أو أثناء عملها (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
+  "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs, on the PC's own ports or behind USB hubs (gala's own USB driver reads them, tested in virtual machines).":
+    "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala أو أثناء عملها، في منافذ الحاسوب نفسه أو خلف موزّعات USB (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية).",
   "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card, its Wi-Fi card and its sound chip have no driver yet: Wi-Fi and sound are built and tested in virtual machines only. USB serial adapters (CDC-ACM and FTDI) and USB touch screens are driven, also tested in virtual machines only.":
     "الشبكة محوّل إيثرنت USB من النوع القياسي CDC-ECM أو NCM، يُطلب عنوانه عبر DHCP: مُختبَر في آلات افتراضية، لا على حاسوب فعلي بعد. ولا مُشغّل بعدُ لبطاقة الشبكة المدمجة في الحاسوب ولا لبطاقة Wi-Fi فيه ولا لشريحة الصوت: فـ Wi-Fi والصوت مبنيّان ومُختبَران في آلات افتراضية فقط. أما محوّلات USB التسلسلية (CDC-ACM وFTDI) وشاشات اللمس عبر USB فلها مُشغّلات، مُختبَرة كذلك في آلات افتراضية فقط.",
-  "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.":
-    "يضع «Install gala» في قائمة ابدأ (عبر UAC) نظام gala على قرص كامل بعد محوه، ثم يُقلع ذلك القرص gala بنفسه على حاسوب يعمل بـ UEFI أو BIOS. وهذا مُختبَر في آلات افتراضية فقط: فمُشغّلا NVMe وAHCI لدى gala، وقرص الحاسوب يحتاج أحدهما، لم يعملا بعدُ على حاسوب فعلي. وتتعامل gala مع قرص واحد، أول قرص تجده، ولا تُثبَّت بجوار نظام آخر بعد.",
+  "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives every disk it finds (each NVMe namespace and each AHCI port, completions by interrupt, several requests at once), and does not install beside another system yet.":
+    "يضع «Install gala» في قائمة ابدأ (عبر UAC) نظام gala على قرص كامل بعد محوه، ثم يُقلع ذلك القرص gala بنفسه على حاسوب يعمل بـ UEFI أو BIOS. وهذا مُختبَر في آلات افتراضية فقط: فمُشغّلا NVMe وAHCI لدى gala، وقرص الحاسوب يحتاج أحدهما، لم يعملا بعدُ على حاسوب فعلي. وتتعامل gala مع كل قرص تجده (كل مساحة أسماء NVMe وكل منفذ AHCI، وتُعلَم بانتهاء الطلبات عبر المقاطعات، مع عدة طلبات في آن واحد)، ولا تُثبَّت بجوار نظام آخر بعد.",
   "Run it from a USB stick":
     "شغّله من ذاكرة USB",
   "You need":
@@ -1110,8 +1110,8 @@ export const ar: Record<string, string> = {
     "واجهة Wi-Fi البرمجية في Windows ‏(wlanapi)، والأمر gala wifi، ولوحة الشبكة المنبثقة في شريط المهام. يجري المسح والاقتران ومصافحات WPA2 وWPA3 عبر إطارات 802.11 حقيقية مع نقاط وصول محاكاة، ويمكن أن يكون تغيير الشبكة تجربةً تعود من تلقاء نفسها إلى الشبكة السابقة إن لم تعمل الجديدة. ويأتي بعد ذلك مُشغّلٌ لبطاقة Wi-Fi حقيقية.",
   "USB":
     "USB",
-  "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. Hubs, and USB sticks as disks, come next.":
-    "مُشغّل xHCI الخاص بـ gala والأجهزة الموصولة به: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM)، والمحوّلات التسلسلية (CDC-ACM وFTDI)، وذواكر USB (التخزين الكبير بنقل Bulk-Only، ويكتب إليها تقرير العتاد)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها الموزّعات، وذواكر USB أقراصًا.",
+  "gala's own xHCI driver, every controller of the machine, driven by its interrupts, and the devices on it, on its ports or behind USB 2.0 and USB 3 hubs: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. USB sticks as disks come next.":
+    "مُشغّل xHCI الخاص بـ gala، لكل متحكّم في الجهاز، تقوده مقاطعاته، والأجهزة الموصولة به، في منافذه أو خلف موزّعات USB 2.0 وUSB 3: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM)، والمحوّلات التسلسلية (CDC-ACM وFTDI)، وذواكر USB (التخزين الكبير بنقل Bulk-Only، ويكتب إليها تقرير العتاد)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها ذواكر USB أقراصًا.",
   "Kiosk mode":
     "وضع الكشك",
   "DMA protection (IOMMU)":
