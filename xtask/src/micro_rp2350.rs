@@ -11,7 +11,8 @@
 //!
 //! The emulator is a Go program: `go` fetches the pinned commit (the
 //! checksum database of Go's modules vouches for it) and builds it into
-//! target/prebuilt, with xtask/rp2350sim/hstx-pace.patch. RP2350SIM=<path> takes another one.
+//! target/prebuilt, with the patches of xtask/rp2350sim (`EMULATOR_PATCH`).
+//! RP2350SIM=<path> takes another one.
 //!
 //! What a pass does not show, because the emulator leaves it out: the boot
 //! ROM's own code (the emulator starts an image whose boot block is
@@ -19,7 +20,9 @@
 //! flash chip and its bus, the crystal's and the PLLs' start (they are ready
 //! at once) and the clocks made of them (clk_sys counts as 150 MHz whatever
 //! is set), voltages, waits of one core for the other at the same bank of
-//! RAM, and exact cycle counts.
+//! RAM, and exact cycle counts. Of the radio: its processors do not run the
+//! firmware they are given (it is stored, and must have its settings), and
+//! the wire has no delay and no noise.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -283,6 +286,7 @@ fn radio(emulator: &Path, dir: &Path) -> Result {
         &[
             "micro: radio: started",
             "micro: radio: reset; its address is c0:de:12:34:56:22",
+            "micro: radio: AES: 200 of 200 answers right",
             "micro: radio: heard c0:de:12:34:56:78",
             " 0 dropped, 0 torn, 0 late",
         ],

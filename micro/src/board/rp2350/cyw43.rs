@@ -13,7 +13,8 @@
 //! something. `receive` looks at it, which costs one read of a register,
 //! and asks the chip itself only then, or ten times a second in case the
 //! wire's word was missed. A PIO moves the bits and the processor waits for
-//! it: no DMA channel, no interrupt handler, no buffer; the firmware is read from the flash as it is sent.
+//! it: no DMA channel, no interrupt handler, no buffer; the firmware is
+//! read from the flash as it is sent.
 //!
 //! The order of the steps, the registers and the rings are those of
 //! embassy's `cyw43` (THIRD_PARTY.md).
@@ -603,8 +604,9 @@ pub struct Radio {
     pub counts: Counts,
 }
 
-/// The radio runs: `idle` ends when it calls.
-static RUNS: AtomicBool = AtomicBool::new(false);
+/// Somebody has sent it something, and so will take what it says: `idle`
+/// ends when it calls.
+static USED: AtomicBool = AtomicBool::new(false);
 
 impl Radio {
     /// Takes about half a second. On a board without the radio, or with one
@@ -612,9 +614,8 @@ impl Radio {
     pub fn start() -> Result<Radio, Trouble> {
         let mut chip = Chip { window: None };
         let radio = chip.wake().and_then(|()| chip.start_wlan()).and_then(|()| Self::new(chip));
-        match radio {
-            Ok(_) => RUNS.store(true, Relaxed),
-            Err(_) => write(OUT_CLEAR, 1 << POWER),
+        if radio.is_err() {
+            write(OUT_CLEAR, 1 << POWER);
         }
         radio
     }
@@ -666,6 +667,7 @@ impl Radio {
 impl Hci for Radio {
     fn send(&mut self, packet: &[u8]) -> bool {
         let Some((&kind, data)) = packet.split_first() else { return true };
+        USED.store(true, Relaxed);
         if self.host & WAKE == 0 {
             self.tell(WAKE);
         }
@@ -756,13 +758,13 @@ const PINS_IRQ: u32 = 1 << 21;
 
 /// The radio has something for `receive`.
 pub fn waits() -> bool {
-    RUNS.load(Relaxed) && calls()
+    USED.load(Relaxed) && calls()
 }
 
 /// Whether its call ends the processor's sleep. Only with interrupts
 /// masked: nothing handles this one.
 pub fn wakes(yes: bool) {
-    if !RUNS.load(Relaxed) {
+    if !USED.load(Relaxed) {
         return;
     }
     if yes {
@@ -809,6 +811,20 @@ pub fn show() {
             log!("radio: no answer to a reset ({reset:x?}) or for its address ({address:x?})");
         }
     }
+    // More than either ring holds: AES of FIPS 197's example, C.1, each
+    // answer compared. HCI has the last byte first.
+    let mut command = [0; 36];
+    command[..4].copy_from_slice(&[1, 0x17, 0x20, 32]);
+    for n in 0..16u8 {
+        command[4 + usize::from(n)] = 15 - n;
+        command[20 + usize::from(n)] = (15 - n) * 0x11;
+    }
+    let right = (0..AES_ROUNDS)
+        .filter(|_| {
+            ask(&mut radio, &mut packet, &command) == Some([0, 0x5a, 0xc5, 0xb4, 0x70, 0x80, 0xb7])
+        })
+        .count();
+    log!("radio: AES: {right} of {AES_ROUNDS} answers right");
     // Every LE event; a passive scan, all the time, each device once.
     for command in [
         &[1, 0x01, 0x20, 8, 0x1f, 0, 0, 0, 0, 0, 0, 0][..],
@@ -851,6 +867,9 @@ pub fn show() {
     log!("radio: {}", radio.counts);
     log!("radio: at most {} us for a packet, {} us for a look", longest[0] / 10, longest[1] / 10);
 }
+
+/// 40 bytes to the controller and 28 back, each time.
+const AES_ROUNDS: usize = 200;
 
 /// A command's answer, event 14: how many more commands may come, which one
 /// it was, and its first bytes.
