@@ -37,7 +37,6 @@ struct Facts {
     regions: usize,
     kinds: [(&'static str, u64); RegionKind::KNOWN.len()],
     unknown: u64,
-    framebuffer: Option<(u64, u64, u64, u16)>,
     acpi_root: [u8; 4],
     acpi: [Table; ACPI_MAX],
     acpi_n: usize,
@@ -56,7 +55,6 @@ static FACTS: IrqMutex<Facts> = IrqMutex::new(Facts {
     regions: 0,
     kinds: [("", 0); RegionKind::KNOWN.len()],
     unknown: 0,
-    framebuffer: None,
     acpi_root: [0; 4],
     acpi: [([0; 4], 0, [0; 6], [0; 8], 0); ACPI_MAX],
     acpi_n: 0,
@@ -92,8 +90,6 @@ pub fn note_boot(info: &BootInfo, summary: &MemorySummary, id: u32) {
     for (slot, kind) in f.kinds.iter_mut().zip(RegionKind::KNOWN) {
         *slot = (kind.name(), summary.bytes_of(kind));
     }
-    f.framebuffer =
-        info.framebuffer.as_ref().map(|fb| (fb.width(), fb.height(), fb.pitch(), fb.bpp()));
     f.boot_volume = info.boot_volume;
     f.firmware_cpus = match &info.firmware_cpus {
         Some(Ok(c)) => Some(c.len()),
@@ -976,17 +972,15 @@ fn disks(o: &mut Text) {
 }
 
 fn screen(o: &mut Text) {
-    let f = FACTS.lock();
     let _ = writeln!(o, "[display]");
-    let _ = match f.framebuffer {
-        Some((w, h, pitch, bpp)) => {
-            writeln!(
-                o,
-                "  the firmware's framebuffer: {w}x{h}, {bpp} bits a pixel, {pitch} bytes a row"
-            )
+    match &*crate::display::BOOT_SCREEN.lock() {
+        Some(s) => {
+            let _ = s.report(o);
         }
-        None => writeln!(o, "  no framebuffer from the firmware"),
-    };
+        None => {
+            let _ = writeln!(o, "  no framebuffer from the firmware");
+        }
+    }
     let _ = writeln!(o);
 }
 

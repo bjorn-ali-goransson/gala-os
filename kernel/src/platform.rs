@@ -400,7 +400,7 @@ impl Display for Kernel {
     fn screen_write_row(x: u32, y: u32, rgb: &[u32]) {
         if crate::display::present() {
             crate::display::write_row(x, y, rgb);
-        } else if let Some(fb) = SCREEN.lock().as_ref() {
+        } else if let Some(fb) = SCREEN.lock().as_mut() {
             fb.write_row(x.into(), y.into(), rgb);
         }
     }

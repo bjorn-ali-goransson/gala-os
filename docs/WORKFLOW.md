@@ -2924,7 +2924,11 @@ back into main.rs, and `lint`'s test
 `the_download_caches_are_keyed_on_the_pins` fails a key that hashes
 anything else. Whatever a cache holds is still checked at use (each
 release's marker names its checksum and selection), so a restore by
-prefix is never stale. Every prebuilt cache is restored at the start
+prefix is never stale. The linux job's and the boot shards' prebuilt
+caches also hold Limine's checkout (`target/limine-<tag>`, its commit
+checked at use), so a runner that cannot reach github.com after the
+checkout (a shard's 199 scenarios failed on Limine's clone) boots from
+the cache. Every prebuilt cache is restored at the start
 and saved after the steps that download (`actions/cache/restore` and
 `save`), even when one of them failed: a cache saved only by a job that
 passed is never refilled after a miss, so each later run fetched
@@ -6245,7 +6249,8 @@ the times instead: `XTASK_SHOTS=120,300,600 cargo xtask boot-test
 seconds of wall time since QEMU started (through the same monitor
 socket as screen checks; a screendump that fails is reported on stderr
 and the run goes on). The scenario must boot by UEFI to have a
-framebuffer (`UEFI_SCENARIOS`). Under TCG the desktop shows about 15 s
+framebuffer (`UEFI_SCENARIOS`), or be one of `FB_SHAPES`' BIOS boots
+(those keep the screen: no `noscreen`). Under TCG the desktop shows about 15 s
 in and a program's first window 30-60 s in.
 
     XTASK_SHOTS=60,120,300,600,1200,1800 cargo xtask boot-test office_install_gui
@@ -6501,6 +6506,34 @@ Rerun the command and commit its output after changing a source.
 - Wallpapers are QOI files in `kernel/assets/wallpapers/` (provenance
   and conversion in its README.md); scenarios that use the screen list
   them in `EXTRA_MODULES` (`Windows/Web/Wallpaper`).
+
+### Framebuffer shapes
+
+The screen's tests in another size or pixel format than OVMF's 1280x800
+XRGB8888 are entries of `FB_SHAPES` in xtask (ARCHITECTURE "The
+firmware's framebuffer"): a scenario name, QEMU arguments for the
+display device, and a `resolution:` for the scenario's `limine.conf`
+(Limine's mode request; empty: the firmware's mode). A BIOS shape keeps
+its screen (no `noscreen`). What QEMU's firmware gives, measured:
+
+- OVMF boots in the display device's own size (`-device
+  VGA,xres=1920,yres=1080` or `bochs-display,...`) and passes Limine no
+  EDID; its GOP lists 30 modes on std VGA (up to 2560x1600; with
+  `vgamem_mb=64` up to 4096x2160), all XRGB8888. Cirrus (`-vga cirrus`)
+  offers 800x600 and 1024x768 in 32 bits and 1024x768 in 24: the one
+  24-bit GOP. `-device ramfb` stops OVMF itself on x86-64.
+- SeaBIOS's VBE lists 66 modes in 15, 16, 24 and 32 bits and passes the
+  EDID; Limine sets its preferred mode unless `resolution:` says
+  otherwise. Limine sets no 15-bit mode (`x15` gives 24).
+- `bochs-display,xres=1366`: the device's stride is not the 5464 bytes
+  the GOP reports; the firmware's own logo is sheared, and so is all
+  gala draws. Use widths the device does not pad (1600x900 does).
+- Nothing in QEMU gives a padded pitch, an RGB-ordered (XBGR) or a
+  10-bit framebuffer: those layouts are `display::pixel`'s host tests.
+
+To see what a device gives without a scenario: `XTASK_QEMU_ARGS="-vga
+none -device bochs-display,xres=1600,yres=900" cargo xtask boot-test
+hello` (UEFI: `XTASK_FIRMWARE=uefi`) and read the `framebuffer:` lines.
 
 ### Serving to a browser
 
@@ -7533,7 +7566,16 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   `mm::take_back_boot_memory`, its own locals overwritten by the 0xb0
   the reclaim poisons freed boot memory with; what a table says at
   length is parsed later into the heap (the IVRS's bytes are carried,
-  `iommu::init` parses them).
+  `iommu::init` parses them), or copied into a static (the
+  framebuffer's mode list and EDID, 4 KiB: `display::BOOT_SCREEN`).
+- **A pixel loop calls nothing a pixel**: the kernel's test builds are
+  `opt-level = 1` with a codegen unit per module, which inlines little,
+  so a method call a pixel (an `encode`, a 4-byte `copy_from_slice`)
+  made `Surface::write_row` 25 times slower than a plain store (52 ms
+  against 2 ms a 1280x800 frame, measured on the host), and the
+  desktop's presenting time showed up in Task Manager's numbers
+  (`taskstats`, `taskmgr`). Choose the layout once a row and store
+  whole arrays (`as_chunks_mut::<4>()`, `*out = c.to_le_bytes()`).
 - **A kernel build takes no incremental cache**: with a codegen unit per
   module (the root Cargo.toml says why), an incremental rebuild has
   produced an rlib whose unit for one module refers to another module's
