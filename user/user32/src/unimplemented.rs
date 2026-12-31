@@ -13,7 +13,6 @@ gala_stubs::unimplemented_exports!("user32.dll":
     DdePostAdvise
     DdeQueryStringW
     DrawStateW
-    ExitWindowsEx
     GetProcessDefaultLayout
     LoadCursorFromFileW
     SetCaretBlinkTime

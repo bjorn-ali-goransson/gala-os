@@ -4,8 +4,10 @@
 //! and the ICH, QEMU's i440fx and q35: bit 1 a hard reset, bit 2 the
 //! reset itself on its rising edge), then the keyboard controller's
 //! pulse of the reset line (command 0xFE on port 0x64). QEMU with
-//! `-no-reboot` (xtask's machines) ends instead of restarting. Not read
-//! yet: the FADT's RESET_REG, which ACPI machines without either name.
+//! `-no-reboot` (xtask's machines) ends instead of restarting. The FADT's
+//! RESET_REG, ACPI's own way, is tried before these (`acpi::reset`).
+//! Turning the machine off is ACPI's alone on a PC (S5, `acpi::power_off`):
+//! there is no way of the architecture's own.
 
 use super::cpu;
 use super::port::Port;
@@ -37,4 +39,10 @@ pub fn restart() -> ! {
          no keyboard controller); halting"
     ));
     cpu::halt_forever()
+}
+
+/// The architecture's own way to turn the machine off: none on a PC
+/// (only ACPI's S5). Says why it did not.
+pub fn power_off() -> &'static str {
+    "a PC has no way to turn off but ACPI's S5"
 }

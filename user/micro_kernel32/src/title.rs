@@ -40,9 +40,9 @@ pub fn draw(w: &Window) {
     dc.fill(bar, back);
     let icon = Icon::at(w.icon).filter(|_| w.style & WS_POPUP == 0);
     if let Some(icon) = &icon {
-        icon.draw(&dc, (4, 0));
+        icon.draw(&dc, (0, 0));
     }
-    let x = bar.left + if icon.is_some() { 3 * LETTER } else { LETTER };
+    let x = bar.left + if icon.is_some() { 16 + 4 } else { LETTER };
     let room = (bar.right - 16 - x) / LETTER;
     let title = w.text.get();
     dc.text((x, bar.top), &title[..title.len().min(room.max(0) as usize)], ink, back);

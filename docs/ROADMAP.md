@@ -10617,8 +10617,9 @@ volume instead).
    found by the kernel among the image's boot modules, which runs it as
    SYSTEM; a rule matching no disk or more than one, or a disk holding
    gala's C: or data, is refused with the reason and nothing written;
-   `reboot = yes` restarts the machine (ACTION_RESTART: 0xCF9 and the
-   keyboard controller on x86-64, PSCI on aarch64).
+   `reboot = yes` restarts the machine (ACTION_RESTART: the FADT's
+   reset register, then 0xCF9 and the keyboard controller on x86-64,
+   PSCI on aarch64).
    `install_unattended`: the first boot finds the answer file, installs
    onto the empty disk with no input and restarts, the second boots from
    the disk; `install_unattended_refused`. Installing into free space
@@ -10864,9 +10865,11 @@ owner's laptop):
    AHCI NCQ), from several threads at once (`disk_stress_test`); every
    NVMe namespace and every AHCI port with an ATA disk, on every
    controller (`multi_disk_controllers`); the controllers quiesced at a
-   handover. Left: the owner's laptop's disk (its controller's line is
-   the first check: `completions by MSI-X`, `queue depth 8`), INTx for
-   an AHCI HBA without MSI (gala reads no ACPI _PRT), 4Kn formats
+   handover; an AHCI HBA without MSI by its INTx line, routed by the
+   ACPI `_PRT` (`disk_stress_ahci_intx` on q35, `disk_test_ahci_intx_pc`
+   through i440fx's link devices; `diskintx`). Left: the owner's
+   laptop's disk (its controller's line is the first check:
+   `completions by MSI-X`, `queue depth 8`), 4Kn formats
    (refused today) through the file systems and the geometry IOCTLs,
    interrupts on aarch64 (no MSI target).
 2. Input: item USB's xHCI and HID keyboards and mice, done in QEMU;
@@ -10878,6 +10881,42 @@ owner's laptop):
 4. The screen: the firmware's framebuffer (GOP) on x86-64; on ARM
    laptops what their firmware gives.
 5. Power: the lid, the battery's state, the backlight, sleep (ACPI).
+   First the AML interpreter they all need: done as a crate of gala's
+   own (`kernel/aml`, ARCHITECTURE "ACPI: the AML interpreter"),
+   host-tested on gala's own ASL; (a) done: the DSDT and SSDTs loaded
+   at boot on a thread of their own, `\_PIC`, the devices initialized,
+   `_OSI` answered as Windows 11, every root bridge's `_PRT` read
+   (ARCHITECTURE "ACPI in the kernel"; `acpi_q35`, `acpi_pc`,
+   `arm_acpi`, each with no AML error on QEMU's tables); (b) done: PCI
+   INTx through the I/O APIC from the `_PRT` (step 1's AHCI without
+   MSI; `disk_stress_ahci_intx`, `disk_test_ahci_intx_pc`); (c) done:
+   ACPI mode taken at boot, `\_TTS`/`\_PTS`/`\_S5` power-off and the
+   FADT's reset register, under user32's ExitWindowsEx and
+   NtShutdownSystem (SeShutdownPrivilege; `shutdown_test`,
+   `shutdown_poweroff`, `shutdown_reboot` and their aarch64 twins, PSCI
+   after `\_PTS`); (d) done: the SCI and its events (PM1's fixed
+   power button, the GPEs' `_Lxx`/`_Exx`), Notify logged and acted
+   on, the power button shutting down as Windows' default has it, the
+   lid's `_LID` read, the AC adapters' and batteries' `_PSR`, `_BIX`/
+   `_BIF` and `_BST` under GetSystemPowerStatus and
+   CallNtPowerInformation(SystemBatteryState) (`power_test` and its
+   aarch64 twin, `acpi_battery` and `acpi_power_button` on gala's own
+   SSDT). Next, in this order: (e) the taskbar's battery (the desktop's
+   tray reads `nt::platform::power_status`); (f) the Generic Event
+   Device (ACPI0013) on hardware-reduced machines, its `_CRS`
+   interrupts taken from the GIC and `_EVT` run (aarch64 virt's power
+   button, `system_powerdown` on `arm_` scenarios); (g) the embedded
+   controller (ACPI 6.5 chapter 12: its region, `_GPE` and query
+   methods), which a laptop's battery and lid are behind; (h) the
+   backlight (`_BCL`/`_BCM`/`_BQC`, the display output devices under
+   the graphics adapter); (i) S3, which the lid's default needs:
+   `\_S3`'s sleep types, `_PTS(3)`, the waking vector in the FACS
+   (a real-mode entry that comes back to a 64-bit kernel through
+   the boot path's trampoline), every driver's state saved and its
+   device brought back on `_WAK` (AHCI, xHCI, virtio, the I/O APIC
+   and the local APICs, the HPET), tested on QEMU's S3 (`-global
+   ICH9-LPC.disable_s3=0`, woken through the monitor's
+   `system_wakeup`).
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
 
@@ -11327,6 +11366,15 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
+- **A laptop's battery and lid answer with errors** (open, HW step 5):
+  their `_BST`, `_PSR` and `_LID` read the embedded controller's
+  operation region, which gala refuses (no EC driver), so on such a
+  machine the battery is skipped with a logged AML error and
+  GetSystemPowerStatus says AC, no battery. QEMU's machines have no EC,
+  so the scenarios do not meet it. Fix: the EC (step 5 (g)).
+- **aarch64 virt's power button does nothing** (open, HW step 5): its
+  press is a Generic Event Device interrupt (ACPI0013) that gala does
+  not take. Fix: step 5 (f).
 - **A zero NtDelayExecution never says it did not yield** (open): on
   Windows a zero delay (or NtYieldExecution) with no other thread ready
   returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the
