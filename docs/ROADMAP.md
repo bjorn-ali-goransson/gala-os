@@ -1021,7 +1021,10 @@ apps that are not installed yet: a click installs them through
 installed program. The first: Microsoft Office (`Microsoft.Office`, the
 Office Deployment Tool: item OF), FileZilla (`TimKosse.FileZilla.Client`),
 .NET (`Microsoft.DotNet.SDK.9`), Python (`Python.Python.3.13`), Chromium
-(`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`).
+(`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`). Chromium's
+tile installs it from the internet on galavm and starts it (a click, 135 MB
+at the line's speed, 9 s of installing). Its graphics process then starts
+six times in 0.4 s before it settles for drawing without a GPU: open.
 
 **Done**: steps 1 and 2, and the Command Prompt's prompt. The start menu lists gala's Command Prompt
 (System32's cmd.exe, else C:\gala's) and the catalog: each entry a name,
