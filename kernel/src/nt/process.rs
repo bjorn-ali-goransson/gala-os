@@ -150,12 +150,12 @@ pub struct Process {
     pub console_freed: core::sync::atomic::AtomicBool,
     /// The last exception one of its threads took (a crash report when it
     /// ends the process; nt::crashreport).
-    pub last_exception: IrqMutex<Option<super::crashreport::Note>>,
+    pub last_exception: super::crashreport::NoteSlot,
     /// The exception no handler took, as ntdll reported it before calling
     /// the top-level filter (GalaUnhandledException): reported when the
     /// process ends, whatever its status (a filter such as Crashpad's
     /// ends the process with its own code).
-    pub unhandled_exception: IrqMutex<Option<super::crashreport::Note>>,
+    pub unhandled_exception: super::crashreport::NoteSlot,
     /// Its window station and desktops (nt::winsta): what its creator
     /// asked for, resolved at its first window station or desktop call.
     pub ui: super::winsta::Connection,
@@ -1339,6 +1339,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         None
     };
     let space = KArc::try_new(platform::SpaceLock::new(space))?;
+    let last_exception = super::crashreport::note_slot()?;
+    let unhandled_exception = super::crashreport::note_slot()?;
     let process = KArc::try_new(Process {
         core: Core {
             id,
@@ -1380,8 +1382,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
-        last_exception: IrqMutex::new(None),
-        unhandled_exception: IrqMutex::new(None),
+        last_exception,
+        unhandled_exception,
         ui: super::winsta::Connection::new(),
         // A PE image: the NT personality (an ELF loader would choose Linux).
         personality: Personality::Nt,
@@ -1667,6 +1669,8 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
     let quota = super::quota::new_block(id, bare.name)?;
     let mut handles = HandleTable::default();
     handles.attach_quota(quota.clone());
+    let last_exception = super::crashreport::note_slot()?;
+    let unhandled_exception = super::crashreport::note_slot()?;
     let process = KArc::try_new(Process {
         core: Core {
             id,
@@ -1708,8 +1712,8 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(bare.console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
-        last_exception: IrqMutex::new(None),
-        unhandled_exception: IrqMutex::new(None),
+        last_exception,
+        unhandled_exception,
         ui: super::winsta::Connection::new(),
         personality: bare.personality,
         wow64: None,
@@ -1821,8 +1825,8 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
         crate::lx::process_ended(process, status);
     }
     // Ended by an exception: what Windows' error report would say.
-    let note = *process.last_exception.lock();
-    let unhandled = *process.unhandled_exception.lock();
+    let note = **process.last_exception.lock();
+    let unhandled = **process.unhandled_exception.lock();
     if let Some(note) = note.filter(|n| n.status == status).or(unhandled) {
         super::crashreport::report(process, &note, status);
     }
@@ -2224,6 +2228,8 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
     let mut handles = HandleTable::default();
     handles.attach_quota(quota.clone());
     let guest = super::abi::Guest::of_machine(a.layout.info.machine);
+    let last_exception = super::crashreport::note_slot().map_err(|_| NtStatus::NO_MEMORY)?;
+    let unhandled_exception = super::crashreport::note_slot().map_err(|_| NtStatus::NO_MEMORY)?;
     let process = KArc::try_new(Process {
         core: Core {
             id: a.id,
@@ -2266,8 +2272,8 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         priority_class: AtomicU8::new(a.priority_class),
         console: IrqMutex::new(None),
         console_freed: core::sync::atomic::AtomicBool::new(false),
-        last_exception: IrqMutex::new(None),
-        unhandled_exception: IrqMutex::new(None),
+        last_exception,
+        unhandled_exception,
         ui: super::winsta::Connection::new(),
         // The handover's PROCESSES record has no personality yet: NT is
         // the only one with processes (a second needs a record version).

@@ -24,6 +24,7 @@
 //! 0xffff7002 when its handler fails), unless the filter continued
 //! execution.
 
+use alloc::boxed::Box;
 use core::fmt;
 
 use super::pe;
@@ -31,6 +32,7 @@ use super::platform::UserRegs;
 use super::process::Process;
 use super::status::NtStatus;
 use super::vad;
+use crate::sync::IrqMutex;
 
 /// What tells one exception from another where a count of them in a row
 /// is the point: its status, the address it happened at, and the access
@@ -76,6 +78,17 @@ impl Notes {
         }
         self.taken = self.taken.saturating_add(1);
     }
+}
+
+/// A process's place for a note, empty. A note is kilobytes, so it is
+/// on the heap: in the process itself it goes over the kernel stack each
+/// time one is made.
+pub type NoteSlot = IrqMutex<Box<Option<Note>>>;
+
+/// Not inlined: the empty note is on the stack while it is moved.
+#[inline(never)]
+pub fn note_slot() -> Result<NoteSlot, crate::mm::heap::AllocError> {
+    Ok(IrqMutex::new(crate::mm::heap::try_box(None)?))
 }
 
 /// Stack values kept and shown as they are.
@@ -1252,9 +1265,9 @@ pub fn unread(process: &Process, record: u64, context: u64, what: &str) {
 pub fn keep_fault(process: &Process, note: Note) {
     match super::thread::keep_fault(note) {
         super::thread::Kept::Thread => {}
-        super::thread::Kept::NoThread => *process.last_exception.lock() = Some(note),
+        super::thread::Kept::NoThread => **process.last_exception.lock() = Some(note),
         super::thread::Kept::NoRoom => {
-            *process.last_exception.lock() = Some(note);
+            **process.last_exception.lock() = Some(note);
             no_room(process, &note);
         }
     }
@@ -1265,9 +1278,9 @@ pub fn keep_fault(process: &Process, note: Note) {
 pub fn keep_unhandled(process: &Process, note: Note) {
     match super::thread::keep_unhandled(note) {
         super::thread::Kept::Thread => {}
-        super::thread::Kept::NoThread => *process.unhandled_exception.lock() = Some(note),
+        super::thread::Kept::NoThread => **process.unhandled_exception.lock() = Some(note),
         super::thread::Kept::NoRoom => {
-            *process.unhandled_exception.lock() = Some(note);
+            **process.unhandled_exception.lock() = Some(note);
             no_room(process, &note);
         }
     }
@@ -1303,10 +1316,10 @@ fn no_room(process: &Process, note: &Note) {
 pub fn promote(process: &Process, deciding: &super::object::ObjectRef, status: NtStatus) {
     if let Some((fault, unhandled)) = super::thread::take_notes(deciding) {
         if let Some(fault) = fault {
-            *process.last_exception.lock() = Some(fault);
+            **process.last_exception.lock() = Some(fault);
         }
         if let Some(unhandled) = unhandled {
-            *process.unhandled_exception.lock() = Some(unhandled);
+            **process.unhandled_exception.lock() = Some(unhandled);
         }
     }
     let whose = super::thread::id_of(deciding);

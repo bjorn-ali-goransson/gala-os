@@ -7734,7 +7734,10 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   value and its temporary): never copy a fixed table onto the stack to
   print it or snapshot it: move what is printed to the heap, as the
   ledger's dump does (`Ledger::take_rows`; its 512 rows copied by value
-  made a 72 KiB frame). A double fault whose rsp sits at the
+  made a 72 KiB frame). A record made by value (`KArc::try_new(Process
+  { .. })`) goes over the stack too: keep its large parts in boxes, as a
+  process's crash notes are (`crashreport::NoteSlot`). The deepest path
+  is a program started by one the ARM64 kernel emulates. A double fault whose rsp sits at the
   bottom of a kernel stack is this: find the function's frame with
   `objdump -d` (the `sub ...,%rsp` or the stack-probe loop's
   `sub $0x...,%r11`).
