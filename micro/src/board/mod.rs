@@ -548,7 +548,8 @@ fn run_linux(
 
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:
 /// `cargo xtask micro-test` reads the reports. With `asked`, QEMU's command
-/// line names one of them, or none: one build for them all.
+/// line names one of them, or none: one build for them all. `echo`,
+/// `bluetooth` and `keyboard` (`test`) are the RP2350's trials.
 fn trip() {
     // Opaque, so that the rest of such a build is the ordinary one.
     let what = core::hint::black_box(option_env!("GALA_MICRO_FAULT"));

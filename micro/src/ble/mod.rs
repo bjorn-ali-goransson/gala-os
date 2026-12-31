@@ -300,13 +300,14 @@ impl Ble {
         self.refused = false;
         let mut packet = [0; PACKET];
         for _ in 0..PACKETS {
-            self.clock();
             self.send(hci);
             match hci.receive(&mut packet) {
                 Some(len) => self.packet(&packet[..len.min(PACKET)]),
                 None => {
-                    // Only now is it known which key is still held.
-                    self.keyboard.poll(self.now);
+                    // Only now is it known what is late, and which key is
+                    // still held: a program may have worked for seconds.
+                    self.clock();
+                    self.send(hci);
                     return self.next();
                 }
             }
@@ -369,6 +370,7 @@ impl Ble {
 
     fn clock(&mut self) {
         let now = self.now;
+        self.keyboard.poll(now);
         if self.keyboard.lost > 0 {
             let lost = core::mem::take(&mut self.keyboard.lost);
             self.gap("keys nobody has read in time", lost);

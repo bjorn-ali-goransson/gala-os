@@ -27,7 +27,9 @@ gala micro for the Raspberry Pi Pico 2 W
 Hold BOOTSEL, plug in the USB cable, and copy gala-micro-demo.uf2 to the
 drive that appears. The demonstration shows on the board's USB serial port
 (a terminal of at least 80 by 25) and on a monitor at GP12 to GP19
-(Adafruit's DVI Sock, 5957).
+(Adafruit's DVI Sock, 5957). Type into it from that terminal, or on a
+Bluetooth Low Energy keyboard: put it into pairing mode, and the last row
+says how it goes. It has to be paired again after the power was off.
 
 The image holds Microsoft Edit 2.1.0 (Microsoft's own file, MIT), BusyBox
 1.36.1 (GPL-2.0; its source and the script that built it are in

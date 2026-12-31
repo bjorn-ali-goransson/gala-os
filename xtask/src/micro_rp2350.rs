@@ -150,7 +150,10 @@ pub fn demo(args: &[String]) -> Result {
     let _ = fs::remove_file(&picture);
     let name = picture.to_str().ok_or("the target directory's name is not UTF-8")?;
     let picture_to: &[&str] = if screen { &["-dvi-png", name] } else { &[] };
-    let more = [WITH_RADIO, picture_to].concat();
+    // A keyboard pairs while the round goes on, and types nothing: a key
+    // would end the script.
+    let quiet = ["-cyw43439-ble-keys", "{wait 3000s}x"];
+    let more = [WITH_RADIO, &quiet, picture_to].concat();
     let run = run(&emulator()?, &file, DEMO_END, 300, &more)?;
     let verdict = demo_verdict(&run)
         .and_then(|()| if screen { screen_verdict(&run.log, &picture) } else { Ok(()) });
@@ -158,10 +161,10 @@ pub fn demo(args: &[String]) -> Result {
         return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
     }
     micro::print_steps(&run.log);
-    for line in run.log.lines().filter(|l| {
-        [": exit ", ": stack: ", "micro: screen: ", "micro: radio: "].iter().any(|s| l.contains(s))
-    }) {
-        println!("  {}", line.trim_start_matches("micro: "));
+    // What is before it in a line is the screen's.
+    let says = [": exit ", ": stack: ", "micro: screen: ", "micro: radio: ", "micro: ble: "];
+    for line in run.log.lines().filter(|l| says.iter().any(|s| l.contains(s))) {
+        println!("  {}", line.rsplit("micro: ").next().unwrap_or(line));
     }
     println!("micro-demo: ok: a round of the demonstration passed on the RP2350's emulator");
     Ok(())
@@ -213,8 +216,10 @@ fn demo_verdict(run: &Run) -> Result {
     for text in DEMO_SHOWS {
         left = left.split_once(&close(text)).ok_or(format!("the screen did not show `{text}`"))?.1;
     }
-    if !log.iter().any(|l| l.starts_with("micro: radio: started")) {
-        return Err("the board's radio did not start".into());
+    for says in ["micro: radio: started", "micro: ble: ready"] {
+        if !log.iter().any(|l| l.starts_with(says)) {
+            return Err(format!("no Bluetooth keyboard: the log does not say `{says}`"));
+        }
     }
     for name in ["edit.exe", "vi"] {
         let ends = log.iter().filter(|l| l.starts_with(&format!("micro: {name}: exit "))).count();

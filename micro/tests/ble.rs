@@ -561,6 +561,24 @@ fn a_dead_controller() {
     w.connects();
 }
 
+/// The program works for longer between two polls than the controller has to
+/// answer (2 s): an answer that waits with the radio is no silence.
+#[test]
+fn a_busy_program_is_no_silence() {
+    let mut w = World::new(Keyboard::new());
+    let connected = (0..2000).any(|n| {
+        // It answers after the poll, not within it.
+        w.radio.given = w.radio.to_host.len();
+        w.ble.poll(w.now, &mut w.radio);
+        w.log.extend(std::iter::from_fn(|| w.ble.event()));
+        w.radio.advertises();
+        w.now += if n % 3 == 0 { 3 * SECOND } else { MS };
+        w.ble.caption().0.show == Show::Connected
+    });
+    assert!(connected, "{:#?}", w.log);
+    assert!(!w.log.iter().any(|e| matches!(e, Event::Failed(..))), "{:#?}", w.log);
+}
+
 /// The keyboard falls asleep just when it is called.
 #[test]
 fn it_does_not_answer() {
