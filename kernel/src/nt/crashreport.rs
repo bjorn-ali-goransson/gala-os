@@ -317,15 +317,15 @@ impl Note {
         // `platform::x64`): rax.. in x64's numbering. ARM64's are not
         // dumped.
         #[cfg(target_arch = "aarch64")]
-        let gprs: [u64; 8] = match process.guest {
-            super::abi::Guest::Native => [0; 8],
+        let gprs: [u64; 16] = match process.guest {
+            super::abi::Guest::Native => [0; 16],
             #[cfg(emulates_x64)]
             super::abi::Guest::X64 => {
                 let w = regs.to_words();
                 core::array::from_fn(|i| w[i])
             }
         };
-        // In `Gpr` order and zero-padded: aarch64 carries eight.
+        // In `Gpr` order and zero-padded: an x86 process has eight.
         let mut all_gprs = [0u64; 16];
         for (i, &v) in gprs.iter().enumerate() {
             all_gprs[i] = v;
@@ -333,7 +333,7 @@ impl Note {
         let mut mem = [[0u64; REG_WORDS]; REG_DUMPED.len()];
         let mut mem_len = [0usize; REG_DUMPED.len()];
         for (k, &r) in REG_DUMPED.iter().enumerate() {
-            let base = if wow64 { u64::from(gprs[r] as u32) } else { gprs[r] };
+            let base = if wow64 { u64::from(all_gprs[r] as u32) } else { all_gprs[r] };
             // Small values are numbers, not pointers.
             if base < 0x10000 {
                 continue;
