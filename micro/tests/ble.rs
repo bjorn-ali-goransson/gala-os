@@ -1109,6 +1109,21 @@ fn a_held_key_repeats() {
     assert_eq!(w.read(), b"");
 }
 
+/// A program works for longer than a key is held: the release, which waits
+/// with the radio, counts before the time that has passed.
+#[test]
+fn a_busy_program_repeats_nothing() {
+    let mut w = typing();
+    w.report(0, &[0x04]);
+    assert_eq!(w.read(), b"a");
+    w.radio.report(KEYS, &[0; 8]);
+    w.now += SECOND;
+    w.poll();
+    assert_eq!(w.read(), b"");
+    w.wait(2 * SECOND);
+    assert_eq!(w.read(), b"");
+}
+
 #[test]
 fn caps_lock_and_its_light() {
     let mut w = typing();

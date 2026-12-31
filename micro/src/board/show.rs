@@ -15,13 +15,10 @@ type Failure = Option<(&'static str, u32)>;
 
 pub fn run((pool, cache): Memory<'_>) -> ! {
     let mut round = 0u32;
-    let mut terminal = Board;
+    let mut terminal = Board::new(true);
     #[cfg(feature = "dvi")]
     let mut terminal = gala_micro::vt::Vt::new(&mut terminal, &chip::screen::TEXT);
     let mut before: Failure = None;
-    // Nothing asks it for a keyboard yet.
-    #[cfg(feature = "bluetooth")]
-    let _radio = chip::cyw43::start();
     loop {
         round = round.wrapping_add(1);
         log!("demo: round {round}");
@@ -54,9 +51,9 @@ pub fn run((pool, cache): Memory<'_>) -> ! {
             RUNNING.store(n as u32 + 1, Relaxed);
             let memory: Memory<'_> = (&mut *pool, &mut *cache);
             let status = if program.file.starts_with(b"\x7fELF") {
-                run_linux(memory, &mut bar, &mut files, program, &scene.run)
+                run_linux(memory, &mut bar, &mut files, program, &scene.run, true)
             } else {
-                run_windows(memory, &mut bar, &mut files, program, &scene.run)
+                run_windows(memory, &mut bar, &mut files, program, &scene.run, true)
             };
             RUNNING.store(0, Relaxed);
             bar.settle();

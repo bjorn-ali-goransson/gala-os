@@ -304,7 +304,11 @@ impl Ble {
             self.send(hci);
             match hci.receive(&mut packet) {
                 Some(len) => self.packet(&packet[..len.min(PACKET)]),
-                None => return self.next(),
+                None => {
+                    // Only now is it known which key is still held.
+                    self.keyboard.poll(self.now);
+                    return self.next();
+                }
             }
         }
         self.send(hci);
@@ -365,7 +369,6 @@ impl Ble {
 
     fn clock(&mut self) {
         let now = self.now;
-        self.keyboard.poll(now);
         if self.keyboard.lost > 0 {
             let lost = core::mem::take(&mut self.keyboard.lost);
             self.gap("keys nobody has read in time", lost);
@@ -1136,7 +1139,8 @@ impl Ble {
             }
             return;
         }
-        // Anybody could have sent it.
+        // Anybody could have sent it. It is not kept until encryption is on
+        // either: nothing would tell it from what was sent in clear.
         if !self.link.is_some_and(|l| l.encrypted) || !self.smp.is_idle() {
             return self.gap("an ATT message before encryption", code.into());
         }

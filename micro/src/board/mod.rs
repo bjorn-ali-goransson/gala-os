@@ -23,6 +23,8 @@ macro_rules! log {
 
 #[cfg(not(feature = "rp2350"))]
 mod an505;
+#[cfg(feature = "bluetooth")]
+mod keyboard;
 #[cfg(feature = "rp2350")]
 mod rp2350;
 #[cfg(feature = "demo")]
@@ -45,7 +47,7 @@ use gala_micro::BOARD_PAGES;
 use gala_micro::bar::Bar;
 use gala_micro::kernel::{KERNEL32, Kernel, Platform};
 use gala_micro::mem::{CodeCache, PAGE, Page};
-use gala_micro::script::Script;
+use gala_micro::script::{Script, Step};
 use gala_micro::store::{Files, ROOT, Store};
 use gala_micro::{demo, linux};
 
@@ -253,7 +255,22 @@ static DECODED: Decoded = Decoded(UnsafeCell::new(CodeCache::new()));
 const ROOM: usize = 512;
 type Drive = Store<'static, ROOM>;
 
-struct Board;
+struct Board {
+    /// The Bluetooth one, if there is a radio.
+    #[cfg(feature = "bluetooth")]
+    keyboard: Option<&'static mut keyboard::Keyboard>,
+}
+
+impl Board {
+    /// `radio`: with the Bluetooth keyboard, on a board that can.
+    #[cfg_attr(not(feature = "bluetooth"), allow(unused_variables))]
+    fn new(radio: bool) -> Self {
+        Board {
+            #[cfg(feature = "bluetooth")]
+            keyboard: if radio { keyboard::start() } else { None },
+        }
+    }
+}
 
 impl Platform for Board {
     fn now(&mut self) -> u64 {
@@ -272,11 +289,29 @@ impl Platform for Board {
         chip::write_log(bytes);
     }
     fn idle(&mut self, until: Option<u64>) {
+        #[cfg(feature = "bluetooth")]
+        let until = if let Some(keyboard) = &mut self.keyboard {
+            if !keyboard.work() {
+                return;
+            }
+            Some(until.map_or(keyboard.next(), |u| u.min(keyboard.next())))
+        } else {
+            until
+        };
         chip::idle(until);
     }
     fn read(&mut self, buf: &mut [u8]) -> usize {
         let typed = core::iter::from_fn(chip::read_byte);
-        buf.iter_mut().zip(typed).map(|(to, key)| *to = key).count()
+        let n = buf.iter_mut().zip(typed).map(|(to, key)| *to = key).count();
+        #[cfg(feature = "bluetooth")]
+        if let (0, Some(keyboard)) = (n, &mut self.keyboard) {
+            return keyboard.read(buf);
+        }
+        n
+    }
+    #[cfg(feature = "bluetooth")]
+    fn notice(&mut self, seen: &mut u32, text: &mut [u8]) -> Option<usize> {
+        self.keyboard.as_mut()?.notice(seen, text)
     }
     /// The demonstration starts again for a terminal that has just come.
     #[cfg(feature = "demo")]
@@ -362,7 +397,10 @@ extern "C" fn main() -> ! {
 #[cfg(not(feature = "demo"))]
 fn test((pool, cache): Memory<'_>) -> ! {
     let mut failed = 0;
-    let mut board = Board;
+    // GALA_MICRO_FAULT=keyboard: only the Bluetooth keyboard types, into
+    // the first runs of Edit and vi.
+    let by_hand = core::hint::black_box(option_env!("GALA_MICRO_FAULT")) == Some("keyboard");
+    let mut board = Board::new(by_hand);
     let mut bar = Bar::new(&mut board, 520);
     // The demonstration's files: what one program writes the next one reads.
     let mut files = Drive::new();
@@ -377,19 +415,21 @@ fn test((pool, cache): Memory<'_>) -> ! {
         failed += if program.file.starts_with(b"\x7fELF") {
             let run = |run| {
                 let memory: Memory<'_> = (&mut *pool, &mut *cache);
-                run_linux(memory, &mut bar, &mut files, program, run) != 0
+                run_linux(memory, &mut bar, &mut files, program, run, !by_hand) != 0
             };
             demo::LINUX.iter().map(run).map(u32::from).sum()
         } else if program.name == "edit.exe" {
-            let run = |run| {
+            // The second run only shows what the first one saved.
+            let run = |(n, run)| {
                 let memory: Memory<'_> = (&mut *pool, &mut *cache);
-                run_windows(memory, &mut bar, &mut files, program, run) != 0
+                let typed = n > 0 || !by_hand;
+                run_windows(memory, &mut bar, &mut files, program, run, typed) != 0
             };
-            demo::EDIT.iter().map(run).map(u32::from).sum()
+            demo::EDIT.iter().enumerate().map(run).map(u32::from).sum()
         } else {
             let run = &demo::Run { args: &[], keys: &[] };
             let memory: Memory<'_> = (&mut *pool, &mut *cache);
-            u32::from(run_windows(memory, &mut bar, &mut files, program, run) != 0)
+            u32::from(run_windows(memory, &mut bar, &mut files, program, run, true) != 0)
         };
         bar.settle();
         let (used, size) = stack_use();
@@ -406,7 +446,8 @@ type Memory<'a> = (&'a mut [Page], &'a mut CodeCache);
 // Either personality's tables are on the stack while it runs, and not the
 // other's: hence functions of their own. Both have the script for a
 // platform, keys or none: a second type would be a second copy of the
-// interpreter, in flash and (micro/rp2350/hot.ld) in RAM.
+// interpreter, in flash and (micro/rp2350/hot.ld) in RAM. `typed`: the run's
+// keys are typed by the script.
 
 #[inline(never)]
 fn run_windows(
@@ -415,6 +456,7 @@ fn run_windows(
     files: &mut Drive,
     program: &'static Program,
     run: &'static demo::Run,
+    typed: bool,
 ) -> u32 {
     let (pool, cache) = memory;
     // Of the files it gets the one it is started with, as a copy: it may
@@ -425,7 +467,7 @@ fn run_windows(
     let len = node.map_or(0, |n| files.read(n, 0, &mut text));
     let disk = [(name.unwrap_or(""), &text[..len])];
 
-    let mut typist = script(board, run);
+    let mut typist = script(board, if typed { run.keys } else { &[] });
     let mut kernel = Kernel::new(pool, &mut typist);
     kernel.cache(cache);
     if let Some(file) = NTDLL {
@@ -454,8 +496,8 @@ fn run_windows(
 }
 
 /// What types: a person, too, in the demonstration.
-fn script<'a, P: Platform>(board: &'a mut P, run: &demo::Run) -> Script<'a, P> {
-    let script = Script::new(board, run.keys);
+fn script<'a, P: Platform>(board: &'a mut P, keys: &'static [Step<'static>]) -> Script<'a, P> {
+    let script = Script::new(board, keys);
     if cfg!(feature = "demo") { script.hands_over(demo::PATIENCE) } else { script }
 }
 
@@ -493,9 +535,10 @@ fn run_linux(
     files: &mut Drive,
     program: &'static Program,
     run: &'static demo::Run,
+    typed: bool,
 ) -> u32 {
     let (pool, cache) = memory;
-    let mut typist = script(board, run).pace(demo::PACE);
+    let mut typist = script(board, if typed { run.keys } else { &[] }).pace(demo::PACE);
     let name = run.args.first().unwrap_or(&program.name);
     let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
     let status = linux::run(pool, Some(cache), &mut typist, files, &start).status;

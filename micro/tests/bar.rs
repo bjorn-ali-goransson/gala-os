@@ -25,6 +25,39 @@ fn names_no_program_when_none_runs() {
     assert_eq!(t.text(24), " FREE RAM 400 KB of 520 KB [#####...............]");
 }
 
+/// What the board has to say takes the gauge's place, never the free RAM's,
+/// and is there again after whatever removed the bar.
+#[test]
+fn says_what_the_board_has_to_say() {
+    let mut t = Screen::new(ROWS + 1);
+    t.notice = (1, "Type 012345 on it, then Enter".into());
+    let mut bar = Bar::new(&mut t, 520);
+    bar.memory("vi", 25, 100);
+    let now = bar.now();
+    bar.idle(Some(now + SECOND));
+    bar.write(b"\x1b[2J");
+    bar.idle(Some(now + 2 * SECOND));
+    assert_eq!(t.text(24), " FREE RAM 300 KB of 520 KB | Type 012345 on it, then Enter");
+    // A new one while nobody writes; the longest there is, cut at the end.
+    t.notice = (2, "x".repeat(200));
+    let mut bar = Bar::new(&mut t, 520);
+    bar.memory("vi", 25, 100);
+    let now = bar.now();
+    // It is drawn when the last one is old enough.
+    bar.idle(Some(now + SECOND));
+    bar.idle(Some(now + 2 * SECOND));
+    assert_eq!(t.text(24), format!(" FREE RAM 300 KB of 520 KB | {}", "x".repeat(50)));
+    // Nothing more to say.
+    t.notice = (3, String::new());
+    let mut bar = Bar::new(&mut t, 520);
+    bar.memory("vi", 25, 100);
+    let now = bar.now();
+    // It is drawn when the last one is old enough.
+    bar.idle(Some(now + SECOND));
+    bar.idle(Some(now + 2 * SECOND));
+    assert_eq!(t.text(24), " FREE RAM 300 KB of 520 KB [#########...........] vi uses 100 KB");
+}
+
 #[test]
 fn a_real_program_scrolls_above_it() {
     let exe = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/bin/thread_test.exe");
@@ -99,6 +132,7 @@ struct Screen {
     utf8: Vec<u8>,
     now: u64,
     bars: Vec<u64>,
+    notice: (u32, String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -122,6 +156,7 @@ impl Screen {
             utf8: Vec::new(),
             now: 0,
             bars: Vec::new(),
+            notice: (0, String::new()),
         }
     }
     fn go(&mut self, row: usize, column: usize) {
@@ -277,6 +312,13 @@ impl Platform for Screen {
     }
     fn idle(&mut self, until: Option<u64>) {
         self.now = until.unwrap_or(0).max(self.now);
+    }
+    fn notice(&mut self, seen: &mut u32, text: &mut [u8]) -> Option<usize> {
+        if core::mem::replace(seen, self.notice.0) == self.notice.0 {
+            return None;
+        }
+        let said = self.notice.1.bytes();
+        Some(text.iter_mut().zip(said).map(|(to, from)| *to = from).count())
     }
 }
 

@@ -92,6 +92,9 @@ pub fn cli(args: &[String]) -> Result {
     let emulator = emulator()?;
     type_a_line(&emulator, &dir)?;
     radio(&emulator, &dir)?;
+    for program in programs.iter().filter(|p| ["edit", "busybox"].contains(&p.as_str())) {
+        by_keyboard(&emulator, &dir, program)?;
+    }
     let run = run(&emulator, &file, STOPPED, 600, &[])?;
     if let Err(why) = verdict(&run, &programs) {
         let symbols = micro::Sizes::read(&file.with_extension("elf"))?.symbols;
@@ -291,6 +294,51 @@ fn radio(emulator: &Path, dir: &Path) -> Result {
             " 0 dropped, 0 torn, 0 late",
         ],
     )
+}
+
+/// A line typed on a Bluetooth keyboard, which pairs first, goes through
+/// Edit or vi into the file: the program's next run, or `cat`, shows it.
+/// Nothing else types into the first run.
+fn by_keyboard(emulator: &Path, dir: &Path, program: &str) -> Result {
+    const LINE: &str = "Typed on a Bluetooth keyboard.";
+    let programs = [program.to_string()];
+    let file = dir.join(format!("gala-micro-rp2350-keyboard-{program}.uf2"));
+    make(&programs, Some("keyboard"), "rp2350,bluetooth", &file)?;
+    let (keys, end) = match program {
+        "edit" => (format!("{LINE}{{enter}}{{ctrl+s}}{{ctrl+q}}"), "micro: edit.exe: exit 0x0;"),
+        _ => (format!("o{LINE}{{esc}}:wq{{enter}}"), "micro: vi: exit 0x0;"),
+    };
+    let packets = file.with_extension("pcapng");
+    let packets = packets.to_str().ok_or("the target directory's name is not UTF-8")?;
+    let more = [WITH_RADIO, &["-cyw43439-ble-log", packets, "-cyw43439-ble-keys", &keys]].concat();
+    let run = run(emulator, &file, STOPPED, 600, &more)?;
+    let close = |text: &str| text.replace(' ', "");
+    let checked = || -> Result {
+        let mut rest = run.log.as_str();
+        for text in ["micro: ble: paired: Secure Connections, no passkey", "micro: ble: ready", end]
+        {
+            rest = rest.split_once(text).ok_or(format!("the board does not say `{text}`"))?.1;
+        }
+        let after = run.log.split_once(end).map_or("", |r| r.1);
+        if !close(after).contains(&close(LINE)) {
+            return Err("the line that was typed is not in the file".into());
+        }
+        ended_well(&run)
+    };
+    checked().map_err(|why| {
+        format!(
+            "a Bluetooth keyboard at {program}: {why}; the boot's log: {}{}",
+            run.path.display(),
+            run.report
+        )
+    })?;
+    println!("  {program}: a Bluetooth keyboard typed a line into its file");
+    for line in run.log.lines().filter_map(|l| l.strip_prefix("micro: ")) {
+        if ["ble: ", "radio: ", "gap: ble"].iter().any(|s| line.starts_with(s)) {
+            println!("  {line}");
+        }
+    }
+    Ok(())
 }
 
 /// Builds the image and writes it as a UF2 file: its size.
@@ -628,6 +676,11 @@ fn usb_bytes(report: &str) -> usize {
 
 fn verdict(run: &Run, programs: &[String]) -> Result {
     micro::check(&run.log, Some(if run.ended { 0 } else { 1 }), programs)?;
+    ended_well(run)
+}
+
+/// Every program ended with 0, and all of the console came over USB.
+fn ended_well(run: &Run) -> Result {
     if !run.log.lines().any(|l| l == WELL) {
         return Err(format!("the board's last line is not `{WELL}`"));
     }

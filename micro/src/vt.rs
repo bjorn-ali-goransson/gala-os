@@ -952,4 +952,8 @@ impl<P: Platform> Platform for Vt<'_, P> {
     fn memory(&mut self, name: &str, used: usize, total: usize) {
         self.board.memory(name, used, total);
     }
+
+    fn notice(&mut self, seen: &mut u32, text: &mut [u8]) -> Option<usize> {
+        self.board.notice(seen, text)
+    }
 }
