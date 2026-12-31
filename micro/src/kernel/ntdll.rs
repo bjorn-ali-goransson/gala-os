@@ -6,7 +6,6 @@ use super::exception::frame_below;
 use super::status::*;
 use super::{Answer, Body, Call, Kernel, Platform, context, file};
 use crate::pe::Image;
-use x64emu::Cpu;
 use x64emu::cpu::{RCX, RDX, RSP};
 
 /// Addresses in the ntdll the program has.
@@ -62,10 +61,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let pushed = self.push_context(i, at, &head, 0);
         let t = self.threads[i].as_mut().filter(|_| pushed)?;
         // rsp as if called, with the callee's home area above it.
-        let mut cpu = Cpu { rip: start, gs_base: t.cpu.gs_base, ..Cpu::default() };
+        // The thread is new: the rest of its processor is as it was.
+        let cpu = &mut t.cpu;
+        cpu.gpr = [0; 16];
         (cpu.gpr[RCX], cpu.gpr[RDX], cpu.gpr[RSP]) = (at, base, at - 0x58);
-        cpu.x87 = t.cpu.x87;
-        t.cpu = cpu;
+        (cpu.rip, cpu.cs) = (start, x64emu::cpu::CS64);
+        cpu.set_rflags(0x202);
         Some(())
     }
 

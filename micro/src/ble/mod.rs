@@ -294,7 +294,9 @@ impl Ble {
     }
 
     /// Does what there is to do. The time to call it again (100 ns), if no
-    /// packet comes before.
+    /// packet comes before. Not inlined: the packet's room is taken only as
+    /// long as it lasts.
+    #[inline(never)]
     pub fn poll(&mut self, now: u64, hci: &mut impl Hci) -> u64 {
         self.now = now;
         self.refused = false;

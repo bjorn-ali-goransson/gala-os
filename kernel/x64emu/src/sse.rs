@@ -57,25 +57,37 @@ fn src_low<B: Bus>(c: &Cpu, bus: &mut B, i: &Insn, next: u64, size: u8) -> R<u64
     }
 }
 
-fn lanes<const N: usize>(v: u128) -> [u64; N] {
-    let bits = 128 / N;
-    let m = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    core::array::from_fn(|k| ((v >> (k * bits)) as u64) & m)
+/// A register as `N` lanes, each taken from it when it is asked for: arrays
+/// of them would each have their own place in the frames here, 3 KB of a
+/// microcontroller's stack.
+#[derive(Clone, Copy)]
+struct Lanes<const N: usize>(u128);
+
+impl<const N: usize> Lanes<N> {
+    const BITS: usize = 128 / N;
+    const MASK: u64 = if N == 2 { u64::MAX } else { (1 << Self::BITS) - 1 };
+
+    fn at(self, k: usize) -> u64 {
+        (self.0 >> (k * Self::BITS)) as u64 & Self::MASK
+    }
 }
 
-fn join<const N: usize>(l: [u64; N]) -> u128 {
-    let bits = 128 / N;
-    let m = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    l.iter().enumerate().fold(0u128, |acc, (k, &x)| acc | (u128::from(x & m) << (k * bits)))
+fn lanes<const N: usize>(v: u128) -> Lanes<N> {
+    Lanes(v)
 }
 
-/// Lane-wise `f(a, b)` with `N` lanes.
-/// Not inlined: each operation's lanes would have their own place in its
-/// caller's frame, 3 KB of a microcontroller's stack.
+/// The register whose lane `k` is `f(k)`.
+fn join<const N: usize>(mut f: impl FnMut(usize) -> u64) -> u128 {
+    let lane = |k| u128::from(f(k) & Lanes::<N>::MASK) << (k * Lanes::<N>::BITS);
+    (0..N).map(lane).fold(0, |all, lane| all | lane)
+}
+
+/// Lane-wise `f(a, b)` with `N` lanes. Not inlined, as its likes below: one
+/// frame for them all in their caller's.
 #[inline(never)]
 fn map2<const N: usize>(a: u128, b: u128, f: impl Fn(u64, u64) -> u64) -> u128 {
     let (x, y) = (lanes::<N>(a), lanes::<N>(b));
-    join::<N>(core::array::from_fn(|k| f(x[k], y[k])))
+    join::<N>(|k| f(x.at(k), y.at(k)))
 }
 
 fn sx(v: u64, bits: u32) -> i64 {
@@ -93,50 +105,55 @@ fn sat_u(v: i64, bits: u32) -> u64 {
 }
 
 /// Interleaves the low (or high) halves of `a` and `b` in `N`-lane units.
+#[inline(never)]
 fn unpack<const N: usize>(a: u128, b: u128, high: bool) -> u128 {
     let (x, y) = (lanes::<N>(a), lanes::<N>(b));
     let base = if high { N / 2 } else { 0 };
-    join::<N>(core::array::from_fn(|k| if k % 2 == 0 { x[base + k / 2] } else { y[base + k / 2] }))
+    join::<N>(|k| if k % 2 == 0 { x.at(base + k / 2) } else { y.at(base + k / 2) })
 }
 
 /// Packs two vectors of `N`-lane values into lanes half as wide.
+#[inline(never)]
 fn pack<const N: usize, const M: usize>(a: u128, b: u128, signed: bool) -> u128 {
     let bits = (128 / N) as u32;
     let (x, y) = (lanes::<N>(a), lanes::<N>(b));
-    join::<M>(core::array::from_fn(|k| {
-        let v = if k < N { x[k] } else { y[k - N] };
+    join::<M>(|k| {
+        let v = if k < N { x.at(k) } else { y.at(k - N) };
         let v = sx(v, bits);
         if signed { sat_s(v, bits / 2) } else { sat_u(v, bits / 2) }
-    }))
+    })
 }
 
 /// Shifts each `N`-lane by `count` (logical left/right, arithmetic right).
+#[inline(never)]
 fn shift_lanes<const N: usize>(v: u128, count: u64, kind: u8) -> u128 {
     let bits = (128 / N) as u64;
     let l = lanes::<N>(v);
-    join::<N>(core::array::from_fn(|k| match kind {
+    join::<N>(|k| match kind {
         // psrl
         2 => {
             if count >= bits {
                 0
             } else {
-                l[k] >> count
+                l.at(k) >> count
             }
         }
         // psra
-        4 => (sx(l[k], bits as u32) >> count.min(bits - 1)) as u64,
+        4 => (sx(l.at(k), bits as u32) >> count.min(bits - 1)) as u64,
         // psll
         _ => {
             if count >= bits {
                 0
             } else {
-                l[k] << count
+                l.at(k) << count
             }
         }
-    }))
+    })
 }
 
-/// 0F map: the SSE/SSE2 instructions.
+/// 0F map: the SSE/SSE2 instructions. The integer lanes and the conversions
+/// are functions of their own: every arm of a match has places in its
+/// function's frame, and a microcontroller's stack is short.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn exec_0f<B: Bus>(
     c: &mut Cpu,
@@ -229,31 +246,12 @@ pub(crate) fn exec_0f<B: Bus>(
         (0x7c | 0x7d, Pfx::P66 | Pfx::F2) | (0xd0, Pfx::P66 | Pfx::F2) => {
             horizontal(c, bus, i, next, col)?;
         }
-        // UNPCKLPS/HPS, UNPCKLPD/HPD.
-        (0x14 | 0x15, Pfx::None) => {
-            let b = src128(c, bus, i, next, true)?;
-            c.xmm[d] = unpack::<4>(c.xmm[d], b, i.op == 0x15);
-        }
-        (0x14 | 0x15, Pfx::P66) => {
-            let b = src128(c, bus, i, next, true)?;
-            c.xmm[d] = unpack::<2>(c.xmm[d], b, i.op == 0x15);
-        }
         // MOVNTPS/PD: a store.
         (0x2b, Pfx::None | Pfx::P66) => {
             if i.mem.is_none() {
                 return Err(ud());
             }
             store_xmm(c, bus, i, next, c.xmm[d], true)?;
-        }
-        // MOVMSKPS/PD.
-        (0x50, Pfx::None | Pfx::P66) if i.mem.is_none() => {
-            let v = c.xmm[usize::from(i.rm())];
-            let m = if col == Pfx::None {
-                lanes::<4>(v).iter().enumerate().fold(0, |m, (k, &x)| m | ((x >> 31) << k))
-            } else {
-                lanes::<2>(v).iter().enumerate().fold(0, |m, (k, &x)| m | ((x >> 63) << k))
-            };
-            set_reg(c, i.reg(), 8, m, true);
         }
         // ANDPS, ANDNPS, ORPS, XORPS (and the PD forms).
         (0x54..=0x57, Pfx::None | Pfx::P66) => {
@@ -265,6 +263,95 @@ pub(crate) fn exec_0f<B: Bus>(
                 0x56 => a | b,
                 _ => a ^ b,
             };
+        }
+        // MOVD/MOVQ xmm, r/m.
+        (0x6e, Pfx::P66) => {
+            let size = if i.rex_w() { 8 } else { 4 };
+            let v = if i.mem.is_some() {
+                load(bus, ea(c, i, next), size)?
+            } else {
+                get_reg(c, i.rm(), size, true)
+            };
+            c.xmm[d] = u128::from(v);
+        }
+        // MOVDQA / MOVDQU loads.
+        (0x6f, Pfx::P66 | Pfx::F3) => {
+            c.xmm[d] = src128(c, bus, i, next, col == Pfx::P66)?;
+        }
+        // MOVD/MOVQ r/m, xmm.
+        (0x7e, Pfx::P66) => {
+            let size = if i.rex_w() { 8 } else { 4 };
+            let v = c.xmm[d] as u64;
+            if i.mem.is_some() {
+                store(bus, ea(c, i, next), size, v)?;
+            } else {
+                set_reg(c, i.rm(), size, v, true);
+            }
+        }
+        // MOVQ xmm, xmm/m64 (the upper half zeroed).
+        (0x7e, Pfx::F3) => {
+            c.xmm[d] = u128::from(src_low(c, bus, i, next, 8)?);
+        }
+        // MOVDQA / MOVDQU stores.
+        (0x7f, Pfx::P66 | Pfx::F3) => {
+            store_xmm(c, bus, i, next, c.xmm[d], col == Pfx::P66)?;
+        }
+        (0xae, _) => return group15(c, bus, i, next, code),
+        // The floating-point arithmetic: SQRT, ADD, MUL, SUB, MIN, DIV, MAX.
+        (0x51 | 0x58 | 0x59 | 0x5c..=0x5f, _) => arith(c, bus, i, next, col)?,
+        // CMPPS/PD/SS/SD.
+        (0xc2, _) => compare(c, bus, i, next, col)?,
+        // MOVNTI.
+        (0xc3, Pfx::None) if i.mem.is_some() => {
+            let size = i.osize().max(4);
+            let v = get_reg(c, i.reg(), size, true);
+            store(bus, ea(c, i, next), size, v)?;
+        }
+        // MOVQ xmm/m64, xmm.
+        (0xd6, Pfx::P66) => {
+            let v = c.xmm[d] as u64;
+            if i.mem.is_some() {
+                store(bus, ea(c, i, next), 8, v)?;
+            } else {
+                c.xmm[usize::from(i.rm())] = u128::from(v);
+            }
+        }
+        // MOVNTDQ.
+        (0xe7, Pfx::P66) if i.mem.is_some() => {
+            store_xmm(c, bus, i, next, c.xmm[d], true)?;
+        }
+        _ => {
+            if !lane_op(c, bus, i, next, col)? && !conversion(c, bus, i, next, col)? {
+                return unimpl();
+            }
+        }
+    }
+    Ok(Step::Next)
+}
+
+/// The instructions on integer lanes, and the shuffles. False: it is none.
+#[inline(never)]
+fn lane_op<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, col: Pfx) -> R<bool> {
+    let d = xreg(i);
+    match (i.op, col) {
+        // UNPCKLPS/HPS, UNPCKLPD/HPD.
+        (0x14 | 0x15, Pfx::None) => {
+            let b = src128(c, bus, i, next, true)?;
+            c.xmm[d] = unpack::<4>(c.xmm[d], b, i.op == 0x15);
+        }
+        (0x14 | 0x15, Pfx::P66) => {
+            let b = src128(c, bus, i, next, true)?;
+            c.xmm[d] = unpack::<2>(c.xmm[d], b, i.op == 0x15);
+        }
+        // MOVMSKPS/PD.
+        (0x50, Pfx::None | Pfx::P66) if i.mem.is_none() => {
+            let v = c.xmm[usize::from(i.rm())];
+            let m = if col == Pfx::None {
+                (0..4).fold(0, |m, k| m | ((lanes::<4>(v).at(k) >> 31) << k))
+            } else {
+                (0..2).fold(0, |m, k| m | ((lanes::<2>(v).at(k) >> 63) << k))
+            };
+            set_reg(c, i.reg(), 8, m, true);
         }
         // The integer SSE2 lanes (66 prefix).
         (0x60..=0x6d, Pfx::P66) => {
@@ -287,20 +374,6 @@ pub(crate) fn exec_0f<B: Bus>(
                 _ => unpack::<2>(a, b, true),
             };
         }
-        // MOVD/MOVQ xmm, r/m.
-        (0x6e, Pfx::P66) => {
-            let size = if i.rex_w() { 8 } else { 4 };
-            let v = if i.mem.is_some() {
-                load(bus, ea(c, i, next), size)?
-            } else {
-                get_reg(c, i.rm(), size, true)
-            };
-            c.xmm[d] = u128::from(v);
-        }
-        // MOVDQA / MOVDQU loads.
-        (0x6f, Pfx::P66 | Pfx::F3) => {
-            c.xmm[d] = src128(c, bus, i, next, col == Pfx::P66)?;
-        }
         // PSHUFD, PSHUFHW, PSHUFLW.
         (0x70, Pfx::P66 | Pfx::F3 | Pfx::F2) => {
             let b = src128(c, bus, i, next, true)?;
@@ -308,17 +381,15 @@ pub(crate) fn exec_0f<B: Bus>(
             c.xmm[d] = match col {
                 Pfx::P66 => {
                     let l = lanes::<4>(b);
-                    join::<4>(core::array::from_fn(|k| l[sel(k)]))
+                    join::<4>(|k| l.at(sel(k)))
                 }
                 Pfx::F3 => {
                     let l = lanes::<8>(b);
-                    join::<8>(core::array::from_fn(
-                        |k| if k < 4 { l[k] } else { l[4 + sel(k - 4)] },
-                    ))
+                    join::<8>(|k| l.at(if k < 4 { k } else { 4 + sel(k - 4) }))
                 }
                 _ => {
                     let l = lanes::<8>(b);
-                    join::<8>(core::array::from_fn(|k| if k < 4 { l[sel(k)] } else { l[k] }))
+                    join::<8>(|k| l.at(if k < 4 { sel(k) } else { k }))
                 }
             };
         }
@@ -360,29 +431,85 @@ pub(crate) fn exec_0f<B: Bus>(
                 _ => map2::<4>(a, b, eq),
             };
         }
-        // MOVD/MOVQ r/m, xmm.
-        (0x7e, Pfx::P66) => {
-            let size = if i.rex_w() { 8 } else { 4 };
-            let v = c.xmm[d] as u64;
-            if i.mem.is_some() {
-                store(bus, ea(c, i, next), size, v)?;
+        // PINSRW.
+        (0xc4, Pfx::P66) => {
+            let v = if i.mem.is_some() {
+                load(bus, ea(c, i, next), 2)?
             } else {
-                set_reg(c, i.rm(), size, v, true);
-            }
+                get_reg(c, i.rm(), 4, true) & 0xffff
+            };
+            let k = (i.imm & 7) as usize;
+            let l = lanes::<8>(c.xmm[d]);
+            c.xmm[d] = join::<8>(|n| if n == k { v } else { l.at(n) });
         }
-        // MOVQ xmm, xmm/m64 (the upper half zeroed).
-        (0x7e, Pfx::F3) => {
-            c.xmm[d] = u128::from(src_low(c, bus, i, next, 8)?);
+        // PEXTRW r, xmm.
+        (0xc5, Pfx::P66) if i.mem.is_none() => {
+            let k = (i.imm & 7) as usize;
+            let v = lanes::<8>(c.xmm[usize::from(i.rm())]).at(k);
+            set_reg(c, i.reg(), 8, v, true);
         }
-        // MOVDQA / MOVDQU stores.
-        (0x7f, Pfx::P66 | Pfx::F3) => {
-            store_xmm(c, bus, i, next, c.xmm[d], col == Pfx::P66)?;
+        // SHUFPS / SHUFPD.
+        (0xc6, Pfx::None) => {
+            let b = src128(c, bus, i, next, true)?;
+            let (x, y) = (lanes::<4>(c.xmm[d]), lanes::<4>(b));
+            let sel = |k: usize| ((i.imm >> (2 * k)) & 3) as usize;
+            c.xmm[d] = join::<4>(|k| if k < 2 { x.at(sel(k)) } else { y.at(sel(k)) });
         }
-        (0xae, _) => return group15(c, bus, i, next, code),
-        // The floating-point arithmetic: SQRT, ADD, MUL, SUB, MIN, DIV, MAX.
-        (0x51 | 0x58 | 0x59 | 0x5c..=0x5f, _) => arith(c, bus, i, next, col)?,
-        // CMPPS/PD/SS/SD.
-        (0xc2, _) => compare(c, bus, i, next, col)?,
+        (0xc6, Pfx::P66) => {
+            let b = src128(c, bus, i, next, true)?;
+            let (x, y) = (lanes::<2>(c.xmm[d]), lanes::<2>(b));
+            c.xmm[d] = join::<2>(|k| {
+                if k == 0 { x.at((i.imm & 1) as usize) } else { y.at((i.imm >> 1 & 1) as usize) }
+            });
+        }
+        // PMOVMSKB.
+        (0xd7, Pfx::P66) if i.mem.is_none() => {
+            let v = c.xmm[usize::from(i.rm())];
+            let m = (0..16).fold(0u64, |m, k| m | ((((v >> (8 * k + 7)) & 1) as u64) << k));
+            set_reg(c, i.reg(), 8, m, true);
+        }
+        // Shifts by an XMM count.
+        (0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3, Pfx::P66) => {
+            let src = src128(c, bus, i, next, true)?;
+            let a = c.xmm[d];
+            let count = if src >> 64 != 0 { u64::MAX } else { src as u64 };
+            c.xmm[d] = match i.op {
+                0xd1 => shift_lanes::<8>(a, count, 2),
+                0xd2 => shift_lanes::<4>(a, count, 2),
+                0xd3 => shift_lanes::<2>(a, count, 2),
+                0xe1 => shift_lanes::<8>(a, count, 4),
+                0xe2 => shift_lanes::<4>(a, count, 4),
+                0xf1 => shift_lanes::<8>(a, count, 6),
+                0xf2 => shift_lanes::<4>(a, count, 6),
+                _ => shift_lanes::<2>(a, count, 6),
+            };
+        }
+        // The rest of the integer lanes.
+        (
+            0xd4
+            | 0xd5
+            | 0xd8..=0xdf
+            | 0xe0
+            | 0xe3..=0xe5
+            | 0xe8..=0xef
+            | 0xf4..=0xf6
+            | 0xf8..=0xfe,
+            Pfx::P66,
+        ) => {
+            let b = src128(c, bus, i, next, true)?;
+            let a = c.xmm[d];
+            c.xmm[d] = int_op(i.op, a, b);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// The conversions and the comparison to flags. False: it is none.
+#[inline(never)]
+fn conversion<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, next: u64, col: Pfx) -> R<bool> {
+    let d = xreg(i);
+    match (i.op, col) {
         // UCOMISS/SD, COMISS/SD.
         (0x2e | 0x2f, Pfx::None | Pfx::P66) => {
             let f = if col == Pfx::None { fp::S } else { fp::D };
@@ -457,10 +584,10 @@ pub(crate) fn exec_0f<B: Bus>(
             let b = src128(c, bus, i, next, true)?;
             let mut env = Env::new(c.mxcsr);
             let l = lanes::<4>(b);
-            let r = join::<4>(core::array::from_fn(|k| match col {
-                Pfx::None => env.int_to_float(fp::S, i64::from(l[k] as u32 as i32)),
-                _ => env.float_to_int(fp::S, l[k], 32, col == Pfx::F3),
-            }));
+            let r = join::<4>(|k| match col {
+                Pfx::None => env.int_to_float(fp::S, i64::from(l.at(k) as u32 as i32)),
+                _ => env.float_to_int(fp::S, l.at(k), 32, col == Pfx::F3),
+            });
             finish(c, &env)?;
             c.xmm[d] = r;
         }
@@ -482,96 +609,9 @@ pub(crate) fn exec_0f<B: Bus>(
             finish(c, &env)?;
             c.xmm[d] = r;
         }
-        // MOVNTI.
-        (0xc3, Pfx::None) if i.mem.is_some() => {
-            let size = i.osize().max(4);
-            let v = get_reg(c, i.reg(), size, true);
-            store(bus, ea(c, i, next), size, v)?;
-        }
-        // PINSRW.
-        (0xc4, Pfx::P66) => {
-            let v = if i.mem.is_some() {
-                load(bus, ea(c, i, next), 2)?
-            } else {
-                get_reg(c, i.rm(), 4, true) & 0xffff
-            };
-            let k = (i.imm & 7) as usize;
-            let mut l = lanes::<8>(c.xmm[d]);
-            l[k] = v;
-            c.xmm[d] = join::<8>(l);
-        }
-        // PEXTRW r, xmm.
-        (0xc5, Pfx::P66) if i.mem.is_none() => {
-            let k = (i.imm & 7) as usize;
-            let v = lanes::<8>(c.xmm[usize::from(i.rm())])[k];
-            set_reg(c, i.reg(), 8, v, true);
-        }
-        // SHUFPS / SHUFPD.
-        (0xc6, Pfx::None) => {
-            let b = src128(c, bus, i, next, true)?;
-            let (x, y) = (lanes::<4>(c.xmm[d]), lanes::<4>(b));
-            let sel = |k: usize| ((i.imm >> (2 * k)) & 3) as usize;
-            c.xmm[d] = join::<4>([x[sel(0)], x[sel(1)], y[sel(2)], y[sel(3)]]);
-        }
-        (0xc6, Pfx::P66) => {
-            let b = src128(c, bus, i, next, true)?;
-            let (x, y) = (lanes::<2>(c.xmm[d]), lanes::<2>(b));
-            c.xmm[d] = join::<2>([x[(i.imm & 1) as usize], y[((i.imm >> 1) & 1) as usize]]);
-        }
-        // MOVQ xmm/m64, xmm.
-        (0xd6, Pfx::P66) => {
-            let v = c.xmm[d] as u64;
-            if i.mem.is_some() {
-                store(bus, ea(c, i, next), 8, v)?;
-            } else {
-                c.xmm[usize::from(i.rm())] = u128::from(v);
-            }
-        }
-        // PMOVMSKB.
-        (0xd7, Pfx::P66) if i.mem.is_none() => {
-            let v = c.xmm[usize::from(i.rm())];
-            let m = (0..16).fold(0u64, |m, k| m | ((((v >> (8 * k + 7)) & 1) as u64) << k));
-            set_reg(c, i.reg(), 8, m, true);
-        }
-        // MOVNTDQ.
-        (0xe7, Pfx::P66) if i.mem.is_some() => {
-            store_xmm(c, bus, i, next, c.xmm[d], true)?;
-        }
-        // Shifts by an XMM count.
-        (0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3, Pfx::P66) => {
-            let src = src128(c, bus, i, next, true)?;
-            let a = c.xmm[d];
-            let count = if src >> 64 != 0 { u64::MAX } else { src as u64 };
-            c.xmm[d] = match i.op {
-                0xd1 => shift_lanes::<8>(a, count, 2),
-                0xd2 => shift_lanes::<4>(a, count, 2),
-                0xd3 => shift_lanes::<2>(a, count, 2),
-                0xe1 => shift_lanes::<8>(a, count, 4),
-                0xe2 => shift_lanes::<4>(a, count, 4),
-                0xf1 => shift_lanes::<8>(a, count, 6),
-                0xf2 => shift_lanes::<4>(a, count, 6),
-                _ => shift_lanes::<2>(a, count, 6),
-            };
-        }
-        // The rest of the integer lanes.
-        (
-            0xd4
-            | 0xd5
-            | 0xd8..=0xdf
-            | 0xe0
-            | 0xe3..=0xe5
-            | 0xe8..=0xef
-            | 0xf4..=0xf6
-            | 0xf8..=0xfe,
-            Pfx::P66,
-        ) => {
-            let b = src128(c, bus, i, next, true)?;
-            let a = c.xmm[d];
-            c.xmm[d] = int_op(i.op, a, b);
-        }
-        _ => return unimpl(),
+        _ => return Ok(false),
     }
-    Ok(Step::Next)
+    Ok(true)
 }
 
 /// A scalar operand's size in bytes.
@@ -738,16 +778,16 @@ fn int_op(op: u8, a: u128, b: u128) -> u128 {
         0xf4 => map2::<2>(a, b, |x, y| (x & 0xffff_ffff) * (y & 0xffff_ffff)),
         0xf5 => {
             let (x, y) = (lanes::<8>(a), lanes::<8>(b));
-            join::<4>(core::array::from_fn(|k| {
-                let p = sx(x[2 * k], 16) * sx(y[2 * k], 16)
-                    + sx(x[2 * k + 1], 16) * sx(y[2 * k + 1], 16);
-                p as u64
-            }))
+            join::<4>(|k| {
+                let product = |n: usize| sx(x.at(n), 16) * sx(y.at(n), 16);
+                (product(2 * k) + product(2 * k + 1)) as u64
+            })
         }
         0xf6 => {
             let (x, y) = (lanes::<16>(a), lanes::<16>(b));
-            let sum = |h: usize| (0..8).map(|k| x[8 * h + k].abs_diff(y[8 * h + k])).sum::<u64>();
-            join::<2>([sum(0), sum(1)])
+            let sum =
+                |h: usize| (0..8).map(|k| x.at(8 * h + k).abs_diff(y.at(8 * h + k))).sum::<u64>();
+            join::<2>(sum)
         }
         0xf8 => map2::<16>(a, b, sub),
         0xf9 => map2::<8>(a, b, sub),

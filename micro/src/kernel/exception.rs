@@ -150,6 +150,7 @@ impl<P: Platform> Kernel<'_, P> {
     // --- What gala's ntdll reports ------------------------------------------
 
     /// GalaRecordMissing(name, length, what, detail)
+    #[inline(never)]
     pub(super) fn record_missing(&mut self, a: [u64; 4]) -> Call<()> {
         let mut name = [0u8; 64];
         let name = self.reported_name(a[0], a[1], &mut name)?;
@@ -163,6 +164,7 @@ impl<P: Platform> Kernel<'_, P> {
     /// GalaStartupModule(name, length, status, imported): what ntdll's
     /// startup loaded for the process, as Windows' loads kernel32 into every
     /// one, or failed to, which ends the process.
+    #[inline(never)]
     pub(super) fn startup_module(&mut self, a: [u64; 4]) -> Call<()> {
         let mut dll = [0u8; 64];
         let dll = self.reported_name(a[0], a[1], &mut dll)?;

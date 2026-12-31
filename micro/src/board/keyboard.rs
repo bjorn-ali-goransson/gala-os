@@ -104,6 +104,7 @@ impl Keyboard {
     }
 
     /// What the radio did, for the log.
+    #[inline(never)]
     fn say_counts(&self) {
         log!("radio: {}", self.radio.counts);
     }

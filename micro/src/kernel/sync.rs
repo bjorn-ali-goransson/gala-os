@@ -25,7 +25,7 @@ pub(super) fn take(body: &mut Body, i: usize) -> bool {
 
 impl<P: Platform> Kernel<'_, P> {
     pub(super) fn has_handle(&self, object: u8) -> bool {
-        self.handles.iter().flatten().any(|h| h.object == object)
+        self.handles.iter().flatten().any(|h| h.object() == object)
     }
 
     pub(super) fn is_timer(&self, object: u8) -> bool {
@@ -36,7 +36,7 @@ impl<P: Platform> Kernel<'_, P> {
 
     /// NtReleaseMutant(mutant, previous count)
     pub(super) fn release_mutant(&mut self, i: usize, handle: u64, previous: u64) -> Call<()> {
-        let object = self.handle(handle)?.object;
+        let object = self.handle(handle)?.object();
         let Body::Mutant { owner, count, .. } = &mut self.objects[usize::from(object)].body else {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         };
@@ -67,6 +67,7 @@ impl<P: Platform> Kernel<'_, P> {
     // --- Semaphores -------------------------------------------------------------
 
     /// NtCreateSemaphore(out, access, attributes, initial, maximum)
+    #[inline(never)]
     pub(super) fn create_semaphore(&mut self, a: [u64; 4], maximum: i32) -> Call<()> {
         let count = a[3] as i32;
         if maximum <= 0 || !(0..=maximum).contains(&count) {
@@ -93,6 +94,7 @@ impl<P: Platform> Kernel<'_, P> {
     // --- Timers -------------------------------------------------------------------
 
     /// NtSetTimer(timer, due, routine, context, resume, period, previous)
+    #[inline(never)]
     pub(super) fn set_timer(&mut self, i: usize, a: [u64; 4], rsp: u64) -> Call<()> {
         let [handle, due, routine, context] = a;
         let resume = self.arg(rsp, 4)? as u8 != 0;
@@ -135,6 +137,7 @@ impl<P: Platform> Kernel<'_, P> {
 
     /// NtQueryMutant, NtQuerySemaphore, NtQueryTimer(object, class, out,
     /// length, returned): class 0, the basic information, of `like`'s type.
+    #[inline(never)]
     pub(super) fn query_sync(
         &mut self,
         i: usize,

@@ -48,13 +48,14 @@ pub struct Script<'a, P> {
     /// How many bytes of `QUESTION` were written last; all: asked.
     asked: usize,
     answer: Option<u64>,
-    /// What the program worked for each step, the first its start.
-    times: [u64; TIMES],
+    /// What the program worked for each step, the first its start, in
+    /// microseconds.
+    times: [u32; TIMES],
     step: usize,
     /// When it last began to work.
     since: u64,
     /// `hands_over`'s while, in 100 ns, and when a key last came.
-    patience: Option<u64>,
+    pub(crate) patience: Option<u64>,
     last: u64,
     given_up: bool,
     /// A person has typed.
@@ -163,7 +164,7 @@ impl<'a, P: Platform> Script<'a, P> {
     /// it waited for the first step, then for each step's keys. What it
     /// waited itself does not count.
     pub fn times(&self) -> impl Iterator<Item = u64> + '_ {
-        self.times[..(self.step + 1).min(TIMES)].iter().map(|t| t / 10_000)
+        self.times[..(self.step + 1).min(TIMES)].iter().map(|&t| u64::from(t) / 1000)
     }
 
     /// The program stops to work, or ends: how long it did.
@@ -171,7 +172,7 @@ impl<'a, P: Platform> Script<'a, P> {
         let now = self.platform.now();
         let worked = now.saturating_sub(self.since);
         if let Some(time) = self.times.get_mut(self.step) {
-            *time += worked;
+            *time = time.saturating_add(u32::try_from(worked / 10).unwrap_or(u32::MAX));
         }
         self.since = now;
         worked

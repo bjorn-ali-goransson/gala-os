@@ -149,8 +149,9 @@ fn script<'a, P: Platform>(
     keys: &'static [Step<'static>],
     patience: Option<u32>,
 ) -> Script<'a, P> {
-    let script = Script::new(board, keys);
-    if let Some(ms) = patience { script.hands_over(ms) } else { script }
+    let mut script = Script::new(board, keys);
+    script.patience = patience.map(|ms| u64::from(ms) * 10_000);
+    script
 }
 
 /// How long the program worked for each of the script's keys, and what the

@@ -64,6 +64,7 @@ impl Gui<'_> {
 }
 
 impl<'a, P: Platform> Kernel<'a, P> {
+    #[inline(never)]
     pub(super) fn gui(&mut self, what: u32, block: u64, data: u64, count: u32) -> Call<()> {
         let bytes: [u8; 4 * BLOCK] = self.probe(block)?;
         let mut b: Block = [0; BLOCK];
@@ -256,14 +257,17 @@ impl<'a, P: Platform> Kernel<'a, P> {
         const STACK: u64 = 0x1_0000;
         let (bottom, size) = self.space.allocate(0, STACK, MEM_RESERVE | MEM_COMMIT, 4)?;
         let top = bottom + size;
-        let mut cpu = Cpu { rip: self.gui.close_at, ..Cpu::default() };
-        cpu.gpr[RSP] = top - 0x28;
-        cpu.gpr[RCX] = CTRL_CLOSE_EVENT;
-        cpu.gpr[RAX] = cpu.rip;
+        let entry = self.gui.close_at;
+        let begin = |cpu: &mut Cpu| {
+            cpu.rip = entry;
+            cpu.gpr[RSP] = top - 0x28;
+            cpu.gpr[RCX] = CTRL_CLOSE_EVENT;
+            cpu.gpr[RAX] = entry;
+        };
         let object = self
             .new_object(Body::Thread { tid: 0, exit: None, life: Life::default() })
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        let made = self.new_thread(cpu, object, [top, bottom, bottom], 0);
+        let made = self.new_thread(&begin, object, [top, bottom, bottom], 0);
         if made.is_err() {
             self.release(object);
         }

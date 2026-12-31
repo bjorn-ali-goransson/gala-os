@@ -91,7 +91,8 @@ pub fn run<'a, P: Platform>(
     files: &mut dyn Files,
     program: &Program<'a>,
 ) -> Outcome {
-    let mut space = Space::new(frames);
+    let mut space = const { Space::new(&mut []) };
+    space.frames = frames;
     space.code_with(code);
     run_in(&mut space, platform, files, program)
 }
@@ -223,6 +224,45 @@ struct Linux<'k, 'a, P> {
     watch: crate::title::Watch,
 }
 
+impl<'k, 'a, P: Platform> Linux<'k, 'a, P> {
+    /// Not inlined, and of constants: as `Kernel::new`, there is one of it
+    /// on the stack.
+    #[inline(never)]
+    fn new(
+        space: &'k mut Space<'a>,
+        platform: &'k mut P,
+        files: &'k mut dyn Files,
+        name: &'a str,
+    ) -> Self {
+        Linux {
+            space,
+            platform,
+            files,
+            name,
+            threads: const { [const { None }; MAX_THREADS] },
+            next_tid: PID,
+            fds: const { [None; MAX_FDS] },
+            open: const { [Open { refs: 0, what: What::Tty, flags: 2, at: 0 }; MAX_FDS] },
+            tty: const { Tty::new() },
+            cwd: ROOT,
+            umask: 0o22,
+            title: [0; 16],
+            actions: const { [[0; 4]; 32] },
+            pending: 0,
+            heap: 0,
+            brk: 0,
+            random: 0,
+            instructions: 0,
+            syscalls: 0,
+            gaps: 0,
+            reported: const { [u32::MAX; 16] },
+            exit: None,
+            #[cfg(feature = "graphics")]
+            watch: crate::title::Watch::NEW,
+        }
+    }
+}
+
 /// `run` in an empty address space.
 #[inline(never)]
 pub(crate) fn run_in<'a, P: Platform>(
@@ -233,42 +273,16 @@ pub(crate) fn run_in<'a, P: Platform>(
 ) -> Outcome {
     let &Program { name, file, args, env, limit } = program;
     let start = platform.now();
-    let tty = Open { refs: 3, what: What::Tty, flags: 2, at: 0 };
-    let mut title = [0; 16];
-    for (to, from) in title.iter_mut().zip(name.bytes().take(15)) {
+    let mut k = Linux::new(space, platform, files, name);
+    k.random = start | 1;
+    for (to, from) in k.title.iter_mut().zip(name.bytes().take(15)) {
         *to = from;
     }
-    let mut k = Linux {
-        space,
-        platform,
-        files,
-        name,
-        threads: [const { None }; MAX_THREADS],
-        next_tid: PID,
-        fds: [None; MAX_FDS],
-        open: [Open { refs: 0, ..tty }; MAX_FDS],
-        tty: Tty::new(),
-        cwd: ROOT,
-        umask: 0o22,
-        title,
-        actions: [[0; 4]; 32],
-        pending: 0,
-        heap: 0,
-        brk: 0,
-        random: start | 1,
-        instructions: 0,
-        syscalls: 0,
-        gaps: 0,
-        reported: [u32::MAX; 16],
-        exit: None,
-        #[cfg(feature = "graphics")]
-        watch: crate::title::Watch::NEW,
-    };
     #[cfg(feature = "graphics")]
     if let Some(screen) = k.platform.screen() {
         screen.set_title(name);
     }
-    k.open[0] = tty;
+    k.open[0] = Open { refs: 3, what: What::Tty, flags: 2, at: 0 };
     k.fds[..3].fill(Some((0, false)));
     let status = match k.start(file, args, env) {
         Ok(()) => k.schedule(limit),

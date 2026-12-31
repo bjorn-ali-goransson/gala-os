@@ -118,10 +118,8 @@ fn apply(cpu: &mut Cpu, b: &Head, flags: u32) {
 
 /// A new thread's processor: the CONTEXT's floating-point part does not
 /// count (Windows 11, fpu_test).
-pub fn new_cpu(b: &Head) -> Cpu {
-    let mut cpu = Cpu::default();
-    apply(&mut cpu, b, CONTROL | INTEGER);
-    cpu
+pub fn begin(cpu: &mut Cpu, b: &Head) {
+    apply(cpu, b, CONTROL | INTEGER);
 }
 
 impl<P: Platform> Kernel<'_, P> {
@@ -162,6 +160,7 @@ impl<P: Platform> Kernel<'_, P> {
 
     /// NtGetContextThread(thread, context): the parts its flags name. A
     /// thread in a system call shows its state at the call.
+    #[inline(never)]
     pub(super) fn get_context(&mut self, i: usize, handle: u64, at: u64) -> Call<()> {
         let slot = self.thread_for(i, handle, THREAD_GET_CONTEXT)?;
         let mut head: Head = self.get(at)?;
@@ -210,6 +209,7 @@ impl<P: Platform> Kernel<'_, P> {
     }
 
     /// NtSetContextThread(thread, context)
+    #[inline(never)]
     pub(super) fn set_context(&mut self, i: usize, handle: u64, at: u64) -> Call<Answer> {
         let slot = self.thread_for(i, handle, THREAD_SET_CONTEXT)?;
         self.load_own(i, slot == Some(i), slot.ok_or(STATUS_UNSUCCESSFUL)?, at, 0)
@@ -217,6 +217,7 @@ impl<P: Platform> Kernel<'_, P> {
 
     /// NtContinue(context, test alert): goes on from the CONTEXT, after the
     /// first user APC if it is to look for one.
+    #[inline(never)]
     pub(super) fn continue_from(&mut self, i: usize, at: u64, test_alert: bool) -> Call<Answer> {
         self.load_own(i, true, i, at, CONTROL | INTEGER)?;
         if test_alert {

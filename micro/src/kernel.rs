@@ -47,6 +47,7 @@ use crate::pe::{Image, u16_at, u32_at, u64_at};
 use crate::store::Store;
 use crate::vt::Screen;
 use core::fmt::{self, Write};
+use core::num::NonZeroU32;
 pub use dll::{Dll, KERNEL32};
 use x64emu::cpu::{RAX, RCX, RDX, RSP};
 use x64emu::{Bus, Cpu, Decoded, Exit, Local, MemFault};
@@ -305,10 +306,27 @@ struct Object {
     body: Body,
 }
 
+/// What it opens and with which access, in one word: the object's number
+/// and 1 above the 25 bits of an access (`names::granted`).
 #[derive(Clone, Copy)]
-struct Handle {
-    object: u8,
-    access: u32,
+struct Handle(NonZeroU32);
+
+impl Handle {
+    const ACCESS: u32 = 0x01ff_ffff;
+
+    fn new(object: u8, access: u32) -> Self {
+        let object = (u32::from(object) + 1) << Self::ACCESS.count_ones();
+        // Never zero: `object` is not, and has at most 7 bits.
+        Handle(NonZeroU32::MIN.saturating_add((object | access & Self::ACCESS) - 1))
+    }
+
+    fn object(self) -> u8 {
+        (self.0.get() >> Self::ACCESS.count_ones()) as u8 - 1
+    }
+
+    fn access(self) -> u32 {
+        self.0.get() & Self::ACCESS
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -538,9 +556,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// stack.)
     pub fn run(&mut self, name: &'a str, file: &'a [u8]) -> Outcome {
         if file.starts_with(b"\x7fELF") {
-            // By itself, without files: `linux::run` has more to offer.
-            let program = Program { limit: self.limit, ..Program::new(name, file) };
-            return linux::run_in(&mut self.space, self.platform, &mut Store::<0>::new(), &program);
+            return self.run_linux(name, file);
         }
         self.name = name;
         self.begin_gui();
@@ -579,6 +595,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
         out
     }
 
+    /// A Linux program by itself, without files: `linux::run` has more to
+    /// offer. Not inlined: its store would be in `run`'s frame.
+    #[inline(never)]
+    fn run_linux(&mut self, name: &'a str, file: &'a [u8]) -> Outcome {
+        let program = Program { limit: self.limit, ..Program::new(name, file) };
+        linux::run_in(&mut self.space, self.platform, &mut Store::<0>::new(), &program)
+    }
+
     // --- Start -----------------------------------------------------------
 
     /// Not inlined: its frame ends before the program runs.
@@ -608,18 +632,21 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let limit = top - 2 * page;
         allocate(limit, 2 * page, MEM_COMMIT, 4)?;
         allocate(limit - page, page, MEM_COMMIT, 4 | u32::from(GUARD))?;
-        let mut cpu = Cpu { rip: image.base + u64::from(image.entry), ..Cpu::default() };
-        cpu.gpr[RSP] = top - 0x28;
-        cpu.gpr[RCX] = PEB;
-        cpu.gpr[RAX] = cpu.rip;
-        if let Some(first) = first {
-            // BaseThreadInitThunk(0, entry, PEB).
-            (cpu.gpr[RCX], cpu.gpr[RDX], cpu.gpr[8]) = (0, cpu.rip, PEB);
-            cpu.rip = first;
-        }
+        let entry = image.base + u64::from(image.entry);
+        let begin = |cpu: &mut Cpu| {
+            cpu.rip = entry;
+            cpu.gpr[RSP] = top - 0x28;
+            cpu.gpr[RCX] = PEB;
+            cpu.gpr[RAX] = entry;
+            if let Some(first) = first {
+                // BaseThreadInitThunk(0, entry, PEB).
+                (cpu.gpr[RCX], cpu.gpr[RDX], cpu.gpr[8]) = (0, entry, PEB);
+                cpu.rip = first;
+            }
+        };
         let life = Life::default();
         let object = self.new_object(Body::Thread { tid: 0, exit: None, life }).ok_or(FULL)?;
-        self.new_thread(cpu, object, [top, limit, bottom], 0).map_err(|_| {
+        self.new_thread(&begin, object, [top, limit, bottom], 0).map_err(|_| {
             self.release(object);
             FULL
         })?;
@@ -628,10 +655,13 @@ impl<'a, P: Platform> Kernel<'a, P> {
         Ok(self.start_in_ntdll(0).ok_or(FULL)?)
     }
 
-    /// A thread in a free slot with its TEB: its id.
+    /// A thread in a free slot with its TEB: its id. `begin` gives its
+    /// processor, in its place, the registers it starts with: one handed
+    /// over would be on the stack of every caller (0.7 KB).
+    #[inline(never)]
     fn new_thread(
         &mut self,
-        mut cpu: Cpu,
+        begin: &dyn Fn(&mut Cpu),
         object: u8,
         [top, limit, bottom]: [u64; 3],
         suspended: u32,
@@ -656,14 +686,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             }
         }
         self.next_tid += 4;
-        cpu.gs_base = teb;
-        cpu.x87.fcw = 0x27f; // Windows' default: 53-bit precision
-        // Its start address is in RAX (what NtCreateThread's callers give
-        // RtlUserThreadStart).
-        let life = Life { start: cpu.gpr[RAX], created: self.space.now, ..Life::default() };
-        self.objects[usize::from(object)].body = Body::Thread { tid, exit: None, life };
-        self.threads[slot] = Some(Thread {
-            cpu,
+        let thread = self.threads[slot].insert(Thread {
+            cpu: Cpu::default(),
             object,
             tid,
             teb,
@@ -675,6 +699,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
             wait: None,
             again: false,
         });
+        begin(&mut thread.cpu);
+        thread.cpu.gs_base = teb;
+        thread.cpu.x87.fcw = 0x27f; // Windows' default: 53-bit precision
+        // Its start address is in RAX (what NtCreateThread's callers give
+        // RtlUserThreadStart).
+        let start = thread.cpu.gpr[RAX];
+        let life = Life { start, created: self.space.now, ..Life::default() };
+        self.objects[usize::from(object)].body = Body::Thread { tid, exit: None, life };
         Ok(tid)
     }
 
@@ -849,9 +881,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         for (n, o) in self.objects.iter().enumerate() {
             let here = |&&i: &&u8| usize::from(i) == n;
             let waits = threads().filter_map(|t| t.wait.as_ref());
-            let refs = self.handles.iter().flatten().map(|h| &h.object).filter(here).count()
-                + threads().map(|t| &t.object).filter(here).count()
-                + waits.flat_map(|w| &w.objects[..w.count]).filter(here).count();
+            let refs =
+                self.handles.iter().flatten().filter(|h| usize::from(h.object()) == n).count()
+                    + threads().map(|t| &t.object).filter(here).count()
+                    + waits.flat_map(|w| &w.objects[..w.count]).filter(here).count();
             if usize::from(o.refs) != refs {
                 return Err("an object's references are miscounted");
             }
@@ -910,7 +943,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// A handle that takes over the caller's reference.
     fn new_handle(&mut self, object: u8, access: u32) -> Option<u64> {
         let i = self.handles.iter().position(Option::is_none)?;
-        self.handles[i] = Some(Handle { object, access });
+        self.handles[i] = Some(Handle::new(object, access));
         Some((i as u64 + 1) * 4)
     }
 
@@ -921,10 +954,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     fn body(&self, handle: u64, access: u32) -> Call<(u8, Body)> {
         let h = self.handle(handle)?;
-        if h.access & access != access {
+        if h.access() & access != access {
             return Err(STATUS_ACCESS_DENIED);
         }
-        Ok((h.object, self.objects[usize::from(h.object)].body))
+        Ok((h.object(), self.objects[usize::from(h.object())].body))
     }
 
     fn give(&mut self, out: u64, object: u8, access: u32) -> Call<()> {
@@ -942,10 +975,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn close(&mut self, handle: u64) -> Call<()> {
         let h = self.handle(handle)?;
         self.handles[handle as usize / 4 - 1] = None;
-        if !self.has_handle(h.object) {
-            self.names.forget(h.object);
+        if !self.has_handle(h.object()) {
+            self.names.forget(h.object());
         }
-        self.release(h.object);
+        self.release(h.object());
         Ok(())
     }
 
@@ -1467,16 +1500,16 @@ impl<'a, P: Platform> Kernel<'a, P> {
                     self.gap("a handle to the process");
                     return Err(STATUS_NOT_SUPPORTED);
                 }
-                CURRENT_THREAD => Handle { object: self.thread(i, source)?.0, access: 0x1f_ffff },
+                CURRENT_THREAD => Handle::new(self.thread(i, source)?.0, 0x1f_ffff),
                 _ => self.handle(source)?,
             };
-            self.objects[usize::from(h.object)].refs += 1;
+            self.objects[usize::from(h.object())].refs += 1;
             let access = if options & 2 != 0 {
-                h.access
+                h.access()
             } else {
-                names::granted(access, Self::rights(&self.objects[usize::from(h.object)].body))
+                names::granted(access, Self::rights(&self.objects[usize::from(h.object())].body))
             };
-            self.give(out, h.object, access)
+            self.give(out, h.object(), access)
         });
         if close {
             let _ = self.close(source); // a pseudo-handle has nothing to close
@@ -1498,6 +1531,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// NtCreateThread(out, access, attributes, process, client id, context,
     /// initial TEB, suspended).
+    #[inline(never)]
     fn create_thread(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let [out, access, attributes, process] = a;
         let mut args = [0; 4];
@@ -1510,7 +1544,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
             self.get::<48>(attributes)?; // nothing in it counts for a thread
         }
         let head = self.get(context)?;
-        let cpu = context::new_cpu(&head);
         let mut stack = [0; 3];
         for (n, v) in (2..).zip(&mut stack) {
             *v = self.get_u64(initial_teb.wrapping_add(8 * n))?;
@@ -1518,7 +1551,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let object = self
             .new_object(Body::Thread { tid: 0, exit: None, life: Life::default() })
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        let tid = match self.new_thread(cpu, object, stack, u32::from(suspended as u8 != 0)) {
+        let begin = |cpu: &mut Cpu| context::begin(cpu, &head);
+        let tid = match self.new_thread(&begin, object, stack, u32::from(suspended as u8 != 0)) {
             Ok(tid) => tid,
             Err(e) => {
                 self.release(object);
@@ -1604,6 +1638,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.answer(out, room, ret, &b)
     }
 
+    #[inline(never)]
     fn query_system(&mut self, me: usize, class: u32, out: u64, room: u32, ret: u64) -> Call<()> {
         if class == 0 {
             // SYSTEM_BASIC_INFORMATION.

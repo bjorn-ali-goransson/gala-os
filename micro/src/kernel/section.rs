@@ -36,6 +36,7 @@ impl Section {
 impl<P: Platform> Kernel<'_, P> {
     /// NtCreateSection(out, access, attributes, size, protection,
     /// allocation attributes, file).
+    #[inline(never)]
     pub(super) fn create_section(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let [out, access, attributes, size_at] = a;
         let protect = self.arg(rsp, 4)? as u32;
@@ -115,6 +116,7 @@ impl<P: Platform> Kernel<'_, P> {
 
     /// NtMapViewOfSection(section, process, base, zero bits, commit,
     /// offset, size, inherit, allocation type, protection).
+    #[inline(never)]
     pub(super) fn map_view(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let [section, process, base_at, _] = a;
         let (offset_at, size_at) = (self.arg(rsp, 5)?, self.arg(rsp, 6)?);
@@ -169,6 +171,7 @@ impl<P: Platform> Kernel<'_, P> {
     }
 
     /// NtQuerySection(section, class, out, length, returned).
+    #[inline(never)]
     pub(super) fn query_section(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let returned = self.arg(rsp, 4)?;
         let [section, class, out, room] = a;
@@ -211,13 +214,13 @@ impl<P: Platform> Kernel<'_, P> {
     /// The open file of a handle, and the handle's access.
     pub(super) fn open_of(&self, handle: u64, need: u32) -> Call<(u8, u32)> {
         let h = self.handle(handle)?;
-        let Body::File(open) = self.objects[usize::from(h.object)].body else {
+        let Body::File(open) = self.objects[usize::from(h.object())].body else {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         };
-        if h.access & need != need {
+        if h.access() & need != need {
             return Err(STATUS_ACCESS_DENIED);
         }
-        Ok((open, h.access))
+        Ok((open, h.access()))
     }
 }
 

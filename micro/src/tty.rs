@@ -47,7 +47,7 @@ impl Default for Tty {
 }
 
 impl Tty {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Tty {
             termios: Termios::fresh_pty(),
             size: Winsize {
