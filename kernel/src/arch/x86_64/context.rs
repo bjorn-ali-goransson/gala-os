@@ -29,11 +29,24 @@ pub enum StackError {
 /// and freed on drop.
 pub struct KernelStack {
     slot: usize,
+    /// Pages mapped so far (all `size` once made).
     pages: usize,
+    /// Its size in pages.
+    size: usize,
 }
+
+/// The largest stack a slot holds with a guard page below it.
+pub const MAX_STACK_PAGES: usize = (SLOT_SIZE / PAGE_SIZE) as usize - 1;
 
 impl KernelStack {
     pub fn new() -> Result<Self, StackError> {
+        Self::with_pages(STACK_PAGES)
+    }
+
+    /// A stack of `size` pages (at most MAX_STACK_PAGES), for a kernel
+    /// thread whose work nests deeper than most (the AML interpreter's).
+    pub fn with_pages(size: usize) -> Result<Self, StackError> {
+        let size = size.clamp(1, MAX_STACK_PAGES);
         let slot = {
             let mut slots = SLOTS.lock();
             let (word, bit) = slots
@@ -45,8 +58,8 @@ impl KernelStack {
             slots[word] |= 1 << bit;
             word * 64 + bit
         };
-        let mut stack = KernelStack { slot, pages: 0 };
-        for i in 0..STACK_PAGES {
+        let mut stack = KernelStack { slot, pages: 0, size };
+        for i in 0..size {
             let frame = mm::allocate_frame(mm::Use::KernelStack).ok_or(StackError::OutOfMemory)?;
             let virt = stack.bottom() + i as u64 * PAGE_SIZE;
             if paging::map_kernel_page(virt, frame, PageFlags::KERNEL_RW).is_err() {
@@ -60,12 +73,12 @@ impl KernelStack {
 
     /// Lowest mapped address.
     fn bottom(&self) -> u64 {
-        STACK_WINDOW_START + (self.slot as u64 + 1) * SLOT_SIZE - STACK_PAGES as u64 * PAGE_SIZE
+        STACK_WINDOW_START + (self.slot as u64 + 1) * SLOT_SIZE - self.size as u64 * PAGE_SIZE
     }
 
     /// One past the highest stack address (16-byte aligned).
     pub fn top(&self) -> u64 {
-        self.bottom() + STACK_PAGES as u64 * PAGE_SIZE
+        self.bottom() + self.size as u64 * PAGE_SIZE
     }
 
     /// The guard region `[start, end)` below the stack.
@@ -78,7 +91,7 @@ impl KernelStack {
 /// `IrqMutex` is held (see `smp::flush_tlb_everywhere`).
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        let mut frames = [None; STACK_PAGES];
+        let mut frames = [None; MAX_STACK_PAGES];
         for (i, slot) in frames.iter_mut().enumerate().take(self.pages) {
             *slot = paging::unmap_kernel_page(self.bottom() + i as u64 * PAGE_SIZE);
         }

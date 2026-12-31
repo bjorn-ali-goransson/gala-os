@@ -382,9 +382,11 @@ fn check_connection(c: &mut Checks, station: &str, visible: bool) -> Result<(), 
     c.eq((flags & WSF_VISIBLE).into(), u64::from(visible))
 }
 
-/// Starts this program as `<exe> child` with STARTUPINFO.lpDesktop
-/// `desktop` (none: inherited) and returns its exit code.
-fn run_child(c: &mut Checks, desktop: Option<&str>) -> Result<u32, u32> {
+/// Starts this program as `<exe> <role>` with STARTUPINFO.lpDesktop
+/// `desktop` (none: inherited) and returns its exit code. A `child`
+/// checks its connection; a `heir` does and starts a child of its own
+/// with none, which is then on the desktop its parent was told.
+fn run_child(c: &mut Checks, role: &str, desktop: Option<&str>) -> Result<u32, u32> {
     let mut exe = [0u16; 260];
     let mut line = [0u16; 300];
     // SAFETY: plain calls with our buffers.
@@ -393,7 +395,7 @@ fn run_child(c: &mut Checks, desktop: Option<&str>) -> Result<u32, u32> {
         c.ok(n > 0 && n < 260, n as u64)?;
         line[0] = u16::from(b'"');
         line[1..=n].copy_from_slice(&exe[..n]);
-        for (i, b) in b"\" child".iter().enumerate() {
+        for (i, b) in b"\" ".iter().chain(role.as_bytes()).enumerate() {
             line[n + 1 + i] = u16::from(*b);
         }
         let name = w(desktop.unwrap_or(""));
@@ -441,6 +443,8 @@ fn mode() -> u8 {
     };
     if ends(" child") {
         b'c'
+    } else if ends(" heir") {
+        b'h'
     } else if ends(" service") {
         b's'
     } else {
@@ -606,9 +610,9 @@ fn interactive(c: &mut Checks) -> Result<(), u32> {
 
     // Children: lpDesktop names WinSta0\Default (any case), or nothing
     // (inherited).
-    let code = run_child(c, Some("winsta0\\default"))?;
+    let code = run_child(c, "heir", Some("winsta0\\default"))?;
     c.eq(code.into(), 0)?;
-    let code = run_child(c, None)?;
+    let code = run_child(c, "child", None)?;
     c.eq(code.into(), 0)
 }
 
@@ -676,6 +680,14 @@ pub extern "C" fn mainCRTStartup() -> ! {
             Ok(()) => 0,
             Err(id) => 100 + id,
         },
+        b'h' => {
+            let r = check_connection(&mut c, "WinSta0", true)
+                .and_then(|()| run_child(&mut c, "child", None));
+            match r {
+                Ok(code) => code,
+                Err(id) => 200 + id,
+            }
+        }
         m => {
             let r = if m == b's' { service(&mut c) } else { interactive(&mut c) };
             match r {

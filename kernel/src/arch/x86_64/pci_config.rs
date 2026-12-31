@@ -119,6 +119,40 @@ pub fn write_u16(at: Address, offset: u16, value: u16) {
     data.write(value);
 }
 
+/// Writes the byte at `offset`: the firmware's AML through a PCI_Config
+/// operation region (`acpi`: PIIX's PIRQ routing registers, written by
+/// i440fx's link devices' _SRS). The data port's byte is the register's
+/// within its dword (0xcfc-0xcff).
+pub fn write_u8(at: Address, offset: u16, value: u8) {
+    if ecam::write_u8(at, offset, value) {
+        return;
+    }
+    let Ok(offset) = u8::try_from(offset) else { return };
+    let _guard = CONFIG.lock();
+    // SAFETY: a configuration register the firmware's AML writes (ACPI's
+    // contract) or a driver's own; the lock keeps the address/data pair
+    // consistent.
+    let (mut address, mut data) = unsafe {
+        (Port::<u32>::new(CONFIG_ADDRESS), Port::<u8>::new(CONFIG_DATA + u16::from(offset & 3)))
+    };
+    address.write(config_address(at, offset));
+    data.write(value);
+}
+
+/// Writes the dword at `offset` (rounded down to 4), as `write_u8`.
+pub fn write_u32(at: Address, offset: u16, value: u32) {
+    if ecam::write_u32(at, offset, value) {
+        return;
+    }
+    let Ok(offset) = u8::try_from(offset) else { return };
+    let _guard = CONFIG.lock();
+    // SAFETY: as in `write_u8`.
+    let (mut address, mut data) =
+        unsafe { (Port::<u32>::new(CONFIG_ADDRESS), Port::<u32>::new(CONFIG_DATA)) };
+    address.write(config_address(at, offset));
+    data.write(value);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Address, config_address};

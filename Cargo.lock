@@ -103,6 +103,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "aml"
+version = "0.1.0"
+
+[[package]]
 name = "apc_test"
 version = "0.1.0"
 dependencies = [
@@ -1637,6 +1641,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "afd_abi",
+ "aml",
  "ed25519-compact",
  "gala_sha256",
  "heapless",
@@ -2407,6 +2412,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "power_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2911,6 +2923,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "screen_test"
+version = "0.1.0"
+
+[[package]]
 name = "sctp-proto"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3107,6 +3123,13 @@ dependencies = [
 
 [[package]]
 name = "shootdown_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "shutdown_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",

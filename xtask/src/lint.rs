@@ -65,6 +65,12 @@ const WAIT_SITES: &[(&str, &str)] = &[
     // The timerfd thread: KICKED set by every arming before its wake,
     // tested after prepare_wait.
     ("lx/timerfd.rs", "worker"),
+    // The acpi thread and its callers: a slot's request and its `done`
+    // tested under QUEUE's lock, which prepare_wait is called under and
+    // which the waker (a caller posting, the thread finishing) takes to
+    // set them before its wake.
+    ("acpi/mod.rs", "call"),
+    ("acpi/mod.rs", "thread_main"),
     // The IOMMU's event thread: EVENT_PENDING set by the unit's
     // interrupt before its wake, tested after prepare_wait.
     ("iommu/mod.rs", "event_thread"),

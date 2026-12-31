@@ -289,36 +289,7 @@ pub fn edid(resp: &[u8]) -> Result<&[u8], DeviceError> {
     resp.get(HEADER + 8..HEADER + 8 + size).ok_or(DeviceError::Short)
 }
 
-/// What gala reads from an EDID block (VESA E-EDID 1.3/1.4 base block):
-/// the manufacturer's three letters, the product code, and the first
-/// detailed timing's active size (the preferred mode).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EdidInfo {
-    pub manufacturer: [u8; 3],
-    pub product: u16,
-    pub preferred: Option<(u32, u32)>,
-}
-
-pub fn parse_edid(e: &[u8]) -> Option<EdidInfo> {
-    const MAGIC: [u8; 8] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
-    if e.len() < 128 || e[..8] != MAGIC {
-        return None;
-    }
-    // Bytes 8-9: three 5-bit letters (1 = 'A'), big-endian.
-    let id = u16::from_be_bytes([e[8], e[9]]);
-    let letter = |shift: u16| b'A' - 1 + ((id >> shift) & 0x1f) as u8;
-    let manufacturer = [letter(10), letter(5), letter(0)];
-    let product = u16::from_le_bytes([e[10], e[11]]);
-    // The first 18-byte descriptor (at 54) is a detailed timing when its
-    // pixel clock is not 0.
-    let d = &e[54..72];
-    let preferred = (d[0] != 0 || d[1] != 0).then(|| {
-        let w = u32::from(d[2]) | u32::from(d[4] >> 4) << 8;
-        let h = u32::from(d[5]) | u32::from(d[7] >> 4) << 8;
-        (w, h)
-    });
-    Some(EdidInfo { manufacturer, product, preferred })
-}
+pub use crate::display::edid::{EdidInfo, parse_edid};
 
 /// A request's name in logs and traces.
 pub fn name(kind: u32) -> &'static str {

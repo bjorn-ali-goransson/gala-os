@@ -81,3 +81,24 @@ pub fn write_u16(at: Address, offset: u16, value: u16) -> bool {
     unsafe { core::ptr::with_exposed_provenance_mut::<u16>(addr as usize).write_volatile(value) };
     true
 }
+
+/// Writes the byte at `offset`; false with no window or for a bus
+/// outside it.
+pub fn write_u8(at: Address, offset: u16, value: u8) -> bool {
+    let Some(addr) = register(at, offset) else { return false };
+    let addr = addr + u64::from(offset & 3);
+    // SAFETY: as in `read_u32`; the byte at `offset` of the dword
+    // `register` found: a register the firmware's AML writes through a
+    // PCI_Config operation region (`acpi`), or a driver's.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u8>(addr as usize).write_volatile(value) };
+    true
+}
+
+/// Writes the dword at `offset` (rounded down to 4); false with no
+/// window or for a bus outside it.
+pub fn write_u32(at: Address, offset: u16, value: u32) -> bool {
+    let Some(addr) = register(at, offset) else { return false };
+    // SAFETY: as in `write_u8`.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u32>(addr as usize).write_volatile(value) };
+    true
+}

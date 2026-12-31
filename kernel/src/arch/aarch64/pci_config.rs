@@ -66,3 +66,13 @@ pub fn read_u32(at: Address, offset: u16) -> u32 {
 pub fn write_u16(at: Address, offset: u16, value: u16) {
     ecam::write_u16(at, offset, value);
 }
+
+/// Writes the byte at `offset` (the firmware's AML, `acpi`).
+pub fn write_u8(at: Address, offset: u16, value: u8) {
+    ecam::write_u8(at, offset, value);
+}
+
+/// Writes the dword at `offset` (rounded down to 4).
+pub fn write_u32(at: Address, offset: u16, value: u32) {
+    ecam::write_u32(at, offset, value);
+}

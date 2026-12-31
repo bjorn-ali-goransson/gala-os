@@ -2274,7 +2274,10 @@ WebAssembly" below) from a bundle xtask makes
 (`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
-programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
+programs started from the desktop; a whole check also requires the
+Test frame's flush count, read once before its first step's input, to
+have moved by its last frame, as a browser page redraws only then),
+`wasm_cmd` `cmd_prompt`'s (keys
 typed at the Command Prompt) and `wasm_busybox_cmd` busybox-w32's
 commands typed there, with the page's bundle; `wasm_nginx_package` and
 `wasm_package_refused` click the start menu's "Web server (Nginx)",
@@ -2921,7 +2924,16 @@ back into main.rs, and `lint`'s test
 `the_download_caches_are_keyed_on_the_pins` fails a key that hashes
 anything else. Whatever a cache holds is still checked at use (each
 release's marker names its checksum and selection), so a restore by
-prefix is never stale. CI fetches amd64
+prefix is never stale. The linux job's and the boot shards' prebuilt
+caches also hold Limine's checkout (`target/limine-<tag>`, its commit
+checked at use), so a runner that cannot reach github.com after the
+checkout (a shard's 199 scenarios failed on Limine's clone) boots from
+the cache. Every prebuilt cache is restored at the start
+and saved after the steps that download (`actions/cache/restore` and
+`save`), even when one of them failed: a cache saved only by a job that
+passed is never refilled after a miss, so each later run fetched
+everything again and one refused download (git.kernel.org answering a
+runner 403 for AMD's firmware) failed them all. CI fetches amd64
 packages (and the prebuilts from Ubuntu's pool) through the mirror the
 runners' apt uses,
 `XTASK_UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu`:
@@ -4196,6 +4208,46 @@ Test data built from exported binaries is remade with them: `cargo xtask
 export-tests` runs `user/pk_install_test/make_source.py` after exporting,
 because that package source zips `user/bin/hello.exe` (a change to ntrt
 changes every ntrt-based exe). New derived data goes in the same place.
+
+### ACPI test tables (kernel/aml)
+
+The AML interpreter's host tests (`cargo test -p aml`) load tables
+compiled from gala's own ASL in `kernel/aml/fixtures/`; the `.aml`
+files are checked in beside their sources. After changing a `.asl`,
+recompile it there with ACPICA's compiler (Ubuntu's `acpica-tools`):
+`iasl -p <name> <name>.asl`, and commit both. Pitfalls: iasl refuses a
+package element that is not a constant or a name (fill a `Package (N)
+{}` with `Local7 [i] = ...` instead), a field that runs past a region's
+constant length (give the region a length from a Name to test an
+out-of-bounds field at run time), a Device with neither `_HID` nor
+`_ADR`, and a name it cannot resolve (declare it with `External`). Never
+store a table QEMU or OVMF generated (THIRD_PARTY.md); to read one,
+disassemble it in the scratch directory (`iasl -d`), and the boot
+scenarios are where the interpreter meets them. `AML_STACK_KB=<n>`
+runs `the_limits_fit_a_kernel_stack` on another stack size, to measure
+what the deepest evaluation takes after a change to the interpreter's
+recursion.
+
+A scenario that ends with the machine turned off or restarted
+(`shutdown_poweroff`, `shutdown_reboot`) has no `qemu_exit` and expects
+`QEMU_POWERED_OFF` (status 0: QEMU's own end at ACPI S5, PSCI
+SYSTEM_OFF, or a reset under `-no-reboot`), and its last expected line
+is the last one the kernel writes before the register (`acpi: S5:
+PM1a_CNT ...`): a line expected after it is never there. Status 0 also
+ends a run whose guest triple-faulted, so the expected lines are what
+tells the two apart. Its aarch64 twin's machine facts (the PC's PM1
+register and reset register against PSCI) are TWIN_MACHINE_FACTS
+entries.
+
+QEMU's machines have no battery, AC adapter or lid: the scenarios that
+need them (`ACPI_TABLE_SCENARIOS`: `acpi_battery`, `acpi_power_button`)
+give QEMU gala's own SSDT, `kernel/aml/fixtures/power.aml`, with
+`-acpitable file=` (the host tests load the same table, `power_devices`).
+Change its numbers and power_test's `battery` checks and the
+scenarios' expected lines change with them. The power button is QEMU's
+`system_powerdown` sent through the monitor when the program says it
+waits (`LINK_STEPS`); before ACPI mode and PWRBTN_EN it does nothing,
+so a step sent too early is lost, not queued.
 
 ### Reproducible user binaries
 
@@ -6198,7 +6250,8 @@ the times instead: `XTASK_SHOTS=120,300,600 cargo xtask boot-test
 seconds of wall time since QEMU started (through the same monitor
 socket as screen checks; a screendump that fails is reported on stderr
 and the run goes on). The scenario must boot by UEFI to have a
-framebuffer (`UEFI_SCENARIOS`). Under TCG the desktop shows about 15 s
+framebuffer (`UEFI_SCENARIOS`), or be one of `FB_SHAPES`' BIOS boots
+(those keep the screen: no `noscreen`). Under TCG the desktop shows about 15 s
 in and a program's first window 30-60 s in.
 
     XTASK_SHOTS=60,120,300,600,1200,1800 cargo xtask boot-test office_install_gui
@@ -6455,6 +6508,34 @@ Rerun the command and commit its output after changing a source.
 - Wallpapers are QOI files in `kernel/assets/wallpapers/` (provenance
   and conversion in its README.md); scenarios that use the screen list
   them in `EXTRA_MODULES` (`Windows/Web/Wallpaper`).
+
+### Framebuffer shapes
+
+The screen's tests in another size or pixel format than OVMF's 1280x800
+XRGB8888 are entries of `FB_SHAPES` in xtask (ARCHITECTURE "The
+firmware's framebuffer"): a scenario name, QEMU arguments for the
+display device, and a `resolution:` for the scenario's `limine.conf`
+(Limine's mode request; empty: the firmware's mode). A BIOS shape keeps
+its screen (no `noscreen`). What QEMU's firmware gives, measured:
+
+- OVMF boots in the display device's own size (`-device
+  VGA,xres=1920,yres=1080` or `bochs-display,...`) and passes Limine no
+  EDID; its GOP lists 30 modes on std VGA (up to 2560x1600; with
+  `vgamem_mb=64` up to 4096x2160), all XRGB8888. Cirrus (`-vga cirrus`)
+  offers 800x600 and 1024x768 in 32 bits and 1024x768 in 24: the one
+  24-bit GOP. `-device ramfb` stops OVMF itself on x86-64.
+- SeaBIOS's VBE lists 66 modes in 15, 16, 24 and 32 bits and passes the
+  EDID; Limine sets its preferred mode unless `resolution:` says
+  otherwise. Limine sets no 15-bit mode (`x15` gives 24).
+- `bochs-display,xres=1366`: the device's stride is not the 5464 bytes
+  the GOP reports; the firmware's own logo is sheared, and so is all
+  gala draws. Use widths the device does not pad (1600x900 does).
+- Nothing in QEMU gives a padded pitch, an RGB-ordered (XBGR) or a
+  10-bit framebuffer: those layouts are `display::pixel`'s host tests.
+
+To see what a device gives without a scenario: `XTASK_QEMU_ARGS="-vga
+none -device bochs-display,xres=1600,yres=900" cargo xtask boot-test
+hello` (UEFI: `XTASK_FIRMWARE=uefi`) and read the `framebuffer:` lines.
 
 ### Serving to a browser
 
@@ -7487,7 +7568,16 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   `mm::take_back_boot_memory`, its own locals overwritten by the 0xb0
   the reclaim poisons freed boot memory with; what a table says at
   length is parsed later into the heap (the IVRS's bytes are carried,
-  `iommu::init` parses them).
+  `iommu::init` parses them), or copied into a static (the
+  framebuffer's mode list and EDID, 4 KiB: `display::BOOT_SCREEN`).
+- **A pixel loop calls nothing a pixel**: the kernel's test builds are
+  `opt-level = 1` with a codegen unit per module, which inlines little,
+  so a method call a pixel (an `encode`, a 4-byte `copy_from_slice`)
+  made `Surface::write_row` 25 times slower than a plain store (52 ms
+  against 2 ms a 1280x800 frame, measured on the host), and the
+  desktop's presenting time showed up in Task Manager's numbers
+  (`taskstats`, `taskmgr`). Choose the layout once a row and store
+  whole arrays (`as_chunks_mut::<4>()`, `*out = c.to_le_bytes()`).
 - **A kernel build takes no incremental cache**: with a codegen unit per
   module (the root Cargo.toml says why), an incremental rebuild has
   produced an rlib whose unit for one module refers to another module's

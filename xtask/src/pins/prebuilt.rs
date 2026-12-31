@@ -787,3 +787,11 @@ pub const VULKAN_HEADERS_COMMIT: &str = "b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e
 pub const MESA_DIRECTX_HEADERS_URL: &str = "https://github.com/microsoft/DirectX-Headers.git";
 pub const MESA_DIRECTX_HEADERS_TAG: &str = "v1.618.1";
 pub const MESA_DIRECTX_HEADERS_COMMIT: &str = "64c650b0c6642ab0f3cdf674e38401e02ccd2460";
+
+/// Pinned Limine release (prebuilt binary branch tag) and its expected
+/// commit, cloned into `target/limine-<tag>`. A pin here and not in
+/// main.rs: CI's prebuilt caches keep the checkout and are keyed on
+/// these files, so a new tag is a new cache.
+pub const LIMINE_TAG: &str = "v11.4.1-binary";
+pub const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
+pub const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";

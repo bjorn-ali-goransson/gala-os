@@ -79,14 +79,14 @@ impl Screen {
         (MARGIN + col * self.cell_w, HEADER_HEIGHT + MARGIN + row * self.cell_h)
     }
 
-    fn clear_row(&self, row: u64) {
+    fn clear_row(&mut self, row: u64) {
         let (_, y) = self.origin(0, row);
         self.fb.fill_rect(0, y, self.fb.width(), self.cell_h, BACKGROUND);
     }
 
     /// A thin marker on the row after the cursor, where wrapped-around
     /// output continues, so old and new text can be told apart.
-    fn mark_next_row(&self) {
+    fn mark_next_row(&mut self) {
         let next = (self.row + 1) % self.rows;
         self.clear_row(next);
         let (_, y) = self.origin(0, next);
@@ -131,7 +131,7 @@ impl Screen {
 
     /// Draws coverage `alpha` (w x h) at (x, y) in the splash's ink over
     /// its gradient (of a screen `screen_h` high).
-    fn mask(&self, x: u64, y: u64, w: u64, h: u64, alpha: &[u8], screen_h: u64) {
+    fn mask(&mut self, x: u64, y: u64, w: u64, h: u64, alpha: &[u8], screen_h: u64) {
         let mut row = [0u32; 256];
         let w = w.min(256);
         for j in 0..h {
@@ -218,7 +218,7 @@ impl Screen {
         self.col += 1;
     }
 
-    fn header(&self, text: &str) {
+    fn header(&mut self, text: &str) {
         self.fb.fill_rect(0, 0, self.fb.width(), HEADER_HEIGHT, HEADER);
         for (i, c) in text.chars().enumerate() {
             if let Some(glyph) = get_raster(c, FONT, SIZE) {

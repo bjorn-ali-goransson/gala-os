@@ -64,6 +64,10 @@ pub fn full_dump() {
     crate::usb::dump();
     // Each disk's requests on the device and the threads waiting on them.
     crate::disk::dump();
+    // The firmware's AML: the namespace, the last errors, the accesses
+    // refused (ARCHITECTURE "ACPI in the kernel").
+    #[cfg(all(metal, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    crate::acpi::dump();
     // The IOMMUs: each unit's state, each domain's device and pages, the
     // faults (the event logs read first).
     crate::iommu::dump();

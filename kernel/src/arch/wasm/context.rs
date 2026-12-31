@@ -4,6 +4,7 @@ use super::unported;
 use super::xstate::{NoMemory, XState};
 
 pub const STACK_PAGES: usize = 16;
+pub const MAX_STACK_PAGES: usize = 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackError {
@@ -25,6 +26,10 @@ impl Drop for KernelStack {
 impl KernelStack {
     pub fn new() -> Result<Self, StackError> {
         unported("KernelStack::new")
+    }
+
+    pub fn with_pages(_size: usize) -> Result<Self, StackError> {
+        unported("KernelStack::with_pages")
     }
 
     pub fn top(&self) -> u64 {

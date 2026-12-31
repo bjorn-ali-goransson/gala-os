@@ -661,6 +661,59 @@ Lines that tools and agents rely on:
   report itself is the record a real machine's boot leaves: its log
   through its last write, with serial numbers and MAC addresses left
   out.
+- ACPI's AML (`kernel/src/acpi`, ARCHITECTURE "ACPI: the AML
+  interpreter", "ACPI in the kernel"): at boot `acpi: FADT revision R:
+  DSDT at A, SCI N, PM1a_EVT port P, ..., reset register port 0xcf9
+  value 0xf` (or `no reset register`, or `hardware-reduced`), one line
+  per definition block loaded (`acpi: DSDT "BXPC" (revision 1, 8528
+  bytes): 256 objects, 0 errors`), `acpi: \_PIC(1) evaluated` (or `no
+  \_PIC`), the summary `acpi: AML: 1 definition block (the DSDT and 0
+  SSDTs), 266 objects (35 devices, 74 methods); 37 devices and
+  processors looked at, 37 present, _INI run on 0 (...); 0 errors; 2775
+  steps at most in one evaluation`, `acpi: _OSI asked (answered as
+  Windows 11): "Windows 2015" yes, "Linux" no` (or `the firmware asked
+  no _OSI`), one `acpi: link \_SB_.LNKA set to GSI 10 (level, active
+  high)` per link device (`given (its _PRS's first, by _SRS)` when gala
+  chose it), `acpi: \_SB_.PCI0's _PRT (bus 0): 128 entries, 128
+  routed`. Every interpreter error is a warning `acpi: AML error: <what>
+  at DSDT+0x1a2 in \_SB_.PCI0._INI` (the table, the byte offset from
+  its header and the method), and an access the platform refused one
+  warning per address space and reason (`acpi: AML read of 32 bits at
+  SystemMemory 0x... refused (usable); later ones of the kind are
+  counted, not logged`). The boot phase `acpi` follows `pci`: a boot
+  that stops inside the interpreter ends its phase log there. `acpi=off`
+  boots without the AML. Before the AML, ACPI mode: `acpi: ACPI mode
+  on: SMI_CMD 0xb2 <- 0x2, SCI_EN set after 101 us` (or `already on`, or
+  a warning that it could not be had). Turning off and restarting: each
+  step before it is taken (`acpi: entering S5 (soft off): \_S5
+  SLP_TYPa 0, SLP_TYPb 0`, `acpi: \_PTS(5) evaluated` or `acpi: no
+  \_PTS`, `acpi: S5: PM1a_CNT port 0x604 <- 0x2001 (SLP_TYP 0,
+  SLP_EN)`; `power: the FADT's reset register: port 0xcf9 <- 0xf`), so
+  a machine that stayed on says where it stopped, and the next line
+  says why (`acpi: ... the machine is still on 1 s after SLP_EN`,
+  `power: PSCI SYSTEM_OFF returned ...`). Events: at boot `acpi: power
+  devices: 1 batteries (\_SB_.BAT0), 1 AC adapters (\_SB_.ADP1), 1
+  lids (\_SB_.LID0), 0 power button devices, 0 sleep button devices`,
+  each lid's state (`acpi: lid \_SB_.LID0: closed (Windows' default is
+  to sleep; gala does not sleep yet ...): nothing done`), each
+  adapter's and battery's (`acpi: AC adapter \_SB_.ADP1: off line`,
+  `acpi: battery \_SB_.BAT0: 40000 of 50000 mWh designed at its last
+  full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)`;
+  again on each of their Notify), `acpi: GPEs enabled: 0x02
+  (\_GPE._E02, edge), ...` (or `no GPE has a method`), `acpi: the
+  fixed power button's event enabled (PM1 PWRBTN_EN)` and `acpi: the
+  SCI (SCI_INT 9) on GSI 9 (...)` (or a warning that it cannot be
+  routed: no ACPI events). Each SCI: a line per PM1 block with what
+  fired (`acpi: SCI: PM1a status 0x0100: the power button`) and per GPE
+  with its method (`acpi: SCI: GPE 0x02: \_GPE._E02`; one enabled with
+  no method is a warning); each Notify, `acpi: Notify(\_SB_.LID0,
+  0x80): the lid's status changed`. The power button: `power: the power
+  button: shutting down (Windows' default action)`, then the `shutdown`
+  event (`"by":"power button"`) and `power: the power button asks to
+  turn off the machine (C: written back)` before S5's lines. A program
+  asking an NtPowerInformation level gala does not answer: `power: pid P
+  (x.exe) asks NtPowerInformation level L, which gala does not answer`,
+  once per level.
 - The serial ports (`kernel/src/nt/serial/`, ARCHITECTURE "Serial
   ports"): at boot `serial: \Device\Serial1 (COM2): a 16550 at I/O
   0x2f8, IRQ 3 (GSI 3, vector 0x43, edge; on while open); /dev/ttyS1
@@ -1023,7 +1076,7 @@ fails the scenario that lost them and names how many.
 | `syscall` | each call (pid, tid, nr, name, args, status, ns); a Linux process's are `lx syscall` events (pid, tid, nr, name, the six arguments as entered, `ret`: the result or a negative errno, ns), what strace shows, under the same `events_pid` and `events_match`; `wait` on entry to a wait, so a thread blocked for good shows. A wait names the object it waits on and a call that signals one (`NtSetEvent` and the rest of that list, `acts_on`) the object it signals: `obj` its type, `oid` its identity (its address, the same in every process), `on` its name in the namespace where it has one, `h` the handle the call was given; the first object, for a wait on several. A wait that never ends is answerable from the stream alone this way -- the call that should have signalled that `oid` is in it beside the wait, or no call is, which is the answer (scenario `events_object`). `events_pid=a,b,..` limits system calls and waits to those processes (scenario `events_pid`; `XTASK_CMDLINE=events_pid=4` for a boot test), and `events_match=<text>` adds every process whose command line contains the text when it starts (a program's processes chosen by what they are: `events_match=network.mojom.NetworkService` for Chromium's network service; scenario `events_match`); 64 processes at most |
 | `image` | the exe and every image view (pid, NT path, base, size) |
 | `thread` | create (start address: the Win32 start routine, TEB, `teb32`: a WOW64 thread's 32-bit TEB, else 0), name (`thread name`: SetThreadDescription's, as NtSetInformationThread ThreadNameInformation sets it), exit (status) |
-| `process` | start (command line, `"session"`, `"personality":"nt"`, `"machine"`: `"x86"` for a 32-bit process running through WOW64, `"x64"` otherwise, `"ppid"` and `"ptid"`: the parent process and the thread that created it, 0 for processes the kernel starts; `"elevated"`: its primary token is elevated (TokenElevation; the log line ends in `, elevated token`), `"package"`: the package SID of the app container it runs in, else empty; scenario `events_process`), exit (with the process's pool and handle peaks: `paged_peak`, `nonpaged_peak` in bytes, `handles_peak`); `session` (a session made after boot: id, its BaseNamedObjects); `quota exceeded` (pid, `kind`: `paged pool`, `nonpaged pool` or `handle limit`, `usage`, `want`, `limit`, `count`: the process's refusals so far; every refusal, unlike the log line); `process terminate` (TerminateProcess of another process: `by`, pid, status; with the log line `process: pid B (x.exe) terminates pid P (y.exe) with status S`, so who ended a process is in the log); `job` (what happens in a job object, one event per message a completion port would get, whether one listens or not: `job` its number, `message` (`new process`, `exit process`, `active process limit`, ...), `pid`; and `interface limit` with `limit`, each time a job's limits keep a program from another's window or from the clipboard, which the log says once per job; ARCHITECTURE "Job objects"); `mitigation` (what a program gave up: `pid`, `policy` its number, `name`, and either `flags` with `by`, `start` for one it starts with and `itself` for one it set; or `refused`, what the policy kept it from, with `tid`, every time; ARCHITECTURE "Mitigation policies"); `signal denied` (a Linux kill, tgkill, tkill or pidfd_send_signal refused by kill(2)'s permission rule: `by`, `pid`, `signal`, `service`; with the warning `security: pid B (x) may not signal linux process P (kill, signal S): another user's (EPERM; N refusals so far)`); `access denied` (an open of a process, thread or token refused by its descriptor, or by an identification-level token: `by`, `type` process, thread or token, `id`, `desired`, `status`; the first 64 refusals of a boot and every hundredth after are also warnings, `security: pid B (x.exe) denied process access 0x... to process P (y.exe): 0xc0000022 (N refusals so far)`, so a task manager polling what it may not open does not fill the log; ARCHITECTURE "Access checks"); the task manager's (`nt::tasks`, ARCHITECTURE "The task manager"): `tasks query` (each GalaTasks list: `by`, `nt`, `linux` and `hung` counts; the first query of each caller also a `tasks: pid P (x.exe) lists the processes: ...` line, every 10th a `tasks: pid P (x.exe) listed the processes C times: the last G every X ms on average (longest L ms); its threads ran Y ms per listing meanwhile (CPU time), a listing itself took Z ms` line (a refresh that overruns its timer against a slow query; scenario `wasm_taskmgr`), and each process's first "Not responding" a `tasks: pid P (x.exe) is not responding: ...` line), `tasks threads` (each GalaTasks op 4 list of the threads with their scheduling statistics, which the Statistics view and `gala stats` read: `by`, `threads`, `waiting` (blocked right now), `late` (threads made while the list was being read, left out of it and logged: `tasks: pid P (x.exe) lists the threads: left out N made while listing`); the first query of each caller also a `tasks: pid P (x.exe) lists the threads: N threads, K waiting, 47 buckets` line, and with it the ledger rows for the statistics the kernel does not count yet (`tasks`/`system call latency percentiles`, `page faults per second`, `growing working set, commit and handles (leak suspects)`, `kernel lock contention and wait`, `the objects a wait names`); scenario `taskstats`), `tasks end` (End task of a Linux process or distribution: `by`, `what`, pid, `detail` (the signal, or the distribution and how many processes ended), status; always a `tasks: pid P (x.exe) ends ...` line), and `lx signal` for the signal itself; scenario `taskmgr`), `restart` (a process restarts the machine through GalaDesktopAction's ACTION_RESTART: its `pid`; an unattended install's `reboot = yes`, ARCHITECTURE "Installing gala onto a disk"; always a `power: pid P restarts the machine (C: written back)` line after C: is written back, and a `power:` warning for a caller that is not elevated or a platform that cannot restart; scenario `install_unattended`) |
+| `process` | start (command line, `"session"`, `"personality":"nt"`, `"machine"`: `"x86"` for a 32-bit process running through WOW64, `"x64"` otherwise, `"ppid"` and `"ptid"`: the parent process and the thread that created it, 0 for processes the kernel starts; `"elevated"`: its primary token is elevated (TokenElevation; the log line ends in `, elevated token`), `"package"`: the package SID of the app container it runs in, else empty; scenario `events_process`), exit (with the process's pool and handle peaks: `paged_peak`, `nonpaged_peak` in bytes, `handles_peak`); `session` (a session made after boot: id, its BaseNamedObjects); `quota exceeded` (pid, `kind`: `paged pool`, `nonpaged pool` or `handle limit`, `usage`, `want`, `limit`, `count`: the process's refusals so far; every refusal, unlike the log line); `process terminate` (TerminateProcess of another process: `by`, pid, status; with the log line `process: pid B (x.exe) terminates pid P (y.exe) with status S`, so who ended a process is in the log); `job` (what happens in a job object, one event per message a completion port would get, whether one listens or not: `job` its number, `message` (`new process`, `exit process`, `active process limit`, ...), `pid`; and `interface limit` with `limit`, each time a job's limits keep a program from another's window or from the clipboard, which the log says once per job; ARCHITECTURE "Job objects"); `mitigation` (what a program gave up: `pid`, `policy` its number, `name`, and either `flags` with `by`, `start` for one it starts with and `itself` for one it set; or `refused`, what the policy kept it from, with `tid`, every time; ARCHITECTURE "Mitigation policies"); `signal denied` (a Linux kill, tgkill, tkill or pidfd_send_signal refused by kill(2)'s permission rule: `by`, `pid`, `signal`, `service`; with the warning `security: pid B (x) may not signal linux process P (kill, signal S): another user's (EPERM; N refusals so far)`); `access denied` (an open of a process, thread or token refused by its descriptor, or by an identification-level token: `by`, `type` process, thread or token, `id`, `desired`, `status`; the first 64 refusals of a boot and every hundredth after are also warnings, `security: pid B (x.exe) denied process access 0x... to process P (y.exe): 0xc0000022 (N refusals so far)`, so a task manager polling what it may not open does not fill the log; ARCHITECTURE "Access checks"); the task manager's (`nt::tasks`, ARCHITECTURE "The task manager"): `tasks query` (each GalaTasks list: `by`, `nt`, `linux` and `hung` counts; the first query of each caller also a `tasks: pid P (x.exe) lists the processes: ...` line, every 10th a `tasks: pid P (x.exe) listed the processes C times: the last G every X ms on average (longest L ms); its threads ran Y ms per listing meanwhile (CPU time), a listing itself took Z ms` line (a refresh that overruns its timer against a slow query; scenario `wasm_taskmgr`), and each process's first "Not responding" a `tasks: pid P (x.exe) is not responding: ...` line), `tasks threads` (each GalaTasks op 4 list of the threads with their scheduling statistics, which the Statistics view and `gala stats` read: `by`, `threads`, `waiting` (blocked right now), `late` (threads made while the list was being read, left out of it and logged: `tasks: pid P (x.exe) lists the threads: left out N made while listing`); the first query of each caller also a `tasks: pid P (x.exe) lists the threads: N threads, K waiting, 47 buckets` line, and with it the ledger rows for the statistics the kernel does not count yet (`tasks`/`system call latency percentiles`, `page faults per second`, `growing working set, commit and handles (leak suspects)`, `kernel lock contention and wait`, `the objects a wait names`); scenario `taskstats`), `tasks end` (End task of a Linux process or distribution: `by`, `what`, pid, `detail` (the signal, or the distribution and how many processes ended), status; always a `tasks: pid P (x.exe) ends ...` line), and `lx signal` for the signal itself; scenario `taskmgr`), `restart` (a process restarts the machine through GalaDesktopAction's ACTION_RESTART: its `pid`; an unattended install's `reboot = yes`, ARCHITECTURE "Installing gala onto a disk"; always a `power: pid P restarts the machine (C: written back)` line after C: is written back, and a `power:` warning for a caller that is not elevated or a platform that cannot restart; scenario `install_unattended`; also NtShutdownSystem's ShutdownReboot, with `"action":1`), `shutdown` (NtShutdownSystem turns the machine off, ExitWindowsEx's: `pid`, `action` 0 or 2; the power button's: `"by":"power button"`, scenario `acpi_power_button`; always a `power: pid P (x.exe) asks to turn off the machine (C: written back)` line, then ACPI's steps, `acpi: entering S5 ...`, `acpi: S5: PM1a_CNT port 0x604 <- 0x2001 (SLP_TYP 0, SLP_EN)`, the last line a machine that turned off leaves; a caller without SeShutdownPrivilege enabled is a `power: ... without SeShutdownPrivilege enabled: refused` warning and no event; scenarios `shutdown_test`, `shutdown_poweroff`, `shutdown_reboot`) |
 | `fault` | every user-mode CPU exception, before it is resolved or delivered (`fault`: pid, vector, rip, cr2, error), and the ones handed to the program's own dispatcher once the frame is on its stack (`exception`: pid, tid, `status`, `name` as the crash report names it, `ip`, `address` for an access violation). The second is the only record of an exception a program catches itself, which is what a program that gives up over one of its own leaves behind (scenario `seh_test`). Every demand-paged page fault is one of these, so from boot the category spends a run's budget before the program in question starts: arm it at the second the question is about (`events=fault events_match=WINWORD events_from=46`, which showed that Word takes no exception at all before its box, the budget untouched); and each IO_PAGE_FAULT an IOMMU logs (`iommu_fault`: device, domain, address, flags) |
 | `sample` | the sampling profiler: every `sample_hz=` (default 100) each busy CPU is sampled: in the kernel by an NMI that the next CPU's timer tick sends it (round robin), so samples land inside code that runs with interrupts off (every `IrqMutex` section) too, and in user mode by its own tick (exact there, as user mode runs with interrupts on; an NMI landing in user mode records nothing, so user samples never depend on the neighbor's vCPU getting host time, and both kinds come at the same rate); the NMI records the interrupted thread (`by`), `mode` (`user`/`kernel`) and `rip` (in an x64 process's translated code the x64 rip of the block, not the code cache's address, so the sample finds its module) into a per-CPU ring of 8 that the CPU's own tick writes out (the `events:` line at exit counts the samples asked of another CPU, those not asked because that CPU had not yet taken the last NMI sent to it (at most one is in flight per CPU: ARCHITECTURE "Profiler NMIs"), written in user mode and in the kernel, lost to a full ring, interrupts off for over 8 sample periods, and those that landed while the tick was writing samples, which are not kept, and the last sample before a loss carries `lost` with their number: `cargo xtask profile` lists those stretches by call path; scenario `events_sample` with `sampleprobe` checks that samples land inside a half second with interrupts off); a kernel sample also its `stack` (the return addresses of the interrupted code's frames, innermost first, at most 24: frame pointers, the chain ending at the first user-mode frame pointer). `cargo xtask profile <events.jsonl \| scenario> [--pid N] [--tid N] [--from S --to S] [--top N] [--symbols DIR] [--release]` attributes them to processes (Chromium's `--type` and utility sub-type shown), threads (each with where it starts, `starts at module+offset`, from its `thread create` event's Win32 start address), modules (the `image` events; record `image,thread,process` with it) and functions: kernel addresses from the kernel ELF of the architecture the scenario ran on (the aarch64 kernel's for an `arm_` twin or an aarch64 scenario, named from the stream's file; the report's first line says which ELF), a module's from `DIR/<module>` and its symbols (llvm-symbolizer at its preferred base; `target/prebuilt/chromium-syms` for Chromium), else 256-byte blocks; from the kernel stacks, each kernel function's share including what it calls and the heaviest call paths (`leaf <- caller <- ...`), which name who calls a hot function. With one CPU the tick samples itself, and a tick held back while interrupts are off is taken where they come back on: there a lock guard's drop (`IrqGuard`, `SpaceGuard`) as a leaf stands for the whole section the lock was held. Scenario `events_sample` |
 | `ipc` | pipes: `pipe create` (pipe number, name, message type, instance), `pipe connect`, `pipe write` (`end`, `to`, `off`: the offset of its first byte in the stream to that end, `bytes`, `queued`), `pipe read` (`end`, `off`, `bytes`, `left`; `by` may be the writer completing a waiting read), `pipe disconnect` (`unread`: bytes discarded), `pipe close`; I/O completion ports: `iocp post` (port number, key, ctx, status, bytes, depth) and `iocp dequeue` (the same with `queued_t` and `queued_by`: when and by which thread the packet was queued); Linux memfds: `lx memfd` (pid, fd, name, flags, node) and `lx memfd seal` (pid, fd, seals asked for, errno or 0). Linux AF_UNIX sockets: `lx unix` (pid, fd, op: socketpair, bind, listen, connect, accept with `new_fd` and `peer_pid`, close of a named socket; the name, a path or `@` and an abstract name; errno or 0: a refused bind, listen or connect is here) and `lx unix rights` (pid, fd, what: sent, received, dropped; count). The window station's clipboard: `clipboard` (pid, tid, session, station; op `open`, `open denied` with the holder, `empty` with the previous owner, `set` and `get` with format, kind and size, `get`'s `source` for a synthesized format and `from_pid`, `close` with `changed` and the listeners told, `listener`; ARCHITECTURE "The clipboard"; scenario `clipboard_test`). Scenario `events_ipc` |
@@ -2298,7 +2351,13 @@ a new line, since QEMU's end can cut the guest's last one off):
    for each device: `statedump: usb: device I on port P (route R), slot
    S: <kind> V:P` (`(no longer used: a transfer failed)`); for each touch screen `statedump: usb: touch screen on port P:
    up to K contacts, D down now; B frames cut short, S reports outside a
-   frame, I contacts past the maximum ignored`), the IOMMUs once one is
+   frame, I contacts past the maximum ignored`), the firmware's AML
+   (`statedump: acpi: T tables, N objects (D devices, M methods); R
+   methods run, S steps at most; E errors; A accesses refused; P PCI
+   routes` and `statedump: acpi: error <what> at <table>+<offset> in
+   <method>` for each of the last 8 errors; `statedump: acpi: N SCIs (P
+   pending), E fixed events and GPEs serviced, K Notify operations`;
+   `no AML loaded` without it), the IOMMUs once one is
    up (the event logs read first: `statedump: iommu: 0xfed80000: control
    C, status S (command buffer running, event log running, on its
    interrupt); N COMPLETION_WAIT(s), the slowest U us` (`polled` where
@@ -4580,7 +4639,7 @@ always on and cheap:
   a PC that port may be the chipset's): `phase <name> cpu <APIC id> tsc
   <TSC>` for entry, boot_info, xsave, gdt_idt, memory_map, frames,
   paging, apic, tsc_mhz, sched, smp_start, `ap_online <index>` (from
-  each AP), smp_done, drivers, manifest, boot_volume, program (each `run=` program),
+  each AP), smp_done, pci, acpi, drivers, manifest, boot_volume, program (each `run=` program),
   boot_ok. The last line is how far the boot got, even when the machine
   reset before the serial log said anything.
 - **Faults**: every CPU exception in kernel mode first writes `fault
@@ -4602,9 +4661,12 @@ always on and cheap:
   device was there, was refused, or was numbered otherwise.
 - **Disk completions and queues**: each NVMe and AHCI controller's
   line says how its completions are noticed (`completions by MSI-X`,
-  `by MSI`, or `polled` with why: `no MSI capability (its INTx line's
-  routing is in the ACPI _PRT, which gala does not read)`, `no MSI-X`,
-  `(diskpoll)`), each disk's line its queue depth (`queue depth 8
+  `by MSI`, `by INTx` with the route and the I/O APIC entry: `no MSI
+  capability: completions by INTx, 00:03 INTA -> GSI 10 (level, active
+  high, link LNKC): GSI 10 (I/O APIC 0 pin 10), vector 0x4a, ...`, or
+  `polled` with why: `no MSI capability, and the firmware's _PRT routes
+  no INTA for it`, `no MSI-X`, `(diskpoll)`; `diskintx` takes the line
+  even where MSI is there), each disk's line its queue depth (`queue depth 8
   (NCQ)`, `queue depth 8, MSI-X entry 2`). A completion only the
   1-second watchdog found warns `disk N: a completion found after 1000
   ms without its interrupt (K so far; the controller took I
@@ -4628,6 +4690,32 @@ always on and cheap:
   not start, how long start-up took, CPUs the kernel started itself.
 
 ### Screen
+
+The firmware's framebuffer is described at boot (`lib.rs`,
+`log_screen`; ARCHITECTURE "The firmware's framebuffer"):
+
+- `framebuffer: 1280x800 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8,
+  blue 8 at 0), pitch 5120 (5120 for the pixels)`: the mode in use, the
+  format it is drawn as with its masks, and the pitch against what the
+  pixels need (a larger pitch is padding); `..., given, unused
+  (noscreen)` under `noscreen`.
+- A mode gala cannot draw: a warning with its raw fields and the
+  reason, `framebuffer: 1024x768 8 bpp, masks [...], model 1, pitch
+  1024: not drawn: 8 bits a pixel (gala draws 15/16, 24 and 32); the
+  console stays on the serial port`; no framebuffer at all:
+  `framebuffer: none provided (...)`.
+- `framebuffer: 30 modes offered: 1280x800, 640x480, ...` (a mode not
+  of 32 bits a pixel carries its bpp, `1024x768x16`; one gala would
+  refuse is marked `!`), or that the bootloader lists none.
+- `framebuffer: EDID BOE product 0x0a1c "NE160QDM-NY1" (2023, EDID 1.4,
+  DisplayPort, 8 bits a colour, 34x22 cm), preferred 2560x1600 at 120
+  Hz` (no serial number), `no EDID from the firmware`, or a warning when
+  the bytes are not an EDID.
+- `framebuffer: 1280x800 in use: ...`: the mode against the screen's
+  own (native; not native, and which `resolution:` would choose it; the
+  largest offered when no EDID says).
+
+The hardware report's `[display]` section holds the same, in full.
 
 The kernel's screen console mirrors the serial log on the framebuffer;
 `cargo xtask screenshot [--uefi] [--at 1,3,5] [--name N] [kernel

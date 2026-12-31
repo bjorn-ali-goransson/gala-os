@@ -28,6 +28,11 @@ impl core::fmt::Display for Address {
 const COMMAND: u8 = 0x04;
 const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
+/// The command register's Interrupt Disable bit: set, the function does
+/// not assert its INTx line (PCI Local Bus 3.0, 6.2.2).
+const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+/// Interrupt Pin (configuration offset 0x3d): 0 none, 1-4 INTA-INTD.
+const INTERRUPT_PIN: u8 = 0x3d;
 /// The status register's "capabilities list" bit (in the dword at 0x04).
 const STATUS_CAPABILITIES: u32 = 1 << (16 + 4);
 const CAPABILITIES_POINTER: u8 = 0x34;
@@ -46,6 +51,20 @@ pub struct Function {
 }
 
 impl Function {
+    /// The INTx pin the function asserts, 0 for INTA to 3 for INTD;
+    /// None for a function that uses none.
+    pub fn interrupt_pin(&self) -> Option<u8> {
+        let pin = (self.config_u32(INTERRUPT_PIN) >> 8) as u8;
+        (1..=4).contains(&pin).then(|| pin - 1)
+    }
+
+    /// Lets the function assert its INTx line (clears Interrupt Disable,
+    /// which a firmware or a previous kernel may have left set).
+    pub fn enable_intx(&self) {
+        let command = self.config_u32(COMMAND) as u16;
+        write_u16(self.address, u16::from(COMMAND), command & !COMMAND_INTX_DISABLE);
+    }
+
     /// Turns on memory decoding and bus mastering (DMA).
     pub fn enable_memory_and_dma(&self) {
         let command = self.config_u32(COMMAND) as u16;

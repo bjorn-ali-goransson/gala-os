@@ -2151,8 +2151,25 @@ fn bridge(run: &mut NodeRun, s: &Scenario) -> Result {
 fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path, whole: bool) -> Result {
     let mut at = WebPointer::default();
     // The frame's flush counts, first and last: a browser page redraws
-    // only when it moves, so it must have moved with the pixels.
+    // only when it moves, so it must have moved with the pixels. The
+    // first is read before any step's input: a check whose only pixels
+    // match the first frame it looks at (Task Manager's window, drawn
+    // already) would otherwise compare that frame's count with itself.
     let mut flushes: Option<(u64, u64)> = None;
+    if whole {
+        let base = dir.join(format!("{}.screen-start.ppm", s.name));
+        flushes = match run.ask(&format!("frame {}", base.display()), ANSWER_WAIT) {
+            Ok(reply) => {
+                let n = frame_flushes(&reply)?;
+                run.note(&format!("xtask: the frame's flush count before the steps: {n}"));
+                Some((n, n))
+            }
+            // Nothing presented yet: every frame after it is a flush.
+            Err(e) if e.contains("no frame yet") => Some((0, 0)),
+            Err(e) => return Err(e),
+        };
+        let _ = std::fs::remove_file(&base);
+    }
     for (n, step) in check.steps.iter().enumerate() {
         if !step.after.is_empty() {
             run.wait_for(step.after).map_err(|e| format!("step {n}: {e}"))?;

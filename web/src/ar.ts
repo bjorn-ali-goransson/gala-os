@@ -250,8 +250,8 @@ export const ar: Record<string, string> = {
     "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل؛ ويُشغَّل كل قرص في الجهاز ويُسمّى كما يسمّيه Windows.",
   "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
     "بطاقة شبكة virtio ومحوّلات إيثرنت USB ‏(CDC-ECM أو NCM)، عدة منها في آن واحد، ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
-  "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.":
-    "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2 أو USB، ولوح رسم، وشاشة لمس تصل لمساتها إلى البرامج رسائلَ مؤشر ولمس كما في Windows.",
+  "The firmware's framebuffer in whatever pixel format and size it comes (32-, 24- and 16-bit pixels, 800x600 to 4K), or a virtio-gpu; a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.":
+    "مخزن إطارات البرنامج الثابت بأي صيغة بكسل وأي حجم يأتي بهما (بكسلات من 32 و24 و16 بت، من 800x600 إلى 4K)، أو virtio-gpu؛ ولوحة مفاتيح وفأرة PS/2 أو USB، ولوح رسم، وشاشة لمس تصل لمساتها إلى البرامج رسائلَ مؤشر ولمس كما في Windows.",
   "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.":
     "تسلّم النواة العاملة الجهاز إلى صورة نواة جديدة دون إعادة تشغيل، حتى لو كانت إصدارًا أحدث، وتستمر البرامج في العمل: تُعاد الطلبات المعلّقة للخيوط المحجوبة وتبقى اتصالات TCP وUDP المفتوحة.",
   "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.":
@@ -816,8 +816,8 @@ export const ar: Record<string, string> = {
     "شغّل الحاسوب من ذاكرة USB",
   "Plug the stick in, power the PC on and press its boot menu key (often F12, F11, F10, F9 or Esc), then choose the USB stick; where it is listed twice, the UEFI entry. On an Intel Mac, hold the Option key at power-on. Macs with Apple silicon cannot start it.":
     "صِل الذاكرة، وشغّل الحاسوب واضغط مفتاح قائمة الإقلاع (غالبًا F12 أو F11 أو F10 أو F9 أو Esc)، ثم اختر ذاكرة USB؛ وإن ظهرت مرتين، فاختر مُدخل UEFI. على حاسوب Mac بمعالج Intel، اضغط مطولًا على مفتاح Option عند التشغيل. أما أجهزة Mac بمعالجات Apple silicon فلا يمكنها تشغيلها.",
-  "gala's boot screen, then its log scrolling as it starts, and then its desktop with the taskbar and the start menu. To leave, hold the power button until the PC turns off and take the stick out: the PC then starts its usual system.":
-    "شاشة إقلاع gala، ثم سجل أحداثها يتمرّر أثناء بدء التشغيل، ثم سطح مكتبها مع شريط المهام وقائمة ابدأ. للخروج، اضغط مطولًا على زر التشغيل حتى ينطفئ الحاسوب وأخرج الذاكرة: عندها يبدأ الحاسوب نظامه المعتاد.",
+  "gala's boot screen, then its log scrolling as it starts, and then its desktop with the taskbar and the start menu. To leave, press the power button: gala shuts down, as Windows does (if the PC stays on, hold the button until it turns off). Then take the stick out: the PC starts its usual system.":
+    "شاشة إقلاع gala، ثم سجل أحداثها يتمرّر أثناء بدء التشغيل، ثم سطح مكتبها مع شريط المهام وقائمة ابدأ. للخروج، اضغط زر التشغيل: يُطفئ gala الحاسوب كما يفعل Windows (وإن بقي الحاسوب يعمل، فاضغط الزر مطولًا حتى ينطفئ). ثم أخرج الذاكرة: يبدأ الحاسوب نظامه المعتاد.",
   "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. The hardware report image below writes what gala found on yours to the stick.":
     "إنها مُختبَرة في آلات افتراضية، بإقلاع من ذاكرة USB عبر BIOS وUEFI، لكن ليس بعدُ على حواسيب فعلية: توقّع ألّا يشغّلها بعضها. وصورة تقرير العتاد أدناه تكتب على ذاكرة USB ما وجده gala في حاسوبك.",
   "about 130 MB":
@@ -1076,6 +1076,10 @@ export const ar: Record<string, string> = {
     "عتاد ARM64 حقيقي",
   "a board booted by UEFI":
     "لوحة تُقلع عبر UEFI",
+  "Power (ACPI)":
+    "الطاقة (ACPI)",
+  "gala's own interpreter of the firmware's ACPI tables (AML), written from the specification: it routes PCI interrupts, turns the machine off and restarts it as Windows' ExitWindowsEx asks, and shuts down when the power button is pressed, as Windows does by default. Programs read the AC adapter and the battery through GetSystemPowerStatus, as on Windows. A laptop's embedded controller, which its battery and lid sit behind, the screen's brightness and sleep come next.":
+    "مفسّر gala الخاص لجداول ACPI في البرنامج الثابت (AML)، مكتوب من المواصفة: يوجّه مقاطعات PCI، ويُطفئ الجهاز ويعيد تشغيله كما تطلب الدالة ExitWindowsEx في Windows، ويُطفئه عند الضغط على زر التشغيل، كما يفعل Windows افتراضيًا. وتقرأ البرامج حالة محوّل التيار المتردد والبطارية عبر GetSystemPowerStatus، كما في Windows. ويأتي بعد ذلك المتحكّم المدمج في الحاسوب المحمول، الذي تقع خلفه بطاريته وغطاؤه، وسطوع الشاشة، والسكون.",
   "Serial ports":
     "المنافذ التسلسلية",
   "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines, XON/XOFF flow control, the events a program waits for and overlapped requests; SetupAPI lists the ports as Windows does. Linux programs reach the same ports as /dev/ttyS1, /dev/ttyUSB0 and /dev/ttyACM0, with termios.":
