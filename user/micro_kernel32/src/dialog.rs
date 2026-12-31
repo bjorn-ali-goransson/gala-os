@@ -895,7 +895,7 @@ pub unsafe extern "system" fn MessageBoxA(
         6 => &[(2, b"Cancel\0"), (10, b"&Try Again\0"), (11, b"&Continue\0")],
         _ => &[(1, b"OK\0")],
     };
-    let title = if title.is_null() { b"Error\0".as_ptr() } else { title };
+    let title = if title.is_null() { c"Error".as_ptr().cast() } else { title };
     // SAFETY: the caller's string.
     let shown = Text::new(unsafe { bytes(text) });
     let mut widest = of.len() * (BUTTON as usize + 2);

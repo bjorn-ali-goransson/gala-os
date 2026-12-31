@@ -2166,7 +2166,8 @@ first when the cache has none (about 8 minutes on 4 CPUs).
 ### gala micro
 
 The kernel for microcontrollers (`micro/`) has its own tests: on the host
-(`cargo test -p gala_micro -p x64emu`), in QEMU (`cargo xtask micro-test`)
+(`cargo test -p gala_micro -p x64emu`, and once more with `--features
+gala_micro/graphics` for programs with windows), in QEMU (`cargo xtask micro-test`)
 and in an emulator of the Raspberry Pi Pico 2 W's chip (`cargo xtask
 micro-test --rp2350`, `cargo xtask micro-demo`). `cargo xtask test` does
 not run them; CI's job `micro` does. docs/GALA_MICRO.md has the commands
@@ -3220,7 +3221,7 @@ where the site learns it.
   otherwise runs the output through Jekyll, which drops files beginning
   with an underscore). The Website workflow asserts both survive a build.
 - Screenshots live in `web/public/shots/` and are listed in `content.ts`
-  (`shots`; gala micro's two are frames of `cargo xtask micro-demo`'s
+  (`shots`; gala micro's are frames of `cargo xtask micro-demo`'s
   monitor).
 - **The roadmap section is read from `docs/ROADMAP.md`** at build time:
   `vite.config.ts`'s `roadmap` plugin reads the file, parses it with

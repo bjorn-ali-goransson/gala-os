@@ -1073,7 +1073,7 @@ a {
   margin-top: 1.5rem;
 }
 
-/* gala micro's two screens: large, its characters are read. */
+/* gala micro's screens: large, their characters are read. */
 .micro-shots {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
 }

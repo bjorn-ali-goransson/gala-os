@@ -1008,7 +1008,7 @@ export const micro: {
 } = {
   title: "gala micro: a computer on a $7 chip",
   intro:
-    "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs a Windows program and a Linux program on it, one after the other, on the same file. So far it runs in an emulator of the chip; a real board is next.",
+    "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.",
   shots: [
     {
       src: "/shots/micro-edit.webp",
@@ -1019,6 +1019,11 @@ export const micro: {
       src: "/shots/micro-vi.webp",
       title: "vi",
       caption: "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.",
+    },
+    {
+      src: "/shots/micro-mines.webp",
+      title: "Mines",
+      caption: "The Windows build of Simon Tatham's Mines, unmodified, with 188 KB of RAM in use, its picture included.",
     },
   ],
   points: [
@@ -1034,9 +1039,14 @@ export const micro: {
       title: "The free RAM is always on screen",
       body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 416 KB.",
     },
+    {
+      title: "No frame buffer",
+      body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.",
+    },
   ],
   steps: [
     { label: "Windows and Linux programs", status: "works", detail: "in an emulator of the chip" },
+    { label: "Programs with windows", status: "works", detail: "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator" },
     { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
     { label: "A Bluetooth keyboard", status: "works", detail: "pairs and types into Edit and vi, in the emulator" },
     { label: "A real Pico 2 W", status: "planned" },
@@ -1049,8 +1059,11 @@ export const micro: {
   ],
   limits: [
     "No real board has run it yet.",
-    "It runs one program at a time, in text; there is no desktop.",
+    "It runs one program at a time, with one window at most; there is no desktop.",
     "Edit takes about a tenth of a second to show what is typed, in the emulator.",
+    "A move in Mines takes between a tenth and half a second, in the emulator.",
+    "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.",
+    "There is no mouse yet: a Bluetooth keyboard or the script plays.",
     "The keyboard has to be paired again after the power was off.",
     "There is no image to download yet.",
   ],

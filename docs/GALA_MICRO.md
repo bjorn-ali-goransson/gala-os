@@ -17,7 +17,8 @@ all below is as QEMU and an emulator of the chip show it.
 
 - **The demonstration** (`cargo xtask micro-demo`): Microsoft's own
   `edit.exe` 2.1.0 and BusyBox's `vi`, one after the other on the same
-  file, typed into by a script, round after round. A person may type, on
+  file, then Mines, a game with a window ("Windows and pictures"), typed
+  into by a script, round after round. A person may type, on
   USB or on a Bluetooth Low Energy keyboard, and then has the program.
 - **The screen** is a monitor on GP12 to GP19 (Adafruit's DVI Sock), or a
   terminal on the board's USB serial port. Its last row always shows the free RAM.
@@ -25,7 +26,7 @@ all below is as QEMU and an emulator of the chip show it.
   `micro/programs.txt` alone, and those of `micro/ntdll_programs.txt` next
   to an ntdll.
 
-Limits: one program at a time, a console program without windows; Windows
+Limits: one program at a time, with one window at most; Windows
 programs may import one DLL, which gala brings (`user/micro_kernel32`);
 Linux programs are static, without fork, exec or signal handlers; no
 network and no sound. Files a program writes are in RAM and gone when the
@@ -55,8 +56,82 @@ in the pages the program does not use. They go as soon as it needs one:
 the row that shows the free RAM counts them as free, and a program never
 fails, or gets less memory, because of them.
 
+A program's picture takes its RAM from the same pages, and only while the
+program runs ("Windows and pictures").
+
 Nothing is allocated: every table has its size when the image is built,
 and a table that is full is an error the program gets.
+
+## Windows and pictures
+
+The feature `graphics` (it includes `dvi`) is for programs with windows.
+The one it was made for is Mines of Simon Tatham's Portable Puzzle
+Collection, its x64 Windows build, unmodified (`micro/programs/mines`).
+
+- **One window, always maximized**, or centred if the program does not let
+  it be maximized. Above it are its title bar, with an X, and its menu
+  bar. Menus, dialogs, message boxes, timers, the keyboard and a pointer
+  work; there is no minimize button, and a program that minimizes itself
+  stays where it is, which the log says. The X and Alt+F4 send
+  WM_SYSCOMMAND with SC_CLOSE, whose default is WM_CLOSE, as on Windows.
+- **Programs of text** have the same bar, above their 80 by 25 characters:
+  the console's title, or the program's name. Its X does what closing a
+  console window does (`micro/src/title.rs`): CTRL_CLOSE_EVENT to the
+  program's handlers, then the program ends with STATUS_CONTROL_C_EXIT,
+  after 5 seconds if a handler does not return. A Linux program gets
+  SIGHUP.
+- **No frame buffer** (`micro/src/gfx.rs`, `picture.rs`). 640 by 480 pixels
+  in 4 bits would be 150 KB. The screen, and each bitmap of the program's,
+  is a grid of tiles of 8 by 16 pixels. A tile of one colour or with a
+  character of the monitor's font costs nothing but its entry of 2 bytes;
+  any other costs 64 bytes, from the program's page pool, 63 to a page.
+  Copying a bitmap to the screen where the tiles line up shares them. The
+  screen's entries lie where the terminal's text is otherwise.
+- **16 colours**: the first a program uses, then the nearest of those.
+- **Fonts** are Spleen's in five sizes, in the flash; every font a program
+  asks for is the one of the nearest height.
+- **Who does what**: the kernel draws, behind one system call of gala
+  micro's own (`micro/src/kernel/gui.rs`); windows, messages, menus and
+  dialogs are DLL code in the flash (`user/micro_kernel32`, whose feature
+  `graphics` makes one DLL of user32, gdi32, comctl32, comdlg32 and what
+  else such programs import). The second core puts each line together as
+  the monitor shows it.
+- **The pointer** comes as a terminal sends it (xterm's SGR reports with
+  pixels for places, `ESC [ < 0 ; x ; y M`), so far from the script or USB
+  only.
+
+Tiles go before translated code: a page for one is taken from the
+translations first. Eight pages stay the program's; when no others are
+left a part of the picture is missing, which the log says, and the program
+goes on.
+
+| | pages at most | of them tiles | |
+|---|---|---|---|
+| Mines, 9x9 | 47 of 104 | 15 | the emulated board |
+| Mines, 16x16 | 89 of 105 | 28 | on the host |
+| Mines, 30x16 | does not fit | | ends with STATUS_COMMITMENT_LIMIT |
+
+A move in Mines takes 117 to 486 ms in the chip's emulator, the first of
+its kind longest; its start 5.1 s, most of which is the game making a board
+that can be solved without guessing.
+
+**What an image has** is chosen when it is built:
+
+| `micro-demo` | flash | pages for programs |
+|---|---|---|
+| `--only=text`: Edit and vi, no `graphics` | 1,308,961 bytes | 104 |
+| `--only=mines` | 1,354,105 bytes | 104 |
+| all three | 1,953,025 bytes | 104 |
+
+`graphics` costs 2.7 KB of RAM (the drawing of lines runs from there),
+which the stack's reserve gives, so Edit and vi have the same pages in
+every image. Windows' double precision arithmetic, which Mines uses, is
+translated in images with it only (`doubles` of `x64emu` and `x64thumb`).
+
+Limits: no printing, no file dialogs and no help (the program is told that
+it was cancelled or failed; the log says what is missing); of user32 the
+A functions only; what no such program has asked for yet is not there, and
+an import the DLL does not have is in the log.
 
 ## Why a program cannot reach the kernel
 
@@ -126,6 +201,8 @@ pages, all the time lose the most.
 - **`kernel`** is the NT personality, `linux` the Linux one. Either has a
   loop that gives each ready thread a slice of instructions; a system call
   answers at once or leaves its thread waiting. So one stack is enough.
+- **`gfx`, `picture`, `title`** (`graphics`): drawing, what the monitor
+  shows of it, and the title bar of programs of text.
 - **`board`** is start-up, faults and the run; `rp2350` the chip (clocks,
   flash, USB, the monitor by HSTX and the second core, the radio), `an505`
   QEMU's board.
@@ -137,15 +214,20 @@ pages, all the time lose the most.
 
     sh micro/busybox.sh                     # builds BusyBox from its source
     cargo test -p gala_micro -p x64emu -p x64thumb --features x64thumb/sim   # on the host
+    cargo test -p gala_micro -p x64thumb --features gala_micro/graphics,x64thumb/sim
     cargo xtask micro-test [program...]     # in QEMU (mps2-an505)
     cargo xtask micro-test --rp2350 [...]   # the board's image, in the chip's emulator
-    cargo xtask micro-demo [--no-screen] [--no-run]
+    cargo xtask micro-demo [--only=text|mines] [--no-screen] [--no-run]
     sh micro/package.sh                     # the image with its licences
 
 `micro-demo` writes `target/micro/gala-micro-demo.uf2`: hold BOOTSEL while
 the board is plugged in and copy the file to the drive that appears. On a
 host, `gala-micro <pages> <program.exe>...` runs a program with that many
-pages. Needed: `qemu-system-arm`, `musl-tools`, and Go, which builds the
+pages. The DLL and the test programs are checked in; `sh
+user/micro_kernel32/build.sh` makes them anew. Programs with windows are tested on
+the host (`micro/tests/windows.rs`: `user/micro_gui_test`, whose results
+are Windows', and Mines) and in the chip's emulator (`micro-demo`), not in
+QEMU, whose board has no monitor. Needed: `qemu-system-arm`, `musl-tools`, and Go, which builds the
 emulator (rp2350sim, pinned and patched: `xtask/rp2350sim`).
 
 The emulator's times count a cycle for an instruction, a second one for a
@@ -170,6 +252,10 @@ UART0 (GP0, 115200 8N1), not to the screen; else to the console.
   odd numbers` (single precision left to `x64emu::fp`), `to interpret` (an
   instruction without a translation), `for flags`. A slow program shows
   there: many of one kind beside few instructions `run so`.
+- `<program>: picture <digest>: <n> tiles at most in <n> pages, <n>
+  refused`: what a program with a window drew with. The digest is that of
+  the last picture; tiles refused are missing in it, and the first one has
+  a line of its own that says who had the RAM.
 - `stack: <used> of <size>`: the most the kernel's stack ever held.
 - `screen: <n> frames ..., <n> lines late, begun again <n> times`: whether
   the second core kept up, and the exception that stopped it if one did.

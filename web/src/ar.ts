@@ -1036,12 +1036,14 @@ export const ar: Record<string, string> = {
     "gala micro",
   "gala micro: a computer on a $7 chip":
     "gala micro: حاسوب على شريحة بسبعة دولارات",
-  "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs a Windows program and a Linux program on it, one after the other, on the same file. So far it runs in an emulator of the chip; a real board is next.":
-    "لوحة Raspberry Pi Pico 2 W متحكّم دقيق بنحو سبعة دولارات، فيه 520 كيلوبايت من الذاكرة و4 ميغابايت من ذاكرة الفلاش. يشغّل gala micro عليه برنامج Windows ثم برنامج Linux، واحدًا بعد الآخر، على الملف نفسه. يعمل حتى الآن في محاكٍ للشريحة؛ واللوحة الحقيقية هي الخطوة التالية.",
+  "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.":
+    "لوحة Raspberry Pi Pico 2 W متحكّم دقيق بنحو سبعة دولارات، فيه 520 كيلوبايت من الذاكرة و4 ميغابايت من ذاكرة الفلاش. يشغّل gala micro عليه برامج Windows وLinux دون أي تعديل، واحدًا في كل مرة: محررًا من كل منهما، ولعبة Windows بنافذتها وقوائمها. يعمل حتى الآن في محاكٍ للشريحة؛ واللوحة الحقيقية هي الخطوة التالية.",
   "Microsoft Edit":
     "Microsoft Edit",
   "vi":
     "vi",
+  "Mines":
+    "Mines",
   "Microsoft's own edit.exe for 64-bit Windows, unmodified, here with 132 KB of RAM in use.":
     "برنامج edit.exe من Microsoft نفسها لنظام Windows بمعمارية 64 بت، دون أي تعديل، ويستخدم هنا 132 كيلوبايت من الذاكرة.",
   "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.":
@@ -1088,12 +1090,28 @@ export const ar: Record<string, string> = {
     "لوحة مفاتيح Bluetooth Low Energy بتخطيط أمريكي. ومن دونها يكتب نصٌّ برمجي العرض التوضيحي.",
   "No real board has run it yet.":
     "لم يعمل بعد على لوحة حقيقية.",
-  "It runs one program at a time, in text; there is no desktop.":
-    "يشغّل برنامجًا واحدًا في كل مرة، بالنص؛ ولا سطح مكتب فيه.",
+  "It runs one program at a time, with one window at most; there is no desktop.":
+    "يشغّل برنامجًا واحدًا في كل مرة، بنافذة واحدة على الأكثر؛ ولا سطح مكتب فيه.",
   "Edit takes about a tenth of a second to show what is typed, in the emulator.":
     "يحتاج Edit إلى نحو عُشر ثانية ليُظهر ما يُكتب، في المحاكي.",
   "The keyboard has to be paired again after the power was off.":
     "يجب إقران لوحة المفاتيح من جديد بعد انقطاع الطاقة.",
+  "The Windows build of Simon Tatham's Mines, unmodified, with 188 KB of RAM in use, its picture included.":
+    "نسخة Windows من لعبة Mines لـSimon Tatham، دون أي تعديل، وتستخدم هنا 188 كيلوبايت من الذاكرة، بما فيها صورتها.",
+  "No frame buffer":
+    "من دون مخزن مؤقت للإطار",
+  "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.":
+    "صورة من 640 في 480 بكسلًا بستة عشر لونًا تشغل 150 كيلوبايت. لا يحفظ gala micro إلا الأجزاء التي ليست لونًا واحدًا ولا حرفًا، ويركّب كل سطر بينما تعرضه الشاشة. وصورة Mines كلها تشغل 60 كيلوبايت.",
+  "Programs with windows":
+    "برامج ذات نوافذ",
+  "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator":
+    "نافذة واحدة، مكبّرة دائمًا، بشريط عنوان وقوائم ومربعات حوار: Mines، في المحاكي",
+  "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.":
+    "لوحة Mines الأكبر، 30 في 16، لا تتسع لها الذاكرة؛ أما 16 في 16 فتتسع.",
+  "A move in Mines takes between a tenth and half a second, in the emulator.":
+    "تستغرق النقلة في Mines بين عُشر ثانية ونصف ثانية، في المحاكي.",
+  "There is no mouse yet: a Bluetooth keyboard or the script plays.":
+    "لا فأرة بعد: تلعب لوحة مفاتيح Bluetooth أو النص البرمجي.",
   "There is no image to download yet.":
     "لا توجد صورة للتنزيل بعد.",
   "gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W":
