@@ -13,7 +13,7 @@
 //! refusal rare, and there is none here.
 
 use crate::pe::Image;
-use x64emu::MemFault;
+use x64emu::{Decoded, MemFault};
 
 pub mod linux;
 mod store;
@@ -32,7 +32,19 @@ const KUSER: u32 = 0x7ffe0;
 
 pub const MAX_FRAMES: usize = 128;
 const MAX_SEGS: usize = 64;
-const TLB: usize = 32;
+/// Few: `Near` answers before it.
+const TLB: usize = 8;
+/// Pages whose bytes are at hand for reads, and for writes (`Near`).
+const NEAR: usize = 8;
+
+/// Decoded instructions kept: 16 bytes of RAM each; a power of two or 0.
+/// `BOARD_PAGES` makes room for them. Every program of programs.txt is as
+/// fast with 512 as with 2048; with 256 a few lose up to a third, and with
+/// none they take up to 8 times as long.
+pub const CACHED: usize = 512;
+/// The decoded instructions; whoever owns the memory lends it to
+/// `Kernel::cache`, for the kernel is made on the stack.
+pub type CodeCache = x64emu::Cache<CACHED>;
 
 pub const NOACCESS: u16 = 0x01;
 pub const READONLY: u16 = 0x02;
@@ -41,6 +53,8 @@ pub const WRITECOPY: u16 = 0x08;
 pub const EXECUTE_READ: u16 = 0x20;
 pub const EXECUTE_WRITECOPY: u16 = 0x80;
 pub const GUARD: u16 = 0x100;
+/// The four that allow execution.
+const EXECUTABLE: u16 = 0xf0;
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -109,6 +123,50 @@ struct Mapping<'a> {
     source: Source<'a>,
 }
 
+/// A page the interpreter reaches without a look at the segments: its
+/// protection was found to allow the access. In two halves, as a 32-bit
+/// processor compares it.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Near {
+    low: u32,
+    high: u32,
+    frame: u32,
+}
+
+impl Near {
+    /// No page a program has; and no frame.
+    const NONE: Self = Near { low: 0, high: u32::MAX, frame: u32::MAX };
+
+    /// Where `addr` is in the page, if it and the `N` bytes there are.
+    #[inline(always)]
+    fn offset<const N: usize>(&self, addr: u64) -> Option<usize> {
+        // The bits that differ: below a page's size, they are the offset.
+        let offset = (addr as u32 ^ self.low) as usize;
+        (offset <= PAGE - N && (addr >> 32) as u32 == self.high).then_some(offset)
+    }
+}
+
+/// The same for a page of the file: its first address and its bytes.
+#[derive(Clone, Copy)]
+struct NearFile<'a> {
+    base: u64,
+    bytes: &'a [u8],
+}
+
+impl<'a> NearFile<'a> {
+    const NONE: Self = NearFile { base: 0, bytes: &[] };
+
+    fn get<const N: usize>(&self, addr: u64) -> Option<&'a [u8; N]> {
+        let offset = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        self.bytes.get(offset..)?.first_chunk()
+    }
+}
+
+fn near_slot(addr: u64) -> usize {
+    (addr as u32 >> 12) as usize % NEAR
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     Read,
@@ -138,6 +196,16 @@ pub struct Space<'a> {
     segs: [Seg; MAX_SEGS],
     count: usize,
     tlb: [Option<Mapping<'a>>; TLB],
+    reads: [Near; NEAR],
+    /// Never a page that can be executed, here or in another view of its
+    /// store: its writes go through `write`, which tells `cache`.
+    writes: [Near; NEAR],
+    /// The page of the file last read, and last executed.
+    file: NearFile<'a>,
+    code: NearFile<'a>,
+    pub cache: Option<&'a mut CodeCache>,
+    /// Instructions decoded: those `cache` did not hold.
+    pub decoded: u32,
     elf: Option<crate::elf::Image<'a>>,
     /// The time KUSER_SHARED_DATA shows (100 ns since the start).
     pub now: u64,
@@ -188,6 +256,12 @@ impl<'a> Space<'a> {
             segs: [NONE; MAX_SEGS],
             count: 0,
             tlb: [None; TLB],
+            reads: [Near::NONE; NEAR],
+            writes: [Near::NONE; NEAR],
+            file: NearFile::NONE,
+            code: NearFile::NONE,
+            cache: None,
+            decoded: 0,
             elf: None,
             now: 0,
             out_of_memory: false,
@@ -250,8 +324,21 @@ impl<'a> Space<'a> {
         self.insert(i + 1, Seg { start: vpn, pages: s.end() - vpn, ..s });
     }
 
+    /// Before pages are unmapped, reprotected or lose their contents: only
+    /// what could be executed was decoded.
+    fn code_changes(&mut self, start: u32, end: u32) {
+        let code = |s: &Seg| s.start < end && s.protect & EXECUTABLE != 0;
+        let from = self.first_after(start);
+        if self.segs()[from..].iter().any(code)
+            && let Some(cache) = &mut self.cache
+        {
+            cache.clear();
+        }
+    }
+
     /// Sets the pages' protection (0: reserved, their contents gone).
     fn set(&mut self, start: u32, end: u32, protect: u16) {
+        self.code_changes(start, end);
         self.split(start);
         self.split(end);
         for s in &mut self.segs[..self.count] {
@@ -277,7 +364,21 @@ impl<'a> Space<'a> {
                 i += 1;
             }
         }
+        self.forget_translations();
+    }
+
+    /// Forgets every translation.
+    fn forget_translations(&mut self) {
         self.tlb = [None; TLB];
+        self.forget_near();
+    }
+
+    /// Forgets the pages at hand: one of them shows another frame now.
+    fn forget_near(&mut self) {
+        self.reads = [Near::NONE; NEAR];
+        self.writes = [Near::NONE; NEAR];
+        self.file = NearFile::NONE;
+        self.code = NearFile::NONE;
     }
 
     fn drop_frames(&mut self, start: u32, end: u32) {
@@ -364,6 +465,21 @@ impl<'a> Space<'a> {
                 return Err("a stale translation");
             }
         }
+        let readable = |page: u32, frame: Option<usize>| {
+            self.frame_of(page) == frame
+                && self.seg(page).is_some_and(|s| s.protect != 0 && s.protect & GUARD == 0)
+        };
+        for n in self.reads.iter().chain(&self.writes).filter(|n| n.frame != u32::MAX) {
+            let page = (u64::from(n.high) << 32 | u64::from(n.low)) >> 12;
+            if !readable(page as u32, Some(n.frame as usize)) {
+                return Err("a stale page at hand");
+            }
+        }
+        for n in [self.file, self.code].iter().filter(|n| n.base != 0) {
+            if !readable((n.base >> 12) as u32, None) {
+                return Err("a stale page of the file at hand");
+            }
+        }
         Ok(())
     }
 
@@ -439,7 +555,7 @@ impl<'a> Space<'a> {
     ) {
         let at = self.first_after(start);
         self.insert(at, Seg { start, pages, alloc, alloc_protect, protect, kind });
-        self.tlb = [None; TLB];
+        self.forget_translations();
     }
 
     /// NtFreeVirtualMemory.
@@ -602,7 +718,7 @@ impl<'a> Space<'a> {
                 && match access {
                     Access::Read => p & 0xff != NOACCESS,
                     Access::Write => p & 0xcc != 0,
-                    Access::Execute => p & 0xf0 != 0,
+                    Access::Execute => p & EXECUTABLE != 0,
                 }
         };
         match mapping {
@@ -616,13 +732,16 @@ impl<'a> Space<'a> {
         }
     }
 
-    /// The frame of a page about to be written: its own copy.
-    fn frame_for_write(&mut self, addr: u64) -> Result<usize, MemFault> {
+    /// The frame of a page about to be written, its own copy, and whether
+    /// it can be executed.
+    fn frame_for_write(&mut self, addr: u64) -> Result<(usize, bool), MemFault> {
         let m = self.check(addr, Access::Write)?;
-        match m.source {
-            Source::Frame(i) if m.own => Ok(i.into()),
-            _ => self.own_frame(addr, &m),
-        }
+        let code = m.protect & EXECUTABLE != 0;
+        let frame = match m.source {
+            Source::Frame(i) if m.own => i.into(),
+            _ => self.own_frame(addr, &m)?,
+        };
+        Ok((frame, code))
     }
 
     fn copy_from(&self, m: &Mapping<'a>, offset: usize, out: &mut [u8]) {
@@ -680,12 +799,149 @@ impl<'a> Space<'a> {
         let mut done = 0;
         while done < data.len() {
             let at = addr.wrapping_add(done as u64);
-            let frame = self.frame_for_write(at)?;
+            let (frame, code) = self.frame_for_write(at)?;
             let offset = at as usize % PAGE;
             let n = (PAGE - offset).min(data.len() - done);
             self.frames[frame][offset..offset + n].copy_from_slice(&data[done..done + n]);
+            if code && let Some(cache) = &mut self.cache {
+                cache.written(at, n);
+            }
+            if let Some(store) = store::store_of(self.owner[frame]) {
+                self.store_changes(store); // it shows elsewhere too
+            }
             done += n;
         }
         Ok(())
+    }
+
+    // --- The interpreter's short way (`x64emu::Local`) ----------------------
+
+    /// The bytes at `addr` if they lie in a row somewhere and may be read.
+    /// No fault is lost: who gets None asks `read` (`write`, `fetch`).
+    #[inline(always)]
+    pub fn at<const N: usize>(&mut self, addr: u64) -> Option<&[u8; N]> {
+        let near = self.reads[near_slot(addr)];
+        let Some(offset) = near.offset::<N>(addr) else { return self.at_far(addr) };
+        self.frames.get(near.frame as usize)?[offset..].first_chunk()
+    }
+
+    #[inline(never)]
+    fn at_far<const N: usize>(&mut self, addr: u64) -> Option<&[u8; N]> {
+        if let Some(bytes) = self.file.get(addr) {
+            return Some(bytes);
+        }
+        let m = self.check(addr, Access::Read).ok()?;
+        let base = addr & !(PAGE as u64 - 1);
+        match m.source {
+            Source::File(bytes) => {
+                self.file = NearFile { base, bytes };
+                self.file.get(addr)
+            }
+            Source::Frame(i) => {
+                let near = Near { low: base as u32, high: (base >> 32) as u32, frame: i.into() };
+                self.reads[near_slot(addr)] = near;
+                self.frames.get(usize::from(i))?[near.offset::<N>(addr)?..].first_chunk()
+            }
+            Source::Kuser => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn at_mut<const N: usize>(&mut self, addr: u64) -> Option<&mut [u8; N]> {
+        let near = self.writes[near_slot(addr)];
+        let Some(offset) = near.offset::<N>(addr) else { return self.at_mut_far(addr) };
+        self.frames.get_mut(near.frame as usize)?[offset..].first_chunk_mut()
+    }
+
+    #[inline(never)]
+    fn at_mut_far<const N: usize>(&mut self, addr: u64) -> Option<&mut [u8; N]> {
+        let m = self.check(addr, Access::Write).ok()?;
+        let Source::Frame(i) = m.source else { return None };
+        let shared = store::store_of(self.owner[usize::from(i)]);
+        if m.protect & EXECUTABLE != 0 || !m.own || shared.is_some_and(|s| self.runs(s)) {
+            return None;
+        }
+        let base = addr & !(PAGE as u64 - 1);
+        let near = Near { low: base as u32, high: (base >> 32) as u32, frame: i.into() };
+        self.writes[near_slot(addr)] = near;
+        self.frames.get_mut(usize::from(i))?[near.offset::<N>(addr)?..].first_chunk_mut()
+    }
+
+    pub fn code<const N: usize>(&mut self, rip: u64) -> Option<&[u8; N]> {
+        self.decoded = self.decoded.wrapping_add(1);
+        if let Some(bytes) = self.code.get(rip) {
+            return Some(bytes);
+        }
+        let m = self.check(rip, Access::Execute).ok()?;
+        match m.source {
+            Source::File(bytes) => {
+                self.code = NearFile { base: rip & !(PAGE as u64 - 1), bytes };
+                self.code.get(rip)
+            }
+            Source::Frame(i) => {
+                self.frames.get(usize::from(i))?[rip as usize % PAGE..].first_chunk()
+            }
+            Source::Kuser => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn cached(&self, rip: u64) -> Option<&Decoded> {
+        self.cache.as_ref()?.get(rip)
+    }
+
+    pub fn keep(&mut self, decoded: Decoded) {
+        if let Some(cache) = &mut self.cache {
+            cache.put(decoded);
+        }
+    }
+
+    /// The frame of a page `at_mut` gives.
+    fn frame_at_hand(&mut self, addr: u64) -> Option<usize> {
+        self.at_mut::<1>(addr)?;
+        Some(self.writes[near_slot(addr)].frame as usize)
+    }
+
+    /// `x64emu::Bus::copy`: within a page on both sides, as far as the
+    /// copy does not read what it wrote.
+    pub fn copy(&mut self, to: u64, from: u64, len: usize, unit: usize) -> usize {
+        let (at, offset) = (to as usize % PAGE, from as usize % PAGE);
+        let mut n = len.min(PAGE - at).min(PAGE - offset);
+        if to > from {
+            n = n.min((to - from).min(PAGE as u64) as usize);
+        }
+        n = n / unit * unit;
+        if n == 0 {
+            return 0;
+        }
+        let Some(target) = self.frame_at_hand(to) else { return 0 };
+        let Ok(m) = self.check(from, Access::Read) else { return 0 };
+        match m.source {
+            Source::Frame(i) => {
+                let offset = usize::from(i) * PAGE + offset;
+                let pool = self.frames.as_flattened_mut();
+                pool.copy_within(offset..offset + n, target * PAGE + at);
+            }
+            Source::File(file) => {
+                let Some(bytes) = file.get(offset..offset + n) else { return 0 };
+                self.frames[target][at..at + n].copy_from_slice(bytes);
+            }
+            Source::Kuser => return 0,
+        }
+        n
+    }
+
+    /// `x64emu::Bus::fill`: within a page.
+    pub fn fill(&mut self, to: u64, unit: &[u8], len: usize) -> usize {
+        let at = to as usize % PAGE;
+        let n = len.min(PAGE - at) / unit.len() * unit.len();
+        let Some(target) = self.frame_at_hand(to).filter(|_| n != 0) else { return 0 };
+        let target = &mut self.frames[target][at..at + n];
+        if unit.iter().all(|b| *b == unit[0]) {
+            target.fill(unit[0]);
+        } else {
+            target.chunks_exact_mut(unit.len()).for_each(|t| t.copy_from_slice(unit));
+        }
+        n
     }
 }

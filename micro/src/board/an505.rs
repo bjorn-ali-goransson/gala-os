@@ -36,6 +36,22 @@ pub fn idle(until: Option<u64>) {
     systick::idle(until);
 }
 
+/// The argument QEMU was given for the program (`-semihosting-config
+/// arg=`): semihosting's SYS_GET_CMDLINE.
+pub fn argument(line: &mut [u8; 32]) -> Option<&str> {
+    const SYS_GET_CMDLINE: u32 = 0x15;
+    let mut block = [line.as_mut_ptr() as usize, line.len()];
+    let failed: u32;
+    // SAFETY: semihosting's call instruction; the host writes the line and
+    // a zero to the buffer, no more than its length, and the line's length
+    // to the block's second word.
+    unsafe {
+        asm!("bkpt 0xab", inout("r0") SYS_GET_CMDLINE => failed, in("r1") block.as_mut_ptr());
+    }
+    let line = line.get(..block[1]).filter(|_| failed == 0)?;
+    core::str::from_utf8(line).ok()
+}
+
 /// Ends QEMU with exit status 0 or 1: semihosting's SYS_EXIT_EXTENDED
 /// (Arm's "Semihosting for AArch32 and AArch64").
 pub fn exit(ok: bool) -> ! {

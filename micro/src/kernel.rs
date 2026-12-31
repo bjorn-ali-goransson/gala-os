@@ -33,12 +33,12 @@ mod section;
 mod sync;
 
 use crate::linux::{self, Program};
-use crate::mem::{self, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
+use crate::mem::{self, CodeCache, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
 use crate::pe::{Image, u16_at, u32_at, u64_at};
 use crate::store::Store;
 use core::fmt::{self, Write};
 use x64emu::cpu::{RAX, RCX, RDX, RSP};
-use x64emu::{Bus, Cpu, Exit, MemFault};
+use x64emu::{Bus, Cpu, Decoded, Exit, Local, MemFault};
 
 pub mod status {
     pub const STATUS_SUCCESS: u32 = 0;
@@ -318,6 +318,35 @@ impl<P: Platform> Bus for Memory<'_, '_, P> {
     fn rdtsc(&mut self) -> u64 {
         self.platform.now()
     }
+    fn copy(&mut self, to: u64, from: u64, len: usize, unit: usize) -> usize {
+        self.space.copy(to, from, len, unit)
+    }
+    fn fill(&mut self, to: u64, unit: &[u8], len: usize) -> usize {
+        self.space.fill(to, unit, len)
+    }
+}
+
+/// One processor, and `Space` tells its cache of every write to a page that
+/// can be executed and of every change of such a page's protection.
+impl<P: Platform> Local for Memory<'_, '_, P> {
+    #[inline(always)]
+    fn at<const N: usize>(&mut self, addr: u64) -> Option<&[u8; N]> {
+        self.space.at(addr)
+    }
+    #[inline(always)]
+    fn at_mut<const N: usize>(&mut self, addr: u64) -> Option<&mut [u8; N]> {
+        self.space.at_mut(addr)
+    }
+    fn code(&mut self, rip: u64) -> Option<&[u8; x64emu::fast::CODE]> {
+        self.space.code(rip)
+    }
+    #[inline(always)]
+    fn cached(&self, rip: u64) -> Option<&Decoded> {
+        self.space.cached(rip)
+    }
+    fn keep(&mut self, _rip: u64, decoded: Decoded) {
+        self.space.keep(decoded);
+    }
 }
 
 /// The console as `core::fmt` writes it.
@@ -410,6 +439,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self
     }
 
+    /// Keeps decoded instructions there; without it each is decoded every
+    /// time it runs.
+    pub fn cache(&mut self, cache: &'a mut CodeCache) -> &mut Self {
+        cache.clear(); // another program's
+        self.space.cache = Some(cache);
+        self
+    }
+
     /// What follows the program's name on its command line.
     pub fn args(&mut self, args: &'a str) -> &mut Self {
         self.args = args;
@@ -451,18 +488,21 @@ impl<'a, P: Platform> Kernel<'a, P> {
         };
         log!(
             self,
-            "{name}: exit {status:#x}; {} instructions, {} system calls, {ms} ms, {} of {} pages, {} gaps",
+            "{name}: exit {status:#x}; {} instructions, {} system calls, {ms} ms, {} of {} pages, {} gaps, {} decoded",
             out.instructions,
             out.syscalls,
             out.pages,
             self.space.frames(),
-            out.gaps
+            out.gaps,
+            self.space.decoded
         );
         out
     }
 
     // --- Start -----------------------------------------------------------
 
+    /// Not inlined: its frame ends before the program runs.
+    #[inline(never)]
     fn start(&mut self, file: &'a [u8]) -> Result<(), &'static str> {
         const FULL: &str = "no memory for its process";
         let mut image = Image::parse(file)?;
@@ -626,7 +666,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let (before, object) = (thread.cpu.stats.retired, usize::from(thread.object));
         let begun = self.space.now;
         let mut memory = Memory { space: &mut self.space, platform: &mut *self.platform };
-        let exit = x64emu::run(&mut thread.cpu, &mut memory, SLICE);
+        let exit = x64emu::run_local(&mut thread.cpu, &mut memory, SLICE);
         self.instructions += thread.cpu.stats.retired - before;
         self.space.now = self.platform.now();
         if let Body::Thread { life, .. } = &mut self.objects[object].body {

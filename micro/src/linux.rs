@@ -18,7 +18,7 @@ use crate::kernel::status::{
 };
 use crate::kernel::{Memory, Outcome, Platform};
 use crate::mem::linux::{Full, linux_protect};
-use crate::mem::{PAGE, Page, Space};
+use crate::mem::{CodeCache, PAGE, Page, Space};
 use crate::store::{Files, Node, ROOT, Refused};
 use crate::tty::{Event, Input, Tty};
 use core::fmt::{self, Write};
@@ -81,14 +81,21 @@ impl<'a> Program<'a> {
 
 /// Runs a program to its end with these pages of RAM. `Outcome::status`
 /// is its exit status, or 128 and the signal's number as a shell shows it.
+/// `cache`: as `Kernel::cache`.
 #[inline(never)]
 pub fn run<P: Platform>(
     frames: &mut [Page],
+    cache: Option<&mut CodeCache>,
     platform: &mut P,
     files: &mut dyn Files,
     program: &Program<'_>,
 ) -> Outcome {
-    run_in(&mut Space::new(frames), platform, files, program)
+    let mut space = Space::new(frames);
+    if let Some(cache) = cache {
+        cache.clear(); // another program's
+        space.cache = Some(cache);
+    }
+    run_in(&mut space, platform, files, program)
 }
 
 /// Why a call has no result yet, or none.
@@ -280,12 +287,13 @@ pub(crate) fn run_in<'a, P: Platform>(
     let ms = (k.platform.now() - start) / 10_000;
     log!(
         k,
-        "{name}: exit {status:#x}; {} instructions, {} system calls, {ms} ms, {} of {} pages, {} gaps",
+        "{name}: exit {status:#x}; {} instructions, {} system calls, {ms} ms, {} of {} pages, {} gaps, {} decoded",
         k.instructions,
         k.syscalls,
         k.space.peak,
         k.space.frames(),
-        k.gaps
+        k.gaps,
+        k.space.decoded
     );
     Outcome {
         status,
@@ -479,7 +487,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
         if t.since.is_none() {
             let before = t.cpu.stats.retired;
             let mut memory = Memory { space: &mut *self.space, platform: &mut *self.platform };
-            let exit = x64emu::run(&mut t.cpu, &mut memory, SLICE);
+            let exit = x64emu::run_local(&mut t.cpu, &mut memory, SLICE);
             self.instructions += t.cpu.stats.retired - before;
             match exit {
                 Exit::Budget => return,

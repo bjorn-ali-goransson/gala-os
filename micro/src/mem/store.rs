@@ -92,6 +92,11 @@ pub(super) fn is_page(owner: u32) -> bool {
     owner & STORE != 0
 }
 
+/// The store whose page an `owner` is.
+pub(super) fn store_of(owner: u32) -> Option<u8> {
+    is_page(owner).then_some((owner >> 20) as u8 & 0x7f)
+}
+
 fn page_of(at: u32) -> u32 {
     at / PAGE as u32
 }
@@ -167,6 +172,24 @@ impl<'a> Space<'a> {
         Ok(())
     }
 
+    /// Whether a page of a store can be executed in some view of it.
+    pub(super) fn runs(&self, of: u8) -> bool {
+        self.segs().iter().any(|s| {
+            s.protect & EXECUTABLE != 0
+                && matches!(s.kind, Kind::Data { store, .. } | Kind::Image { store } if store == of)
+        })
+    }
+
+    /// A store's bytes are others now: what was decoded of them is gone.
+    pub(super) fn store_changes(&mut self, store: u8) {
+        if self.cache.is_some()
+            && self.runs(store)
+            && let Some(cache) = &mut self.cache
+        {
+            cache.clear();
+        }
+    }
+
     // --- Contents --------------------------------------------------------
 
     /// A store for a file (its bytes in flash) or a page-file section.
@@ -205,7 +228,7 @@ impl<'a> Space<'a> {
         if s.is_free() {
             *s = Store::FREE;
             self.drop_frames(key(store, 0), key(store + 1, 0));
-            self.tlb = [None; TLB];
+            self.forget_translations();
         }
     }
 
@@ -279,6 +302,7 @@ impl<'a> Space<'a> {
     pub fn store_write(&mut self, store: u8, at: u32, data: &[u8]) -> Result<(), u32> {
         let end = u32::try_from(data.len()).ok().and_then(|n| at.checked_add(n));
         let end = end.ok_or(STATUS_DISK_FULL)?;
+        self.store_changes(store);
         if end > self.store_size(store) {
             self.set_store_size(store, end)?;
         }
@@ -293,8 +317,8 @@ impl<'a> Space<'a> {
                 None => {
                     let flash = self.store_flash(store, page);
                     let i = self.new_frame(key(store, page)).ok_or(STATUS_DISK_FULL)?;
-                    self.fill(i, flash);
-                    self.tlb = [None; TLB];
+                    self.fill_frame(i, flash);
+                    self.forget_translations();
                     i
                 }
             };
@@ -325,7 +349,8 @@ impl<'a> Space<'a> {
         let s = &mut self.stores[usize::from(store)];
         s.size = size;
         s.base = &s.base[..s.base.len().min(size as usize)];
-        self.tlb = [None; TLB];
+        self.store_changes(store);
+        self.forget_translations();
         Ok(())
     }
 
@@ -342,7 +367,7 @@ impl<'a> Space<'a> {
         Some(i)
     }
 
-    fn fill(&mut self, i: usize, bytes: &[u8]) {
+    fn fill_frame(&mut self, i: usize, bytes: &[u8]) {
         let (head, tail) = self.frames[i].split_at_mut(bytes.len());
         head.copy_from_slice(bytes);
         tail.fill(0);
@@ -376,11 +401,12 @@ impl<'a> Space<'a> {
                 let from = usize::from(from);
                 self.frames.copy_within(from..from + 1, i);
             }
-            Source::File(bytes) => self.fill(i, bytes),
-            Source::Kuser => self.fill(i, &[]),
+            Source::File(bytes) => self.fill_frame(i, bytes),
+            Source::Kuser => self.fill_frame(i, &[]),
         }
+        self.forget_near();
         if owner != m.vpn {
-            self.tlb = [None; TLB]; // other views show the page too
+            self.forget_translations(); // other views show the page too
         }
         self.tlb[slot(m.vpn)] = Some(Mapping { own: true, source: Source::Frame(i as u8), ..*m });
         Ok(i)
@@ -507,10 +533,11 @@ impl<'a> Space<'a> {
         let seg = seg.filter(|s| s.kind != Kind::Private).ok_or(STATUS_NOT_MAPPED_VIEW)?;
         while let Some(i) = self.segs().iter().position(|s| s.alloc == seg.alloc) {
             let s = self.segs[i];
+            self.code_changes(s.start, s.end());
             self.drop_frames(s.start, s.end());
             self.remove(i);
         }
-        self.tlb = [None; TLB];
+        self.forget_translations();
         match seg.kind {
             Kind::Data { store, .. } => self.let_go(store, Use::Data(0)),
             Kind::Image { store } => self.let_go(store, Use::Image),

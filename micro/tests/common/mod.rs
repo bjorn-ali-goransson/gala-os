@@ -3,7 +3,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros, dead_code)]
 
 use gala_micro::kernel::{Kernel, Outcome, Platform};
-use gala_micro::mem::PAGE;
+use gala_micro::mem::{CodeCache, PAGE};
 use std::any::Any;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
@@ -318,17 +318,43 @@ pub fn testntdll() -> Vec<u8> {
     std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../user/bin/testntdll.dll")).unwrap()
 }
 
-/// `run`, next to an ntdll.
+/// `run`, next to an ntdll: without decoded instructions kept and with
+/// them, which must be the same.
 pub fn run_with(
     exe: &[u8],
     ntdll: Option<&[u8]>,
     pages: usize,
     limit: u64,
 ) -> Result<(Option<Outcome>, Vec<u8>), String> {
+    let mut cache = Box::new(CodeCache::new());
+    let kept = run_once(exe, ntdll, pages, limit, Some(&mut cache))?;
+    let plain = run_once(exe, ntdll, pages, limit, None)?;
+    // The last line ends in what differs: `, <n> decoded`.
+    let said = |run: &(Option<Outcome>, Vec<u8>)| {
+        let end = run.0.and_then(|_| run.1.iter().rposition(|b| *b == b','));
+        run.1[..end.unwrap_or(run.1.len())].to_vec()
+    };
+    if plain.0 != kept.0 || said(&plain) != said(&kept) {
+        let [a, b] = [&plain, &kept].map(|r| String::from_utf8_lossy(&r.1));
+        return Err(format!("without a cache {:x?} {a}\nand with one {:x?} {b}", plain.0, kept.0));
+    }
+    Ok(kept)
+}
+
+fn run_once(
+    exe: &[u8],
+    ntdll: Option<&[u8]>,
+    pages: usize,
+    limit: u64,
+    cache: Option<&mut CodeCache>,
+) -> Result<(Option<Outcome>, Vec<u8>), String> {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host::new();
     let run = || {
         let mut kernel = Kernel::new(&mut pool, &mut host).limit(limit);
+        if let Some(cache) = cache {
+            kernel.cache(cache);
+        }
         if let Some(file) = ntdll {
             kernel.ntdll(file);
         }

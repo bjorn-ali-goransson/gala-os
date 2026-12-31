@@ -7,8 +7,11 @@
 mod common;
 use common::{BASE, R, RW, RX, Rng, pe, quietly, shorten, text};
 use gala_micro::kernel::status::*;
-use gala_micro::mem::{PAGE, Space, USER_TOP, Use};
+use gala_micro::mem::{CodeCache, PAGE, Space, USER_TOP, Use};
 use std::collections::HashMap;
+use x64emu::cpu::{RAX, RCX, RDI};
+use x64emu::fast::CODE;
+use x64emu::{Bus, Cpu, Decoded, Exit, Local, MemFault, run_local};
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -20,6 +23,7 @@ enum Op {
     Fetch { at: u64, len: usize },
     Write { at: u64, len: usize, value: u8 },
     Guard(u64),
+    Copy { to: u64, from: u64, len: usize },
 }
 
 const COMMIT: u32 = 0x1000;
@@ -354,6 +358,14 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
                 let wrong = (0..len).find(|&n| b[n] != m.byte(at + n as u64));
                 expect(wrong.is_none(), "another byte", wrong.map(|n| (n, b[n])))?;
             }
+            // The short way may say no, but not lie.
+            let short: Option<[u8; 8]> = if code { s.code(at) } else { s.at(at) }.copied();
+            if let Some(b) = short {
+                let refusal = m.refusal(at, 8, if code { 0xf0 } else { 0xfe });
+                expect(refusal.is_none(), "at hand", refusal)?;
+                let right = (at..at + 8).map(|a| m.byte(a)).eq(b);
+                expect(right, "other bytes at hand", b)?;
+            }
         }
         Op::Write { at, len, value } => {
             let got = s.write(at, &vec![value; len]);
@@ -380,6 +392,35 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
             for n in 0..len as u64 {
                 let p = m.pages.get_mut(&((at + n) >> 12)).unwrap();
                 p.copy()[(at + n) as usize % PAGE] = value;
+            }
+            if let Some(b) = s.at_mut::<4>(at) {
+                expect(m.refusal(at, 4, 0xcc).is_none(), "at hand to write", at)?;
+                *b = [!value; 4];
+                let page = m.pages.get_mut(&(at >> 12)).unwrap();
+                expect(page.protect & 0xf0 == 0, "code at hand to write", page.protect)?;
+                let bytes = page.bytes.as_mut().ok_or("the file at hand to write")?;
+                bytes[at as usize % PAGE..][..4].fill(!value);
+            }
+        }
+        Op::Copy { to, from, len } => {
+            let n = s.copy(to, from, len, 1);
+            expect(n <= len, "more than asked", n)?;
+            // MOVSB would read what it has written.
+            expect(from >= to || to - from >= n as u64, "over itself", n)?;
+            if n != 0 {
+                let refusals = (m.refusal(from, n, 0xfe), m.refusal(to, n, 0xcc));
+                expect(refusals == (None, None), "copied", refusals)?;
+                let data: Vec<u8> = (from..from + n as u64).map(|a| m.byte(a)).collect();
+                let page = m.pages.get_mut(&(to >> 12)).unwrap();
+                // A refused write may have left the page its own frame.
+                let bytes = page.bytes.get_or_insert_with(|| {
+                    let mut b = page.file.to_vec();
+                    b.resize(PAGE, 0);
+                    b
+                });
+                bytes[to as usize % PAGE..][..n].copy_from_slice(&data);
+                let mut b = vec![0; n];
+                expect(s.read(to, &mut b).is_ok() && b == data, "another copy", n)?;
             }
         }
         Op::Guard(at) => {
@@ -451,7 +492,14 @@ fn random(r: &mut Rng, kinds: u64, crowded: bool) -> Op {
         5 => Op::Query(at),
         6 => Op::Read { at, len },
         7 => Op::Fetch { at, len },
-        8 => Op::Guard(at),
+        8 if r.one_in(2) => Op::Guard(at),
+        8 => {
+            // From before or after, near enough to overlap or not.
+            let most = r.pick(&[0x40, 0x4_0000]);
+            let by = r.below(most);
+            let from = if r.one_in(2) { at.wrapping_add(by) } else { at.wrapping_sub(by) };
+            Op::Copy { to: at, from, len }
+        }
         _ => Op::Write { at, len, value: r.next() as u8 },
     }
 }
@@ -480,5 +528,124 @@ fn campaign(seeds: std::ops::Range<u64>, count: usize) {
 fn space_is_the_model() {
     // Seeds 1 (a store's fault address), 7 (KUSER_SHARED_DATA committed
     // over) and 680 (a full table refused to free) found defects.
-    campaign(0..700, 300);
+    campaign(0..3000, 300);
+}
+
+// --- Code that shows in several views ---------------------------------------
+
+/// A processor on a `Space`, as the kernel has it.
+struct Processor<'s, 'a>(&'s mut Space<'a>);
+
+impl Bus for Processor<'_, '_> {
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        self.0.read(addr, buf)
+    }
+    fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        self.0.write(addr, data)
+    }
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
+        self.0.fetch(addr, buf)
+    }
+    fn cmpxchg(&mut self, _: u64, _: u8, _: u128, _: u128) -> Result<u128, MemFault> {
+        unreachable!()
+    }
+    fn rdtsc(&mut self) -> u64 {
+        0
+    }
+}
+
+impl Local for Processor<'_, '_> {
+    fn at<const N: usize>(&mut self, addr: u64) -> Option<&[u8; N]> {
+        self.0.at(addr)
+    }
+    fn at_mut<const N: usize>(&mut self, addr: u64) -> Option<&mut [u8; N]> {
+        self.0.at_mut(addr)
+    }
+    fn code(&mut self, rip: u64) -> Option<&[u8; CODE]> {
+        self.0.code(rip)
+    }
+    fn cached(&self, rip: u64) -> Option<&Decoded> {
+        self.0.cached(rip)
+    }
+    fn keep(&mut self, _: u64, decoded: Decoded) {
+        self.0.keep(decoded);
+    }
+}
+
+/// `mov dword [rdi], ecx`, the immediate of a `mov eax, imm32; int3` in
+/// another view.
+const STORE_AND_STOP: [u8; 3] = [0x89, 0x0f, 0xcc];
+
+/// A file's or a section's bytes are the same in all views of it, however
+/// they are written: what is run from one is what was written last.
+#[test]
+fn code_changes_through_another_view() {
+    for in_flash in [true, false] {
+        let mut flash = vec![0x90u8; 0x2000];
+        flash[..6].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xcc]); // mov eax, 1; int3
+        flash[0x100..0x103].copy_from_slice(&STORE_AND_STOP);
+        let mut cache = CodeCache::new();
+        let mut pool = vec![[0xa5u8; PAGE]; 16];
+        let mut s = Space::new(&mut pool);
+        s.cache = Some(&mut cache);
+        let base: &[u8] = if in_flash { &flash } else { &[] };
+        let store = s.new_store(base, 0x2000, Use::File).unwrap();
+        s.store_write(store, 0x1000, &[1]).unwrap();
+        if !in_flash {
+            s.store_write(store, 0, &flash).unwrap();
+        }
+        let mut view = |protect| s.map_data(store, 0, 0, 0x2000, protect).unwrap().base;
+        let (code, data, seen, own) = (view(0x20), view(0x04), view(0x02), view(0x08));
+
+        let runs = |s: &mut Space, at: u64, rdi: u64, ecx: u32| {
+            let mut cpu = Cpu { rip: at, ..Cpu::default() };
+            (cpu.gpr[RDI], cpu.gpr[RCX]) = (rdi, ecx.into());
+            let end = run_local(&mut cpu, &mut Processor(s), 100);
+            assert!(matches!(end, Exit::Exception { vector: 3, .. }), "{end:x?}");
+            s.consistent().unwrap();
+            cpu.gpr[RAX] as u32
+        };
+        // What the code and every view have now; a page at hand in each.
+        let check = |s: &mut Space, want: u32, how: &str| {
+            for _ in 0..2 {
+                assert_eq!(runs(s, code, 0, 0), want, "{how}, in flash {in_flash}");
+                for at in [code, data, seen] {
+                    let short = s.at::<4>(at + 1).copied();
+                    let mut b = [0; 4];
+                    s.read(at + 1, &mut b).unwrap();
+                    assert_eq!(u32::from_le_bytes(b), want, "{how}");
+                    assert!(short.is_none_or(|v| v == b), "{how}");
+                }
+            }
+        };
+        check(&mut s, 1, "as it was");
+        s.write(data + 1, &[2]).unwrap();
+        check(&mut s, 2, "Space::write");
+        s.store_write(store, 1, &[3]).unwrap();
+        check(&mut s, 3, "a write to the file");
+        // By an instruction, twice: the second finds the page at hand.
+        for n in [4, 5] {
+            runs(&mut s, code + 0x100, data + 1, n);
+            check(&mut s, n, "a store");
+        }
+        s.write(own + 1, &[6]).unwrap(); // a copy: nobody else's
+        check(&mut s, 5, "a write to a copy");
+        if s.copy(data + 1, own + 1, 1, 1) == 0 {
+            s.write(data + 1, &[6]).unwrap();
+        }
+        check(&mut s, 6, "a copy into the page");
+        // Written before it could be run anywhere: no view of code is left.
+        s.unmap_view(code).unwrap();
+        runs_as_data(&mut s, data);
+        let code = s.map_data(store, 0, 0, 0x2000, 0x20).unwrap().base;
+        assert_eq!(runs(&mut s, code, 0, 0), 7);
+        runs(&mut s, code + 0x100, data + 1, 8);
+        assert_eq!(runs(&mut s, code, 0, 0), 8);
+    }
+}
+
+/// Without a view that can be executed the page is at hand to write.
+fn runs_as_data(s: &mut Space, data: u64) {
+    *s.at_mut::<4>(data + 1).expect("at hand") = 7u32.to_le_bytes();
+    s.consistent().unwrap();
 }

@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use gala_micro::BOARD_PAGES;
 use gala_micro::bar::Bar;
 use gala_micro::kernel::{Kernel, Platform};
-use gala_micro::mem::{PAGE, Page};
+use gala_micro::mem::{CodeCache, PAGE, Page};
 use gala_micro::script::Script;
 use gala_micro::store::Store;
 use gala_micro::{demo, linux};
@@ -226,6 +226,15 @@ unsafe impl Sync for Pool {}
 
 static POOL: Pool = Pool(UnsafeCell::new([[0; PAGE]; BOARD_PAGES]));
 
+/// The decoded instructions.
+struct Decoded(UnsafeCell<CodeCache>);
+
+// SAFETY: `main` alone takes it, once.
+unsafe impl Sync for Decoded {}
+
+/// Empty, they are zeros: this is in .bss, and takes no flash.
+static DECODED: Decoded = Decoded(UnsafeCell::new(CodeCache::new()));
+
 struct Board;
 
 impl Platform for Board {
@@ -296,15 +305,18 @@ extern "C" fn main() -> ! {
 
     // SAFETY: the one reference to it; `main` runs once.
     let pool = unsafe { &mut *POOL.0.get() };
+    // SAFETY: as the pool.
+    let cache = unsafe { &mut *DECODED.0.get() };
     let mut failed = 0;
     let mut board = Board;
     let mut bar = Bar::new(&mut board, 520);
     for (n, program) in PROGRAMS.iter().enumerate() {
         RUNNING.store(n as u32 + 1, Relaxed);
+        let memory: Memory<'_> = (&mut *pool, &mut *cache);
         failed += if program.file.starts_with(b"\x7fELF") {
-            run_linux(pool, &mut bar, program)
+            run_linux(memory, &mut bar, program)
         } else {
-            u32::from(run_windows(pool, &mut bar, program) != 0)
+            u32::from(run_windows(memory, &mut bar, program) != 0)
         };
         bar.settle();
         let (used, size) = stack_use();
@@ -315,15 +327,20 @@ extern "C" fn main() -> ! {
     chip::exit(failed == 0)
 }
 
+/// The pages for a program, and the decoded instructions.
+type Memory<'a> = (&'a mut [Page], &'a mut CodeCache);
+
 // Either personality's tables are on the stack while it runs, and not the
 // other's: hence functions of their own. Both have the script for a
 // platform, keys or none: a second type would be a second copy of the
 // interpreter, in flash and (micro/rp2350/hot.ld) in RAM.
 
 #[inline(never)]
-fn run_windows(pool: &mut [Page], board: &mut impl Platform, program: &'static Program) -> u32 {
+fn run_windows(memory: Memory<'_>, board: &mut impl Platform, program: &'static Program) -> u32 {
+    let (pool, cache) = memory;
     let mut typist = Script::new(board, &[]);
     let mut kernel = Kernel::new(pool, &mut typist);
+    kernel.cache(cache);
     if let Some(file) = NTDLL {
         kernel.ntdll(file);
     }
@@ -332,7 +349,8 @@ fn run_windows(pool: &mut [Page], board: &mut impl Platform, program: &'static P
 
 /// BusyBox's part of the demonstration: how many of its runs failed.
 #[inline(never)]
-fn run_linux(pool: &mut [Page], board: &mut impl Platform, program: &'static Program) -> u32 {
+fn run_linux(memory: Memory<'_>, board: &mut impl Platform, program: &'static Program) -> u32 {
+    let (pool, cache) = memory;
     let mut files = Store::<1024>::new();
     let mut failed = 0;
     for (path, contents) in demo::FILES {
@@ -345,16 +363,23 @@ fn run_linux(pool: &mut [Page], board: &mut impl Platform, program: &'static Pro
         let mut typist = Script::new(board, run.keys).pace(demo::PACE);
         let name = run.args.first().unwrap_or(&program.name);
         let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
-        failed += u32::from(linux::run(pool, &mut typist, &mut files, &start).status != 0);
+        failed +=
+            u32::from(linux::run(pool, Some(cache), &mut typist, &mut files, &start).status != 0);
     }
     failed
 }
 
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:
-/// `cargo xtask micro-test` reads the reports.
+/// `cargo xtask micro-test` reads the reports. With `asked`, QEMU's command
+/// line names one of them, or none: one build for them all.
 fn trip() {
     // Opaque, so that the rest of such a build is the ordinary one.
-    match core::hint::black_box(option_env!("GALA_MICRO_FAULT")) {
+    let what = core::hint::black_box(option_env!("GALA_MICRO_FAULT"));
+    #[cfg(not(feature = "rp2350"))]
+    let mut line = [0; 32];
+    #[cfg(not(feature = "rp2350"))]
+    let what = if what == Some("asked") { an505::argument(&mut line) } else { what };
+    match what {
         #[cfg(feature = "rp2350")]
         Some("echo") => chip::echo(),
         Some("panic") => panic!("on purpose"),

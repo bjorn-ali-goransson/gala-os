@@ -63,6 +63,7 @@ impl<'a> Space<'a> {
 
     pub fn unmap(&mut self, start: u32, end: u32) -> Result<(), Full> {
         self.linux_room()?;
+        self.code_changes(start, end);
         self.split(start);
         self.split(end);
         while let Some(i) = self.segs().iter().position(|s| s.start >= start && s.end() <= end) {
@@ -87,6 +88,7 @@ impl<'a> Space<'a> {
     /// Forgets the pages' contents: they read as at first again
     /// (MADV_DONTNEED).
     pub fn forget(&mut self, start: u32, end: u32) {
+        self.code_changes(start, end);
         self.drop_frames(start, end);
         self.changed();
     }

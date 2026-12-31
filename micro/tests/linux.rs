@@ -10,7 +10,7 @@ use gala_micro::BOARD_PAGES;
 use gala_micro::demo;
 use gala_micro::kernel::{Kernel, Outcome, Platform};
 use gala_micro::linux::{self, Program};
-use gala_micro::mem::PAGE;
+use gala_micro::mem::{CodeCache, PAGE};
 use gala_micro::script::{Script, Step};
 use gala_micro::store::{Files, Store};
 use screen::Board;
@@ -30,7 +30,7 @@ fn run<P: Platform>(
 ) -> Outcome {
     let mut pool = vec![[0u8; PAGE]; BOARD_PAGES];
     let program = Program { args, limit: 20_000_000, ..Program::new(name, file) };
-    linux::run(&mut pool, board, drive, &program)
+    linux::run(&mut pool, Some(&mut CodeCache::new()), board, drive, &program)
 }
 
 /// The program's output, without the kernel's own lines.
@@ -52,14 +52,16 @@ fn as_on_linux(name: &str, end: Option<&str>) {
     let own = format!("./{name}");
     let args: &[&str] =
         if name == "auxv_test" { &[&own, "first", "", "third arg"] } else { &[&own] };
-    for suffix in ["", "-pie"] {
+    // Each with decoded instructions kept and without.
+    for (suffix, kept) in [("", false), ("", true), ("-pie", false), ("-pie", true)] {
+        let mut cache = kept.then(CodeCache::new);
         let file = std::fs::read(format!("{HERE}/../user/lx/bin/{name}{suffix}")).unwrap();
         let mut board = Board::new();
         let mut pool = vec![[0u8; PAGE]; BOARD_PAGES];
         let mut drive = Drive::new();
         let env = ["A=1", "EMPTY=", "LONGER_NAME=some value"];
         let program = Program { args, env: &env, limit: 1_500_000, ..Program::new(name, &file) };
-        let outcome = linux::run(&mut pool, &mut board, &mut drive, &program);
+        let outcome = linux::run(&mut pool, cache.as_mut(), &mut board, &mut drive, &program);
         let got = said(&board);
         for (n, (got, expected)) in got.lines().zip(expected.lines()).enumerate() {
             assert_eq!(got, expected, "line {} of {name}{suffix}", n + 1);
@@ -204,8 +206,9 @@ fn hostile_calls_do_not_panic() {
         let mut drive = Drive::new();
         let mut pool = vec![[0u8; PAGE]; 24];
         let program = Program { limit: 100_000, ..Program::new("hostile", &file) };
+        let mut cache = (seed % 4 != 0).then(CodeCache::new);
         match catch_unwind(AssertUnwindSafe(|| {
-            linux::run(&mut pool, &mut board, &mut drive, &program)
+            linux::run(&mut pool, cache.as_mut(), &mut board, &mut drive, &program)
         })) {
             Ok(outcome) => assert!(outcome.syscalls > 0),
             Err(why) => assert!(why.is::<Waits>(), "seed {seed:#x}"),

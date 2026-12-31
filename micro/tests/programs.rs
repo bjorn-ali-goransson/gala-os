@@ -3,7 +3,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use gala_micro::kernel::{Kernel, Outcome, Platform};
-use gala_micro::mem::PAGE;
+use gala_micro::mem::{CodeCache, PAGE};
 
 /// A clock that moves with the interpreter's work, and jumps over idle
 /// time: a run is the same every time. A turn (up to 2000 instructions,
@@ -37,18 +37,42 @@ fn run_with(name: &str, pages: usize) -> (Outcome, String) {
 }
 
 fn run(name: &str, pages: usize, ntdll: Option<&[u8]>) -> (Outcome, String) {
-    let exe = binary(name);
+    both_ways(name, &binary(name), pages, ntdll, u64::MAX)
+}
+
+/// With decoded instructions kept and without: the same run.
+fn both_ways(
+    name: &str,
+    exe: &[u8],
+    pages: usize,
+    ntdll: Option<&[u8]>,
+    limit: u64,
+) -> (Outcome, String) {
+    let mut cache = Box::new(CodeCache::new());
     let mut pool = vec![[0u8; PAGE]; pages];
-    let mut host = Host { now: 0, out: Vec::new() };
     // What xtask's scenario gives it.
     let args = if name == "args_test.exe" { "alpha \"beta gamma\"" } else { "" };
-    let mut kernel = Kernel::new(&mut pool, &mut host);
-    kernel.args(args);
-    if let Some(file) = ntdll {
-        kernel.ntdll(file);
-    }
-    let outcome = kernel.run(name, &exe);
-    (outcome, String::from_utf8_lossy(&host.out).into_owned())
+    let runs = [None, Some(&mut *cache)].map(|cache| {
+        let mut host = Host { now: 0, out: Vec::new() };
+        let mut kernel = Kernel::new(&mut pool, &mut host).limit(limit);
+        kernel.args(args);
+        if let Some(cache) = cache {
+            kernel.cache(cache);
+        }
+        if let Some(file) = ntdll {
+            kernel.ntdll(file);
+        }
+        let outcome = kernel.run(name, exe);
+        (outcome, String::from_utf8_lossy(&host.out).into_owned())
+    });
+    // The last line ends in what differs: `, <n> decoded`.
+    let [plain, kept] = runs.each_ref().map(|(o, out)| {
+        let out = out.trim_end().rsplit_once(", ").expect("a last line").0;
+        (o.status, o.instructions, o.syscalls, o.pages, o.gaps, out)
+    });
+    assert!(plain == kept, "{plain:x?}\nand with the cache\n{kept:x?}");
+    let [_, kept] = runs;
+    kept
 }
 
 /// What the board has (`BOARD_PAGES`), and what each program needs of it.
@@ -68,7 +92,7 @@ macro_rules! programs {
 
 programs! {
     hello abi_test vm_test thread_test wait_test kuser_test chain_test isa_test straddle_test
-    cas16_test cpus_test smp_test wake_test shootdown_test clockcal_test
+    cas16_test smc_test cpus_test smp_test wake_test shootdown_test clockcal_test
     sysinfo_test threadinfo_test threadchurn_test peb_test args_test object_test section_test
     file_test async_test filemap_test dir_test cow_test image_test xmodify_test
 }
@@ -110,15 +134,7 @@ fn program(code: &[u8]) -> Vec<u8> {
 }
 
 fn run_code(code: &[u8], ntdll: Option<&[u8]>, pages: usize) -> (Outcome, String) {
-    let exe = program(code);
-    let mut pool = vec![[0u8; PAGE]; pages];
-    let mut host = Host { now: 0, out: Vec::new() };
-    let mut kernel = Kernel::new(&mut pool, &mut host).limit(300_000);
-    if let Some(file) = ntdll {
-        kernel.ntdll(file);
-    }
-    let outcome = kernel.run("code.exe", &exe);
-    (outcome, String::from_utf8_lossy(&host.out).into_owned())
+    both_ways("code.exe", &program(code), pages, ntdll, 300_000)
 }
 
 /// A stack that runs out is STATUS_STACK_OVERFLOW, given to the ntdll on

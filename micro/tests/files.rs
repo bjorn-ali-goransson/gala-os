@@ -4,7 +4,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use gala_micro::kernel::{Kernel, Outcome, Platform};
-use gala_micro::mem::PAGE;
+use gala_micro::mem::{CodeCache, PAGE};
 
 struct Host(u64, Vec<u8>);
 
@@ -104,7 +104,9 @@ fn program(calls: &[Call], data: &[u8]) -> Vec<u8> {
 fn run(exe: &[u8], pages: usize, files: &[(&str, &[u8])]) -> (Outcome, String) {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host(0, Vec::new());
+    let mut cache = Box::new(CodeCache::new());
     let mut kernel = Kernel::new(&mut pool, &mut host).limit(3_000_000);
+    kernel.cache(&mut cache);
     let outcome = kernel.files(files).run("hostile.exe", exe);
     (outcome, String::from_utf8_lossy(&host.1).into_owned())
 }

@@ -33,10 +33,12 @@ pub mod store;
 pub mod tty;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
-/// refuses a build where they, or the stack that is left, do not fit). The
-/// RP2350 gives 10 of them for the interpreter's inner loop, which its
-/// flash is too slow for (micro/rp2350/hot.ld).
-pub const BOARD_PAGES: usize = if cfg!(feature = "rp2350") { 113 } else { 123 };
+/// refuses a build where they, or the stack that is left, do not fit): those
+/// the cache of decoded instructions leaves (`mem::CACHED`). The RP2350
+/// gives 11 more for the interpreter's inner loop, which its flash is too
+/// slow for (micro/rp2350/hot.ld).
+pub const BOARD_PAGES: usize = (if cfg!(feature = "rp2350") { 112 } else { 123 })
+    - size_of::<mem::CodeCache>().div_ceil(mem::PAGE);
 
 /// The terminal a program sees; the row below is the status bar's (`bar`).
 pub const COLUMNS: usize = 80;
