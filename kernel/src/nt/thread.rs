@@ -2720,29 +2720,36 @@ mod tests {
         call.leave();
         assert!(call.get().is_none());
         // Read while it is written: every word is of the call whose number
-        // it comes with. The writer goes on until the reader has met a
-        // thousand calls, however the two are scheduled (or gives up after
-        // very many: then `get` finds none).
-        let met = AtomicU32::new(0);
+        // it comes with. Most calls end at once; each 64th lasts until the
+        // reader has looked twice more, so once from start to end within
+        // it: that look finds it, however the two are scheduled.
+        let (looks, met) = (AtomicU32::new(0), AtomicU32::new(0));
+        let done = AtomicBool::new(false);
+        const LONG: u32 = 1000;
         std::thread::scope(|s| {
-            let writer = s.spawn(|| {
-                for n in (1..2000u32).cycle().take(200_000_000) {
-                    call.enter(n, &regs(u64::from(n)));
-                    call.leave();
-                    if met.load(Ordering::Relaxed) == 1000 {
-                        return true;
+            let reader = s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if let Some((number, read)) = call.get() {
+                        assert_eq!(read.to_words(), regs(u64::from(number)).to_words());
+                        met.fetch_add(1, Ordering::Relaxed);
+                    }
+                    looks.fetch_add(1, Ordering::Release);
+                }
+            });
+            for n in 1..=LONG * 64 {
+                call.enter(n, &regs(u64::from(n)));
+                if n % 64 == 0 {
+                    let from = looks.load(Ordering::Acquire);
+                    while looks.load(Ordering::Acquire) < from + 2 && !reader.is_finished() {
+                        std::thread::yield_now();
                     }
                 }
-                false
-            });
-            while met.load(Ordering::Relaxed) < 1000 && !writer.is_finished() {
-                if let Some((number, read)) = call.get() {
-                    assert_eq!(read.to_words(), regs(u64::from(number)).to_words());
-                    met.fetch_add(1, Ordering::Relaxed);
-                }
+                call.leave();
             }
-            assert!(writer.join().unwrap(), "calls in progress are not found");
+            done.store(true, Ordering::Release);
         });
+        let met = met.into_inner();
+        assert!(met >= LONG, "{met} of {LONG} calls in progress were found");
     }
 
     #[test]
