@@ -165,8 +165,8 @@ jobs:
       - name: Build the pinned QEMU
         run: cargo xtask qemu
       # The pinned downloads the host tests and gala-um use (the JDK, AMD's
-      # firmware...), kept between runs as in the boot jobs (each
-      # checksum-checked at use), and saved after the unit tests even when
+      # firmware...) and Limine's checkout, kept between runs as in the
+      # boot jobs (each checked at use: a checksum, Limine's commit), and saved after the unit tests even when
       # a step fails: with `actions/cache` a run that missed the cache and
       # failed saved nothing, so every later run fetched everything again
       # and one refused download (git.kernel.org's 403 to a runner) failed
@@ -177,6 +177,7 @@ jobs:
         with:
           path: |
             target/prebuilt
+            target/limine-*
             !target/prebuilt/chromium-syms
           key: gala-prebuilt-linux-${{ hashFiles('xtask/src/pins/**') }}
           restore-keys: gala-prebuilt-linux-
@@ -302,6 +303,7 @@ jobs:
         with:
           path: |
             target/prebuilt
+            target/limine-*
             !target/prebuilt/chromium-syms
           key: gala-prebuilt-linux-${{ hashFiles('xtask/src/pins/**') }}
       - name: Scenarios on galavm, gala's own virtual machine program (KVM; ROADMAP HV)
@@ -578,6 +580,7 @@ jobs:
         with:
           path: |
             target/prebuilt
+            target/limine-*
             !target/prebuilt/chromium-syms
             !target/prebuilt/debs
           key: gala-prebuilt-${{ matrix.shard }}-${{ hashFiles('xtask/src/pins/**') }}
@@ -641,6 +644,7 @@ jobs:
         with:
           path: |
             target/prebuilt
+            target/limine-*
             !target/prebuilt/chromium-syms
             !target/prebuilt/debs
           key: gala-prebuilt-${{ matrix.shard }}-${{ hashFiles('xtask/src/pins/**') }}

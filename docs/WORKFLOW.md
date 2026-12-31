@@ -2924,7 +2924,11 @@ back into main.rs, and `lint`'s test
 `the_download_caches_are_keyed_on_the_pins` fails a key that hashes
 anything else. Whatever a cache holds is still checked at use (each
 release's marker names its checksum and selection), so a restore by
-prefix is never stale. Every prebuilt cache is restored at the start
+prefix is never stale. The linux job's and the boot shards' prebuilt
+caches also hold Limine's checkout (`target/limine-<tag>`, its commit
+checked at use), so a runner that cannot reach github.com after the
+checkout (a shard's 199 scenarios failed on Limine's clone) boots from
+the cache. Every prebuilt cache is restored at the start
 and saved after the steps that download (`actions/cache/restore` and
 `save`), even when one of them failed: a cache saved only by a job that
 passed is never refilled after a miss, so each later run fetched

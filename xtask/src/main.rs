@@ -89,13 +89,9 @@ mod trust;
 use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot, MESA_BUILD_DEBS};
 use pins::prebuilt::{
     AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
-    OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
+    LIMINE_COMMIT, LIMINE_REPO, LIMINE_TAG, OFFICE_SOURCE, OFFICE_SOURCE_URL,
+    OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
 };
-
-/// Pinned Limine release (prebuilt binary branch tag) and its expected commit.
-const LIMINE_TAG: &str = "v11.4.1-binary";
-const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
-const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 
 /// Prebuilt `p` as a package of Ubuntu's pool (its URL under
 /// archive.ubuntu.com's or ports.ubuntu.com's `pool/`), if it is one.
