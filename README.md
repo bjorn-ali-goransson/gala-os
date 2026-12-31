@@ -388,9 +388,12 @@ swapping DLLs and the kernel into a snapshot (at your own risk)",
 
 ### A bootable image
 
-Ready-made images of main's latest green build, rebuilt nightly (the
-desktop demo; only the latest is kept), with their SHA-256 and the commit
-they came from:
+Ready-made images of main's latest green build (the desktop demo; only
+the latest is kept), with their SHA-256 and the commit they came from.
+The x86_64 ones are the update feed's latest release, made with each
+release from the tree the feed publishes: gala installed from them updates
+from `https://updates.gala-os.com` (`gala system update`). The aarch64 one
+is rebuilt nightly and is no feed release yet.
 
 - x86_64 (BIOS and UEFI; also for a USB stick):
   https://updates.gala-os.com/images/latest/gala-x86_64.iso
@@ -467,8 +470,8 @@ gala has not yet run on a physical PC. The report image boots like the
 one above and writes what gala found on the machine back onto the stick,
 so the result can be read on any other computer and sent back.
 
-1. Download it, a separate image from the ones above (the same nightly
-   build, with its `.sha256` and `.commit` beside it):
+1. Download it, a separate image from the ones above (the same release
+   as the x86_64 one, with its `.sha256` and `.commit` beside it):
    https://updates.gala-os.com/images/latest/gala-report.iso
    Or build it: `cargo xtask iso --report` (it prints where the image is,
    `target/debug/gala-report.iso`). Each build has its own volume id,

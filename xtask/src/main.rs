@@ -2192,6 +2192,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("update", "bcrypt.dll", "Windows/System32"),
     ("update", "ncrypt.dll", "Windows/System32"),
     ("update", UPDATE_ROOT, "Windows/System32/gala"),
+    // The image as a feed's release (update_release_image): the release
+    // of the scenario's own local feed, which brings the whole system,
+    // the updater's root and the feed's URL (ReleaseImage).
+    ("update_release_image", RELEASE_IMAGE_FEED, ""),
     ("linux_menu", "winhttp.dll", "Windows/System32"),
     ("linux_menu", "ws2_32.dll", "Windows/System32"),
     ("linux_menu", "mswsock.dll", "Windows/System32"),
@@ -6202,7 +6206,11 @@ fn tree_size(dir: &Path) -> u64 {
 /// a directory tree (a trailing slash) or a 32-bit DLL (`x86=` and the
 /// SysWOW64 set), each of which names its own file.
 fn module_file_name(file: &str) -> Option<&str> {
-    if file.starts_with("kernel=") || file.starts_with("x86=") || file.ends_with('/') {
+    if file.starts_with("kernel=")
+        || file.starts_with("x86=")
+        || file.starts_with(RELEASE_PREFIX)
+        || file.ends_with('/')
+    {
         return None;
     }
     if x86_dll(file).is_some() {
@@ -6272,9 +6280,43 @@ fn make_iso_unchecked(
         Output::ReleaseTree(dir) | Output::ScenarioTree(dir) => Some(dir),
     };
     let release_tree = matches!(output, Output::ReleaseTree(_));
+    // `release=<tree>`: the image is that release's (`ReleaseImage`): its
+    // kernel and system files are the tree's, byte for byte, its manifest
+    // the tree's release number and floor, its release.tar the tree.
+    let release_image = match extra.iter().find(|(f, _)| f.starts_with(RELEASE_PREFIX)) {
+        None => None,
+        Some(_) if release_tree => {
+            return Err(format!("{name}: a release tree is made from a build, not from a release"));
+        }
+        Some((f, _)) => {
+            let tree = if *f == RELEASE_IMAGE_FEED {
+                make_release_image_feeds(name.strip_prefix("test-").unwrap_or(name), release)?
+            } else {
+                PathBuf::from(&f[RELEASE_PREFIX.len()..])
+            };
+            Some(ReleaseImage::read(&tree, aarch64_image(name))?)
+        }
+    };
+    let owned_extra = release_image.as_ref().map(|r| r.modules_with(extra));
+    let extra: Vec<(&str, &str)> = match &owned_extra {
+        Some(m) => m.iter().map(|(f, d)| (f.as_str(), d.as_str())).collect(),
+        None => extra.to_vec(),
+    };
+    let extra = &extra[..];
+    let release_signing;
+    let signing = match &release_image {
+        Some(r) => {
+            release_signing = trust::Signing { release: r.release, floor: r.floor, ..*signing };
+            &release_signing
+        }
+        None => signing,
+    };
     let profile = if release { "release" } else { "debug" };
     let target = if aarch64_image(name) { KERNEL_TARGET_AARCH64 } else { KERNEL_TARGET };
     let mut kernel = target_dir().join(target).join(profile).join("kernel");
+    if let Some(r) = &release_image {
+        kernel = r.tree.join("boot/kernel");
+    }
     // `kernel=<path>`: another build of the kernel (a kernel hot swap
     // scenario's variant, `kernel_variant`).
     if let Some((path, _)) = extra.iter().find(|(f, _)| f.starts_with("kernel=")) {
@@ -6305,7 +6347,10 @@ fn make_iso_unchecked(
     for dir in [&efi_boot, &boot.join("limine")] {
         fs::create_dir_all(dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
     }
-    if release_tree {
+    if release_image.is_some() {
+        // The release's own file: a copy, not a strip of it.
+        copy(&kernel, &boot.join("kernel"))?;
+    } else if release_tree {
         copy_release_kernel(&kernel, &boot.join("kernel"))?;
     } else {
         copy_kernel(&kernel, &boot.join("kernel"))?;
@@ -6361,7 +6406,19 @@ fn make_iso_unchecked(
         // The release an installer copies (IN step 4), of the image's
         // architecture.
         if let Some(aarch64) = [false, true].into_iter().find(|&a| *file == release_tar(a)) {
-            make_release_tar(release, aarch64)?;
+            match &release_image {
+                // A release's image installs that release: its tree.
+                Some(r) if aarch64 == aarch64_image(name) => {
+                    pack_release_tar(&r.tree, &root().join(release_tar(aarch64)))?;
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{name}: the release is another machine's than {}",
+                        release_tar(aarch64)
+                    ));
+                }
+                None => make_release_tar(release, aarch64)?,
+            }
         }
         // A path ending in a slash is a directory tree, shipped as C:\<dir>
         // with its subdirectories: packed into one USTAR archive the kernel
@@ -6522,7 +6579,17 @@ fn make_iso_unchecked(
         "timeout: 0\nquiet: yes\n\n/gala-os\n    protocol: limine\n    path: boot():/boot/kernel\n{resolution}    cmdline: {cmdline}\n{modules}"
     );
     // R8: the manifest, the config's hashes, the enrolled executables.
-    trust::seal(&iso_root, &config, signing)?;
+    let sealed = trust::seal(&iso_root, &config, signing)?;
+    if let Some(r) = &release_image {
+        let n = check_release_image(&r.config, &sealed)
+            .map_err(|e| format!("{name}: not release {}'s image: {e}", r.release))?;
+        eprintln!(
+            "xtask: {name}: release {} (floor {}) of {}: its kernel and {n} system files are the release's, byte for byte",
+            r.release,
+            r.floor,
+            r.tree.display()
+        );
+    }
     if tree.is_some() {
         return Ok(iso_root);
     }
@@ -17132,6 +17199,52 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP R8: the image as a feed's release, made as the
+        // downloadable image is (`iso --release-tree`; RELEASE_IMAGE_FEED):
+        // the release tree of a local feed's release 2 (`release-tree
+        // --feed`, `make_release_image_feeds`), whose kernel and system
+        // files the image carries byte for byte, whose release number its
+        // manifest says, and whose root and feed URL it ships. `gala
+        // system update check` with nothing given finds it current; from
+        // the feed one release later it fetches release 3 and the kernel
+        // stages it (no `handover=`: it stays staged).
+        name: "update_release_image",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=image",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 2 verified",
+            "update_test: image: release 2 runs and is current (the root and feed it ships)",
+            "update: release 3 staged by pid ",
+            "update: release 3 stays staged: this boot takes no handover requests",
+            "update_test: image: the next release, 3, is found and staged",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // update_release_image's image where the boot takes handover
+        // requests: `gala system update apply` from the feed one release
+        // later stages release 3 (a whole release tree, as release.yml
+        // publishes), the handover runs its kernel with gala.exe carried
+        // across, and the updater checks and commits it over the image's
+        // release 2 (the disk's floor stays 2: the boot files' release).
+        name: "update_release_image_handover",
+        cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
+                  args=system%20update%20apply%20--feed%20http://10.0.2.100/next/,image_after",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 2 verified",
+            "update: release 3 staged by pid ",
+            "asked for the handover to release 3",
+            "handover: generation 1 (from generation 0)",
+            "manifest: release 3 verified (handed over to by an update",
+            "handover: resumed process gala.exe",
+            "update: release 3 checked by pid ",
+            "highest release seen 3 (was ",
+            "update_test: image_after: release 3 runs and is committed over the image's release 2",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
         // handover_net_test on its own (as on Windows, run-all.ps1): its
         // `self` thread plays the client over loopback, with no handover
         // allowed (the answer to `handover` says so).
@@ -22666,6 +22779,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_refused_floor", "update"),
     ("update_staged", "update"),
     ("update_handover", "update"),
+    ("update_release_image", "update_release_image"),
+    ("update_release_image_handover", "update_release_image"),
     ("procsec_lx", "procsec_test"),
     ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
@@ -32428,12 +32543,16 @@ const HOST_PAGE_SCENARIOS: &[&str] = &[
     "update_refused_floor",
     "update_staged",
     "update_handover",
+    "update_release_image",
+    "update_release_image_handover",
 ];
 
-/// The scenarios of gala's updater (user/update_test, ROADMAP R8): their
-/// image ships UPDATE_ROOT as the updater's trusted root, and serve-page
-/// serves their feeds (`feed::update_feeds`, made with the image) at
-/// `http://10.0.2.100/<feed>/`.
+/// The scenarios of gala's updater (user/update_test, ROADMAP R8):
+/// serve-page serves their feeds at `http://10.0.2.100/<feed>/`, made with
+/// the image: `feed::update_feeds` (the image ships UPDATE_ROOT as the
+/// updater's trusted root), or for the release image scenarios
+/// `make_release_image_feeds` (the image is the feed's release, its root
+/// and URL its own).
 const UPDATE_SCENARIOS: &[&str] = &[
     "update_refused_expired",
     "update_refused_keys",
@@ -32443,6 +32562,8 @@ const UPDATE_SCENARIOS: &[&str] = &[
     "update_refused_floor",
     "update_staged",
     "update_handover",
+    "update_release_image",
+    "update_release_image_handover",
 ];
 
 /// The root the update scenarios' images ship (their feeds' first root;
@@ -33186,6 +33307,18 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         // The updater's handover and commit (user/update_test).
         name: "update_handover",
         size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // The updater's handover and commit over a release image
+        // (user/update_test): C: holds the store, which takes all of
+        // release 3's files.
+        name: "update_release_image_handover",
+        size: 128 << 20,
         host_mib: None,
         setup: |_| {},
         check: |_| Ok(()),
@@ -34246,13 +34379,17 @@ fn release_image_name(aarch64: bool) -> &'static str {
     if aarch64 { "gala-aarch64-release" } else { "release" }
 }
 
+/// One writer of a release tar at a time (their paths are shared).
+static RELEASE_TAR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Makes the release tar of that architecture (`release_tar`) from the
 /// built kernel and DLLs (a boot test or `iso` has built them): the tree
-/// `make_iso_unchecked` stages for a release, packed by tar (ustar,
-/// sorted, owner 0).
+/// `make_iso_unchecked` stages for a release, release 1 with the
+/// building machine's key and no updater configuration, packed by
+/// `pack_release_tar`. A release's own image packs its tree instead
+/// (`ReleaseImage`).
 fn make_release_tar(release: bool, aarch64: bool) -> Result {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = RELEASE_TAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tar = release_tar(aarch64);
     let out = root().join(tar);
     let dir = out.with_file_name("tree");
@@ -34266,19 +34403,251 @@ fn make_release_tar(release: bool, aarch64: bool) -> Result {
         &trust::DEFAULT,
         Output::ReleaseTree(&dir),
     )?;
+    pack_tree_tar(&dir, &out)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The release tree `tree` as the installer's `release.tar` at `out`:
+/// every file of it, as it is (`--release-tree`: the tree the feed
+/// published).
+fn pack_release_tar(tree: &Path, out: &Path) -> Result {
+    let _guard = RELEASE_TAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    pack_tree_tar(tree, out)
+}
+
+/// Packs the directory `dir` into the tar `out` (ustar, sorted, owner 0:
+/// the same tree gives the same bytes).
+fn pack_tree_tar(dir: &Path, out: &Path) -> Result {
+    if let Some(d) = out.parent() {
+        fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
+    }
     run_quiet(
         Command::new("tar")
             .args(["--format=ustar", "--owner=0", "--group=0", "--numeric-owner", "--sort=name"])
             .arg("-C")
-            .arg(&dir)
+            .arg(dir)
             .arg("-cf")
-            .arg(&out)
+            .arg(out)
             .arg("."),
     )?;
-    let _ = fs::remove_dir_all(&dir);
-    let size = fs::metadata(&out).map_or(0, |m| m.len());
-    eprintln!("xtask: {tar}: the release tree, {} MiB", size >> 20);
+    let size = fs::metadata(out).map_or(0, |m| m.len());
+    eprintln!("xtask: {}: the release tree {}, {} MiB", out.display(), dir.display(), size >> 20);
     Ok(())
+}
+
+/// The boot module entry `release=<tree>`: the image is the release in
+/// `<tree>` (a `release-tree` output, `ReleaseImage`). `cargo xtask iso
+/// --release-tree <tree>` makes the downloadable image so.
+const RELEASE_PREFIX: &str = "release=";
+/// The scenarios' form of it: the release of the scenario's own local
+/// feed (`make_release_image_feeds`).
+const RELEASE_IMAGE_FEED: &str = "release=feed";
+
+/// An image made as a release's (`release=<tree>`, ARCHITECTURE "The
+/// update feed": the downloadable image is the feed's latest release).
+/// What it takes from the tree: the kernel and every boot module of the
+/// release (the system DLLs, the root store, the fonts, the updater's
+/// root and feed URL), copied as they are, in place of the image's own
+/// builds of them; the release number and floor of the tree's manifest,
+/// which the image's own manifest says too (it lists the image's other
+/// files beside the release's: its programs, `release.tar`); and the
+/// tree itself as `release.tar`. `check_release_image` checks the image
+/// once sealed.
+struct ReleaseImage {
+    tree: PathBuf,
+    release: u64,
+    floor: u64,
+    /// The tree's sealed CD config (`boot/limine/limine.conf`).
+    config: String,
+}
+
+impl ReleaseImage {
+    /// The release in `tree`, for an image of that machine.
+    fn read(tree: &Path, aarch64: bool) -> Result<ReleaseImage> {
+        let tree = fs::canonicalize(tree).map_err(|e| format!("{}: {e}", tree.display()))?;
+        let efi = tree.join("EFI/BOOT").join(limine_efi(aarch64));
+        if !efi.is_file() {
+            return Err(format!(
+                "{}: not a release tree of this image's machine (no {})",
+                tree.display(),
+                efi.display()
+            ));
+        }
+        let conf = tree.join("boot/limine/limine.conf");
+        let config = fs::read_to_string(&conf).map_err(|e| format!("{}: {e}", conf.display()))?;
+        let path = tree.join("boot/gala.manifest");
+        let (release, floor) = match fs::read(&path) {
+            Ok(bytes) => {
+                let (key, source) = trust::release_key()?;
+                let m = manifest::verify(&bytes, &key.pk).map_err(|e| {
+                    format!(
+                        "{}: refused with the release key from {source}: {e} (the image's kernel would refuse its manifest too)",
+                        path.display()
+                    )
+                })?;
+                (m.release, m.floor)
+            }
+            // An unsigned build's tree has none, and its image none either.
+            Err(_) if trust::unsigned() => (1, 1),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        Ok(ReleaseImage { tree, release, floor, config })
+    }
+
+    /// `extra` with the release's boot modules (each by its path in the
+    /// tree) in place of the image's own entries for the same file in the
+    /// same directory, and without the `release=` entry.
+    fn modules_with(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let ours = sealed_modules(&self.config).1;
+        let ours: Vec<(String, String)> = ours
+            .into_iter()
+            .filter(|m| m.string != "manifest")
+            .map(|m| (self.tree.join("boot").join(&m.path).display().to_string(), m.string))
+            .collect();
+        let same = |file: &str, dir: &str| {
+            ours.iter().any(|(path, string)| {
+                string == dir && module_file_name(file) == module_file_name(path)
+            })
+        };
+        let mut out: Vec<(String, String)> = extra
+            .iter()
+            .filter(|(f, d)| !f.starts_with(RELEASE_PREFIX) && !same(f, d))
+            .map(|(f, d)| (f.to_string(), d.to_string()))
+            .collect();
+        out.extend(ours);
+        out
+    }
+}
+
+/// A boot module of a sealed limine.conf: its path under `/boot/`, its
+/// module string (empty: none) and its BLAKE2B.
+#[derive(Debug, PartialEq, Eq)]
+struct SealedModule {
+    path: String,
+    string: String,
+    hash: String,
+}
+
+/// A sealed limine.conf's kernel BLAKE2B and boot modules.
+fn sealed_modules(config: &str) -> (Option<String>, Vec<SealedModule>) {
+    let mut kernel = None;
+    let mut modules: Vec<SealedModule> = Vec::new();
+    for line in config.lines().map(str::trim) {
+        let hashed = |rest: &str| {
+            let (path, hash) = rest.split_once('#').unwrap_or((rest, ""));
+            (path.trim_start_matches('/').trim_start_matches("boot/").to_string(), hash.to_string())
+        };
+        if let Some(rest) = line.strip_prefix("path: boot():") {
+            kernel = Some(hashed(rest).1);
+        } else if let Some(rest) = line.strip_prefix("module_path: boot():") {
+            let (path, hash) = hashed(rest);
+            modules.push(SealedModule { path, string: String::new(), hash });
+        } else if let Some(s) = line.strip_prefix("module_string: ")
+            && let Some(m) = modules.last_mut()
+        {
+            m.string = s.to_string();
+        }
+    }
+    (kernel, modules)
+}
+
+/// Checks a release image's sealed config (`image`) against its
+/// release's (`release`): the same kernel, and every boot module of the
+/// release (but its manifest) there with the same module string and
+/// BLAKE2B, and no other file of that name in that directory. How many
+/// modules matched. What Limine then checks at every boot is what the
+/// feed published.
+fn check_release_image(release: &str, image: &str) -> Result<usize> {
+    let (kernel, theirs) = sealed_modules(release);
+    let (image_kernel, ours) = sealed_modules(image);
+    if kernel.is_none() || kernel != image_kernel {
+        return Err(format!(
+            "its kernel (BLAKE2B {}) is not the release's ({})",
+            image_kernel.as_deref().unwrap_or("none"),
+            kernel.as_deref().unwrap_or("none")
+        ));
+    }
+    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut n = 0;
+    for m in theirs.iter().filter(|m| m.string != "manifest") {
+        let found: Vec<&SealedModule> = ours
+            .iter()
+            .filter(|o| o.string == m.string && name(&o.path) == name(&m.path))
+            .collect();
+        if found.is_empty() {
+            return Err(format!("the release's {} (to {:?}) is not in it", m.path, m.string));
+        }
+        if let Some(o) = found.iter().find(|o| o.hash != m.hash) {
+            return Err(format!(
+                "its {} (to {:?}) is not the release's {} (BLAKE2B {} against {})",
+                o.path, m.string, m.path, o.hash, m.hash
+            ));
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// The feeds' URL as the update scenarios' guests reach them (`xtask
+/// serve-page`, XTASK_SERVE_FEED).
+const SCENARIO_FEEDS_URL: &str = "http://10.0.2.100/";
+
+/// Makes the local feeds of scenario `scenario` (`update_release_image`,
+/// `update_release_image_handover`: user/update_test) under
+/// `update_feed_dir`, as release.yml makes the live one, and returns the
+/// release tree its image is made from (`RELEASE_IMAGE_FEED`):
+/// - `feeds/live`: release 1 (the first publish, which writes root 1: a
+///   tree of the kernel alone, as `feed::update_feeds`' are), then release
+///   2, the tree `release-tree --feed` makes against it with the feed's
+///   URL as the guest reaches it (`trees/image`: the image's release;
+///   `stage_release_tree`, from the boot test's build);
+/// - `feeds/next`: that feed one publish later, release 3 (`release-tree
+///   --feed` against it: the same build, so its kernel is release 2's,
+///   and the handover is to the same kernel, as `update_handover`'s).
+///
+/// Every publish is `feed publish`'s, the manifest checked, with the test
+/// feed keys; every tree is signed with the release key
+/// (`trust::release_key`).
+fn make_release_image_feeds(scenario: &str, release: bool) -> Result<PathBuf> {
+    let dir = update_feed_dir(scenario);
+    let _ = fs::remove_dir_all(&dir);
+    let (live, next) = (dir.join("feeds/live"), dir.join("feeds/next"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    let first = dir.join("trees/first");
+    fs::create_dir_all(first.join("boot")).map_err(|e| format!("creating {first:?}: {e}"))?;
+    let profile = if release { "release" } else { "debug" };
+    let kernel = target_dir().join(KERNEL_TARGET).join(profile).join("kernel");
+    copy_release_kernel(&kernel, &first.join("boot/kernel"))?;
+    trust::release_manifest(&first, 1, 1, &trust::release_key()?.0)?;
+    feed::publish_test_release(&first, &live, now)?;
+    let image = dir.join("trees/image");
+    let url = format!("{SCENARIO_FEEDS_URL}live/");
+    stage_release_tree(release, false, &image, Some((&live, &url)))?;
+    feed::publish_test_release(&image, &live, now)?;
+    let mut files = Vec::new();
+    tree_files(&live, Path::new(""), &mut files)?;
+    fs::create_dir_all(&next).map_err(|e| format!("creating {next:?}: {e}"))?;
+    for f in &files {
+        let (from, to) = (live.join(f), next.join(f));
+        if from.is_dir() {
+            fs::create_dir_all(&to).map_err(|e| format!("creating {to:?}: {e}"))?;
+        } else {
+            copy(&from, &to)?;
+        }
+    }
+    let later = dir.join("trees/next");
+    let url = format!("{SCENARIO_FEEDS_URL}next/");
+    stage_release_tree(release, false, &later, Some((&next, &url)))?;
+    feed::publish_test_release(&later, &next, now)?;
+    eprintln!(
+        "xtask: {scenario}: feeds live (releases 1 and 2) and next (release 3) in {}; the image is release 2's",
+        dir.display()
+    );
+    Ok(image)
 }
 
 /// Disk-boot scenarios whose disk xtask lays out (`boot_disk`); the others
@@ -38834,10 +39203,12 @@ fn release_tree_cli(release: bool, args: &[String]) -> Result {
 }
 
 /// What a release tree ships for the updater (`gala system update`,
-/// ARCHITECTURE "The updater"), written by `release_tree --feed`: the
-/// feed's latest root (the updater's first trust) and the feed's URL.
-const RELEASE_UPDATE_ROOT: &str = "target/update-release/update-root.json";
-const RELEASE_UPDATE_FEED: &str = "target/update-release/update-feed.txt";
+/// ARCHITECTURE "The updater"), written by `release_tree --feed` into a
+/// directory of the tree's own beside it (`<tree>.updater`: two trees
+/// made at once, as the release image scenarios' are, never share one):
+/// the feed's latest root (the updater's first trust) and the feed's URL.
+const RELEASE_UPDATE_ROOT: &str = "update-root.json";
+const RELEASE_UPDATE_FEED: &str = "update-feed.txt";
 
 /// The release a tree made against `feed` is (its latest release + 1, or
 /// 1 for an empty feed) and its rollback floor: the release itself, so a
@@ -38886,21 +39257,45 @@ fn release_tree(release: bool, aarch64: bool, dir: &Path, feed: Option<(&Path, &
         }
         run_cmd(&mut cmd)?;
     }
+    stage_release_tree(release, aarch64, dir, feed)
+}
+
+/// `release_tree` from what is built already: the tree staged from the
+/// built kernel and DLLs. A boot test's images use it (the release image
+/// scenarios' feeds), since a build there would rewrite the kernel file
+/// (`drop_debug_relocations`, in place) while other images copy it.
+fn stage_release_tree(
+    release: bool,
+    aarch64: bool,
+    dir: &Path,
+    feed: Option<(&Path, &str)>,
+) -> Result {
+    if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{}: not empty (release-tree writes a new tree)", dir.display()));
+    }
     let mut modules = system_modules();
     let mut signing = trust::DEFAULT;
+    let updater_files;
     if let Some((feed, url)) = feed {
         signing = next_release(feed)?;
         let root_file = feed::latest_root(feed)?
             .ok_or_else(|| format!("{}: an empty feed has no root to ship", feed.display()))?;
-        let out = root().join(RELEASE_UPDATE_ROOT);
-        if let Some(d) = out.parent() {
-            fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
-        }
+        let dir_name = dir.file_name().map_or("tree".into(), |n| n.to_string_lossy());
+        let updater = dir.with_file_name(format!("{dir_name}.updater"));
+        let _ = fs::remove_dir_all(&updater);
+        fs::create_dir_all(&updater).map_err(|e| format!("creating {updater:?}: {e}"))?;
+        let out = updater.join(RELEASE_UPDATE_ROOT);
         fs::write(&out, &root_file).map_err(|e| format!("writing {out:?}: {e}"))?;
-        let url_file = root().join(RELEASE_UPDATE_FEED);
+        let url_file = updater.join(RELEASE_UPDATE_FEED);
         fs::write(&url_file, format!("{url}\n")).map_err(|e| format!("{url_file:?}: {e}"))?;
-        modules.push((RELEASE_UPDATE_ROOT, "Windows/System32/gala"));
-        modules.push((RELEASE_UPDATE_FEED, "Windows/System32/gala"));
+        // Absolute: a path with a slash is joined to the repository's.
+        let abs = |p: &Path| {
+            fs::canonicalize(p).map(|p| p.display().to_string()).map_err(|e| format!("{p:?}: {e}"))
+        };
+        updater_files = [abs(&out)?, abs(&url_file)?];
+        for file in &updater_files {
+            modules.push((file.as_str(), "Windows/System32/gala"));
+        }
         eprintln!(
             "xtask: release tree: release {} (floor {}), the next of {}; it ships the feed's \
              latest root and {url} for the updater",
@@ -39067,6 +39462,68 @@ mod release_tree_tests {
         assert!(iso.contains(&("testdll.dll", "gala")));
     }
 
+    /// A release tree's sealed config, as `seal` writes it.
+    const RELEASE_CONF: &str = "timeout: 0\nhash_mismatch_panic: yes\nquiet: yes\n\n/gala-os\n    \
+        protocol: limine\n    path: boot():/boot/kernel#k1\n    cmdline: net=dhcp\n    \
+        module_path: boot():/boot/ntdll.dll#n1\n    module_string: Windows/System32\n    \
+        module_path: boot():/boot/update-feed.txt#f1\n    module_string: Windows/System32/gala\n    \
+        module_path: boot():/boot/gala.manifest#m1\n    module_string: manifest\n";
+
+    /// An image made from that release: its kernel and system files are
+    /// the release's (wherever under boot/ they are), its own beside them.
+    #[test]
+    fn a_release_image_is_checked_against_its_release() {
+        let image = |kernel: &str, ntdll: &str, extra: &str| {
+            format!(
+                "timeout: 0\nhash_mismatch_panic: yes\n/gala-os\n    path: boot():/boot/kernel#{kernel}\n    \
+                 cmdline: run=hello.exe\n    module_path: boot():/boot/hello.exe#h1\n    \
+                 module_path: boot():/boot/windows_system32/ntdll.dll#{ntdll}\n    \
+                 module_string: Windows/System32\n{extra}    \
+                 module_path: boot():/boot/update-feed.txt#f1\n    module_string: Windows/System32/gala\n    \
+                 module_path: boot():/boot/gala.manifest#m2\n    module_string: manifest\n"
+            )
+        };
+        assert_eq!(check_release_image(RELEASE_CONF, &image("k1", "n1", "")), Ok(2));
+        let e = check_release_image(RELEASE_CONF, &image("k2", "n1", "")).unwrap_err();
+        assert!(e.contains("kernel"), "{e}");
+        let e = check_release_image(RELEASE_CONF, &image("k1", "n2", "")).unwrap_err();
+        assert!(e.contains("ntdll.dll") && e.contains("not the release's"), "{e}");
+        // Another ntdll.dll for System32 beside the release's.
+        let twice =
+            "    module_path: boot():/boot/ntdll.dll#n3\n    module_string: Windows/System32\n";
+        let e = check_release_image(RELEASE_CONF, &image("k1", "n1", twice)).unwrap_err();
+        assert!(e.contains("ntdll.dll"), "{e}");
+        let without = image("k1", "n1", "").replace("update-feed.txt", "other.txt");
+        let e = check_release_image(RELEASE_CONF, &without).unwrap_err();
+        assert!(e.contains("update-feed.txt") && e.contains("not in it"), "{e}");
+    }
+
+    /// The image's own builds of the release's files give way to the
+    /// tree's, by file name and directory; the rest stays.
+    #[test]
+    fn a_release_images_modules_are_the_trees() {
+        let r = ReleaseImage {
+            tree: PathBuf::from("/t"),
+            release: 2,
+            floor: 2,
+            config: RELEASE_CONF.into(),
+        };
+        let m = r.modules_with(&[
+            ("ntdll.dll", "Windows/System32"),
+            ("testdll.dll", "gala"),
+            ("ntdll.dll", "gala"),
+            (RELEASE_IMAGE_FEED, ""),
+        ]);
+        let has = |f: &str, d: &str| m.iter().any(|(a, b)| a == f && b == d);
+        assert!(has("/t/boot/ntdll.dll", "Windows/System32"));
+        assert!(has("/t/boot/update-feed.txt", "Windows/System32/gala"));
+        assert!(has("testdll.dll", "gala") && has("ntdll.dll", "gala"));
+        assert!(!has("ntdll.dll", "Windows/System32"));
+        assert!(!m.iter().any(|(f, d)| f.starts_with(RELEASE_PREFIX) || d == "manifest"));
+        assert_eq!(m.len(), 4);
+        assert_eq!(module_file_name(RELEASE_IMAGE_FEED), None);
+    }
+
     #[test]
     fn downloadable_images_and_the_release_ask_for_dhcp() {
         // A physical PC's network, or another hypervisor's, gives its
@@ -39203,11 +39660,16 @@ fn installer_modules(aarch64: bool) -> Vec<(&'static str, &'static str)> {
 }
 
 /// `cargo xtask iso [--arch x86_64|aarch64] [--name N] [--scenario S]
-/// [--file PATH[=DIR]]... [kernel cmdline...]`: a bootable hybrid ISO
+/// [--file PATH[=DIR]]... [--release-tree DIR] [kernel cmdline...]`: a
+/// bootable hybrid ISO
 /// (BIOS and UEFI; written as is to a USB stick, it boots too; aarch64's
 /// for UEFI, QEMU `virt`, DEMO_CMDLINE_AARCH64) with every program and DLL, `S`'s
 /// files, the host files given, and the command line (`S`'s, or
-/// DEMO_CMDLINE if none). Prints where it is.
+/// DEMO_CMDLINE if none). With `--release-tree`, the image is that
+/// release's (`ReleaseImage`: its kernel and system files, its release
+/// number, its updater configuration, and the tree as `release.tar`):
+/// the downloadable image, from the tree release.yml publishes. Prints
+/// where it is.
 fn iso(release: bool, args: &[String]) -> Result {
     let mut name: Option<String> = None;
     let mut cmdline = Vec::new();
@@ -39217,10 +39679,17 @@ fn iso(release: bool, args: &[String]) -> Result {
     // gala by default).
     let mut files: Vec<(String, String)> = Vec::new();
     let mut report = false;
+    let mut release_of: Option<String> = None;
     let mut it = args.iter().filter(|a| *a != "--release");
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--name" => name = Some(it.next().ok_or("--name needs a value")?.clone()),
+            // The release this image is (a `release-tree` output).
+            "--release-tree" => {
+                let dir = it.next().ok_or("--release-tree needs the tree's directory")?;
+                let full = fs::canonicalize(dir).map_err(|e| format!("{dir}: {e}"))?;
+                release_of = Some(format!("{RELEASE_PREFIX}{}", full.display()));
+            }
             // The hardware report image (README "First boot on hardware").
             "--report" => report = true,
             "--scenario" => scenario = Some(it.next().ok_or("--scenario needs a name")?.clone()),
@@ -39278,6 +39747,9 @@ fn iso(release: bool, args: &[String]) -> Result {
         }
     }
     modules.extend(files.iter().map(|(path, dir)| (path.as_str(), dir.as_str())));
+    if let Some(r) = &release_of {
+        modules.push((r.as_str(), ""));
+    }
     let path = make_iso(release, &format!("gala-{name}"), &cmdline.join(" "), &modules)?;
     println!("xtask: wrote {} (kernel command line: {})", path.display(), cmdline.join(" "));
     if aarch64 {
