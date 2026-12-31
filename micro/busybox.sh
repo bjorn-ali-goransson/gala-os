@@ -10,7 +10,8 @@
 #
 # Needs gcc, make, linux-libc-dev and musl-tools (or MUSL_GCC=<a compiler
 # for musl that finds the Linux headers>).
-# Usage: micro/busybox.sh [out]
+# Usage: micro/busybox.sh [out]; the source goes to <out>.tar.bz2, for
+# micro/package.sh.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/../target/micro/busybox}
@@ -54,4 +55,5 @@ done
 make -s -j2 CC="$cc" HOSTCC=gcc EXTRA_CFLAGS=-g0 EXTRA_LDFLAGS=-Wl,--build-id=none busybox >"$tmp/log" 2>&1 ||
 	{ cat "$tmp/log" >&2; exit 1; }
 cp busybox "$out"
+cp "$tmp/source.tar.bz2" "$out.tar.bz2"
 ls -l "$out"

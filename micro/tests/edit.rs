@@ -1,6 +1,6 @@
-//! Microsoft Edit on gala micro, on the screen a person sees. Its program
-//! is not in the repository: `GALA_EDIT_EXE` names one built from
-//! github.com/microsoft/edit; without it these tests say so and pass.
+//! Microsoft Edit on gala micro, on the screen a person sees. It is
+//! Microsoft's own file, programs/edit/edit.exe; `GALA_EDIT_EXE` names
+//! another one.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 #[path = "common/term.rs"]
@@ -24,7 +24,7 @@ fn run(pages: usize, args: &str, steps: &[Step]) -> Option<Run> {
 
 fn run_with(pages: usize, args: &str, files: &[(&str, &[u8])], steps: &[Step]) -> Option<Run> {
     let named = std::env::var_os("GALA_EDIT_EXE");
-    let path = named.unwrap_or_else(|| format!("{HERE}/../target/micro/edit.exe").into());
+    let path = named.unwrap_or_else(|| format!("{HERE}/programs/edit/edit.exe").into());
     let Ok(exe) = std::fs::read(&path) else {
         eprintln!("skipped: there is no {path:?} (GALA_EDIT_EXE)");
         return None;
