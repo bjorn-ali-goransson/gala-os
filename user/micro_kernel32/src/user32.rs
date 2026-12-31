@@ -1,6 +1,11 @@
-//! user32.dll with one window at a time on the monitor: a program's
-//! top-level window always has all of it, whatever size it asks for, with
-//! its menu bar in the first row. Messages, painting, timers and the focus
+//! user32.dll with one window at a time on the monitor. A top-level window
+//! that can be maximized (WS_MAXIMIZEBOX) always is, whatever size it asks
+//! for. One that cannot has the size it asks for, as on Windows: such a
+//! program draws that much and no more. If it has a sizing frame, its corner
+//! is dragged to the monitor's edge (`grow`), and it answers with the size
+//! it can fill. It stands in the middle, and the
+//! rest of the monitor has a window's colour (`surround`). The menu bar is
+//! the monitor's first row. Messages, painting, timers and the focus
 //! are Windows'; keys and the pointer come from the console (`input`), and
 //! the kernel draws (`gdi32`).
 
@@ -43,6 +48,9 @@ const WM_MOUSEMOVE: u32 = 0x200;
 
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_MAXIMIZEBOX: u32 = 0x1_0000;
+const CW_USEDEFAULT: i32 = i32::MIN;
+const WS_THICKFRAME: u32 = 0x4_0000;
 const WS_DISABLED: u32 = 0x800_0000;
 
 const CLASSES: usize = 6;
@@ -131,6 +139,8 @@ pub struct Gui {
     /// The last key's character, for TranslateMessage.
     char: u32,
     closed: bool,
+    /// Within `grow`.
+    growing: bool,
 }
 
 /// The state; the first call opens the monitor.
@@ -221,6 +231,27 @@ fn system_class(name: &[u8]) -> Option<Class> {
     Some(Class { name: [0; 40], proc, background })
 }
 
+/// Where a top-level window of that size stands: at whole characters of the
+/// monitor's font, so that a bitmap's tiles can be the screen's. None is
+/// larger than the monitor (Windows' largest tracking size).
+fn frame(style: u32, (width, height): (i32, i32)) -> Rect {
+    if style & WS_MAXIMIZEBOX != 0 {
+        return SCREEN;
+    }
+    let (width, height) = (width.clamp(0, SCREEN.right), height.clamp(0, SCREEN.bottom));
+    let left = (SCREEN.right - width) / 2 & !7;
+    Rect::new(left, 0, left + width, height)
+}
+
+/// The monitor around a top-level window, in a window's colour.
+fn surround(r: Rect) {
+    let dc = screen((0, 0), SCREEN);
+    let face = GetSysColor(15) as i32;
+    dc.fill(Rect::new(0, 0, r.left, SCREEN.bottom), face);
+    dc.fill(Rect::new(r.right, 0, SCREEN.right, SCREEN.bottom), face);
+    dc.fill(Rect::new(r.left, r.bottom, r.right, SCREEN.bottom), face);
+}
+
 /// A window's client area on the screen.
 fn client(h: Handle) -> Rect {
     let Some(w) = object::<Window>(h) else { return Rect::default() };
@@ -291,7 +322,8 @@ pub unsafe extern "system" fn CreateWindowExA(
     let rect = if child {
         Rect::new(x, y, x.saturating_add(width.max(0)), y.saturating_add(height.max(0)))
     } else {
-        SCREEN
+        let size = if width == CW_USEDEFAULT { (i32::MAX, i32::MAX) } else { (width, height) };
+        frame(style, size)
     };
     let h = insert(Window {
         proc: class_of.proc,
@@ -366,10 +398,41 @@ pub extern "system" fn DestroyWindow(h: Handle) -> Bool {
     TRUE
 }
 
-/// WM_SIZE of a window that fills the monitor.
+/// Drags a window's corner as far as the monitor goes, as a person would:
+/// WM_SIZING lets the program change the size to one it likes. The mouse
+/// moves on after the size has come to rest, so a program may place what is
+/// in the window by the size the last message left (Mines does).
+fn grow(h: Handle) {
+    const WM_SIZING: u32 = 0x214;
+    const WM_ENTERSIZEMOVE: u32 = 0x231;
+    const WM_EXITSIZEMOVE: u32 = 0x232;
+    const WMSZ_BOTTOMRIGHT: usize = 8;
+    let sizes =
+        |w: &&mut Window| w.style & (WS_CHILD | WS_MAXIMIZEBOX | WS_THICKFRAME) == WS_THICKFRAME;
+    if g().growing || object::<Window>(h).filter(sizes).is_none() {
+        return;
+    }
+    g().growing = true;
+    SendMessageA(h, WM_ENTERSIZEMOVE, 0, 0);
+    for _ in 0..8 {
+        let mut r = SCREEN;
+        SendMessageA(h, WM_SIZING, WMSZ_BOTTOMRIGHT, (&raw mut r) as isize);
+        let before = object::<Window>(h).map(|w| w.rect);
+        let size = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+        SetWindowPos(h, 0, 0, 0, size.0, size.1, 4);
+        if object::<Window>(h).map(|w| w.rect) == before {
+            break;
+        }
+    }
+    SendMessageA(h, WM_EXITSIZEMOVE, 0, 0);
+    g().growing = false;
+}
+
+/// WM_SIZE, with SIZE_MAXIMIZED for a window that fills the monitor.
 fn sized(h: Handle) {
     let r = area(h);
-    let maximized = object::<Window>(h).is_some_and(|w| w.style & WS_CHILD == 0);
+    let maximized = object::<Window>(h)
+        .is_some_and(|w| w.style & (WS_CHILD | WS_MAXIMIZEBOX) == WS_MAXIMIZEBOX);
     let l = (r.right & 0xffff | r.bottom << 16) as isize;
     SendMessageA(h, WM_SIZE, 2 * usize::from(maximized), l);
 }
@@ -393,6 +456,8 @@ pub extern "system" fn ShowWindow(h: Handle, how: i32) -> Bool {
     if top {
         SendMessageA(h, WM_ACTIVATE, 1, 0);
         SetFocus(h);
+        grow(h);
+        surround(client(h));
         DrawMenuBar(h);
     }
     if first {
@@ -419,8 +484,8 @@ pub extern "system" fn SetForegroundWindow(h: Handle) -> Bool {
     object::<Window>(h).is_some().into()
 }
 
-/// A top-level window stays as large as the monitor; a child goes where it
-/// is told.
+/// A child goes where it is told; a top-level window has its place from its
+/// size (`frame`).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetWindowPos(
     h: Handle,
@@ -432,21 +497,26 @@ pub extern "system" fn SetWindowPos(
     flags: u32,
 ) -> Bool {
     let Some(w) = object::<Window>(h) else { return fail(1400) };
-    if w.style & WS_CHILD != 0 {
-        let (old, parent) = (w.rect, w.parent);
-        let (mut at, mut size) = ((x, y), (width.max(0), height.max(0)));
-        if flags & 2 != 0 {
-            at = (old.left, old.top);
-        }
-        if flags & 1 != 0 {
-            size = (old.right - old.left, old.bottom - old.top);
-        }
-        w.rect = Rect::new(at.0, at.1, at.0 + size.0, at.1 + size.1);
-        if w.rect != old {
-            let new = w.rect;
-            sized(h);
+    let (old, child) = (w.rect, w.style & WS_CHILD != 0);
+    let mut size = (width.max(0), height.max(0));
+    if flags & 1 != 0 {
+        size = (old.right - old.left, old.bottom - old.top);
+    }
+    let at = if flags & 2 != 0 { (old.left, old.top) } else { (x, y) };
+    let new = Rect::new(at.0, at.1, at.0.saturating_add(size.0), at.1.saturating_add(size.1));
+    w.rect = if child { new } else { frame(w.style, size) };
+    let new = w.rect;
+    if new != old {
+        let parent = w.parent;
+        sized(h);
+        if child {
             invalidate(parent, old, true);
             invalidate(parent, new, true);
+        } else if is_visible(h) {
+            surround(client(h));
+            DrawMenuBar(h);
+            invalidate(h, area(h), true);
+            grow(h);
         }
     }
     if flags & 0xc0 != 0 {
@@ -475,7 +545,12 @@ pub unsafe extern "system" fn GetClientRect(h: Handle, out: *mut Rect) -> Bool {
 pub unsafe extern "system" fn GetWindowRect(h: Handle, out: *mut Rect) -> Bool {
     let top = object::<Window>(h).is_some_and(|w| w.style & WS_CHILD == 0);
     // SAFETY: the caller's RECT.
-    unsafe { tell(h, out, || if top { SCREEN } else { client(h) }) }
+    unsafe {
+        tell(h, out, || match object::<Window>(h) {
+            Some(w) if top => w.rect,
+            _ => client(h),
+        })
+    }
 }
 
 /// A window has no frame here: only its menu bar is more than the client
