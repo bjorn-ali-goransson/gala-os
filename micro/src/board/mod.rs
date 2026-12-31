@@ -531,14 +531,7 @@ fn run_windows(
     let status = kernel.run(program.name, program.file).status;
     let mut lost = false;
     kernel.written(|path, size, read| lost |= name == Some(path) && !keep(files, path, size, read));
-    typist.rest();
-    if !run.keys.is_empty() {
-        let keys = run.keys.iter().map(|k| k.1);
-        for (keys, ms) in core::iter::once(&b"(start)"[..]).chain(keys).zip(typist.times()) {
-            log!("{}: worked {ms} ms for {}", program.name, keys.escape_ascii());
-        }
-    }
-    say_end(program.name, &typist);
+    say_end(program.name, run.keys, &mut typist);
     if lost {
         log!("{}: no room to keep {}", program.name, name.unwrap_or(""));
         return 1;
@@ -552,8 +545,16 @@ fn script<'a, P: Platform>(board: &'a mut P, keys: &'static [Step<'static>]) -> 
     if cfg!(feature = "demo") { script.hands_over(demo::PATIENCE) } else { script }
 }
 
-/// What the script did not do itself.
-fn say_end<P: Platform>(name: &str, script: &Script<'_, P>) {
+/// How long the program worked for each of the script's keys, and what the
+/// script did not do itself.
+fn say_end<P: Platform>(name: &str, keys: &[Step<'_>], script: &mut Script<'_, P>) {
+    script.rest();
+    if !keys.is_empty() {
+        let keys = keys.iter().map(|k| k.1);
+        for (keys, ms) in core::iter::once(&b"(start)"[..]).chain(keys).zip(script.times()) {
+            log!("{name}: worked {ms} ms for {}", keys.escape_ascii());
+        }
+    }
     let (person, given_up) = script.end();
     if person {
         log!("{name}: a person typed, and the script stopped");
@@ -596,7 +597,7 @@ fn run_linux(
     let name = run.args.first().unwrap_or(&program.name);
     let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
     let status = linux::run(pool, code, &mut typist, files, &start).status;
-    say_end(name, &typist);
+    say_end(name, run.keys, &mut typist);
     status
 }
 

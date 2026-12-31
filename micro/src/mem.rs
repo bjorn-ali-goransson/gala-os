@@ -35,7 +35,7 @@ const KUSER: u32 = 0x7ffe0;
 pub const MAX_FRAMES: usize = 128;
 const MAX_SEGS: usize = 64;
 /// Few: `Near` answers before it.
-const TLB: usize = 8;
+const TLB: usize = 32;
 /// Pages whose bytes are at hand for reads, and for writes (`Near`).
 const NEAR: usize = 8;
 

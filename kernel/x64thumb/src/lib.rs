@@ -67,7 +67,7 @@ const HEADS: usize = 512;
 const TOGETHER: u8 = 4;
 const SEEN: usize = 1024;
 /// Code is translated when it is come to for the time after this many.
-const COLD: u8 = 3;
+const COLD: u8 = 2;
 
 /// The platform: the interpreter's, and what generated code needs of it.
 pub trait Host: Local {
@@ -543,7 +543,8 @@ fn decode<H: Host>(bus: &mut H, rip: u64, most: usize, whole: bool) -> Option<us
     let (mut n, mut wides) = (0, 0);
     let mut at = rip;
     while n < most && at >> 32 == rip >> 32 && at >> 48 == 0 {
-        let d = decode_at(bus, at);
+        // (The interpreter ran it a moment ago.)
+        let d = bus.cached(at).copied().unwrap_or_else(|| decode_at(bus, at));
         let f = d.fields();
         if f.len == 0 {
             break;

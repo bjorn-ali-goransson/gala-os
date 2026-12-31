@@ -45,11 +45,11 @@ pub mod vt;
 /// refuses a build where they, or the stack that is left, do not fit): those
 /// the cache of decoded instructions (`mem::CACHED`) and the translator
 /// (`jit::Jit`) leave. The RP2350
-/// gives 11 more for the interpreter's inner loop, which its flash is too
+/// gives 10 more for the interpreter's inner loop, which its flash is too
 /// slow for (micro/rp2350/hot.ld), and 4 for a monitor (`vt`, `dvi`): its
 /// text, its font, two lines of its picture and what draws them. A
 /// Bluetooth keyboard (`ble`) takes one.
-pub const BOARD_PAGES: usize = (if cfg!(feature = "rp2350") { 112 } else { 123 })
+pub const BOARD_PAGES: usize = (if cfg!(feature = "rp2350") { 113 } else { 123 })
     - (if cfg!(feature = "dvi") { 4 } else { 0 })
     - (if cfg!(feature = "bluetooth") { 1 } else { 0 })
     - (size_of::<mem::CodeCache>() + size_of::<jit::Jit>()).div_ceil(mem::PAGE);
