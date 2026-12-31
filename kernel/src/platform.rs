@@ -338,6 +338,15 @@ impl Firmware for Kernel {
         }
         crate::arch::power::power_off()
     }
+    fn power_status() -> crate::nt::platform::PowerStatus {
+        // The firmware's AC adapters and batteries (`_PSR`, `_BST`).
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::power_status()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        crate::nt::platform::PowerStatus::default()
+    }
     fn firmware_variables() -> bool {
         crate::arch::efi::available()
     }

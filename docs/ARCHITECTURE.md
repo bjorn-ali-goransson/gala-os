@@ -3238,6 +3238,14 @@ does and chapter 20 for the encoding.
   GSI as it stands, or a link device's interrupt from its `_CRS`, after
   choosing the first of its `_PRS` with `_SRS` when it has none (6.2.16,
   6.4.2.1 and 6.4.3.6 for the IRQ and Extended Interrupt descriptors).
+- **Power devices** (`power.rs`, chapters 9 and 10): `battery_info`
+  reads `_BIX` (its revision first) or else `_BIF` into one shape
+  (unit, design and last-full capacities, design voltage, warning and
+  low), `battery_status` `_BST` (state, rate, remaining, voltage),
+  `power_source` an adapter's `_PSR`, `lid_open` `_LID`; a package of
+  the wrong shape is a `WrongType` error with its place. Host-tested on
+  gala's own SSDT (`fixtures/power.asl`), which the boot scenarios give
+  QEMU too.
 - **Limits** (`Limits`, per evaluation): 2,000,000 steps, 32 nested
   terms, 10 nested calls, 100,000 iterations of one While, a Sleep of at
   most 2 s and a Stall of at most 1 ms (a longer one is cut to that). An
@@ -3354,11 +3362,67 @@ routing (`acpi` boot phase).
   gala-um and the browser answer STATUS_NOT_SUPPORTED. No program is
   asked whether it may end (WM_QUERYENDSESSION) and none is ended first:
   what is not written to C: by then is lost, as at a power cut.
+- **Events** (`acpi/events.rs`, chapter 5's ACPI Event Programming
+  Model): after the devices are initialized the thread finds the power
+  devices (batteries PNP0C0A, AC adapters ACPI0003, lids PNP0C0D,
+  control-method power and sleep buttons PNP0C0C/PNP0C0E: one `acpi:
+  power devices:` line, each lid's `_LID` logged) and `\_GPE`'s
+  `_Lxx`/`_Exx` methods; every GPE is disabled and its status cleared,
+  then those with a method enabled; the fixed power button's PWRBTN_EN
+  set (unless the FADT's PWR_BUTTON flag says it is a control-method
+  device); the SCI routed (x86-64: `ioapic::route_sci`, SCI_INT through
+  the MADT's override for that ISA interrupt, else level and active low
+  as 5.2.9 has it; shareable). The SCI's interrupt only marks it pending
+  and wakes the thread; its level line stays masked until the thread
+  has read PM1 status against PM1 enable and each GPE0 status against
+  its enable, cleared what fired (an edge GPE before its `_Exx`, a level
+  one after its `_Lxx`), logged each (`acpi: SCI: ...`), and handled the
+  Notify operations they made. A hardware-reduced machine (aarch64
+  virt) has no PM1 or GPE0 blocks: the devices are found and read, no
+  SCI is routed.
+- **Notify** (`events::notifications`, after the boot's `_INI`s, each
+  SCI and each power request): each one logged with its device and what
+  the value means for it (`acpi: Notify(\_SB_.LID0, 0x80): the lid's
+  status changed`). A battery's or AC adapter's re-reads the power
+  status; a lid's reads `_LID` (closed: Windows' default is to sleep,
+  which gala cannot yet, S3: logged, nothing done); a control-method
+  power button's 0x80 is a press.
+- **The power button**: the fixed event's PWRBTN_STS or the device's
+  Notify takes Windows' default action, shutting down
+  (`nt::power::power_button`): on a `shutdown` kernel thread (the acpi
+  thread, which turning off needs, must not wait for itself), C: written
+  back, the `shutdown` event (`"by":"power button"`), then S5 as
+  NtShutdownSystem's (`nt::power::shut_down`, which both share).
+- **The power status** (`acpi::power_status`, `Request::Power`: read
+  again on the acpi thread each time a program asks): every AC
+  adapter's `_PSR`, every battery whose `_STA` says one is present, its
+  `_BIX` (else `_BIF`; chapter 10's Control Method Batteries) and its
+  `_BST`, mAh converted to mWh with the design voltage, summed over the
+  batteries; with no adapter, on AC unless a battery discharges. It is
+  `nt::platform::PowerStatus` (the default without AML: AC, no battery),
+  which NtPowerInformation's SystemBatteryState (`nt/power_calls.rs`,
+  gala's number 0x7f7a until verified) gives as the documented
+  SYSTEM_BATTERY_STATE (AcOnLine, BatteryPresent, Charging,
+  Discharging, MaxCapacity, RemainingCapacity in mWh, Rate in mW,
+  negative while discharging, EstimatedTime in seconds, the low and
+  warning alerts; another level is STATUS_NOT_IMPLEMENTED, logged once).
+  powrprof's CallNtPowerInformation(SystemBatteryState) passes it on;
+  kernel32's GetSystemPowerStatus turns it into SYSTEM_POWER_STATUS
+  (the percent of the last full charge; BatteryFlag high above 66, low
+  below 33, low and critical below 5, charging; 128 with no battery; the
+  life times while discharging on battery, the full one scaled from the
+  remaining, -1 otherwise). The desktop's taskbar shows no battery yet.
 - **Limits**: one interpreter, loaded once (no Load/LoadTable, no
   tables added later); devices behind PCI-to-PCI bridges are not routed
   (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
   bridge swizzle); a PCI segment other than 0 is refused; aarch64's
-  routes are read but no driver takes a GIC line from them.
+  routes are read but no driver takes a GIC line from them; no
+  embedded controller (an EC's region is refused, so a laptop's
+  battery, whose `_BST` reads the EC, answers with an error); a GPE
+  block 1 is not read; no sleep (S3) for the lid or the sleep button;
+  a hardware-reduced machine's events come through its Generic Event
+  Device (ACPI0013: `_CRS`'s interrupts, `_EVT`), which is not wired, so
+  aarch64 virt's power button (PNP0C0C, found) does nothing.
 
 ## UEFI runtime services
 
@@ -8974,7 +9038,7 @@ ntdll imports.
   GetActive/MaximumProcessorCount, GetTempFileName, WaitOnAddress and
   WakeByAddress* (over ntdll's `address_wait.rs`: waiters on a list,
   one keyed event, a node's address as key), InitOnceBegin/Complete,
-  FlsGetValue2/TlsGetValue2, GetSystemPowerStatus (AC, no battery), DPI
+  FlsGetValue2/TlsGetValue2, GetSystemPowerStatus (the firmware's AC adapters and batteries: "ACPI in the kernel"), DPI
   and priority-boost queries, RegisterApplicationRestart (kept and read
   back by GetApplicationRestartSettings; no restart manager restarts
   anything).

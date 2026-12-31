@@ -1,7 +1,9 @@
 //! gala's powrprof.dll: CallNtPowerInformation for processor information
-//! (the JVM reads processor frequencies). gala does no power management:
-//! every processor runs at its base frequency, read from CPUID leaf 0x16
-//! (0 where the processor does not report it).
+//! (the JVM reads processor frequencies) and the battery's state
+//! (ntdll's NtPowerInformation, the firmware's AML in the kernel). gala
+//! does no processor power management: every processor runs at its base
+//! frequency, read from CPUID leaf 0x16 (0 where the processor does not
+//! report it).
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -44,6 +46,13 @@ pub static _fltused: i32 = 0;
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GalaRecordMissing(name: *const u8, length: usize, what: u32, detail: u64) -> u32;
+    fn NtPowerInformation(
+        level: u32,
+        input: *const u8,
+        input_length: u32,
+        output: *mut u8,
+        output_length: u32,
+    ) -> u32;
 }
 
 #[cfg_attr(
@@ -64,6 +73,7 @@ const STATUS_SUCCESS: u32 = 0;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
 const PROCESSOR_INFORMATION: u32 = 11;
+const SYSTEM_BATTERY_STATE: u32 = 5;
 
 /// The base frequency in MHz (CPUID 0x16 EAX), or 0.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -87,15 +97,23 @@ fn base_mhz() -> u32 {
 /// CallNtPowerInformation: ProcessorInformation (11) gives one
 /// PROCESSOR_POWER_INFORMATION (Number, MaxMhz, CurrentMhz, MhzLimit,
 /// MaxIdleState, CurrentIdleState) per processor; STATUS_INVALID_PARAMETER
-/// for no buffer, STATUS_BUFFER_TOO_SMALL for a shorter one. Other levels are reported.
+/// for no buffer, STATUS_BUFFER_TOO_SMALL for a shorter one.
+/// SystemBatteryState (5) is the kernel's (NtPowerInformation: the AC
+/// adapters' and batteries' AML). Other levels are reported.
 #[unsafe(no_mangle)]
 pub extern "system" fn CallNtPowerInformation(
     level: u32,
-    _input: *const u8,
-    _input_length: u32,
+    input: *const u8,
+    input_length: u32,
     output: *mut u32,
     output_length: u32,
 ) -> u32 {
+    if level == SYSTEM_BATTERY_STATE {
+        // SAFETY: the caller's buffers, passed on as they came.
+        return unsafe {
+            NtPowerInformation(level, input, input_length, output.cast(), output_length)
+        };
+    }
     if level != PROCESSOR_INFORMATION {
         let name = b"powrprof.dll!CallNtPowerInformation(level)";
         // SAFETY: a valid buffer.

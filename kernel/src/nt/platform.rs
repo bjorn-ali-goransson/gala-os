@@ -367,6 +367,47 @@ pub struct Smbios {
 
 /// The firmware's tables (NtQuerySystemInformation's
 /// SystemFirmwareTableInformation, kernel32's GetSystemFirmwareTable).
+/// The machine's power source and batteries, as NtPowerInformation's
+/// SystemBatteryState gives them (capacities in mWh, rates in mW): the
+/// default is a machine on AC power with no battery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerStatus {
+    /// On AC power; None when the machine does not say (no AC adapter
+    /// device and batteries that neither charge nor discharge).
+    pub ac_online: Option<bool>,
+    pub battery_present: bool,
+    pub charging: bool,
+    pub discharging: bool,
+    /// Every battery's last full charge and what is left (mWh); 0 when
+    /// unknown.
+    pub max_mwh: u32,
+    pub remaining_mwh: u32,
+    /// Positive charging, negative discharging (mW); 0 when unknown.
+    pub rate_mw: i32,
+    /// Seconds left at this rate, discharging; None otherwise.
+    pub estimated_s: Option<u32>,
+    /// The manufacturer's low and warning capacities (mWh).
+    pub alert_low: u32,
+    pub alert_warning: u32,
+}
+
+impl Default for PowerStatus {
+    fn default() -> Self {
+        PowerStatus {
+            ac_online: Some(true),
+            battery_present: false,
+            charging: false,
+            discharging: false,
+            max_mwh: 0,
+            remaining_mwh: 0,
+            rate_mw: 0,
+            estimated_s: None,
+            alert_low: 0,
+            alert_warning: 0,
+        }
+    }
+}
+
 pub trait Firmware {
     /// The SMBIOS table the machine booted with, or None where there is no
     /// firmware to have left one (gala-um, and a kernel that came up
@@ -388,6 +429,10 @@ pub trait Firmware {
     /// Turns the machine off; returns only when it did not, with why.
     fn power_off() -> &'static str {
         "this platform has no machine of its own to turn off"
+    }
+    /// The power source and batteries now (the default: AC, none).
+    fn power_status() -> PowerStatus {
+        PowerStatus::default()
     }
     /// Whether the firmware's variables (UEFI's runtime services) can be
     /// read and written. None by default: a BIOS machine, gala-um and the
@@ -876,6 +921,10 @@ pub fn power_off_offered() -> bool {
 #[inline]
 pub fn power_off() -> &'static str {
     <P as Firmware>::power_off()
+}
+#[inline]
+pub fn power_status() -> PowerStatus {
+    <P as Firmware>::power_status()
 }
 #[inline]
 pub fn firmware_variables() -> bool {

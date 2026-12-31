@@ -41,6 +41,7 @@ pub mod persist;
 pub mod pipe;
 pub mod pkgview;
 pub mod platform;
+pub mod power;
 pub mod process;
 pub mod quota;
 pub mod redact;

@@ -320,6 +320,53 @@ fn pci_routing_through_a_link() {
     assert_eq!((again.gsi, again.assigned), (5, false));
 }
 
+#[test]
+fn power_devices() {
+    let mut it = loaded("power");
+    let s = it.initialize();
+    assert_eq!(s.ini_run, 1);
+    let lid = it.find_devices(b"PNP0C0D").unwrap()[0];
+    // LID0's _INI said its state changed.
+    let n = it.take_notifications();
+    assert_eq!(n.len(), 1);
+    assert_eq!((n[0].node, n[0].value), (lid, 0x80));
+    assert_eq!(it.lid_open(lid).unwrap(), Some(false));
+    let adapter = it.find_devices(b"ACPI0003").unwrap()[0];
+    assert_eq!(it.power_source(adapter).unwrap(), Some(false));
+    let bat = it.find_devices(b"PNP0C0A").unwrap()[0];
+    assert_eq!(it.status(bat).unwrap() & crate::sta::BATTERY, crate::sta::BATTERY);
+    let info = it.battery_info(bat).unwrap().unwrap();
+    assert_eq!(
+        info,
+        crate::power::BatteryInfo {
+            milliwatts: true,
+            design: 50000,
+            last_full: 40000,
+            voltage: 11100,
+            warning: 4000,
+            low: 2000,
+            extended: true,
+        }
+    );
+    let st = it.battery_status(bat).unwrap().unwrap();
+    assert_eq!(st.state, crate::power::state::DISCHARGING);
+    assert_eq!((st.rate, st.remaining, st.voltage), (10000, 30000, 11100));
+    // mAh at 11.1 V: 1000 mAh is 11100 mWh; unknown stays unknown.
+    let mah = crate::power::BatteryInfo { milliwatts: false, ..info };
+    assert_eq!(mah.to_milliwatts(1000), Some(11100));
+    assert_eq!(mah.to_milliwatts(crate::power::UNKNOWN), None);
+    // A lid with no _LID, a battery with neither _BIX nor _BIF.
+    assert_eq!(it.lid_open(adapter).unwrap(), None);
+    assert_eq!(it.battery_info(lid).unwrap(), None);
+    // \_TTS then \_PTS say they ran.
+    it.evaluate("\\_TTS", &mut [Value::Integer(5)]).unwrap();
+    it.evaluate("\\_PTS", &mut [Value::Integer(5)]).unwrap();
+    let said: Vec<String> =
+        it.platform.debug.iter().map(|d| String::from_utf8_lossy(d).into_owned()).collect();
+    assert_eq!(said[0], "gala SSDT: _TTS");
+    assert_eq!(said[2], "gala SSDT: _PTS");
+}
+
 // ---- Hand-assembled AML ------------------------------------------------
 
 /// A DSDT around `body` (revision 2), its checksum right.

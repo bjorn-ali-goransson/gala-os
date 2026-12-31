@@ -416,8 +416,32 @@ pub fn route_line(
     state.write(chip, REG_REDIRECTION + 2 * pin, low);
     drop(guard);
     drop(routed);
-    crate::info!("ioapic: {line} (a PCI line, masked until its driver enables it)");
+    crate::info!("ioapic: {line} (masked until its driver enables it)");
     Ok(line)
+}
+
+/// The ACPI SCI (the FADT's SCI_INT) routed to `callback`, masked until
+/// `line_serviced`: SCI_INT is an ISA interrupt in the 8259's numbering,
+/// which the MADT's override for it (if any) carries to its GSI, polarity
+/// and trigger; with no override it is that GSI, level-triggered and
+/// active low, as the specification has the SCI by default (ACPI 6.5,
+/// 5.2.9: "a sharable, level, active low interrupt").
+pub fn route_sci(sci_int: u16, callback: fn()) -> Result<Line, IoApicError> {
+    let route = {
+        let mut guard = STATE.lock();
+        if guard.is_none() {
+            *guard = Some(bring_up());
+        }
+        match guard.as_ref() {
+            Some(Ok(s)) => (sci_int < 16).then(|| s.madt.isa(sci_int as u8)),
+            Some(Err(e)) => return Err(*e),
+            None => return Err(IoApicError::None),
+        }
+    };
+    match route {
+        Some(r) if r.overridden => route_line(r.gsi, r.level, r.active_low, callback),
+        _ => route_line(u32::from(sci_int), true, true, callback),
+    }
 }
 
 /// A routed line's interrupt: its entry masked (a level line), the

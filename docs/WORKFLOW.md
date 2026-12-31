@@ -4226,6 +4226,16 @@ tells the two apart. Its aarch64 twin's machine facts (the PC's PM1
 register and reset register against PSCI) are TWIN_MACHINE_FACTS
 entries.
 
+QEMU's machines have no battery, AC adapter or lid: the scenarios that
+need them (`ACPI_TABLE_SCENARIOS`: `acpi_battery`, `acpi_power_button`)
+give QEMU gala's own SSDT, `kernel/aml/fixtures/power.aml`, with
+`-acpitable file=` (the host tests load the same table, `power_devices`).
+Change its numbers and power_test's `battery` checks and the
+scenarios' expected lines change with them. The power button is QEMU's
+`system_powerdown` sent through the monitor when the program says it
+waits (`LINK_STEPS`); before ACPI mode and PWRBTN_EN it does nothing,
+so a step sent too early is lost, not queued.
+
 ### Reproducible user binaries
 
 `cargo xtask export-tests` output must be the same on every machine (CI

@@ -1126,6 +1126,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("shutdown_test", "bcrypt.dll", "Windows/System32"),
     ("shutdown_test", "user32.dll", "Windows/System32"),
     ("shutdown_test", "gdi32.dll", "Windows/System32"),
+    ("power_test", "ntdll.dll", "Windows/System32"),
+    ("power_test", "kernel32.dll", "Windows/System32"),
+    ("power_test", "powrprof.dll", "Windows/System32"),
     ("fwenv_test", "ntdll.dll", "Windows/System32"),
     ("fwenv_test", "kernel32.dll", "Windows/System32"),
     ("fwenv_test", "advapi32.dll", "Windows/System32"),
@@ -4528,6 +4531,7 @@ const USER_PROGRAMS: &[&str] = &[
     "procsec_test",
     "fwenv_test",
     "shutdown_test",
+    "power_test",
     "session_test",
     "presenter_test",
     "rdpsrv",
@@ -8336,6 +8340,8 @@ const ARM64_TWINS: &[&str] = &[
     "shutdown_test",
     "shutdown_poweroff",
     "shutdown_reboot",
+    // No AC adapter and no battery in virt's DSDT either.
+    "power_test",
     // The PCI pieces under ROADMAP AMD (MSI-X has no target on aarch64
     // yet: no msix_test twin).
     "pci_ecam",
@@ -8969,6 +8975,12 @@ const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[
         "acpi: entering S5 (soft off) by the architecture's way",
     ),
     ("acpi: S5: PM1a_CNT port 0x604 <- ", "power: PSCI SYSTEM_OFF"),
+    // power_test: virt's DSDT has a control-method power button (its
+    // Generic Event Device's Notify), a PC's is the fixed one.
+    (
+        "0 lids, 0 power button devices, 0 sleep button devices",
+        "0 lids, 1 power button devices (\\_SB_.PWRB), 0 sleep button devices",
+    ),
     (
         "power: the FADT's reset register: port 0xcf9 <- 0xf",
         "power: the FADT names no reset register (RESET_REG_SUP clear)",
@@ -9011,8 +9023,11 @@ const TWIN_X64_ONLY: &[&str] = &[
     "events: the stream goes through the virtio console at ",
     // The IVRS is read on x86-64 alone.
     "iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of",
-    // A hardware-reduced machine has no ACPI mode to enter.
+    // A hardware-reduced machine has no ACPI mode to enter, and no SCI
+    // from PM1 blocks it does not have.
     "acpi: ACPI mode ",
+    "acpi: the fixed power button's event enabled (PM1 PWRBTN_EN)",
+    "acpi: the SCI (SCI_INT 9) on ",
 ];
 
 /// Every scenario: BASE_SCENARIOS and, for each ARM64_TWINS entry, its
@@ -9495,6 +9510,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     }
     if TOUCH_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "virtio-multitouch-pci"]);
+    }
+    if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
     }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
@@ -11135,7 +11153,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "shutdown_test: turning the machine off",
             " asks to turn off the machine (C: written back)",
             "acpi: entering S5 (soft off): \\_S5 SLP_TYPa ",
-            // QEMU's DSDT has neither (acpi_battery's SSDT has both).
+            // QEMU's DSDT has neither (acpi_power_button's SSDT has both).
             "acpi: no \\_TTS",
             "acpi: no \\_PTS",
             "acpi: S5: PM1a_CNT port 0x604 <- ",
@@ -11152,6 +11170,66 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "shutdown_test: restarting the machine",
             " asks to restart the machine (C: written back)",
             "power: the FADT's reset register: port 0xcf9 <- 0xf",
+        ],
+    },
+    Scenario {
+        // The power source and battery a program reads (user/power_test:
+        // GetSystemPowerStatus, CallNtPowerInformation's
+        // SystemBatteryState) on QEMU's machine, which has neither an AC
+        // adapter nor a battery: on AC power, no battery. The SCI routed
+        // and the fixed power button's event enabled (acpi_power_button
+        // presses it).
+        name: "power_test",
+        cmdline: "qemu_exit run=power_test.exe args=nobattery",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: power devices: 0 batteries, 0 AC adapters, 0 lids, 0 power button devices, 0 sleep button devices",
+            "acpi: the fixed power button's event enabled (PM1 PWRBTN_EN)",
+            "acpi: the SCI (SCI_INT 9) on ",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // gala's own SSDT (kernel/aml/fixtures/power.asl, given to QEMU
+        // with -acpitable: ACPI_TABLE_SCENARIOS): an AC adapter off line,
+        // a battery at 75 percent discharging, a closed lid whose _INI
+        // says so with Notify 0x80. GetSystemPowerStatus and
+        // SystemBatteryState give the battery's numbers; the lid is
+        // logged with what Windows would do (sleep) and gala does not.
+        name: "acpi_battery",
+        cmdline: "qemu_exit run=power_test.exe args=battery",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: SSDT \"POWER\" (revision 2, ",
+            "acpi: power devices: 1 batteries (\\_SB_.BAT0), 1 AC adapters (\\_SB_.ADP1), 1 lids (\\_SB_.LID0)",
+            "acpi: lid \\_SB_.LID0: closed (Windows' default is to sleep; ",
+            "acpi: AC adapter \\_SB_.ADP1: off line",
+            "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
+            "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The power button (QEMU's system_powerdown through the monitor
+        // when power_test says it waits: LINK_STEPS): the PM1 fixed
+        // event raises the SCI, the acpi thread finds PWRBTN_STS, and
+        // the machine shuts down as Windows' default action has it,
+        // through gala's SSDT's \_TTS and \_PTS into S5.
+        name: "acpi_power_button",
+        cmdline: "run=power_test.exe args=button",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "power_test: waiting for the power button",
+            "acpi: SCI: PM1a status ",
+            "power: the power button: shutting down (Windows' default action)",
+            "power: the power button asks to turn off the machine (C: written back)",
+            "acpi: AML Debug: gala SSDT: _TTS",
+            "acpi: \\_TTS(5) evaluated",
+            "acpi: AML Debug: gala SSDT: _PTS",
+            "acpi: \\_PTS(5) evaluated",
+            "acpi: S5: PM1a_CNT port 0x604 <- ",
         ],
     },
     Scenario {
@@ -21870,6 +21948,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("fwenv_bios", "fwenv_test"),
     ("shutdown_poweroff", "shutdown_test"),
     ("shutdown_reboot", "shutdown_test"),
+    ("acpi_battery", "power_test"),
+    ("acpi_power_button", "power_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
     ("kernel32_misc_admin", "kernel32_misc_test"),
@@ -22411,7 +22491,8 @@ fn machine_of(name: &str) -> u8 {
 /// Whether scenario `name`'s machine is given devices of its own by
 /// name (a network card: CARD_SCENARIOS, USB_NET_SCENARIOS,
 /// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS;
-/// a sound device: SOUND_SCENARIOS, SOUND_CAPTURE_SCENARIOS)
+/// a sound device: SOUND_SCENARIOS, SOUND_CAPTURE_SCENARIOS; an ACPI
+/// table: ACPI_TABLE_SCENARIOS)
 /// or has them acted on during its run (LINK_STEPS: a link taken down,
 /// a card unplugged). A shared VM is set up as its group's, so such a
 /// scenario would find no card of its own, or act on another program's.
@@ -22427,6 +22508,7 @@ fn own_devices(name: &str) -> bool {
         SOUND_CAPTURE_SCENARIOS,
         PCI_SCENARIOS,
         IOMMU_SCENARIOS,
+        ACPI_TABLE_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -30994,7 +31076,21 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_serial", USB_SERIAL_STEPS),
     ("usb_serial_slow_gone", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
+    ("acpi_power_button", POWER_BUTTON_STEPS),
 ];
+
+/// acpi_power_button's step: the power button pressed (QEMU's ACPI power
+/// button event, PWRBTN_STS) once power_test waits for it.
+const POWER_BUTTON_STEPS: &[(&str, &str)] =
+    &[("power_test: waiting for the power button", "system_powerdown")];
+
+/// Scenarios whose machine has gala's own SSDT besides QEMU's tables
+/// (`POWER_SSDT`, `-acpitable`): an AC adapter, a battery and a lid.
+const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button"];
+
+/// gala's SSDT for ACPI_TABLE_SCENARIOS, compiled from its ASL beside it
+/// (WORKFLOW "ACPI test tables").
+const POWER_SSDT: &str = "kernel/aml/fixtures/power.aml";
 
 /// user/multi_nic_test's steps: a second adapter, QEMU's usb-net on the
 /// second user network (`add_two_nets`), plugged in beside the virtio-net

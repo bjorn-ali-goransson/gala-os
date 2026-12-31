@@ -2242,6 +2242,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "power_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "powrprof"
 version = "0.1.0"
 dependencies = [

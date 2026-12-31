@@ -12,6 +12,8 @@
 //!   kernel's own or a host test's model.
 //! - [`osi`]: what gala answers as Windows 11 (_OSI, \_OS, \_REV).
 //! - [`resource`]: interrupts in resource templates.
+//! - [`power`]: batteries (`_BIX`/`_BIF`, `_BST`), AC adapters (`_PSR`)
+//!   and lids (`_LID`).
 //!
 //! Invariants: nothing here panics on a table's bytes (every read is
 //! bounds-checked, arithmetic wraps as AML's does); every allocation is
@@ -33,6 +35,7 @@ pub mod name;
 pub mod namespace;
 pub mod osi;
 pub mod platform;
+pub mod power;
 pub mod resource;
 pub mod value;
 

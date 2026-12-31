@@ -244,6 +244,14 @@ licensed GPL-2.0 only (the DRM core's) was read.
   (ASL's operators and AML's encoding); Microsoft's "How to Identify the
   Windows Version in ACPI by Using _OSI" for the strings gala answers.
   No ACPICA, Linux, BSD or Windows ACPI code read (CLEAN_ROOM.md).
+  The kernel's ACPI power and events (`kernel/src/acpi`,
+  `kernel/aml/src/power.rs`, `kernel/aml/fixtures/power.asl`): chapters
+  4 (PM1 event and control registers, GPE0, SCI_EN, SLP_TYP/SLP_EN), 5
+  (the FADT, the event programming model, Notify's values), 7 (`\_S5`,
+  `_PTS`, `_TTS`), 9 (the lid) and 10 (`_BIF`, `_BIX`, `_BST`, `_PSR`);
+  Microsoft's documentation of SYSTEM_POWER_STATUS, GetSystemPowerStatus,
+  CallNtPowerInformation, SYSTEM_BATTERY_STATE, ExitWindowsEx and the
+  power button's default action.
 
 - gala's RDP server (`user/rdpsrv`, ARCHITECTURE "The RDP server") and
   the kernel's NTLMv2 check (`kernel/src/nt/accounts.rs`,

@@ -218,6 +218,7 @@ pub const NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f63;
 /// Power (nt::syscalls::power_calls): gala's number until verified on
 /// the pinned build (reached through ntdll's export).
 pub const NT_SHUTDOWN_SYSTEM: u32 = 0x7f79;
+pub const NT_POWER_INFORMATION: u32 = 0x7f7a;
 pub const GALA_WINDOW_REGISTER: u32 = 0x7f41;
 pub const GALA_WINDOW_UPDATE: u32 = 0x7f42;
 pub const GALA_WINDOW_UNREGISTER: u32 = 0x7f43;
@@ -436,6 +437,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
         fwenv_calls::nt_set_system_environment_value_ex,
     ),
     (NT_SHUTDOWN_SYSTEM, "NtShutdownSystem", 1, power_calls::nt_shutdown_system),
+    (NT_POWER_INFORMATION, "NtPowerInformation", 5, power_calls::nt_power_information),
     (NT_SET_INFORMATION_THREAD, "NtSetInformationThread", 4, nt_set_information_thread),
     (NT_YIELD_EXECUTION, "NtYieldExecution", 0, nt_yield_execution),
     (NT_QUEUE_APC_THREAD, "NtQueueApcThread", 5, nt_queue_apc_thread),

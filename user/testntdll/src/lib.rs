@@ -559,6 +559,11 @@ syscall_stubs! {
     );
     // Power: gala's number, UNVERIFIED (ExitWindowsEx's).
     NtShutdownSystem = 0x7f79, fn(action: u32);
+    // Power: gala's number, UNVERIFIED (GetSystemPowerStatus's and
+    // CallNtPowerInformation's).
+    NtPowerInformation = 0x7f7a, fn(
+        level: u32, input: *const u8, input_length: u32, output: *mut u8, output_length: u32
+    );
     NtDuplicateObject = 0x3c, fn(
         source_process: isize, source: usize, target_process: isize, target: *mut usize,
         access: u32, attributes: u32, options: u32

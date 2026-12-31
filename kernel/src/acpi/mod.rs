@@ -13,6 +13,7 @@
 //! routing found. The state dump's `acpi:` lines: the namespace's size,
 //! the error count and the last errors, the accesses refused.
 
+mod events;
 mod platform;
 mod power;
 
@@ -116,6 +117,8 @@ pub enum Request {
     Boot,
     /// Enter S5 (soft off): `\_TTS`, `\_PTS`, `\_S5`'s sleep types.
     PowerOff,
+    /// Read the AC adapters and batteries again (`power_status`).
+    Power,
 }
 
 /// What a request came to: Err(why) for one that failed.
@@ -248,14 +251,24 @@ fn thread_main(_: usize) {
         }
     };
     loop {
-        let next = {
+        // Decided under the queue's lock, which the SCI's interrupt takes
+        // to mark it pending: a wait is prepared only when there is
+        // neither, and a prepared wait is always waited for.
+        let (next, sci) = {
             let q = QUEUE.lock();
+            let sci = events::SCI_PENDING.swap(false, Ordering::AcqRel);
             let found = q.slots.iter().position(|s| s.as_ref().is_some_and(|s| !s.done));
-            if found.is_none() {
+            if found.is_none() && !sci {
                 sched::prepare_wait(None);
             }
-            found.map(|i| (i, q.slots[i].as_ref().map(|s| s.request)))
+            (found.map(|i| (i, q.slots[i].as_ref().map(|s| s.request))), sci)
         };
+        // An SCI first: its line stays masked until it is serviced.
+        if sci {
+            events::service(&mut it, fadt());
+            note_stats(&mut it);
+            continue;
+        }
         match next {
             None => {
                 sched::wait();
@@ -301,7 +314,21 @@ fn serve(it: &mut Aml, request: Request) -> Answer {
             Ok(())
         }
         Request::PowerOff => Err(power::enter_s5(it, fadt())),
+        Request::Power => {
+            events::refresh_power(it, false);
+            events::notifications(it);
+            Ok(())
+        }
     }
+}
+
+/// The AC adapters and batteries as the AML says now (read again on the
+/// acpi thread); the default (AC, no battery) without AML.
+pub fn power_status() -> crate::nt::platform::PowerStatus {
+    if ready() {
+        let _ = call(Request::Power);
+    }
+    events::power().unwrap_or_default()
 }
 
 /// Turns the machine off by ACPI (S5, on the acpi thread: `\_TTS`,
@@ -382,6 +409,8 @@ fn boot(it: &mut Aml) {
     );
     log_osi(it);
     route_pci(it);
+    events::arm(it, fadt());
+    events::notifications(it);
     READY.store(true, Ordering::Release);
 }
 
@@ -576,6 +605,13 @@ pub fn dump() {
         s.errors,
         s.refused,
         ROUTES.try_lock().map_or(0, |r| r.len())
+    );
+    info!(
+        "statedump: acpi: {} SCIs ({} pending), {} fixed events and GPEs serviced, {} Notify operations",
+        events::SCIS.load(Ordering::Relaxed),
+        if events::SCI_PENDING.load(Ordering::Relaxed) { 1 } else { 0 },
+        events::EVENTS.load(Ordering::Relaxed),
+        events::NOTIFIES.load(Ordering::Relaxed)
     );
     for l in &s.last[..s.last_count] {
         info!("statedump: acpi: error {}", l.as_str());

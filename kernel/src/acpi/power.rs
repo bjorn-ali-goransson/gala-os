@@ -42,14 +42,14 @@ const ACPI_ENABLE_MS: u64 = 1000;
 const OFF_MS: u64 = 1000;
 
 /// A register of `bits` bits at `r`'s address (`r.bits` is its block's).
-fn read(r: Register, bits: u8) -> Result<u64, Refused> {
+pub(super) fn read(r: Register, bits: u8) -> Result<u64, Refused> {
     match r.space {
         Register::IO => firmware_io::io_read(r.address, bits),
         _ => firmware_io::memory_read(r.address, bits),
     }
 }
 
-fn write(r: Register, bits: u8, value: u64) -> Result<(), Refused> {
+pub(super) fn write(r: Register, bits: u8, value: u64) -> Result<(), Refused> {
     match r.space {
         Register::IO => firmware_io::io_write(r.address, bits, value),
         _ => firmware_io::memory_write(r.address, bits, value),

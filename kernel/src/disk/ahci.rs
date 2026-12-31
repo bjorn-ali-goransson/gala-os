@@ -1229,7 +1229,7 @@ mod kernel {
     /// The HBA's INTx line, routed through the I/O APIC to the GSI the
     /// ACPI `_PRT` gives its pin (`acpi::pci_interrupt`); None, logged
     /// with why (`why` says why MSI is not used), where there is none.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(metal, target_arch = "x86_64"))]
     fn line(f: &Function, callback: fn(), why: &str) -> Option<Interrupt> {
         let a = f.address;
         let Some(pin) = f.interrupt_pin() else {
@@ -1259,8 +1259,8 @@ mod kernel {
     }
 
     /// No INTx here: aarch64's GIC lines from the DSDT's `_PRT` are not
-    /// routed yet (ROADMAP HW step 5).
-    #[cfg(not(target_arch = "x86_64"))]
+    /// routed yet (ROADMAP HW step 5), and gala-um has no AML.
+    #[cfg(not(all(metal, target_arch = "x86_64")))]
     fn line(f: &Function, _callback: fn(), why: &str) -> Option<Interrupt> {
         warn!(
             "disk: AHCI at {}: {why}, and INTx lines are not routed on this architecture; its completions are polled",
