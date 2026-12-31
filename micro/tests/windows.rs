@@ -3,13 +3,15 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 mod common;
+#[path = "common/processor.rs"]
+mod processor;
 #[path = "common/shot.rs"]
 mod shot;
 
-use common::Rng;
+use common::{Call, DATA, Rng, SCRIPT, TABLE, call, program};
 use gala_micro::demo;
 use gala_micro::gfx::TilePage;
-use gala_micro::jit::Code;
+use gala_micro::jit::{Code, Jit, Translator};
 use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
 use gala_micro::linux;
 use gala_micro::mem::{CodeCache, PAGE, Page};
@@ -273,6 +275,110 @@ fn mines_with_too_little_ram() {
         kinds[kind] += 1;
     }
     assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}");
+}
+
+/// Tiles take the page frames that translated code is in before anything
+/// is refused: with as few pages as the program needs without a
+/// translator, nothing changes with one.
+#[test]
+fn tiles_go_before_translated_code() {
+    let fewest = (30..60).find(|&pages| {
+        let (outcome, board) = mines(pages, &["q"]);
+        outcome.status == 0 && board.log.contains(", 0 refused")
+    });
+    let fewest = fewest.unwrap();
+    let (_, plain) = mines(fewest, &["q"]);
+    let mut board = Board::new(&["q"]);
+    let (mut pool, mut cache) = (vec![[0u8; PAGE]; fewest], Box::new(CodeCache::new()));
+    let (mut jit, mut processor) = (Box::new(Jit::new()), processor::Simulated::default());
+    let screen = board.screen;
+    let mut vt = Vt::new(&mut board, screen);
+    let mut kernel = Kernel::new(&mut pool, &mut vt).limit(200_000_000);
+    let translator = Some(Translator { jit: &mut jit, processor: &mut processor });
+    kernel.code(Code { cache: Some(&mut cache), translator });
+    kernel.dll(KERNEL32).args(demo::MINES.args[0]);
+    let outcome = kernel.run("mines.exe", MINES);
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{fewest} pages: {}", board.log);
+    assert!(board.log.contains(", 0 refused"), "{}", board.log);
+    assert!(board.shots[0] == plain.shots[0]);
+    let taken = board.log.split_once(" frames taken").unwrap().0.rsplit(' ').next().unwrap();
+    assert!(taken.parse::<u32>().unwrap() > 0, "{}", board.log);
+}
+
+/// GalaMicroGui with anything: it answers, and the console closes on
+/// whatever address it was given.
+#[test]
+fn hostile_calls() {
+    const NUMBERS: [i32; 20] = [
+        0,
+        0,
+        0,
+        1,
+        1,
+        2,
+        3,
+        4,
+        7,
+        16,
+        100,
+        640,
+        464,
+        0x7fff,
+        -1,
+        -1,
+        -5,
+        -0x8000,
+        i32::MIN,
+        i32::MAX,
+    ];
+    const BLOCKS: u64 = 3 * SCRIPT;
+    let mut drawn = 0;
+    for seed in 0..60 {
+        let mut rng = Rng::new(seed);
+        let mut calls: Vec<Call> = vec![call(0x7e00, &[0, DATA, 0, 0])];
+        let mut blocks = vec![0u8; SCRIPT as usize];
+        for word in blocks.as_chunks_mut::<4>().0 {
+            let n = if rng.one_in(3) { rng.next() as i32 & 0xff_ffff } else { rng.pick(&NUMBERS) };
+            *word = n.to_le_bytes();
+        }
+        // Half of them somewhere on a surface that may be there.
+        for block in blocks.as_chunks_mut::<72>().0 {
+            if rng.one_in(2) {
+                let start = [rng.below(3) as i32, 0, 0, 640, 464];
+                for (n, to) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let near = rng.below(700) as i32 - 60;
+                    *to = start.get(n).copied().unwrap_or(near).to_le_bytes();
+                }
+            }
+        }
+        for n in 0..200 {
+            let what = if n < 4 { 8 } else { rng.below(15) };
+            let at = |rng: &mut Rng| match rng.below(12) {
+                0 => rng.next(),
+                1 => u64::MAX - 8,
+                2 => 0,
+                _ => TABLE + BLOCKS + 72 * rng.below(SCRIPT / 72),
+            };
+            let count = if rng.one_in(4) { rng.next() } else { rng.below(20) };
+            calls.push(call(0x7e00, &[what, at(&mut rng), at(&mut rng), count]));
+        }
+        // NtReadFile of the console, for its end to come.
+        let read = [0, 0, 0, 0, DATA + 0x3000, DATA + 0x3100, 16];
+        calls.push(call(6, &read));
+        let mut exe = program(&calls);
+        // The second section is the table; a block has to be memory that an
+        // answer can go to.
+        exe[0x188 + 40 + 36..][..4].copy_from_slice(&common::RW.to_le_bytes());
+        let raw = u32::from_le_bytes(exe[0x188 + 40 + 20..][..4].try_into().unwrap()) as usize;
+        exe[raw + BLOCKS as usize..][..blocks.len()].copy_from_slice(&blocks);
+        let mut board = Board::new(&[ALT_F4]);
+        let pages = 30 + 3 * (seed as usize % 20);
+        run_on(&mut board, pages, "hostile.exe", &exe, "");
+        assert!(board.log.contains("hostile.exe: exit"), "{seed}");
+        drawn += u32::from(!board.log.contains(": 0 tiles at most"));
+        assert_eq!(title(board.screen), " ".repeat(80));
+    }
+    assert!(drawn > 30, "{drawn}");
 }
 
 /// What a terminal can send between other bytes, and what it cannot.

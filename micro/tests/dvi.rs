@@ -234,9 +234,15 @@ fn picture(got: &[Got]) -> Vec<Vec<[u8; 3]>> {
 
 /// A pixel by the text screen alone.
 fn expected(screen: &Screen, x: usize, y: usize, cursor_on: bool) -> [u8; 3] {
-    let Some(y) = y.checked_sub(40).filter(|y| *y < 400) else { return [0; 3] };
-    let (row, column) = (y / 16, x / 8);
-    let (c, fg, bg, under) = screen.at(row, column).unwrap();
+    let Some(y) = y.checked_sub(dvi::BORDER).filter(|y| *y < 480 - 2 * dvi::BORDER) else {
+        return [0; 3];
+    };
+    let (row, column) = ((y / 16).wrapping_sub(vt::TITLE), x / 8);
+    #[cfg(feature = "graphics")]
+    let title = screen.title_at(column).map(|(c, fg, bg)| (c, fg, bg, false));
+    #[cfg(not(feature = "graphics"))]
+    let title = None;
+    let (c, fg, bg, under) = screen.at(row, column).or(title).unwrap();
     let glyph = font::CODES.iter().position(|&f| u32::from(f) == u32::from(c)).map_or(0, |n| n + 1);
     let mut on = font::ROWS[y % 16][glyph].load(Relaxed) >> (7 - x % 8) & 1 != 0;
     on |= under && y % 16 == 14;
@@ -259,6 +265,8 @@ fn check(screen: &Screen, cursor_on: bool) -> Vec<Vec<[u8; 3]>> {
 #[test]
 fn a_monitor_gets_the_text() {
     let screen = Screen::new();
+    #[cfg(feature = "graphics")]
+    screen.set_title("a program with a title");
     let mut null = Null;
     let mut vt = Vt::new(&mut null, &screen);
     vt.write("\x1b[1;31mA\x1b[0;4;38;2;1;200;99;48;5;17m g│█▄─\x1b[0m".as_bytes());
@@ -277,15 +285,22 @@ fn a_monitor_gets_the_text() {
     // The cursor on an underlined cell.
     Vt::new(&mut null, &screen).write(b"\x1b[4munder\x1b[1;2H");
     check(&screen, true);
+    const TOP: usize = dvi::BORDER + 16 * vt::TITLE;
     // Independent of this file's idea of the font: the A's bar and legs.
     let red = [0xf0, 0x50, 0x50];
     let a = |y: usize| -> String {
-        rows[40 + y][..8].iter().map(|&p| if p == red { '#' } else { '.' }).collect()
+        rows[TOP + y][..8].iter().map(|&p| if p == red { '#' } else { '.' }).collect()
     };
     let glyph: Vec<String> = (0..16).map(a).collect();
     println!("{}", glyph.join("\n"));
     assert!(glyph.iter().any(|r| r.contains("#####")) && glyph.iter().any(|r| r.contains("##.")));
-    assert!(rows[..40].iter().chain(&rows[440..]).flatten().all(|&p| p == [0; 3]));
+    assert!(
+        rows[..dvi::BORDER]
+            .iter()
+            .chain(&rows[480 - dvi::BORDER..])
+            .flatten()
+            .all(|&p| p == [0; 3])
+    );
 }
 
 /// A DMA channel is free when its line's last word is in the FIFO of 8, which
