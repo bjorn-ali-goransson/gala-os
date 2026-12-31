@@ -248,6 +248,15 @@ await part("on a phone: the page fits, a tap clicks, a long press puts a flag, t
   page = await open("/micro/", { ...devices["Pixel 7"] });
   const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   if (wide > 0) throw new Error(`the page is ${wide} pixels too wide`);
+  const says = await page.evaluate(() => document.getElementById("main").innerText);
+  if (/click it|Shift\+Esc/.test(says) || !/until you tap it/.test(says)) throw new Error("the texts are a mouse's");
+  const rows = await page.evaluate(() =>
+    ["touch", "choose"].map((id) => {
+      const all = [...document.getElementById(id).children].map((b) => b.getBoundingClientRect());
+      return { tops: new Set(all.map((r) => r.top)).size, least: Math.min(...all.flatMap((r) => [r.width, r.height])) };
+    }),
+  );
+  for (const r of rows) if (r.tops !== 1 || r.least < 44) throw new Error(`rows of buttons: ${JSON.stringify(rows)}`);
   await page.tap('[data-what="4"]');
   await shows(page, /mines\.exe uses \d+ KB/);
   await page.waitForTimeout(1000);

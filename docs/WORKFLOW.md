@@ -3162,6 +3162,30 @@ where the site learns it.
   the published bundle's commit is not the live page's
   (`gala-os.com/try/manifest.json`); a manual run of the Website workflow
   does it at once.
+- **gala micro's page (`/micro/`, `/ar/micro/`; docs/GALA_MICRO.md "In the
+  browser")** has a bundle of its own, `cargo xtask micro-web <dir>`:
+  images.yml's `page` job builds it with BusyBox (`micro/busybox.sh`) and
+  publishes it to `web/latest/micro/`, before the other one, and the
+  site's build takes it as it takes that. While none is published
+  the site is built without the page, its links and its sitemap entries,
+  and says so. website.yml refuses such a build once the page is live, and
+  a page with BusyBox without its notice, licences or source (the branch
+  `busybox-source`). To work on it:
+
+      sh micro/busybox.sh                    # for vi; MUSL_LICENCE=<file> if musl's
+                                             # notice is not in /usr/share/doc/musl
+      cargo xtask micro-web target/micro/web
+      cd web && GALA_PAGE_DIR=none GALA_MICRO_DIR=../target/micro/web npm run build
+      NODE_PATH="$(npm root -g)" npm run check-micro -- shot.png --keep=<dir>
+      node micro-single.mjs gala-micro.html  # the page as one file, to try it
+
+  `GALA_PAGE_DIR=none` leaves `/try/` without its bundle; such a build is
+  not published. `check-micro` plays the page in Chromium as a visitor: keys,
+  mouse, a phone's fingers and keyboard, Arabic, and that it uses no
+  processor time while a program waits. ci.yml's `micro` job runs it on a
+  change to the system, website.yml on the published bundle. The page's
+  scripts are copied beside each language's page: a Worker is under the
+  service worker of its script's directory, not of its page's.
 - **What ships GPL code ships its source.** The page bundle carries
   busybox-w32 (GPL-2.0), so `wasm-page` puts its corresponding source
   beside it: `busybox-w32-<commit>.tar.gz` (PREBUILT
@@ -3515,10 +3539,10 @@ is arranged is easy to break:
   require, and a new ci.yml job goes in its `needs`.
 
 - The website takes two things from the system. The published page
-  bundle of "gala in your browser" (above) it takes as a file from the
-  bucket, never by starting or waiting on a system run: images.yml
-  publishes it and does nothing to the site; website.yml's schedule
-  notices a newer one and rebuilds. A system change to the loader
+  bundles of "gala in your browser" and gala micro (above) it takes as
+  files from the bucket, never by starting or waiting on a system run: images.yml
+  publishes them and does nothing to the site; website.yml's schedule
+  notices newer ones and rebuilds. A system change to the loader
   (`wasm/js/`) therefore reaches the site a night later, or at a manual
   run of the Website workflow. The page's check (`web/check-try.mjs`)
   imports `wasm/js/desktop-check.mjs`, the desktop checks `wasm-serve

@@ -1323,8 +1323,14 @@ export const ar: Record<string, string> = {
     "نواة لشريحة بسبعة دولارات، في لسان المتصفح: Microsoft Edit وMines في 416 كيلوبايت من الذاكرة.",
   "Microsoft Edit on gala micro's monitor, with the free RAM on the last row.":
     "برنامج Microsoft Edit على شاشة gala micro، والذاكرة الحرة في السطر الأخير.",
-  "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser. A demonstration runs by itself until you press a key in it or click it.":
-    "هذا gala micro نفسه، النواة التي تشغّل برامج Windows وLinux دون أي تعديل على Raspberry Pi Pico 2 W، مصرّفةً للمتصفح. يعمل عرض توضيحي من تلقاء نفسه إلى أن تضغط مفتاحًا فيه أو تنقر عليه.",
+  "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser.":
+    "هذا gala micro نفسه، النواة التي تشغّل برامج Windows وLinux دون أي تعديل على Raspberry Pi Pico 2 W، مصرّفةً للمتصفح.",
+  "A demonstration runs by itself until you press a key in it or click it.":
+    "يعمل عرض توضيحي من تلقاء نفسه إلى أن تضغط مفتاحًا فيه أو تنقر عليه.",
+  "A demonstration runs by itself until you tap it or type into it.":
+    "يعمل عرض توضيحي من تلقاء نفسه إلى أن تلمسه أو تكتب فيه.",
+  "Tap the screen to click in it, and hold for a right click. The first key below it opens your keyboard.":
+    "المس الشاشة للنقر فيها، واضغط مطولًا للنقر بالزر الأيمن. ويفتح أول مفتاح تحتها لوحة مفاتيحك.",
   "gala micro's screen":
     "شاشة gala micro",
   "Start gala micro":
@@ -1346,11 +1352,13 @@ export const ar: Record<string, string> = {
   "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.":
     "في Edit، يحفظ Ctrl+S الملف، وينهيه Ctrl+Q، ويفتح Alt+F أو الفأرة القوائم. وإذا احتفظ المتصفح بمفتاح لنفسه (Ctrl+W وCtrl+N) فاستخدم القوائم.",
   "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.":
-    "في vi، اضغط i لتكتب، ثم Esc عند الانتهاء، ثم ‎:wq وEnter للحفظ والإنهاء.",
+    "في vi، اضغط i لتكتب، ثم Esc عند الانتهاء، ثم ⁦:wq⁩ وEnter للحفظ والإنهاء.",
   "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.":
     "في Mines، انقر على مربع لتفتحه، وانقر عليه بالزر الأيمن لتضع راية. وتؤدي مفاتيح الأسهم وEnter والمسافة الغرض نفسه.",
-  "On a phone, tap for a click and hold for a right click. The Keyboard button opens the keyboard.":
-    "على الهاتف، المس للنقر، واضغط مطولًا للنقر بالزر الأيمن. ويفتح زر «لوحة المفاتيح» لوحة المفاتيح.",
+  "In Edit, tap where you want to type, or a menu: File has Save and Exit.":
+    "في Edit، المس الموضع الذي تريد الكتابة فيه، أو إحدى القوائم: ففي File الحفظ (Save) والخروج (Exit).",
+  "In Mines, tap a square to open it and hold it to put a flag.":
+    "في Mines، المس مربعًا لتفتحه، واضغط عليه مطولًا لتضع راية.",
   "The same code as on the chip":
     "الشيفرة نفسها التي على الشريحة",
   "The kernel, the terminal, the windows and the drawing of the picture are the code that the board's image has. Only what touches the hardware is the browser's: the clock, the keyboard, the mouse and the monitor.":

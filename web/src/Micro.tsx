@@ -35,6 +35,17 @@ export function MicroPage({ lang, manifest }: { lang: Lang; manifest: MicroManif
   );
 }
 
+/** A text for a mouse and keys, and one for fingers: the device shows its own. */
+function ByHand({ mouse, touch }: { mouse: string; touch: string }) {
+  const t = useT();
+  return (
+    <>
+      <span className="by-mouse">{t(mouse)}</span>
+      <span className="by-touch">{t(touch)}</span>
+    </>
+  );
+}
+
 function Micro({ manifest }: { manifest: MicroManifest }) {
   const lang = useLang();
   const t = useT();
@@ -61,7 +72,9 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
           </a>
         </header>
         <h1>{t(microPage.title)}</h1>
-        <p className="micro-lede">{t(microPage.lede)}</p>
+        <p className="micro-lede">
+          {t(microPage.lede)} <ByHand {...microPage.takeOver} />
+        </p>
 
         <div className="micro-stage">
           <div className="micro-screen" id="stage">
@@ -96,18 +109,20 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
           <p className="micro-status" id="status" role="status"></p>
 
           <div className="micro-touch" id="touch" role="group" aria-label={t(microPage.touchKeys)} dir="ltr" hidden>
-            <button type="button" id="keyboard" className="btn">
-              {t(microPage.keyboard)}
+            <button type="button" id="keyboard" className="btn" aria-label={t(microPage.keyboard)}>
+              <svg viewBox="0 0 24 16" width="26" height="18" aria-hidden="true">
+                <rect x="1" y="1" width="22" height="14" rx="2" fill="none" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M5 5.5h1m3 0h1m3 0h1m3 0h1M7 11h10" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
             </button>
             {[
               ["Escape", "Esc"],
-              ["Tab", "Tab"],
-              ["Enter", "Enter"],
               ["ArrowLeft", "←"],
               ["ArrowUp", "↑"],
               ["ArrowDown", "↓"],
               ["ArrowRight", "→"],
-              ["F10", "F10"],
+              ["Enter", "⏎"],
+              ["Tab", "Tab"],
             ].map(([key, name]) => (
               <button type="button" key={key} data-key={key} className="btn btn-quiet" aria-label={key}>
                 {name}
@@ -134,7 +149,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
             </button>
           </div>
           <p className="micro-help" id="keys-help">
-            {t(microPage.keysHelp)}
+            <ByHand {...microPage.keysHelp} />
           </p>
           <pre className="sr-only" id="text" role="region" aria-label={t(microPage.screenText)} dir="ltr" lang="en"></pre>
         </div>
@@ -142,9 +157,14 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
         <section>
           <h2>{t(microPage.howTitle)}</h2>
           <ul>
-            {[microPage.how[0], ...(vi ? [microPage.viHow] : []), ...microPage.how.slice(1)].map((h) => (
-              <li key={h}>{t(h)}</li>
-            ))}
+            {(["mouse", "touch"] as const).map((by) =>
+              microPage.how[by].map((h) => (
+                <li key={h} className={`by-${by}`}>
+                  {t(h)}
+                </li>
+              )),
+            )}
+            {vi && <li>{t(microPage.viHow)}</li>}
           </ul>
         </section>
         <section>

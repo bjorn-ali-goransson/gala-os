@@ -79,7 +79,7 @@
   the NT ABI/syscall layer), in gala-um's platform
   (`kernel/src/hosted`, the `hosted` feature), and in the web platform
   (`kernel/src/web`, the `web` feature) and its top-level `wasm/`
-  crate, and in galavm's hypervisor backends (`galavm/src/kvm.rs`,
+  crate, in gala micro's browser crate (`wasm/micro`), and in galavm's hypervisor backends (`galavm/src/kvm.rs`,
   `galavm/src/whp.rs`), and in gala micro's boards
   (`micro/src/board`). Test programs in `user/` are freestanding Windows binaries and
   may use `unsafe` freely. Every `unsafe` block needs a `SAFETY:`

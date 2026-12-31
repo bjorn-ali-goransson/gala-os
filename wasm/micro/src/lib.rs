@@ -177,7 +177,7 @@ impl Tab {
                 core::slice::from_raw_parts(first, count * PAGE / 4)
             }
         };
-        let cursor = self.still || now / BLINK % 2 == 0;
+        let cursor = self.still || (now / BLINK).is_multiple_of(2);
         let (mut first, mut last) = (usize::MAX, 0);
         for (y, row) in self.pixels.chunks_exact_mut(dvi::WIDTH).enumerate() {
             match dvi::send(dvi::LINES - dvi::HEIGHT + y, picture) {

@@ -780,6 +780,23 @@ jobs:
           cargo xtask micro-demo
       - name: The image and what goes with it
         run: sh micro/package.sh
+      # The website's page of it, with this commit's module: the bundle, the
+      # page around it, and a visitor's keys, mouse and fingers in Chromium
+      # (web/check-micro.mjs).
+      - name: Install Node (the website's build)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.24.0"
+      - name: In a browser
+        run: |
+          cargo clippy -p gala_micro_web --target wasm32-unknown-unknown -- -D warnings
+          cargo xtask micro-web target/micro/web
+          cd web
+          npm ci
+          GALA_PAGE_DIR=none GALA_MICRO_DIR=../target/micro/web npm run build
+          npm install -g playwright@1.63.0
+          npx playwright@1.63.0 install --with-deps chromium
+          NODE_PATH="$(npm root -g)" npm run check-micro -- ../target/micro/check-micro.png
       - name: Keep it, for a Pico 2 W
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

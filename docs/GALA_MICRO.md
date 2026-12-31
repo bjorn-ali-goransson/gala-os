@@ -205,12 +205,53 @@ pages, all the time lose the most.
   answers at once or leaves its thread waiting. So one stack is enough.
 - **`gfx`, `picture`, `title`** (`graphics`): drawing, what the monitor
   shows of it, and the title bar of programs of text.
-- **`board`** is start-up, faults and the run; `rp2350` the chip (clocks,
+- **`show`** runs a program with the board's memory and the
+  demonstration's scenes, for the board and the browser.
+- **`board`** is start-up and faults; `rp2350` the chip (clocks,
   flash, USB, the monitor by HSTX and the second core, the radio), `an505`
   QEMU's board.
 - **The second core** draws the monitor's lines and nothing else.
 - **Bluetooth**: `cyw43` moves packets, `ble` is the protocol above HCI,
   and works while the program waits for input.
+
+## In the browser
+
+`gala-os.com/micro/` runs gala micro in the visitor's tab: Edit, vi and
+Mines, by keyboard, mouse or fingers. `wasm/micro` is the library compiled
+to WebAssembly, with a `Platform` of its own; the run of programs (`show`),
+the terminal and the code that draws the monitor's lines (`dvi`) are the
+board's. It has the features of the demonstration's image, so programs get
+the same 104 pages and the last row is true for the board as well.
+
+- **Not the same**: the time. Programs are interpreted, as the translator
+  makes Thumb-2; in Chromium on a server a key in Edit shows after 20 to 40
+  ms and a move in Mines after 15 to 25, less than on the board.
+- **The Worker** (`wasm/js/micro-worker.mjs`) calls the module's `run`,
+  which never returns. It sleeps with `Atomics.wait` on memory shared with
+  the page (`micro.mjs`, `Wire`), where keys, the pointer and wishes come
+  in; frames, their text and the log go out as messages. So nothing runs
+  while a program waits, nor while the tab is hidden: the kernel's clock
+  stands still then.
+- **Shared memory** needs a cross-origin isolated page: the service worker
+  of `/try/` in the page's own directory. A page opened as a file cannot
+  have that. There the module's sleep is suspended (JSPI: Chrome, Edge),
+  and a program that never sleeps can only be ended by Restart.
+- **The pointer** is a report of xterm's, as programs get it: pixels for a
+  window and for the title bar of a program of text, characters for one
+  that asked for the mouse. A tap is a click, a long press the right button.
+- **A button pressed or a key** takes the demonstration over; then no time
+  limit ends the program. A chosen program keeps the files of the one
+  before; Restart starts a new Worker, with new files.
+- **What a failure leaves**: the kernel's log, in the console and on the
+  page, with a button that copies it. A panic is shown with its message and
+  place, a trap with the names of the functions in the log.
+- **The page's text** (`#text`, unseen) is what the monitor shows, for
+  screen readers and for the check, `web/check-micro.mjs`.
+
+BusyBox is GPL-2.0 and is built when the bundle is, never checked in. The
+page names it with its licence, musl's notice and a link to its source, the
+branch `busybox-source`; a change to `micro/busybox.sh` goes to that branch
+too. A bundle without BusyBox has no vi.
 
 ## Commands
 
@@ -221,6 +262,7 @@ pages, all the time lose the most.
     cargo xtask micro-test --rp2350 [...]   # the board's image, in the chip's emulator
     cargo xtask micro-demo [--only=text|mines] [--no-screen] [--no-run]
     sh micro/package.sh                     # the image with its licences
+    cargo xtask micro-web <dir>             # for a browser (WORKFLOW "The website")
 
 `micro-demo` writes `target/micro/gala-micro-demo.uf2`: hold BOOTSEL while
 the board is plugged in and copy the file to the drive that appears. On a

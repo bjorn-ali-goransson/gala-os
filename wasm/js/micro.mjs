@@ -6,6 +6,9 @@
 // The Worker never returns to its event loop: it sleeps on a shared word.
 // So what goes to it goes through a SharedArrayBuffer (`Wire`), which needs
 // a cross-origin isolated page; what comes from it are messages.
+// Without isolation (a page opened as a file) the module's sleep suspends
+// it instead, where the browser can (JSPI), and the wire's calls are
+// messages (`Post`); it then hears of a wish only when a program sleeps.
 
 export const WIDTH = 640;
 export const HEIGHT = 480;
@@ -113,12 +116,21 @@ export class Wire {
   }
 }
 
+/** The page's side of a wire that the Worker has for itself. */
+class Post {
+  constructor(thread) {
+    for (const call of ["type", "point", "ask", "hide"]) {
+      this[call] = (...args) => thread.postMessage({ call, args });
+    }
+  }
+}
+
 /** What the browser lacks, in words; none: `mount` works. */
 export function missingFeatures() {
   const missing = [];
   if (typeof WebAssembly !== "object") missing.push("WebAssembly");
   if (typeof Worker !== "function") missing.push("Workers");
-  if (typeof SharedArrayBuffer !== "function") missing.push("SharedArrayBuffer");
+  if (typeof SharedArrayBuffer !== "function" && !WebAssembly.Suspending) missing.push("SharedArrayBuffer");
   return missing;
 }
 
@@ -193,12 +205,12 @@ const FAR = 10; // the page's pixels a finger may move in a tap
  * and `text(screen)`.
  */
 export function mount({ canvas, field, module, programs, worker, still = false, first = DEMONSTRATION, on = {} }) {
-  const buffer = new SharedArrayBuffer(WIRE_BYTES);
-  const wire = new Wire(buffer);
+  const buffer = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(WIRE_BYTES) : null;
   const context = canvas.getContext("2d", { alpha: false });
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   const thread = new Worker(worker ?? new URL("./micro-worker.mjs", import.meta.url), { type: "module" });
+  const wire = buffer ? new Wire(buffer) : new Post(thread);
   const state = { frames: 0, text: "", running: 0, died: null };
   const died = (why) => {
     if (state.died) return;

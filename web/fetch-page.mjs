@@ -7,7 +7,8 @@
 // kernel (WORKFLOW "The website", "The two pipelines stay apart").
 //
 // Where from, in this order:
-//   GALA_PAGE_DIR  a local directory (`cargo xtask wasm-page <dir>`)
+//   GALA_PAGE_DIR  a local directory (`cargo xtask wasm-page <dir>`), or
+//                  `none`: no bundle, to work on another page
 //   GALA_PAGE_URL  a URL, default https://updates.gala-os.com/web/latest
 //
 // gala micro's page (/micro/) has a bundle of its own (`cargo xtask
@@ -104,7 +105,9 @@ async function take({ dir, url, to, needed, command, optional = false }) {
   return true;
 }
 
-await take({
+if (process.env.GALA_PAGE_DIR === "none") {
+  console.warn("fetch-page: WARNING: GALA_PAGE_DIR=none: /try/ cannot run in this build, which is not to be published");
+} else await take({
   dir: process.env.GALA_PAGE_DIR,
   url,
   to: "try",

@@ -1,6 +1,6 @@
 // The Worker that gala micro runs in (micro.mjs starts it): the module's
 // imports, and its one call, which never returns.
-import { Wire } from "./micro.mjs";
+import { Wire, WIRE_BYTES } from "./micro.mjs";
 
 /** Instantiates the module: its exports, and `run(still, first)`'s imports
  * hooked to `wire` and `post`. Node's check (micro-check.mjs) uses it, too. */
@@ -12,7 +12,7 @@ export async function load({ module, programs, wire, post }) {
   let line = "";
   const imports = {
     now: () => wire.now(),
-    wait: (ms) => wire.wait(ms),
+    wait: wire.wait instanceof (WebAssembly.Suspending ?? Array) ? wire.wait : (ms) => wire.wait(ms),
     wanted: () => wire.wanted(),
     take_wanted: () => wire.takeWanted(),
     running: (what) => post({ running: what }),
@@ -41,12 +41,45 @@ export async function load({ module, programs, wire, post }) {
   return exports;
 }
 
+/** A wire whose `wait` is a promise, for a module that can be suspended:
+ * `call` does what the page asks for between two waits. */
+class Suspended extends Wire {
+  constructor() {
+    super(new ArrayBuffer(WIRE_BYTES));
+    this.woken = () => {};
+    this.wait = new WebAssembly.Suspending((ms) => this.sleep(ms));
+  }
+  call(name, args) {
+    this[name](...args);
+    this.woken();
+  }
+  async sleep(ms) {
+    const until = this.now() + ms;
+    const next = (ms) =>
+      new Promise((ok) => {
+        this.woken = ok;
+        if (ms < 2 ** 31) setTimeout(ok, ms);
+      });
+    while (this.seen === this.words[0] && this.now() < until) await next(until - this.now());
+    this.seen = this.words[0];
+    const since = performance.now();
+    while (this.words[2]) await next(Infinity);
+    this.lost += performance.now() - since;
+  }
+  // It is hidden only while it sleeps.
+  pause() {}
+}
+
+let suspended = null;
 globalThis.addEventListener?.("message", async ({ data }) => {
+  if (data.call) return suspended?.call(data.call, data.args);
   const post = (message, moved) => postMessage(message, moved);
   try {
-    const wire = new Wire(data.buffer);
+    if (!data.buffer) suspended = new Suspended();
+    const wire = suspended ?? new Wire(data.buffer);
     const exports = await load({ ...data, wire, post });
-    exports.run(data.still ? 1 : 0, data.first);
+    const run = suspended ? WebAssembly.promising(exports.run) : exports.run;
+    await run(data.still ? 1 : 0, data.first);
   } catch (e) {
     // A trap, or a module that does not fit: its stack names functions.
     console.error(e);

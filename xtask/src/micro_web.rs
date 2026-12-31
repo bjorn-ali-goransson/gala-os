@@ -38,10 +38,13 @@ fn build() -> Result<PathBuf> {
     Ok(target_dir().join(TARGET).join("wasm").join(MODULE))
 }
 
+/// A file's name in the bundle, and the file.
+type Named = (&'static str, Vec<u8>);
+
 /// BusyBox, which `micro/busybox.sh` built, and what goes with it: its
 /// licence out of the source it was built from, and musl's notice. None
 /// if it was not built; without its licences the bundle is refused.
-fn busybox() -> Result<Option<[(&'static str, Vec<u8>); 3]>> {
+fn busybox() -> Result<Option<[Named; 3]>> {
     let binary = root().join("target/micro/busybox");
     if !binary.exists() {
         return Ok(None);

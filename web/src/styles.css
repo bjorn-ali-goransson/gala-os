@@ -1877,6 +1877,9 @@ button.btn:disabled {
   max-width: 44rem;
   margin-top: 2.5rem;
 }
+.micro-page section p {
+  margin-block: 0.75rem;
+}
 .micro-page li {
   margin-block: 0.4rem;
 }
@@ -1895,14 +1898,12 @@ button.btn:disabled {
   aspect-ratio: 4 / 3;
   width: min(100%, 960px, max(280px, (100dvh - 9rem) * 4 / 3));
   margin-inline: auto;
-  border-radius: 6px;
   background: #000;
 }
 .micro-screen canvas {
   display: block;
   width: 100%;
   height: 100%;
-  border-radius: inherit;
   touch-action: manipulation;
   user-select: none;
   -webkit-user-select: none;
@@ -1975,16 +1976,55 @@ button.btn:disabled {
   background: var(--accent-soft);
 }
 .micro-touch {
-  margin-bottom: 0.75rem;
+  flex-wrap: nowrap;
+  justify-content: safe center;
+  gap: 2px;
+  margin-bottom: 0.5rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.micro-touch .btn,
+.micro-choose .btn {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
 }
 .micro-touch .btn {
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-  padding: 0.35rem 0.6rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.3rem;
 }
-@media not (any-pointer: coarse) {
-  .micro-touch {
+/* What fingers need, and what they do not. */
+.by-touch,
+.micro-touch {
+  display: none;
+}
+@media (hover: none) and (pointer: coarse) {
+  .by-mouse {
     display: none;
+  }
+  span.by-touch {
+    display: inline;
+  }
+  li.by-touch {
+    display: list-item;
+  }
+  .micro-touch {
+    display: flex;
+  }
+}
+@media (max-width: 34rem) {
+  .micro-choose {
+    flex-wrap: nowrap;
+    justify-content: safe center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .micro-choose .btn {
+    padding: 0 0.5rem;
+    font-size: 0.8125rem;
   }
 }
 /* While a phone's keyboard is up, the screen stays in sight. */

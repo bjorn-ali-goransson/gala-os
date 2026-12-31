@@ -1088,13 +1088,21 @@ export const microPage = {
   /** The home page's link to it. */
   link: "Try gala micro",
   teaser: "The kernel for the $7 chip, in a browser tab: type into Microsoft Edit and play Mines in the RAM the chip has.",
-  lede: "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser. A demonstration runs by itself until you press a key in it or click it.",
+  lede: "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser.",
+  /** Two texts where a mouse and keys do it, and where fingers do. */
+  takeOver: {
+    mouse: "A demonstration runs by itself until you press a key in it or click it.",
+    touch: "A demonstration runs by itself until you tap it or type into it.",
+  },
   start: "Start gala micro",
   download: "Downloads {size} when you start it.",
   screen: "gala micro's screen",
   /** For who does not see the screen; `keys` is on it, too. */
   screenText: "What the screen shows",
-  keysHelp: "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.",
+  keysHelp: {
+    mouse: "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.",
+    touch: "Tap the screen to click in it, and hold for a right click. The first key below it opens your keyboard.",
+  },
   choose: "Programs",
   demonstration: "Demonstration",
   restart: "Restart",
@@ -1113,11 +1121,16 @@ export const microPage = {
     "Nothing you type leaves your browser. The files live in the tab's memory, and are gone when you restart or close it.",
   ],
   howTitle: "How to use it",
-  how: [
-    "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.",
-    "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.",
-    "On a phone, tap for a click and hold for a right click. The Keyboard button opens the keyboard.",
-  ],
+  how: {
+    mouse: [
+      "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.",
+      "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.",
+    ],
+    touch: [
+      "In Edit, tap where you want to type, or a menu: File has Save and Exit.",
+      "In Mines, tap a square to open it and hold it to put a flag.",
+    ],
+  },
   viHow: "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.",
   licencesTitle: "What it runs, and the licences",
   licences: {

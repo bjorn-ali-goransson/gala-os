@@ -195,7 +195,7 @@ function showHeld(held: Held) {
   }
 }
 touch.addEventListener("pointerdown", (e) => {
-  if ((e.target as HTMLElement).id !== "keyboard") e.preventDefault();
+  if (!(e.target as HTMLElement).closest("#keyboard")) e.preventDefault();
 });
 touch.addEventListener("mousedown", (e) => e.preventDefault());
 touch.addEventListener("click", (e) => {
