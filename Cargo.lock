@@ -1925,6 +1925,13 @@ name = "nic_hotplug_test"
 version = "0.1.0"
 
 [[package]]
+name = "noimport_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "normaliz"
 version = "0.1.0"
 dependencies = [
