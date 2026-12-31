@@ -200,11 +200,10 @@ const FAR = 10; // the page's pixels a finger may move in a tap
 
 /**
  * Starts it. `files`: the module's bytes and the programs' by their names.
- * `field`: a text field for a phone's keyboard, if there is one. What comes
- * back sends and asks; `on` hears `log(text)`, `running(what)`, `died(why)`
+ * What comes back sends and asks; `on` hears `log(text)`, `running(what)`, `died(why)`
  * and `text(screen)`.
  */
-export function mount({ canvas, field, module, programs, worker, still = false, first = DEMONSTRATION, on = {} }) {
+export function mount({ canvas, module, programs, worker, still = false, first = DEMONSTRATION, on = {} }) {
   const buffer = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(WIRE_BYTES) : null;
   const context = canvas.getContext("2d", { alpha: false });
   canvas.width = WIDTH;
@@ -244,22 +243,17 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
   const encoder = new TextEncoder();
   const send = (text) => wire.type(encoder.encode(text));
 
-  // The keyboard. One-shot modifiers are the buttons' for phones.
-  const held = { ctrlKey: false, altKey: false };
+  // The keyboard, and whoever else has keys to press: like events.
   const press = (event) => {
     const sends = keySends({
       key: event.key,
       code: event.code,
       shiftKey: event.shiftKey,
-      altKey: event.altKey || held.altKey,
-      ctrlKey: event.ctrlKey || held.ctrlKey,
+      altKey: event.altKey,
+      ctrlKey: event.ctrlKey,
       altGraph: event.getModifierState?.("AltGraph") ?? false,
     });
-    if (sends) {
-      held.ctrlKey = held.altKey = false;
-      on.held?.(held);
-      send(sends);
-    }
+    if (sends) send(sends);
     return sends !== "";
   };
   const keydown = (e) => {
@@ -280,32 +274,6 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
   };
   listen(canvas, "keydown", keydown);
   listen(canvas, "paste", paste);
-  if (field) {
-    // A phone's keyboard says little in its key events: what it did to the
-    // field says it, while it composes a word too. The field always has
-    // something to delete.
-    const START = "\u00a0\u00a0";
-    let had = START;
-    const empty = () => {
-      field.value = had = START;
-      field.setSelectionRange(START.length, START.length);
-    };
-    const typed = (e) => {
-      const has = field.value;
-      let same = 0;
-      while (same < had.length && has[same] === had[same]) same++;
-      for (let n = same; n < had.length; n++) press({ key: "Backspace" });
-      for (const key of has.slice(same)) press({ key: key === "\n" ? "Enter" : key === "\u00a0" ? " " : key });
-      had = has;
-      if (!e.isComposing) empty();
-    };
-    empty();
-    listen(field, "keydown", keydown);
-    listen(field, "paste", paste);
-    listen(field, "focus", empty);
-    listen(field, "input", typed);
-    listen(field, "compositionend", empty);
-  }
 
   // The pointer. A finger's tap is a click, held longer the right button's.
   const place = (e) => {
@@ -386,7 +354,6 @@ export function mount({ canvas, field, module, programs, worker, still = false, 
     state,
     send,
     press,
-    held,
     /** The demonstration, or program `n` + 2. */
     ask: (what) => wire.ask(what),
     /** Ends it, and what it listens to: `mount` starts another. */

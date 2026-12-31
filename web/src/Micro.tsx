@@ -18,6 +18,9 @@ export function microTexts(lang: Lang) {
   return {
     messages: Object.fromEntries(Object.entries(all).map(([k, v]) => [k, t(v)])) as typeof all,
     demonstration: t(microPage.demonstration),
+    keys: Object.fromEntries(Object.entries(microPage.keys).map(([k, v]) => [k, t(v)])) as Record<string, string>,
+    showKeys: t(microPage.showKeys),
+    hideKeys: t(microPage.hideKeys),
     showLog: t(microPage.showLog),
     hideLog: t(microPage.hideLog),
     copyLog: t(microPage.copyLog),
@@ -76,7 +79,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
           {t(microPage.lede)} <ByHand {...microPage.takeOver} />
         </p>
 
-        <div className="micro-stage">
+        <div className="micro-stage" id="whole">
           <div className="micro-screen" id="stage">
             <canvas
               id="screen"
@@ -87,17 +90,6 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
               aria-describedby="keys-help"
               hidden
             ></canvas>
-            <input
-              id="field"
-              type="text"
-              tabIndex={-1}
-              aria-hidden="true"
-              autoComplete="off"
-              autoCapitalize="off"
-              autoCorrect="off"
-              spellCheck={false}
-              dir="ltr"
-            />
             <div className="micro-start" id="start-panel">
               <button className="btn try-go" id="start" type="button">
                 {t(microPage.start)}
@@ -108,32 +100,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
           </div>
           <p className="micro-status" id="status" role="status"></p>
 
-          <div className="micro-touch" id="touch" role="group" aria-label={t(microPage.touchKeys)} dir="ltr" hidden>
-            <button type="button" id="keyboard" className="btn" aria-label={t(microPage.keyboard)}>
-              <svg viewBox="0 0 24 16" width="26" height="18" aria-hidden="true">
-                <rect x="1" y="1" width="22" height="14" rx="2" fill="none" stroke="currentColor" strokeWidth="1.8" />
-                <path d="M5 5.5h1m3 0h1m3 0h1m3 0h1M7 11h10" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-              </svg>
-            </button>
-            {[
-              ["Escape", "Esc"],
-              ["ArrowLeft", "←"],
-              ["ArrowUp", "↑"],
-              ["ArrowDown", "↓"],
-              ["ArrowRight", "→"],
-              ["Enter", "⏎"],
-              ["Tab", "Tab"],
-            ].map(([key, name]) => (
-              <button type="button" key={key} data-key={key} className="btn btn-quiet" aria-label={key}>
-                {name}
-              </button>
-            ))}
-            {["Ctrl", "Alt"].map((name) => (
-              <button type="button" key={name} data-held={name} className="btn btn-quiet" aria-pressed={false}>
-                {name}
-              </button>
-            ))}
-          </div>
+          <div className="kb" id="keyboard" role="group" aria-label={t(microPage.keyboard)} dir="ltr" hidden></div>
 
           <div className="micro-choose" id="choose" role="group" aria-label={t(microPage.choose)}>
             <button type="button" className="btn btn-quiet" data-what={1} disabled>
@@ -148,6 +115,11 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
               {t(microPage.restart)}
             </button>
           </div>
+          <p className="micro-keys">
+            <button type="button" className="btn btn-quiet" id="keystoggle" aria-controls="keyboard" hidden>
+              {t(microPage.showKeys)}
+            </button>
+          </p>
           <p className="micro-help" id="keys-help">
             <ByHand {...microPage.keysHelp} />
           </p>

@@ -1329,18 +1329,12 @@ export const ar: Record<string, string> = {
     "يعمل عرض توضيحي من تلقاء نفسه إلى أن تضغط مفتاحًا فيه أو تنقر عليه.",
   "A demonstration runs by itself until you tap it or type into it.":
     "يعمل عرض توضيحي من تلقاء نفسه إلى أن تلمسه أو تكتب فيه.",
-  "Tap the screen to click in it, and hold for a right click. The first key below it opens your keyboard.":
-    "المس الشاشة للنقر فيها، واضغط مطولًا للنقر بالزر الأيمن. ويفتح أول مفتاح تحتها لوحة مفاتيحك.",
   "gala micro's screen":
     "شاشة gala micro",
   "Start gala micro":
     "شغّل gala micro",
   "Downloads {size} when you start it.":
     "ينزّل {size} عند التشغيل.",
-  "Keys":
-    "المفاتيح",
-  "Keyboard":
-    "لوحة المفاتيح",
   "Demonstration":
     "العرض التوضيحي",
   "Restart":
@@ -1401,4 +1395,56 @@ export const ar: Record<string, string> = {
     "توقف gala micro: {why} اضغط «إعادة التشغيل» لتشغيله من جديد؛ وفي السجل المزيد.",
   "gala micro could not start: {why}":
     "تعذّر تشغيل gala micro: {why}",
+  "On-screen keyboard":
+    "لوحة المفاتيح على الشاشة",
+  "Show the on-screen keyboard":
+    "أظهر لوحة المفاتيح على الشاشة",
+  "Hide the on-screen keyboard":
+    "أخفِ لوحة المفاتيح على الشاشة",
+  "Escape":
+    "مفتاح Escape",
+  "Tab":
+    "مفتاح Tab",
+  "Shift":
+    "مفتاح Shift",
+  "Control":
+    "مفتاح Control",
+  "Alt":
+    "مفتاح Alt",
+  "Enter":
+    "مفتاح Enter",
+  "Backspace":
+    "مسح للخلف",
+  "Insert":
+    "مفتاح Insert",
+  "Delete":
+    "حذف",
+  "Home":
+    "بداية السطر",
+  "End":
+    "نهاية السطر",
+  "Page up":
+    "صفحة لأعلى",
+  "Page down":
+    "صفحة لأسفل",
+  "Left arrow":
+    "سهم لليسار",
+  "Right arrow":
+    "سهم لليمين",
+  "Up arrow":
+    "سهم لأعلى",
+  "Down arrow":
+    "سهم لأسفل",
+  "Space":
+    "مسافة",
+  "Letters":
+    "الحروف",
+  "Numbers and symbols":
+    "الأرقام والرموز",
+  "Function keys":
+    "مفاتيح الوظائف",
+  "locked":
+    "مثبّت",
+  "Tap the screen to click in it, and hold for a right click. Shift, Ctrl and Alt hold for the next key; press twice to lock them.":
+    "المس الشاشة للنقر فيها، واضغط مطولًا للنقر بالزر الأيمن. وتبقى Shift وCtrl وAlt للمفتاح التالي؛ اضغطها مرتين لتثبيتها.",
 };

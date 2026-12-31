@@ -87,7 +87,6 @@ async function shows(page, what, ms = 20000) {
 async function answers(page, act) {
   await page.evaluate(() => {
     const { state } = window.micro;
-    const canvas = document.getElementById("screen");
     window.answer = new Promise((ok) => {
       let from = 0;
       const begin = () => {
@@ -96,8 +95,8 @@ async function answers(page, act) {
         const look = () => (state.frames !== frames ? ok(performance.now() - from) : setTimeout(look, 1));
         look();
       };
-      canvas.addEventListener("keydown", begin, { once: true, capture: true });
-      canvas.addEventListener("pointerdown", begin, { once: true, capture: true });
+      window.addEventListener("keydown", begin, { once: true, capture: true });
+      window.addEventListener("pointerdown", begin, { once: true, capture: true });
     });
   });
   await act();
@@ -118,6 +117,61 @@ async function changes(page, act, what) {
 async function at(page, x, y) {
   const r = await page.locator("#screen").boundingBox();
   return [r.x + ((x + 0.5) * r.width) / 640, r.y + ((y + 0.5) * r.height) / 480];
+}
+/** The key of the on-screen keyboard. */
+const key = (page, code) => page.locator(`#keyboard [data-code="${code}"]`).first();
+const tap = (page, code) => key(page, code).tap();
+
+/** The phone's page once started: the screen and the keyboard in sight,
+ * the programs in one row, and nothing too small for a finger. */
+async function one(page) {
+  const seen = await page.evaluate(() => {
+    const box = (id) => document.getElementById(id).getBoundingClientRect();
+    const all = [...document.getElementById("choose").children].map((b) => b.getBoundingClientRect());
+    const keys = [...document.querySelectorAll("#keyboard button")].map((b) => b.getBoundingClientRect());
+    return {
+      top: box("screen").top,
+      bottom: box("choose").bottom - innerHeight,
+      rows: new Set(all.map((r) => r.top)).size,
+      least: Math.min(...all.flatMap((r) => [r.width, r.height])),
+      wide: Math.min(...keys.map((r) => r.width)),
+      high: Math.min(...keys.map((r) => r.height)),
+      over: Math.max(...keys.map((r) => r.right)) - innerWidth,
+    };
+  });
+  if (seen.top < 0 || seen.bottom > 0 || seen.rows !== 1 || seen.least < 44 || seen.wide < 34 || seen.high < 44 || seen.over > 0) {
+    throw new Error(`the screen, the keyboard and the programs do not fit: ${JSON.stringify(seen)}`);
+  }
+}
+
+/** A line in Edit by the on-screen keyboard, saved, and the File menu.
+ * `press`: how its keys are pressed. */
+async function types(page, press) {
+  await page.click('[data-what="2"]');
+  await page.click("#restart");
+  await shows(page, "1 │ This file was in flash.");
+  // Shift for one key, then locked, then let go.
+  const line = ["ShiftLeft", "KeyO", "KeyN", "Space", "ShiftLeft", "ShiftLeft", "KeyA", "KeyB", "ShiftLeft", "KeyC", "Enter"];
+  for (const code of line) await press(code);
+  await shows(page, /1 │ On ABc +[^]*2 │ This file/);
+  if (await key(page, "to-numbers").count()) await press("to-numbers");
+  for (const code of ["Digit4", "ShiftLeft", "Digit4"]) await press(code);
+  await shows(page, "4$This file");
+  await press("Backspace");
+  await shows(page, "4This file");
+  if (await key(page, "to-letters").count()) await press("to-letters");
+  await press("ArrowUp");
+  for (const code of ["ControlLeft", "KeyS"]) await press(code);
+  await shows(page, /^ hello\.txt - edit/);
+  for (const code of ["AltLeft", "KeyF"]) await press(code);
+  await shows(page, "New File");
+  // From the menu to the menu bar, and from there to the text. Escape is
+  // known from Alt and a key by the 100 ms after it, as in any terminal.
+  await press("Escape");
+  await page.waitForTimeout(250);
+  await press("Escape");
+  await shows(page, /^(?![^]*New File)/);
+  if ((await page.evaluate(() => document.activeElement.id)) !== "screen") throw new Error("the keyboard took the focus");
 }
 const choose = (page, what) => page.click(`[data-what="${what}"]`);
 
@@ -250,13 +304,7 @@ await part("on a phone: the page fits, a tap clicks, a long press puts a flag, t
   if (wide > 0) throw new Error(`the page is ${wide} pixels too wide`);
   const says = await page.evaluate(() => document.getElementById("main").innerText);
   if (/click it|Shift\+Esc/.test(says) || !/until you tap it/.test(says)) throw new Error("the texts are a mouse's");
-  const rows = await page.evaluate(() =>
-    ["touch", "choose"].map((id) => {
-      const all = [...document.getElementById(id).children].map((b) => b.getBoundingClientRect());
-      return { tops: new Set(all.map((r) => r.top)).size, least: Math.min(...all.flatMap((r) => [r.width, r.height])) };
-    }),
-  );
-  for (const r of rows) if (r.tops !== 1 || r.least < 44) throw new Error(`rows of buttons: ${JSON.stringify(rows)}`);
+  await one(page);
   await page.tap('[data-what="4"]');
   await shows(page, /mines\.exe uses \d+ KB/);
   await page.waitForTimeout(1000);
@@ -274,15 +322,66 @@ await part("on a phone: the page fits, a tap clicks, a long press puts a flag, t
     "a long press",
   );
   if (keep) await page.screenshot({ path: join(keep, "phone.png") });
-  await page.tap('[data-what="2"]');
-  await shows(page, "This file was in flash.");
-  await page.tap("#keyboard");
-  // What a phone's keyboard does: no keys, only a changed field.
-  await cdp.send("Input.insertText", { text: "phone" });
-  await shows(page, "phoneThis file");
-  await page.tap('[data-key="Enter"]');
-  await shows(page, /1 │ phone +[^]*2 │ This file/);
-  if ((await page.evaluate(() => document.activeElement.id)) !== "field") throw new Error("a key's button closed the keyboard");
+  await changes(page, () => tap(page, "ArrowRight"), "an arrow of the on-screen keyboard");
+  await types(page, (code) => tap(page, code));
+  if (keep) await page.screenshot({ path: join(keep, "keyboard-phone.png") });
+  await page.context().close();
+});
+await part("at 360 and 390 pixels: the screen and the keyboard at once, every key there is", async () => {
+  for (const viewport of [{ width: 390, height: 844 }, { width: 360, height: 740 }]) {
+    page = await open("/ar/micro/", { ...devices["Pixel 7"], viewport, screen: viewport });
+    await one(page);
+    if (viewport.width === 390) await types(page, (code) => tap(page, code));
+    const codes = new Set();
+    for (const layer of [null, "to-numbers", "to-functions"]) {
+      if (layer) await tap(page, layer);
+      if (keep) await page.screenshot({ path: join(keep, `phone-${viewport.width}-${layer ?? "to-letters"}.png`) });
+      for (const c of await page.locator("#keyboard button").evaluateAll((all) => all.map((b) => b.dataset.code))) codes.add(c);
+    }
+    const all = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((c) => `Key${c}`).concat(
+      [..."0123456789"].map((c) => `Digit${c}`),
+      Array.from({ length: 12 }, (_, n) => `F${n + 1}`),
+      "Backquote Minus Equal BracketLeft BracketRight Backslash Semicolon Quote Comma Period Slash Space Enter Tab Escape".split(" "),
+      "Backspace Insert Delete Home End PageUp PageDown ArrowUp ArrowDown ArrowLeft ArrowRight ShiftLeft ControlLeft AltLeft".split(" "),
+    );
+    const missing = all.filter((c) => !codes.has(c));
+    if (missing.length) throw new Error(`no key for ${missing}`);
+    await page.context().close();
+  }
+});
+await part("on a computer: the keyboard behind its button, held keys and two at once", async () => {
+  page = await open("/micro/", { reducedMotion: "reduce" });
+  if (await page.locator("#keyboard").isVisible()) throw new Error("the keyboard is there unasked");
+  await page.click("#keystoggle");
+  await types(page, (code) => key(page, code).click());
+  // Shift held down is Shift, and does not stick; a key held repeats.
+  const middle = async (code) => {
+    const r = await key(page, code).boundingBox();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  };
+  const finger = async (type, pointerId, code) => {
+    const { x, y } = await middle(code);
+    await key(page, code).dispatchEvent(type, { pointerId, button: 0, bubbles: true, clientX: x, clientY: y, pointerType: "touch" });
+  };
+  await finger("pointerdown", 11, "ShiftLeft");
+  await finger("pointerdown", 12, "KeyX");
+  await finger("pointerup", 12, "KeyX");
+  await finger("pointerup", 11, "ShiftLeft");
+  await finger("pointerdown", 12, "KeyY");
+  await page.waitForTimeout(800);
+  await finger("pointerup", 12, "KeyY");
+  await shows(page, /Xyyy+[^X]/);
+  // By Tab and arrows, as without a mouse; and a real key lights up.
+  await key(page, "KeyG").focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  await shows(page, /Xy+h/);
+  await page.focus("#screen");
+  await page.keyboard.down("q");
+  if (!(await key(page, "KeyQ").getAttribute("class"))?.includes("down")) throw new Error("a real key does not light up");
+  await page.keyboard.up("q");
+  if (keep) await page.screenshot({ path: join(keep, "keyboard-desktop.png") });
+  await page.reload();
   await page.context().close();
 });
 await part("in Arabic: the page is mirrored, the screen is not", async () => {

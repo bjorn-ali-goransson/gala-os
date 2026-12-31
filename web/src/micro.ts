@@ -5,7 +5,8 @@
 // published bundle (micro.mjs, wasm/js/micro.mjs in the repository).
 // The kernel's log goes to the console and to the page's own pane.
 import "./styles.css";
-import { forget, isolate, resumed } from "./isolate";
+import { forget, isolate, resumed, session } from "./isolate";
+import { Keyboard, type Press } from "./keyboard";
 import type { MicroTexts } from "./Micro";
 import { downloads, megabytes, programs, type MicroManifest } from "./micro-bundle";
 
@@ -16,12 +17,12 @@ const BUNDLE = "/micro/";
 const LOADER = new URL("micro.mjs", document.baseURI).href;
 const DEMONSTRATION = 1;
 
-type Key = { key: string };
-type Held = { ctrlKey: boolean; altKey: boolean };
+/** sessionStorage: whether the visitor wants the on-screen keyboard. */
+const KEYBOARD = "gala-micro-keyboard";
+
 type Machine = {
   state: { frames: number; text: string; running: number; died: string | null };
-  press(key: Key): boolean;
-  held: Held;
+  press(press: Press): boolean;
   ask(what: number): void;
   stop(): void;
 };
@@ -34,7 +35,6 @@ type Loader = {
   ): Promise<Uint8Array[]>;
   mount(o: {
     canvas: HTMLCanvasElement;
-    field: HTMLInputElement;
     module: Uint8Array;
     programs: (Uint8Array | null)[];
     still: boolean;
@@ -45,7 +45,6 @@ type Loader = {
       running(what: number): void;
       died(why: string): void;
       leave(): void;
-      held(held: Held): void;
     };
   }): Machine;
 };
@@ -61,8 +60,9 @@ const startPanel = $("start-panel");
 const progress = $<HTMLProgressElement>("progress");
 const status = $("status");
 const canvas = $<HTMLCanvasElement>("screen");
-const field = $<HTMLInputElement>("field");
-const touch = $("touch");
+const stage = $("whole");
+const keyboardPlace = $("keyboard");
+const keysToggle = $<HTMLButtonElement>("keystoggle");
 const restart = $<HTMLButtonElement>("restart");
 const logPane = $("log");
 const logToggle = $<HTMLButtonElement>("logtoggle");
@@ -134,7 +134,6 @@ async function start() {
       status.classList.remove("bad");
       machine = loader.mount({
         canvas,
-        field,
         module,
         programs: programs.map((p) => file(p.file)),
         still: matchMedia("(prefers-reduced-motion: reduce)").matches,
@@ -151,7 +150,6 @@ async function start() {
           leave() {
             (choices.find((b) => Number(b.dataset.what) === chosen) ?? restart).focus();
           },
-          held: showHeld,
         },
       });
       // For the page's check (check-micro.mjs), and a person's console.
@@ -160,7 +158,11 @@ async function start() {
     startPanel.hidden = true;
     canvas.hidden = false;
     canvas.tabIndex = 0;
-    touch.hidden = false;
+    keysToggle.hidden = false;
+    const fingers = matchMedia("(hover: none) and (pointer: coarse)").matches;
+    showKeyboard((session(KEYBOARD) ?? (fingers ? "1" : "0")) === "1");
+    // On a phone, the screen and the keyboard are the page now.
+    if (fingers) stage.scrollIntoView({ block: "start", behavior: "instant" });
     for (const b of [...choices, restart]) b.disabled = false;
     again(DEMONSTRATION);
     canvas.focus({ preventScroll: true });
@@ -187,29 +189,25 @@ restart.addEventListener("click", () => {
   canvas.focus({ preventScroll: true });
 });
 
-// The keys a phone's keyboard does not have. They leave the focus where it
-// is, so that the keyboard stays.
-function showHeld(held: Held) {
-  for (const b of touch.querySelectorAll<HTMLButtonElement>("[data-held]")) {
-    b.setAttribute("aria-pressed", String(b.dataset.held === "Ctrl" ? held.ctrlKey : held.altKey));
-  }
+// The on-screen keyboard: there at once where fingers are all there is, and
+// behind a button elsewhere; what the visitor chose holds for the tab.
+const keyboard = new Keyboard(keyboardPlace, texts.keys, (press) => machine?.press(press));
+for (const [name, down] of [["keydown", true], ["keyup", false]] as const) {
+  canvas.addEventListener(name, (e) => keyboard.light(e.code, down));
 }
-touch.addEventListener("pointerdown", (e) => {
-  if (!(e.target as HTMLElement).closest("#keyboard")) e.preventDefault();
-});
-touch.addEventListener("mousedown", (e) => e.preventDefault());
-touch.addEventListener("click", (e) => {
-  const b = (e.target as HTMLElement).closest("button");
-  if (!b || !machine) return;
-  if (b.id === "keyboard") {
-    field.focus({ preventScroll: true });
-  } else if (b.dataset.held) {
-    const which = b.dataset.held === "Ctrl" ? "ctrlKey" : "altKey";
-    machine.held[which] = !machine.held[which];
-    showHeld(machine.held);
-  } else if (b.dataset.key) {
-    machine.press({ key: b.dataset.key });
-  }
+canvas.addEventListener("blur", () => keyboard.dark());
+function showKeyboard(on: boolean) {
+  keyboardPlace.hidden = !on;
+  keyboard.fit();
+  stage.classList.toggle("with-keys", on);
+  keysToggle.setAttribute("aria-expanded", String(on));
+  keysToggle.textContent = on ? texts.hideKeys : texts.showKeys;
+}
+keysToggle.addEventListener("click", () => {
+  const on = keyboardPlace.hidden;
+  showKeyboard(on);
+  session(KEYBOARD, on ? "1" : "0");
+  if (on) stage.scrollIntoView({ block: "nearest" });
 });
 
 logToggle.addEventListener("click", () => {
