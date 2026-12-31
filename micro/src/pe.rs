@@ -51,10 +51,27 @@ pub fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at.checked_add(8)?)?.try_into().ok()?))
 }
 
+const SHORT: &str = "the file is cut short";
+
 impl<'a> Image<'a> {
     /// An x64 image, or why the file is none.
     pub fn parse(file: &'a [u8]) -> Result<Self, &'static str> {
-        const SHORT: &str = "the file is cut short";
+        let image = Self::parsed(file)?;
+        for i in 0..image.count {
+            let s = image.section(i).ok_or(SHORT)?;
+            if s.rva % 0x1000 != 0
+                || s.rva.checked_add(s.size).is_none_or(|end| end > image.size)
+                || s.raw.checked_add(s.raw_size).is_none_or(|end| end as usize > file.len())
+            {
+                return Err("a section lies outside the image or the file");
+            }
+        }
+        Ok(image)
+    }
+
+    /// The same for a file whose sections were looked at before: each of
+    /// their headers is a few reads of the flash.
+    pub fn parsed(file: &'a [u8]) -> Result<Self, &'static str> {
         if file.get(..2) != Some(b"MZ") {
             return Err("not an executable");
         }
@@ -83,15 +100,6 @@ impl<'a> Image<'a> {
         }
         if !image.base.is_multiple_of(0x10000) || image.base == 0 || image.size == 0 {
             return Err("its image base or size is not valid");
-        }
-        for i in 0..image.count {
-            let s = image.section(i).ok_or(SHORT)?;
-            if s.rva % 0x1000 != 0
-                || s.rva.checked_add(s.size).is_none_or(|end| end > image.size)
-                || s.raw.checked_add(s.raw_size).is_none_or(|end| end as usize > file.len())
-            {
-                return Err("a section lies outside the image or the file");
-            }
         }
         Ok(image)
     }

@@ -368,7 +368,7 @@ alone prints the usage.
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
 | `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
-| `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
+| `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those (bare names: `a$,b$` matches nothing) |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `binaries [--build]` | check `user/binaries.txt` (what makes each checked-in binary export-tests does not) against the tree; `--build` runs every build script it names ("Checked-in binaries") |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -647,7 +647,8 @@ xtask that change how a scenario boots:
 | `UEFI_SCENARIOS` | boot by UEFI (the rest by BIOS) |
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
-| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`) |
+| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`); `usb_net_device` gives the layouts that differ: `usb_msi` (`msi=on,msix=off`), `usb_poll` (`msi=off,msix=off`), `usb_hub_net` (behind two `usb-hub`s, `port=1.2.3`), `usb_hub_hotplug` (behind one, `port=1.3`, and `USB_HUB_HOTPLUG_STEPS` plug it in there again) |
+| `USB_HUB_LAYOUTS` | USB devices behind QEMU's `usb-hub`: `usb_hub_input` (usb-kbd at `port=1.1`, usb-mouse at `port=1.2.1` behind a second hub) and, for the report scenarios, `HWREPORT_HUBS` (the same on a second `qemu-xhci`, `xhcih`, beside the stick's) |
 | `CARD_SCENARIOS` | a virtio-net card (netdev `n0`) on QEMU's user network at 10.0.2.0/24, the kernel's static address's, and nothing connecting to it (the driver's set-up alone: `arm_boot`; its link taken down by `LINK_STEPS`: `static_link_test`) |
 | `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`, `dhcp_renew`, `handover_dhcp_renew`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
 | `TWO_NIC_SCENARIOS` | two user networks: `n0` at 10.0.3.0/24 behind a virtio-net card, and `n1` at 10.0.4.0/24 with no device until the scenario's `LINK_STEPS` plug a `usb-net` into its `qemu-xhci` (`device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,...`); each has `xtask serve-page` at .100:80, and `n1` forwards 10.0.4.100:7 through `xtask relay` to a host port that comes back in to the guest's port 7 on `n1`, so the guest can connect to its own second card from outside (`multi_nic_test`) |
@@ -1065,6 +1066,16 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   the next default MAC address, so a NIC added again needs `mac=` to be
   the same adapter (and to get the same DHCP address from the user
   network's server); the netdev stays and the new device takes it.
+  Behind a hub, `device_add ...,port=1.3` puts it back on that hub port
+  (`usb_hub_hotplug`).
+- QEMU's USB, measured on 11.1.3 (black box: `-device <dev>,help` and
+  what the guest reads): `qemu-xhci` has 4 USB 3 ports then 4 USB 2
+  ones, so QEMU's `port=1` is the controller's port 5 and a path in the
+  log reads `5.2.3` for QEMU's `port=1.2.3`; `usb-hub` is a full-speed
+  hub of 8 ports without power switching (power good after 2 ms), so
+  QEMU boots no high-speed or SuperSpeed hub and no transaction
+  translator (those are host-tested); `qemu-xhci,msix=off` alone offers
+  no MSI either (`msi=on` must be said), so `usb_msi` sets both.
 - Each VM leases its own host port (`PortLease`: free for both
   protocols, below the host's ephemeral range so no outgoing connection
   takes it before QEMU binds it, never given to another VM of the same
@@ -1106,16 +1117,24 @@ image, what the image must hold afterwards).
   `nvme,serial=gala0`); such scenarios boot alone and not in gala-um.
   A driver change runs the scenarios of each controller
   (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`,
-  `persist_test,persist_nvme`, and `multi_disk_test`, which has all
-  three at once).
+  `persist_test,persist_nvme`, `disk_stress*` (eight threads at once,
+  by interrupt and with `diskpoll`), and `multi_disk_test` and
+  `multi_disk_controllers`, which have every controller and several
+  disks per controller at once). The `disk_stress*` scenarios print
+  their reads' microseconds and KiB/s, and the end-of-run `disk 0:`
+  line the most requests the disk had at once: read them, nothing
+  asserts them.
 - More than one disk: `EXTRA_DISKS` gives a disk scenario disks after
   its own (controller, size, setup, check; `<iso>.disk<n>.img`, sparse,
   deleted after a pass and kept after a failure as the first is). QEMU
   gets them in that order, each with drive `d<n>` (an AHCI one on a
-  controller `ahci<n>` of its own, an NVMe one with serial `gala<n>`),
-  and the kernel numbers virtio-blk first, then NVMe, then AHCI, each
-  in PCI order, so the scenario's expected lines can name each disk's
-  number. A machine snapshot keeps one disk: xtask refuses to take one
+  controller `ahci<n>` of its own, an NVMe one on `nvme<n>` with serial
+  `gala<n>`; `Controller::AhciPort(m, p)` puts one on port p of disk
+  m's AHCI controller, `Controller::NvmeNamespace(m, id)` makes it
+  namespace id of disk m's NVMe controller, `nvme-ns`), and the kernel
+  numbers virtio-blk first, then NVMe (each controller's namespaces by
+  id), then AHCI (each HBA's ports by number), controllers in PCI
+  order, so the scenario's expected lines can name each disk's number. A machine snapshot keeps one disk: xtask refuses to take one
   of such a scenario.
 - `setup` and `check` see an image of up to 64 MiB whole, of a larger
   one only its first MiB. A larger disk with a layout of its own (a GPT
@@ -1126,7 +1145,8 @@ image, what the image must hold afterwards).
   and `mtype` (dosfstools, mtools) on an EFI system partition; and the
   hardware report's `hwreport_uefi` and `hwreport_bios`, whose disk is
   a 2 GiB USB stick (`Controller::UsbStorage`: `usb-storage` on a
-  `qemu-xhci` of its own, the machine's only USB controller) with the
+  `qemu-xhci` of its own, beside `HWREPORT_HUBS`' second one with a
+  keyboard and a mouse behind two hubs, which the report must list) with the
   scenario's report image written to its start (`hwreport_lay_out`,
   as `dd` writes one), booted with no CD, and whose check reads the
   report partition back (`fsck.fat -n`, `mtype`) and looks for the
@@ -2143,6 +2163,17 @@ first when the cache has none (about 8 minutes on 4 CPUs).
   move to the same version, `lx-expect --record` records the Linux
   transcript, and `llama_win_vulkan` must give its tokens.
 
+### gala micro
+
+The kernel for microcontrollers (`micro/`) has its own tests: on the host
+(`cargo test -p gala_micro -p x64emu`), in QEMU (`cargo xtask micro-test`)
+and in an emulator of the Raspberry Pi Pico 2 W's chip (`cargo xtask
+micro-test --rp2350`, `cargo xtask micro-demo`). `cargo xtask test` does
+not run them; CI's job `micro` does. docs/GALA_MICRO.md has the commands
+and what they need. A change of `kernel/x64emu` reaches it too. To compare
+speeds, compare the `worked` lines of `micro-test --rp2350 edit`: the
+emulator gives the same times in every run.
+
 ### gala-um
 
 gala-um runs the real NT layer (the kernel crate with `--features
@@ -2714,7 +2745,7 @@ Pitfalls:
   --nocapture` prints what a session of Edit cost.
 - `cargo xtask micro-test` runs it on QEMU's processor, `micro-test
   --rp2350 edit busybox` on the chip's emulator, which counts time: the
-  `worked` lines (OBSERVABILITY "gala micro") are what to compare.
+  `worked` lines (GALA_MICRO "What a failure leaves behind") are what to compare.
 - What runs from RAM is a list of mangled names, `micro/rp2350/hot.ld`; the
   build checks some of them. The emulator's `-profile` says what a name is
   worth for its size.
@@ -7075,7 +7106,10 @@ sweep about 3,500). A failed run's whole log is in
 `target/failed/fault-<program>-<rule>-<seed>.log`. In QEMU: the
 `failpoint_*` boot scenarios, `pagefile_fail` (`pageout:nth:1`: the
 page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
-`unix_wait:spin:30` widens every AF_UNIX wait on one CPU), or `failpoint=heap:every:97 failseed=7` on
+`unix_wait:spin:30` widens every AF_UNIX wait on one CPU),
+`usb_serial_slow_gone` (`serial_gone:delay:300` holds a serial port's
+letting go, so a program that sees its adapter gone too early finds it
+still in SERIALCOMM every time), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 

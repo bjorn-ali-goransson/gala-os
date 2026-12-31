@@ -130,7 +130,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "USB",
         path: "kernel/src/usb",
         status: "building",
-        what: "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. Hubs, and USB sticks as disks, come next.",
+        what: "gala's own xHCI driver, every controller of the machine, driven by its interrupts, and the devices on it, on its ports or behind USB 2.0 and USB 3 hubs: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. USB sticks as disks come next.",
       },
       {
         name: "Screen and input",
@@ -728,7 +728,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "winmm's waveOut and DirectSound over WASAPI; USB hubs, and USB sticks as disks (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged; a stick is read and written for the hardware report)",
+    what: "winmm's waveOut and DirectSound over WASAPI; USB sticks as disks (USB keyboards, mice and network adapters already work, behind hubs too, and can be plugged in and unplugged; a stick is read and written for the hardware report)",
   },
   {
     name: "Beside Windows",
@@ -1129,7 +1129,7 @@ export const report: { title: string; intro: string; steps: UsbStep[]; holds: st
   steps: [
     {
       title: "Write it to a USB stick",
-      body: "Download gala-report.iso and write it to a stick of 256 MB or more as above: it erases the stick. Put the stick in a USB port of the PC itself, not in a hub or a dock, which gala does not drive yet; a blue USB 3 port is fine.",
+      body: "Download gala-report.iso and write it to a stick of 256 MB or more as above: it erases the stick. Put the stick in a USB port of the PC itself if you can; a blue USB 3 port is fine. gala drives hubs too, but so far only in virtual machines.",
     },
     {
       title: "Start the PC from it",
@@ -1289,8 +1289,8 @@ export const usb: {
   ],
   limits: [
     "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. The hardware report image below writes what gala found on yours to the stick.",
-    "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
+    "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs, on the PC's own ports or behind USB hubs (gala's own USB driver reads them, tested in virtual machines).",
     "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card, its Wi-Fi card and its sound chip have no driver yet: Wi-Fi and sound are built and tested in virtual machines only. USB serial adapters (CDC-ACM and FTDI) and USB touch screens are driven, also tested in virtual machines only.",
-    "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.",
+    "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives every disk it finds (each NVMe namespace and each AHCI port, completions by interrupt, several requests at once), and does not install beside another system yet.",
   ],
 };

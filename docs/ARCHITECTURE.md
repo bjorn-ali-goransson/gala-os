@@ -4,7 +4,8 @@ The design reference: per subsystem what it is, where the code is, how it
 works, its invariants and its limits. Goals and scope are in
 `PROJECT_BRIEF.md`, status and plans in `ROADMAP.md`, how to work in
 `WORKFLOW.md`; the security model is `SECURITY.md`, logging and events
-`OBSERVABILITY.md`, gala-um `GALA_UM.md`.
+`OBSERVABILITY.md`, gala-um `GALA_UM.md`,
+gala micro `GALA_MICRO.md`.
 
 ## Layout
 
@@ -48,7 +49,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/unix.rs           AF_UNIX sockets as core objects (seam 5): names, connections, rights in flight
   src/display/          virtio-gpu (`display=virtio`): protocol, driver (host-tested), PCI transport
   src/input.rs          PS/2 keyboard and mouse polling for the desktop
-  src/usb/              xHCI host controller and HID keyboards and mice (host-tested)
+  src/usb/              xHCI host controllers, hubs, HID, CDC, serial and mass storage (host-tested)
   src/iommu/            AMD-Vi IOMMUs: bring-up, the IVRS's devices and aliases, device domains, the event log on its MSI (formats host-tested)
   src/nt/               NT personality: PE loader, processes, objects, syscalls, registry, ...
   src/nt/platform.rs    the seam: traits for what nt needs from the machine
@@ -72,6 +73,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   <dll>/                gala's system DLLs ("gala's system DLLs" below)
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
+micro/                  gala micro: a kernel of its own for a microcontroller (docs/GALA_MICRO.md) [unsafe allowed in src/board]
 kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
 kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
 kernel/x64thumb/        x86-64 to Thumb-2 translation for gala micro ("gala micro's translator")
@@ -3417,6 +3419,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
 | `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`; modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
 | `failpoint=disk_io:delay:<ms>` | added latency: each disk request waits that long first, nothing fails (debug builds; R7) |
+| `failpoint=serial_gone:delay:<ms>` | a widened window: each serial port whose adapter went waits that long between being claimed and its names' removal, nothing fails (debug builds; `usb_serial_slow_gone`) |
 | `failpoint=unix_wait:spin:<ms>` | a widened window: each AF_UNIX wait that would block spins that long (1-1000) before its `prepare` and again after it, interrupts on, nothing fails (debug builds; `onecpu_lx_unix_wait`) |
 | `failseed=<n>` | seed of the `random` failpoints (default 0): the same seed fails the same occurrences |
 | `failtrace` | log each injected failure with a backtrace (`cargo xtask symbolize` resolves it) |
@@ -3853,11 +3856,15 @@ or a GICv2m frame, which gala has no driver for): `allocate` fails with
 virtio queues ask for no interrupts by default; `ModernDevice::route_queue`
 points a queue at an MSI-X entry (queue_msix_vector, read back: a
 device that cannot use it answers NO_VECTOR, `InitError::VectorRefused`)
-and clears the queue's NO_INTERRUPT hint. No driver of gala's uses it
-yet (they all still poll); `pcitest=msix` does, on a virtio-rng (the
-scenarios `msix_test` on q35 and `pci_ports` on i440fx). The first
-driver to take its interrupts this way is to be the AMD driver's IH
-(ROADMAP AMD, A5).
+and clears the queue's NO_INTERRUPT hint. No virtio driver of gala's
+uses it yet (they still poll); `pcitest=msix` does, on a virtio-rng (the
+scenarios `msix_test` on q35 and `pci_ports` on i440fx). The NVMe
+driver routes its completion queues' entries through `Msix` and the
+AHCI driver its MSI through `Msi` ("Disk"); the xHCI driver takes its
+controller's MSI-X entry 0 (interrupter 0), or its MSI where it has no
+MSI-X ("USB", interrupts: scenarios `usb_net`, `usb_msi`, and
+`usb_poll` with neither). The AMD driver's IH is to take its interrupts
+this way too (ROADMAP AMD, A5).
 
 ### DMA remapping (AMD-Vi)
 
@@ -4055,7 +4062,7 @@ Tests: `amd_iommu` (bring-up, the IVRS's device entries, the event
 log's MSI); `amd_iommu_intremap` (`pcitest=msix` with the virtio-rng's
 MSI-X through an IRTE, then net_echo over virtio-net with xHCI's
 keyboard and mouse beside it, each translated with its interrupts
-remapped); `amd_iommu_intremap_fault` (`pcitest=intremap_fault`: the
+remapped, xHCI's MSI-X entry through an IRTE); `amd_iommu_intremap_fault` (`pcitest=intremap_fault`: the
 virtio-rng's entry rewritten to another vector's own message, an index
 no interrupt was routed to and an NMI, each refused with neither vector
 raised and no NMI taken, then the routed message again);
@@ -4072,8 +4079,8 @@ alias, and two behind one bridge share a domain, `iommu_shared`);
 `amd_iommu_net`, `amd_iommu_disk` and `amd_iommu_gpu` (net_echo,
 disk_test and virtio_gpu_reset with their virtio devices translated);
 `amd_iommu_ahci`, `amd_iommu_nvme` (disk_test on AHCI and NVMe) and
-`amd_iommu_usb` (net_echo over a USB adapter on xHCI) with the
-controller translated. Host tests: the IVRS's device entries and IVMD
+`amd_iommu_usb` (net_echo over a USB adapter on xHCI, its MSI-X
+remapped) with the controller translated. Host tests: the IVRS's device entries and IVMD
 blocks (`boot::acpi`), the unit and requester a device gets and the
 IVMD rules (`iommu::ivrs`), the device table entry's interrupt half, the
 IRTE, the remapped message and INVALIDATE_INTERRUPT_TABLE, an interrupt
@@ -14802,7 +14809,8 @@ expects.
 ## USB
 
 gala's own xHCI driver (`usb::xhci`, from the xHCI 1.2 specification
-and USB 2.0 chapter 9), HID (`usb::hid`, HID 1.11 and its usage
+and USB 2.0 chapter 9), hubs (`usb::hub`, USB 2.0 chapter 11 and USB
+3.2 chapter 10), HID (`usb::hid`, HID 1.11 and its usage
 tables), for USB keyboards and mice where a machine has no PS/2 ones,
 tablets and touch screens (`usb::touch`, HID digitizers: "Touch"),
 a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
@@ -14814,15 +14822,19 @@ sticks (`usb::storage`: the Mass Storage Class Bulk-Only Transport 1.0
 carrying SCSI commands from SPC-4 and SBC-3), which only the hardware
 report writes to today ("The hardware report").
 
-- **Controller** (`usb::init`): the first PCI function of class
-  0c/03/30. The capability registers give the window's length (the
+- **Controllers** (`usb::init`): every PCI function of class 0c/03/30,
+  up to `usb::MAX_CONTROLLERS` (4; those past it are logged), each with
+  its own lock, interrupt and thread (`usb`, `usb1`, ...), numbered in
+  PCI order; a device's `id` carries its controller in bits 16 up, and
+  its path the controller from the second on (`1-2.3`). The capability
+  registers give the window's length (the
   doorbells, the runtime registers, the ports, at least 8 KiB); the
   driver resets the controller, gives
   it a device context array (scratchpad buffers as HCSPARAMS2 asks),
   one command ring and one event ring of one segment, each a page of
   256 TRBs (transfer and command rings end in a Link TRB with Toggle
-  Cycle). Polled: no interrupter is enabled, `Xhci::poll` reads the
-  event ring and moves its dequeue pointer. Every wait is bounded in
+  Cycle). `Xhci::poll` and `service` read the event ring and move its
+  dequeue pointer. Every wait is bounded in
   time (`hw::Platform`'s clock), so `usb::init` needs a calibrated
   clock and says so when there is none. **Invariant: a wait loses no
   event.** A command's or a control transfer's wait sets every other
@@ -14831,11 +14843,40 @@ report writes to today ("The hardware report").
   reports or frames; Port Status Change events are only counted (the
   ports are read directly, below); with no room left an event is a
   stray, logged.
-- **Devices**: those on root ports (no hubs), at most `MAX_DEVICES`
-  (8), on the first `MAX_PORTS` (32) ports. At start each port with a
+- **Interrupts** (xHCI 1.2 4.17, 5.5.2): interrupter 0's events come on
+  the controller's MSI-X entry 0 (`arch::msix`, remapped through the
+  IOMMU's table when the controller's interrupts are: "Device
+  interrupts: MSI-X"), else on its MSI, routed before the controller is
+  reset; once the boot's devices are set up `Xhci::enable_interrupts`
+  sets IMOD (`xhci::MODERATION`, 4000 x 250 ns: at most one interrupt a
+  millisecond), IMAN.IE and USBCMD.INTE. The handler takes no lock: it
+  counts, marks the controller pending and wakes its thread; the thread
+  clears IMAN.IP and USBSTS.EINT (`Xhci::acknowledge`, before the ring is
+  read, so an event after the read raises another), services the
+  controller and wakes whoever its events were for (`Xhci::take_activity`:
+  the network stack for an adapter's frames, the serial ports for their
+  bytes, a stick's transfer waiting in `usb::KernelPipe`). The thread
+  otherwise sleeps until the next time a port waits on (a debounce, a
+  reset's end, a hub's power), at most a second; a look a second with no
+  interrupt counts the events it finds that no interrupt brought
+  (`early`, the state dump). With neither MSI-X nor MSI (or on aarch64,
+  where gala routes no MSI yet) the controller is polled every 10 ms and
+  the log says why (`usb: xhci at B:D.F: no interrupt (<why>); its events
+  are polled every 10 ms`); with one, `usb: xhci at B:D.F: its events
+  are serviced from its MSI-X|MSI interrupt (interrupter 0, at most one
+  every 1000 us)`. The input thread still reads keyboards and mice every
+  5 ms (`usb::poll`), as it reads PS/2.
+- **Devices**: those on root ports and behind hubs, at most
+  `MAX_DEVICES` (16) a controller, on the first `MAX_PORTS` (32) root
+  ports. A device's place is its `xhci::Path`: the controller, the root
+  port and the route string (USB 3.2 8.9: a hub port per tier, 4 bits
+  each, the first tier lowest), written `2.3.1` (hub port 1 of the hub
+  on port 3 of the hub on root port 2). At start each root port with a
   device is reset, then each device is given a slot (Enable Slot,
-  Address Device with the port's
-  default max packet size), read (device, then configuration
+  Address Device with the port's default max packet size and a slot
+  context with its route string, speed and root port, and behind a
+  hub its parent hub's slot and port where a transaction translator is
+  needed), read (device, then configuration
   descriptor; every configuration it has, in order), configured, and
   either its first HID interface with an interrupt IN endpoint taken
   (Set Configuration) or, where no configuration has one, its first
@@ -14859,18 +14900,57 @@ report writes to today ("The hardware report").
   logged `usb: port N: report descriptor not understood (TooLarge)`,
   and the interface is not used (a boot mouse falls back to the boot
   protocol). Logged per port (`usb: port
-  N: device connected, speed S`, `usb: port N: device V:P on slot S`,
-  `usb: port N: read as a keyboard|mouse|tablet|touch screen|...` at
-  boot, `usb: <kind> on port N`, or why not). A device that
+  N: device connected, speed S`, `usb: port N: device V:P on slot S,
+  route 0x00000` and behind a hub `, root port R, TT of slot S port P`
+  where it has one, `usb: port N: read as a keyboard|mouse|tablet|touch
+  screen|hub|...` at boot, `usb: <kind> on port N`, or why not; `N` is
+  the path). A device that
   cannot be set up gives its slot back (Disable Slot) and its port is
   `Failed` until it is unplugged. Each device set up has an `id`
   counting from 1, so a device plugged in again is another. Every
   device a port showed is kept, set up or not (`Xhci::seen`, at most
   `SEEN`: port, speed, vendor and product, device class, its first
   configuration's interfaces, what it was read as or the error): the
-  hardware report's list. A hub (device class 9) is one of those not
-  set up, said so (`usb: port N: a hub (V:P); gala drives no hubs, so
-  the devices behind it are not seen`).
+  hardware report's list, those behind hubs included.
+- **Hubs** (`usb::hub`, `Hc::configure_hub`, `Xhci::service_hub`): an
+  interface of class 9 with an interrupt IN endpoint (its status change
+  endpoint, read as a HID interface's: 16 transfers queued), taken
+  before any other class; SET_CONFIGURATION, for a SuperSpeed hub
+  SET_HUB_DEPTH (its tier, so it reads its nibble of the route string:
+  USB 3.2 10.16.2.9), the hub descriptor (0x29, or 0x2a for SuperSpeed:
+  its ports, power switching, TT think time, power-on-to-good time), a
+  Configure Endpoint of the slot context alone making the slot a hub's
+  (Hub, its number of ports, TTT for a high-speed hub: xHCI 1.2 6.2.2),
+  and every port powered (SetPortFeature PORT_POWER). Logged `usb: port
+  N: a USB 2.0 high-speed|USB full-speed|USB 3 SuperSpeed hub (V:P) on
+  slot S, route R: n ports (m followed), single TT, power switched per
+  port, power good T ms after it is switched on; status changes on
+  endpoint E/M`. Its ports are first read once their power is good
+  (`its ports are powered; their status read`), then whenever its
+  status change endpoint names them (bit 0 the hub, bit N port N), and
+  while one waits on a time. Each is read with GetPortStatus, its change
+  bits cleared (C_PORT_CONNECTION, ENABLE, SUSPEND, OVER_CURRENT, RESET;
+  for SuperSpeed BH_PORT_RESET, LINK_STATE, CONFIG_ERROR) and logged
+  (`usb: hub P: port n: connected, enabled, powered; changed:
+  connection, reset`), then goes through the same state machine as a
+  root port (`xhci::step`: debounce, reset, set-up; a SuperSpeed port
+  that enabled itself is not reset). **Invariant: one device behind
+  hubs at the default address at a time** (USB 2.0 9.1.2): a hub port
+  is reset only while no other hub port is resetting, and the device is
+  addressed before the next. A full- or low-speed device behind a
+  high-speed hub (or anywhere below one) goes through that hub's
+  transaction translator: the slot context names the high-speed hub's
+  slot and the port the path leaves it by (`hub::transaction_translator`;
+  a multi-TT hub is used as a single TT, logged). A hub at the fifth
+  tier is not used (`Error::TooDeep`: USB 2.0 allows five hubs). A hub
+  unplugged takes its devices with it, the deepest first (`usb: port
+  P: <kind> ... gone with its hub`), so no slot is disabled under one
+  still in use; a hub that refuses a request or fails a transfer is no
+  longer used (the state dump says so). At boot `usb::init` services
+  each controller until no port waits on a time (at most 5 s, `usb: the
+  devices behind hubs settled in T ms`), so the drivers after it (the
+  hardware report's stick, the network's adapter) find the devices
+  behind hubs as they find those on root ports.
 - **Mass storage** (`usb::storage`, `Xhci::storage_*`, `usb::sticks`):
   a stick's bulk IN and OUT endpoints (`configure_endpoints`), Set
   Configuration, Set Interface where the Bulk-Only setting is not the
@@ -14893,8 +14973,10 @@ report writes to today ("The hardware report").
   and read and written with READ(10) and WRITE(10) (a UNIT ATTENTION
   on a write tried once more), SYNCHRONIZE CACHE after a write (a stick
   that has no such command has no cache). `usb::KernelPipe` waits for
-  each transfer with the controller's lock released between looks
-  (`sleep_ms(1)`), so the `usb` and input threads go on; a transfer
+  each transfer with the controller's lock released: woken by the
+  controller's thread once the transfer's event is read (or, on a polled
+  controller, looking every millisecond), so the `usb` and input threads
+  go on; a transfer
   that takes more than 10 s gives the stick up (Stop Endpoint, the
   device no longer used, logged). Logged: `usb: mass storage on port N
   (V:P), interface I setting A, bulk in E/M out E/M, n LUN(s)`, and
@@ -14904,10 +14986,13 @@ report writes to today ("The hardware report").
   first 2 TiB (READ(10)), one command at a time, LUN 0; a stick is not
   a disk of `disk::` (no file system mounts it, no program sees it:
   ROADMAP USB step 4).
-- **Plugged in and unplugged** (`Xhci::service`, every 10 ms from the
-  `usb` thread, which `usb::init` starts): each root port's PORTSC is
+- **Plugged in and unplugged** (`Xhci::service`, from each controller's
+  thread, which `usb::init` starts: woken by the controller's interrupt
+  and when a port's next step is due, or every 10 ms without an
+  interrupt; behind a hub, the hub's ports as above): each root port's PORTSC is
   read and its change bits cleared; a port is a small state machine
-  (`xhci::Port`: Empty, Debounce, Resetting, Device, Failed). A
+  (`xhci::Port`: Empty, Debounce, Resetting, Device, Failed; the
+  transitions are `xhci::step`'s, shared with hub ports). A
   connection is debounced for 100 ms (USB 2.0 7.1.7.3), the port reset
   (a USB 3 port that enabled itself is not) and, once it is enabled and
   10 ms of reset recovery have passed, the device set up as at start and
@@ -15053,16 +15138,21 @@ report writes to today ("The hardware report").
   is taken as on. A request refused (a stall) is `serial::Failure::
   Refused`, endpoint 0 recovered; a transfer that fails otherwise, or
   a device gone, is `Gone`.
-- **Limits**: one controller; root ports only; the first HID interface
+- **Limits**: four controllers; five tiers of hubs; a multi-TT hub
+  used as one TT; hub port power and over-current changes logged, not
+  acted on (a port that lost its power reads as empty); USB 3 hubs are
+  host-tested only (QEMU has none); the first HID interface
   of a device (a touch screen's pen or mouse collections beside it are
   not read); one Touch Screen collection per device, contacts as
   points (Width, Height, Azimuth and Pressure not read); one frame per
   NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
-  `DATA_LEN` (2 KiB), in or none; no interrupts; a device's set-up after
-  boot waits for its commands and control transfers with the
-  controller's lock held (an `IrqMutex`: interrupts off on that CPU),
-  milliseconds in QEMU and at least a frame per transfer on a real
-  device, until the event ring has its interrupter (ROADMAP USB step 1).
+  `DATA_LEN` (2 KiB), in or none; one interrupter (every event on
+  interrupter 0); a device's set-up after boot, and a hub's port reads,
+  wait for their commands and control transfers with the controller's
+  lock held (an `IrqMutex`: interrupts off on that CPU), spinning on the
+  event ring rather than waiting on the interrupt: milliseconds in QEMU
+  and at least a frame per transfer on a real device (ROADMAP USB
+  step 2).
   Before the reset the
   USB Legacy Support capability, where the firmware has one, is asked
   for the controller (a second's wait; a firmware that does not let go
@@ -15093,8 +15183,20 @@ report writes to today ("The hardware report").
   input, its maximum read, two contacts reported, both lifted when it
   is unplugged; a stick set up, opened, written and read across more
   than one window, a stalled data phase cleared at the controller and
-  the device, a phase error's reset recovery; a hub seen and said to
-  be unsupported), the Bulk-Only transport (`usb/storage/tests.rs`,
+  the device, a phase error's reset recovery; hubs, against a model
+  hub (`FakeHub`: port power, reset, status and change bits, its status
+  change endpoint, and an assertion that no two devices behind hubs
+  wait at the default address): a hub's ports powered and its slot
+  made a hub's, a keyboard and a mouse behind it with their route
+  strings, a full-speed keyboard behind a high-speed hub through its TT
+  beside a high-speed stick, two hubs nested with an adapter and a
+  keyboard behind both, a device plugged in and unplugged behind a hub,
+  a hub unplugged taking its devices with it deepest first, a
+  SuperSpeed hub's depth and self-enabled port, a hub that stops
+  answering; the port state machine's steps; paths; a second
+  controller's ids and paths; the interrupter enabled and acknowledged),
+  `usb/hub.rs` (descriptors, port status and change bits, route
+  strings, TTs), the Bulk-Only transport (`usb/storage/tests.rs`,
   against a model stick: not ready after a reset, a stalled data
   phase, a phase error, a CSW that is not one, another block size, the
   interface found beside HID and UAS ones), HID's parsing (`usb/hid.rs`: a tablet's absolute
@@ -15122,7 +15224,16 @@ report writes to today ("The hardware report").
   lease and plugs it in again (`device_del`, `device_add`); `usb_serial`
   ("Serial ports") runs `serial_test` through QEMU's `usb-serial`, an
   FT232, unplugged and plugged in again; `usb_tablet` ("Touch") clicks
-  by position through QEMU's `usb-tablet`. QEMU has no CDC-ACM device
+  by position through QEMU's `usb-tablet`. Behind QEMU's `usb-hub` (a
+  full-speed hub of 8 ports; devices placed with `port=1.2.3`):
+  `usb_hub_input` is `usb_input` with the keyboard behind one hub and
+  the mouse behind two, `usb_hub_net` is `usb_net` with the adapter
+  behind two, `usb_hub_hotplug` is `nic_hotplug_test` with it unplugged
+  from a hub's port and plugged in there again, and the report
+  scenarios add a second controller with a keyboard and a mouse behind
+  two hubs, which the report lists. `usb_msi` (`qemu-xhci,msix=off`)
+  and `usb_poll` (`msi=off,msix=off`) are `usb_net` on the controller's
+  MSI and with no interrupt. QEMU has no CDC-ACM device
   and no USB touch screen: ACM and the HID digitizer are host-tested
   only (the touch path past them is booted through virtio-input:
   "Touch").
@@ -15239,11 +15350,14 @@ first boots on hardware report back without a serial cable.
   `qemu-xhci`, no CD), and xtask reads the stick's report partition
   back (`hwreport_check`: `fsck.fat`, then the sections: SMBIOS's
   QEMU strings, the q35 host bridge and the xHCI function with its
-  driver, the stick in `[usb]`, the log through hello.exe's output).
+  driver, the stick in `[usb]`, the second controller's hubs and the
+  keyboard and mouse behind them by path, the log through hello.exe's
+  output).
 - **Limits**: x86-64 only (the aarch64 kernel builds the module, `iso
-  --report` refuses `--arch aarch64`); sticks on the first xHCI
-  controller's root ports only (no hubs, no EHCI: a USB 2 port routed to
-  an EHCI controller, as on some older machines, is not seen); a report
+  --report` refuses `--arch aarch64`); sticks on up to four xHCI
+  controllers, on their root ports and behind their hubs (no EHCI: a
+  USB 2 port routed to an EHCI controller, as on some older machines, is
+  not seen); a report
   is not written once the machine stops (a panic, a hang: the last write
   stands); the CPU section is x86-64's CPUID.
 
@@ -15433,9 +15547,25 @@ The keys' names and values are worked out apart from the registry
 not opened (programs open `\\.\COMn`).
 
 **Unplugged.** When the adapter goes (the `usb` thread says so, or a
-request of the poll finds it gone first) the port is marked gone: its
-device and link are unlinked, its SERIALCOMM value removed, every
-waiter woken; an open handle stays open, and every request on it
+request or the poll finds it gone first: `Failure::Gone`) the port is
+let go (`let_go`). **Invariant: its names go before anything says the
+adapter is gone**, as on Windows, where a program that sees a device
+removed no longer finds it: the port is claimed (`leaving`), its
+SERIALCOMM value removed, its Plug and Play entry, then its device and
+link unlinked, and only then is it marked gone and every waiter woken.
+Every path that can see the adapter gone first goes through it before
+it answers: each request (read, write, flush, IOCTL, an overlapped
+start, a Linux descriptor's take) and each completion
+(`let_go_if_lost`), and the `serial` thread lets go before it completes
+the requests its poll ended; one that finds another thread letting the
+port go waits on the port until it is gone. Logged `serial: COMn: its
+adapter is gone: its names go first, then its requests fail`, `...
+removed from SERIALCOMM`, `... removed from the Plug and Play tree`,
+`... and \??\COMn unlinked`, `the device is gone`; scenario
+`usb_serial_slow_gone` holds each letting go 300 ms after its claim
+(`failpoint=serial_gone:delay:300`), which without the order makes
+serial_test find COM3 still in SERIALCOMM every time. An open handle
+stays open, and every request on it
 (read, write, flush, IOCTL, WaitCommEvent) fails with
 STATUS_INVALID_DEVICE_STATE (`transport::GONE`; kernel32 says
 ERROR_BAD_COMMAND), the close succeeds. New opens of the name fail with
@@ -15473,9 +15603,10 @@ off and on again so the UART raises a fresh edge (counted as "raised
 again"). Then it wakes the port's waiters and the `serial` kernel
 thread, which reports what the interrupt saw (the log lines and events
 below, outside the interrupt) and completes the pending requests it
-made ready. A USB adapter has no interrupt (no xHCI interrupter:
-ROADMAP Known issues "USB serial adapters are polled"): the thread
-takes each open adapter's completed transfers every millisecond. With
+made ready. A USB adapter's port is not woken by the controller's
+interrupt yet (ROADMAP Known issues "USB serial adapters are polled"):
+the thread takes each open adapter's completed transfers every
+millisecond. With
 nothing to poll the thread sleeps on an event until a port is opened,
 an interrupt or a request needs it, or the earliest pending request's
 deadline. Either way, up to 256 bytes at a time go into the port's
@@ -15595,8 +15726,8 @@ STATUS_INVALID_DEVICE_REQUEST.
 interrupt handler (so never held with interrupts on), and before the
 USB controller's: the poll and the requests call the transport under the
 ports' lock, so a setting's control transfer runs with interrupts off
-on that CPU (a limit in ROADMAP SER, until the controller has its
-interrupter); a new adapter's first settings are sent before the
+on that CPU (a limit in ROADMAP SER, until the USB set-up waits on the
+controller's interrupt); a new adapter's first settings are sent before the
 ports' lock is taken.
 
 **Observability.** `serial:` log lines: each port found (`serial:
@@ -16044,24 +16175,30 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   of data. A request is the 16-byte header (type IN/OUT/FLUSH, sector),
   the data and a status byte.
 - **The disks and their numbers** (`disk::Backend`, `disk::init`):
-  every virtio-blk function, then every NVMe controller's namespace 1,
-  then every AHCI HBA's first ATA disk, each kind in PCI order (each
+  every virtio-blk function, then every NVMe controller's active
+  namespaces (by namespace id), then every AHCI HBA's ports with an ATA
+  disk (by port number), each kind's controllers in PCI order (each
   driver's `find`, then its `start` or `probe` per device), numbered
   from 0 in that order, at most `disk::MAX_DISKS` (16: the
   `\\.\PhysicalDrive0` to 15 installers look at; one more is logged and
-  left alone). The order is stable for a machine whose devices do not
-  move, as Windows' disk numbers are, and it is gala's own (Windows
-  documents no order). Each disk found is logged with its number
-  (`disk: <kind> at <PCI address> ...: disk N`: model, serial,
-  firmware, sectors, MiB; NVMe also its version, write cache and bytes
-  per command), then the whole list once (`disk: 4 disks: 0 virtio-blk
-  (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB), 3 AHCI (40 MiB)`, or
-  `disk: no disk`). A device that is found but not usable says why
-  (`disk: NVMe at ...: not usable: ...`, `disk: AHCI at ...: no ATA
-  disk`) and gets no number. NVMe's queues have 8 entries, fewer only
-  where CAP.MQES allows fewer (0xffff, 65536 entries, included);
-  MQES 0, which the specification calls invalid, refuses the controller
-  (`CAP.MQES 0 is invalid`). The AHCI and NVMe drivers need the
+  left alone) on at most 16 controllers. The order is stable for a
+  machine whose devices do not move, as Windows' disk numbers are, and
+  it is gala's own (Windows documents no order; `multi_disk_test` and
+  `multi_disk_controllers` find their disks by marks, never by number,
+  and their scenarios expect gala's order). Each controller and each
+  disk found is logged (`disk: NVMe at <PCI address> (NVMe 1.4), <model>
+  serial ... firmware ..., N KiB per command, 2 namespaces driven,
+  completions by MSI-X`, then `disk: NVMe at ... namespace 2, 49152
+  sectors (24 MiB), queue depth 8, MSI-X entry 2: disk 1`; `disk: AHCI
+  at ... (AHCI 1.0), 3 ports driven, completions by MSI`, then `disk:
+  AHCI at ... port 1 (AHCI 1.0), <model> serial ... firmware ..., S
+  sectors (M MiB), queue depth 8 (NCQ): disk 4`; virtio-blk's line ends
+  `polled, queue depth 1: disk N`), then the whole list once (`disk: 4
+  disks: 0 virtio-blk (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB),
+  3 AHCI (40 MiB)`, or `disk: no disk`). A device or namespace that is
+  found but not usable says why (`disk: NVMe at ...: not usable: ...`,
+  `namespace N not driven: ...`, `disk: AHCI at ...: no ATA disk`) and
+  gets no number. The AHCI and NVMe drivers need the
   calibrated clock for the specifications' timeouts (without it they are
   not looked for, logged). Both are generic over `disk::hw::Platform`
   (32-bit register access, DMA memory, a clock; the kernel's is
@@ -16069,36 +16206,104 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   which fences before every register write so a doorbell follows the
   memory it announces), and their host unit tests run them against
   models of the controllers that assert the specifications' order of
-  operations.
+  operations (out-of-order completions included: the models hold
+  commands and end them in the order a test says).
+- **Completions by interrupt** (`disk::Controller`): an NVMe
+  controller's MSI-X (`arch::msix::Msix`) has entry *i* for namespace
+  *i*'s completion queue (Create I/O Completion Queue with IEN and that
+  vector; entries 1 to 8, `msix::MAX_ROUTED`; the admin queue's entry 0
+  is left masked: admin commands are polled at setup and reset), an
+  AHCI HBA's MSI (`arch::msix::Msi`, one message: GHC.IE and each
+  driven port's PxIE for D2H, SDB, DMA setup, PIO setup and the error
+  bits). Both go through interrupt remapping when the IOMMU's is on
+  ("DMA remapping (AMD-Vi)"). The interrupt's callback (one per
+  controller, `on_interrupt_of::<C>`) counts it and wakes every thread
+  waiting on that controller; the woken threads look at the device
+  themselves, under its lock. Where no interrupt can be set up the
+  controller's completions are polled and the line says why (`no MSI
+  capability (its INTx line's routing is in the ACPI _PRT, which gala
+  does not read)`, `no MSI-X`, `its MSI could not be set up`, aarch64's
+  `allocate` failing); `diskpoll` on the command line polls every
+  controller (`completions polled (diskpoll)`), the comparison the
+  `disk_stress_*_poll` scenarios print. virtio-blk is polled (one
+  request at a time).
+- **Requests in flight** (`disk::request`): each disk has up to
+  `disk::DEPTH` (8) slots, its queue depth: NVMe's is the smaller of 8
+  and its queue's entries less one (CAP.MQES; queues of 16 entries),
+  AHCI's with NCQ (CAP.SNCQ and IDENTIFY word 76 bit 8) the smallest of
+  8, CAP.NCS + 1 and IDENTIFY word 75 + 1 (READ/WRITE FPDMA QUEUED, the
+  tag the slot), without NCQ 1. A request takes a free slot (an atomic
+  bitmap; with none free the caller yields), notes its thread as the
+  slot's waiter, posts its command under the controller's `IrqMutex`,
+  and waits: asleep (`sched::prepare_wait`, then a look at the slot
+  under the lock, then `wait`) until the interrupt wakes it, or polling
+  and yielding between looks on a polled controller. Every look services
+  the whole controller: a reset when the device needs one, then each
+  disk's completions (NVMe's by phase tag, cid = slot | sequence << 4;
+  AHCI's from PxCI and PxSACT after PxIS and IS are cleared), waking
+  each finished slot's waiter. A waiter asleep looks by itself after
+  `WATCHDOG_MS` (1 s): how a reset under the driver, a timeout or a lost
+  interrupt is found; a completion found so is counted and warned
+  (`disk N: a completion found after 1000 ms without its interrupt`).
+  An AHCI non-queued command (FLUSH CACHE EXT, and every command
+  without NCQ) waits for no queued one outstanding and the reverse (the
+  disk answers Busy and the caller tries again after a yield).
+- **Errors and resets**: an error status fails that request only; a
+  queued AHCI command's error aborts every queued one outstanding
+  (ATA's NCQ error recovery): they are marked lost, the port is reset
+  (COMRESET, section 6.2.2.1), and as many commands as were outstanding
+  then run non-queued, so the failing one fails by itself. A device
+  reset under the driver (NVMe CC.EN or CSTS.CFS, an AHCI HBA reset or
+  a port's fatal error) or a command past its timeout sets the device up
+  again (`disk: the device was reset or gave up; setting it up again
+  (disk N)`, with the registers and the commands outstanding), and
+  every slot it had outstanding is lost: its owner posts it again
+  (invariant 4), up to 3 times.
+- **The handover** (`disk::quiesce`, called beside
+  `arch::virtio::reset_all`): each controller stopped before the next
+  kernel's image runs (NVMe CC.EN = 0, AHCI ports' ST and FRE off and
+  GHC.IE clear) and its interrupt dropped, so no DMA of the old kernel's
+  is in flight when the next one takes the memory; a controller whose
+  lock is held then is left running, logged.
 - `disk::nvme` (NVM Express Base and NVM Command Set specifications):
-  class 01/08 prog-if 02, BAR0 (0x2000 bytes: the registers and two
-  queue pairs' doorbells; a CAP.DSTRD that puts them further is
-  refused). Setup: CC.EN = 0 and CSTS.RDY = 0 within CAP.TO (whatever a
-  firmware or a previous kernel left running stops here), an admin
-  queue pair of up to 8 entries, enable, Identify Controller and
-  Identify Namespace 1, Set Features (one I/O queue pair), Create I/O
-  Completion Queue (contiguous, no interrupts) and Submission Queue. Only
-  4 KiB pages (CAP.MPSMIN 0), 512-byte blocks without metadata (another
-  LBA format is refused with what it is), namespace 1. I/O: Read, Write
-  and Flush (only with a volatile write cache, VWC) on namespace 1, the
-  data in one 64 KiB buffer described by PRP1, PRP2 or a PRP list
+  class 01/08 prog-if 02, BAR0 (0x2000 bytes: the registers and the
+  doorbells; a CAP.DSTRD that leaves no room for two queue pairs' is
+  refused, and namespaces whose pair's doorbells fall outside are not
+  driven, logged). Setup: CC.EN = 0 and CSTS.RDY = 0 within CAP.TO
+  (whatever a firmware or a previous kernel left running stops here),
+  an admin queue pair of up to 16 entries, enable, Identify Controller,
+  the active namespace list (CNS 02h; a controller that refuses it is
+  looked at by id, 1 to NN, logged), Identify Namespace for each (up
+  to 8), Set Features Number of Queues (one I/O queue pair per
+  namespace; fewer given drive fewer namespaces, logged), then per
+  namespace Create I/O Completion Queue (contiguous, its MSI-X entry
+  when there is one) and Submission Queue, qid = its index + 1. Queues
+  have 16 entries, fewer only where CAP.MQES allows fewer (0xffff, 65536
+  entries, included); MQES 0, which the specification calls invalid,
+  refuses the controller (`CAP.MQES 0 is invalid`). Only 4 KiB pages
+  (CAP.MPSMIN 0), 512-byte blocks without metadata (a namespace of
+  another LBA format is not driven, with what it is). I/O: Read, Write
+  and Flush (only with a volatile write cache, VWC), each slot's data in
+  its own 64 KiB buffer described by PRP1, PRP2 or its PRP list
   (`nvme::prps`); the transfer is the smaller of 64 KiB and MDTS. A
-  completion is found by its phase tag; an error status is logged with
-  its type, code and the specification's name for it, and fails that
-  request only.
+  completion is found by its phase tag, matched to its slot by its
+  command id (a completion for no outstanding command is logged and
+  dropped); an error status is logged with its type, code and the
+  specification's name for it, and fails that request only.
 - `disk::ahci` (Serial ATA AHCI 1.3.1, ATA/ATAPI Command Set): class
   01/06 prog-if 01, ABAR (BAR5). Setup: GHC.AE, the BIOS/OS handoff when
-  the HBA offers it (CAP2.BOH), then the first implemented port with a
-  device present (PxSSTS.DET 3) and an ATA signature (or none yet) whose
-  IDENTIFY DEVICE answers: its engine stopped (ST then CR, FRE then FR,
+  the HBA offers it (CAP2.BOH), then every implemented port (up to 8)
+  with a device present (PxSSTS.DET 3) and an ATA signature (or none
+  yet) whose IDENTIFY DEVICE answers, each a disk: its engine stopped (ST then CR, FRE then FR,
   500 ms each; an HBA reset if it will not stop), the command list and
   received-FIS area given, FIS receive on, a COMRESET if the device does
   not come ready (FIS receive is on before it, or the device's first
   register FIS that clears BSY is never received), then ST. Ports with
   an ATAPI or other signature (the CD) are left alone, and the HBA is
   not reset at setup. LBA48 is required; only 512-byte logical sectors.
-  I/O: READ/WRITE DMA EXT and FLUSH CACHE EXT in command slot 0, one
-  PRDT entry for a 64 KiB buffer; memory above 4 GiB is refused without
+  I/O: READ/WRITE FPDMA QUEUED with NCQ, else READ/WRITE DMA EXT, and
+  FLUSH CACHE EXT, command slot *i* for the disk's slot *i*, one PRDT
+  entry for its 64 KiB buffer; memory above 4 GiB is refused without
   CAP.S64A. A failed command (PxIS.TFES) is logged with the task file's
   status and error and the port recovered as section 6.2.2.1 says (stop,
   clear, COMRESET if still busy, start).
@@ -16108,12 +16313,16 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   with no disk is `OutOfRange`. The platform's `Storage` trait carries
   the same calls with the disk's number (gala-um and the browser have
   no disk).
-  One request is on each device at a time: a caller takes that disk's
-  turn (an atomic flag; others yield), posts under the device's
-  `IrqMutex`, then polls for completion with the lock dropped between
-  polls and yields, so interrupts stay enabled while the device works;
-  the disks work at once. No device interrupts yet (as for the network
-  card).
+  Requests from several threads are on the device at once, up to its
+  queue depth (above); the lock is held only to post and to look, so
+  interrupts stay enabled while the device works, and the disks work at
+  once. `disk::log_stats` ends a run with a line per disk (`disk 0:
+  completions MSI-X, queue depth 8 (at most 8 at once), R requests (X
+  us each on the device on average), W waits for the disk, I interrupts
+  on its controller (V counted on its vectors), B completions found by
+  the watchdog; ...`); the state dump has each disk's free slots, its
+  requests on the device and the threads waiting on them
+  (OBSERVABILITY).
 - `nt::disk`: disk N is `\Device\HarddiskN\DRN`, linked from
   `\Device\HarddiskN\Partition0` and `\??\PhysicalDriveN` (Win32
   `\\.\PhysicalDriveN`), each named at boot in number order and logged
@@ -16176,8 +16385,17 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   image must hold after the run, checked on the host), and the same on
   AHCI and NVMe (`disk_test_ahci`, `disk_test_nvme`; xtask's
   `DISK_CONTROLLERS` puts a scenario's disk on another controller);
-  `persist_nvme` keeps C: on an NVMe disk across a reboot; host unit
-  tests for the IOCTL outputs, sector checks and both drivers.
+  `persist_nvme` keeps C: on an NVMe disk across a reboot;
+  `disk_stress_test` (eight threads, each with its own handle, writing,
+  reading what another wrote, and writing and reading back at once;
+  then measured reads by one thread and by eight, printed, not
+  asserted) on virtio-blk, AHCI and NVMe (`disk_stress`,
+  `disk_stress_ahci`, `disk_stress_nvme`, and polled with `diskpoll`:
+  `disk_stress_ahci_poll`, `disk_stress_nvme_poll`);
+  `multi_disk_controllers` (multi_disk_test's disks as two namespaces
+  of one NVMe controller and two ports of one AHCI HBA, beside a second
+  NVMe controller and a third port); host unit tests for the IOCTL
+  outputs, sector checks and both drivers.
 - **Partition tables** (`nt::gpt`, pure and host-tested; ROADMAP IN
   step 1): the UEFI specification's GPT (protective MBR, primary header
   and 128-entry array at LBA 1-33, backup array and header at the end,
@@ -16278,18 +16496,16 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- Limits: no device interrupts and one request in flight per disk (one
-  command slot, one I/O queue entry in use); one disk per controller
-  (an AHCI HBA's first port with an ATA disk, an NVMe controller's
-  namespace 1: another port or namespace is not driven); numbers are
-  given at boot (no hot plug); 512-byte
-  sectors only (a 4Kn disk is refused, logged); no ATAPI, port
-  multipliers or hot plug; a handover does not quiesce the controller
-  (the next kernel stops it before reprogramming it, which a DMA still
-  in flight into the old kernel's memory would precede).
-- TODO: device interrupts, more than one request in flight, every
-  port of an AHCI HBA and every namespace of an NVMe controller, USB
-  mass storage (a USB stick as a disk).
+- Limits: no INTx (an AHCI HBA without MSI is polled: its line's
+  routing is in the ACPI _PRT, which gala does not read); interrupts on
+  aarch64 (no MSI target: polled); virtio-blk polled with one request
+  at a time; at most 8 requests per disk, 8 namespaces per NVMe
+  controller and 8 ports per HBA; all interrupts to the boot CPU;
+  numbers are given at boot (no hot plug); 512-byte sectors only (a 4Kn
+  disk or namespace is refused, logged); no ATAPI or port multipliers.
+- TODO: INTx through the _PRT, 4Kn disks (through the file systems and
+  the geometry IOCTLs' BytesPerSector), USB mass storage (a USB stick
+  as a disk), the owner's laptop's disk.
 
 ### Installing gala onto a disk
 
@@ -29801,6 +30017,7 @@ the caller then fails as it would for real.
 | `net_tx` | the transmit tokens of virtio-net and the loopback device | the packet is dropped (TCP retransmits) |
 | `pageout` | each write of a batch of pages to the page file (`nt::pagefile`) | the write fails as the disk's would: the batch stays in memory, its slots free again (`pagefile_fail`) |
 | `unix_wait` | each AF_UNIX wait that would block (`lx::unix::wait_on`) | nothing fails: `spin` mode only, `failpoint::spin_ms` |
+| `serial_gone` | each serial port let go (`nt::serial::let_go`), between its claim and its names' removal | nothing fails: `delay` mode only (`usb_serial_slow_gone`) |
 
 - **Syntax**: kernel command line `failpoint=<point>:<mode>:<n>[,...]`,
   `failseed=<n>`, `failtrace`; gala-um takes `um --failpoint=...
@@ -29809,9 +30026,10 @@ the caller then fails as it would for real.
   point, occurrence number) mod 1000 is below p: no state but the
   counter, so a run repeats from its seed as far as the order of
   occurrences repeats; threads on several CPUs may reorder them), and
-  `delay:<ms>` (`disk_io` only, at most 10000: nothing fails, each
-  request first waits `ms` of real time; scenario
-  `failpoint_disk_delay`, persist_test on a slow disk), and `spin:<ms>`
+  `delay:<ms>` (`disk_io` and `serial_gone` only, at most 10000:
+  nothing fails, each request first waits `ms` of real time; scenarios
+  `failpoint_disk_delay`, persist_test on a slow disk, and
+  `usb_serial_slow_gone`), and `spin:<ms>`
   (`unix_wait` only, 1 to 1000: nothing fails, each wait spins `ms` of
   real time before `prepare` and again after it, interrupts on, so a
   peer's change lands while the waiter runs and the timer preempts it

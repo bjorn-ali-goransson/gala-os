@@ -54,7 +54,8 @@ pub trait Transport {
     }
     /// Whether its bytes in and out are signaled by an interrupt (a
     /// UART's), not found by the `serial` thread's poll (a USB
-    /// adapter's, until the xHCI has its interrupter).
+    /// adapter's, until its transfers wake the port: ROADMAP Known
+    /// issues).
     fn interrupt_driven(&self) -> bool {
         false
     }
