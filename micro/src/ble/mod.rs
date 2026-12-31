@@ -29,8 +29,8 @@
 //! again; the key pair is the controller's, so without its commands for
 //! elliptic curves pairing is the legacy kind.
 //!
-//! Written from the Bluetooth Core Specification 5.4, HID over GATT 1.0
-//! and USB HID 1.11 with its usage tables.
+//! After the Bluetooth Core Specification, HID over GATT 1.0 and USB HID
+//! 1.11 with its usage tables (THIRD_PARTY.md says how).
 
 pub mod crypto;
 mod gatt;

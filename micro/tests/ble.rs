@@ -1206,9 +1206,9 @@ impl Platform for Typist<'_> {
     }
 }
 
-/// A program that is not in the repository, or None and why.
+/// A program's file, or None and why.
 fn program(name: &str, variable: &str) -> Option<Vec<u8>> {
-    let here = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/micro/");
+    let here = concat!(env!("CARGO_MANIFEST_DIR"), "/");
     let path = std::env::var_os(variable).unwrap_or_else(|| format!("{here}{name}").into());
     let file = std::fs::read(&path).ok();
     if file.is_none() {
@@ -1221,7 +1221,7 @@ fn program(name: &str, variable: &str) -> Option<Vec<u8>> {
 /// with Alt+F, Ctrl+S saves, Ctrl+Q leaves.
 #[test]
 fn it_types_into_edit() {
-    let Some(exe) = program("edit.exe", "GALA_EDIT_EXE") else { return };
+    let Some(exe) = program("programs/edit/edit.exe", "GALA_EDIT_EXE") else { return };
     let keys = [
         (SHIFT, 0x0b), // H
         (0, 0x0c),     // i
@@ -1263,7 +1263,7 @@ fn it_types_into_edit() {
 /// The same for BusyBox's vi: insert, Escape, arrows, `:wq`.
 #[test]
 fn it_types_into_vi() {
-    let Some(file) = program("busybox", "GALA_MICRO_BUSYBOX") else { return };
+    let Some(file) = program("../target/micro/busybox", "GALA_MICRO_BUSYBOX") else { return };
     let keys = [
         (0, 0x12),     // o
         (SHIFT, 0x19), // V

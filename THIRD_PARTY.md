@@ -156,6 +156,7 @@ Rules for this file:
 | `fontdue` | 0.9.5 (default features off, `hashbrown`) | MIT OR Apache-2.0 OR Zlib | xtask `bake-fonts`: rasterizes Selawik into the kernel's glyph files. Its dependencies: `ttf-parser` 0.25.1, `hashbrown` 0.15.5, `allocator-api2`, `equivalent`, `foldhash` (MIT OR Apache-2.0). |
 | `ed25519-compact` | 2.6.0 (default features off) | MIT | xtask (`xtask/src/trust.rs`): makes the test signing key and signs the images' manifests (R8). xtask also runs coreutils' `b2sum` and `sha256sum` (host tools) for the file hashes in limine.conf and the manifest. |
 | `syn` | 2.0.119 (default features off; full, parsing, visit, printing) | MIT OR Apache-2.0 | xtask (`xtask/src/lint.rs`): the analyzers of `cargo xtask lint` parse gala's Rust sources. Never in the kernel or an image. |
+| `aes`, `p256` | 0.8.4, 0.13.2 (`p256`: default features off, `arithmetic`) | MIT OR Apache-2.0 | `gala_micro`'s tests only (`micro/tests/common/keyboard.rs`): the cryptography of the Bluetooth keyboard that gala's is tested against. Never in the board's image. |
 | `proc-macro2` | 1.0.107 (default features off; span-locations) | MIT OR Apache-2.0 | With `syn`: the analyzers' findings' line numbers. |
 | `flate2` | 1.1.10 (default features off; `rust_backend`: `miniz_oxide` 0.9.1, `crc32fast` 1.5.4, `adler2`) | MIT OR Apache-2.0 (`miniz_oxide`: MIT OR Zlib OR Apache-2.0; `adler2`: 0BSD OR MIT OR Apache-2.0) | xtask (`xtask/src/otel/send.rs`): gzip of the OTLP requests it posts (`Content-Encoding: gzip`); the tests gunzip them. Already in the build through `resvg`'s `png`. Not linked into gala. Used without modification. |
 | `resvg` | 0.49.0 (default features off) | Apache-2.0 OR MIT | xtask `bake-icons`: renders the owner's SVGs into alpha masks. With `usvg` 0.49.0, `tiny-skia`/`tiny-skia-path` 0.12.0, `svgtypes` 0.16.1, `roxmltree` 0.21.2, `simplecss` 0.2.2, `kurbo` 0.13.1, `euclid` 0.22.14, `png` 0.18.1, `flate2` 1.1.10, `miniz_oxide` 0.8.9/0.9.1, `zlib-rs` 0.6.8, `fdeflate` 0.3.7, `crc32fast`, `adler2`, `simd-adler32`, `bytemuck`, `arrayref`, `arrayvec`, `bitflags` 2, `core_maths`, `data-url`, `float-cmp`, `imagesize`, `log`, `memchr`, `pico-args`, `polycool`, `rgb`, `siphasher`, `strict-num` (MIT OR Apache-2.0 for most; `tiny-skia`: BSD-3-Clause; `zlib-rs`: Zlib; `core_maths`, `imagesize`, `strict-num`, `float-cmp`, `pico-args`: MIT; none is linked into gala). |
@@ -257,6 +258,14 @@ licensed GPL-2.0 only (the DRM core's) was read.
   Class Definitions for Communications Devices 1.2 with its PSTN
   subclass; its USB vendor and product number, 1209:0001, is the one
   pid.codes sets aside for tests, not for boards that are sold.
+- gala micro's Bluetooth keyboard above HCI (`micro/src/ble`): the
+  Bluetooth Core Specification (HCI, L2CAP, ATT, GATT, the Security
+  Manager), the HID over GATT Profile and HID Service, USB HID 1.11 and
+  the HID Usage Tables: from knowledge of them, not with their texts
+  open. Numbers and layouts were checked against `bt-hci` 0.11.0 and
+  `trouble-host` 0.8.0 (github.com/embassy-rs, MIT OR Apache-2.0); no
+  code of theirs is copied. The Specification's sample
+  data in `micro/tests/ble.rs` is as `trouble-host`'s tests have it.
 - gala micro's monitor (`micro/src/dvi.rs`,
   `micro/src/board/rp2350/screen.rs`): pico-examples'
   `hstx/dvi_out_hstx_encoder` (BSD-3-Clause, Copyright (c) 2024

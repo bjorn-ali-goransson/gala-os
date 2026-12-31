@@ -8110,7 +8110,11 @@ always on the last row; USB serial; a DVI monitor at GP12 to GP19.
 Next, in this order:
 
 1. **A Bluetooth keyboard** (Low Energy only): the CYW43439's driver and
-   a small central for HID over GATT.
+   a small central for HID over GATT. The central is there
+   (`micro/src/ble`, whose module text is its design; `micro/tests/ble.rs`
+   has it type into Edit and vi over a radio made for the tests); it is
+   not joined to the driver, nor its bond kept in flash, nor has it met a
+   real keyboard.
 2. **A real board.** None has run it: the boot ROM's judgement of the
    image, the true speed, USB with a PC and a monitor's picture are open.
 3. **Speed**: Edit draws a key in more than a second.
