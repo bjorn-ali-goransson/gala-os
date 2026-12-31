@@ -1,0 +1,58 @@
+[package]
+name = "gala_micro"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala micro (docs/GALA_MICRO.md): an experiment, a kernel for
+# microcontrollers of the RP2350's size (520 KB of RAM, 4 MB of flash, no
+# MMU) that runs unmodified x64 Windows programs without DLLs through the
+# x86-64 interpreter. The library is the kernel (safe, no allocation,
+# host-tested); the binary is the board's part, or on a host a runner.
+# `cargo xtask micro-test` builds it for the chip and boots it in QEMU.
+[features]
+# The RP2350's own boot block, UART and timer instead of QEMU's
+# mps2-an505.
+rp2350 = []
+# The demonstration for people instead of the tests' run (src/demo.rs).
+demo = ["rp2350"]
+# A monitor on the demonstration's GP12 to GP19 (src/dvi.rs).
+dvi = ["demo"]
+# Programs with windows on that monitor: the tiles, the drawing, its fonts
+# and the DLL with user32 and gdi32 (src/gfx.rs, dlls/windows.dll). An image
+# without it has none of their flash or RAM. What draws computes in double
+# precision, too.
+graphics = ["dvi", "x64thumb/doubles", "x64thumb/partners"]
+# The Pico 2 W's radio, for Bluetooth (src/board/rp2350/cyw43.rs). The image
+# then holds its firmware, which xtask fetches (THIRD_PARTY.md).
+bluetooth = ["rp2350"]
+
+[dependencies]
+x64emu = { path = "../kernel/x64emu", default-features = false }
+x64thumb = { path = "../kernel/x64thumb", default-features = false }
+lx_abi = { path = "../kernel/lx_abi" }
+
+# The keyboard that tests/ble.rs pairs with has its own cryptography.
+[dev-dependencies]
+x64thumb = { path = "../kernel/x64thumb", features = ["sim"] }
+aes = "0.8"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+
+[lib]
+bench = false
+
+# What draws and what windows need: the images with graphics.
+[[test]]
+name = "gfx"
+required-features = ["graphics"]
+
+[[test]]
+name = "windows"
+required-features = ["graphics"]
+
+[[bin]]
+name = "gala-micro"
+path = "src/main.rs"
+test = false
+bench = false

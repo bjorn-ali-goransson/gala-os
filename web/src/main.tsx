@@ -8,6 +8,9 @@ import "./styles.css";
 hydrateRoot(
   document.getElementById("root")!,
   <StrictMode>
-    <App lang={document.documentElement.lang === "ar" ? "ar" : "en"} />
+    <App
+      lang={document.documentElement.lang === "ar" ? "ar" : "en"}
+      micro={document.documentElement.dataset.micro !== undefined}
+    />
   </StrictMode>,
 );

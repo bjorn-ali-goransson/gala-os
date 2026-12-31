@@ -999,6 +999,192 @@ export const shots: Shot[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// gala micro (`micro/`, ROADMAP MI). The pictures are the monitor's, as the
+// emulator of the chip decodes them (`cargo xtask micro-demo`); the figures
+// are of the same run. No real board has run it yet, which `limits` says.
+
+export const micro: {
+  title: string;
+  intro: string;
+  shots: Shot[];
+  points: { title: string; body: string }[];
+  needs: string[];
+  limits: string[];
+} = {
+  title: "gala micro: a computer on a $7 chip",
+  intro:
+    "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.",
+  shots: [
+    {
+      src: "/shots/micro-edit.webp",
+      title: "Microsoft Edit",
+      caption: "Microsoft's own edit.exe for 64-bit Windows, unmodified, here with 132 KB of RAM in use.",
+    },
+    {
+      src: "/shots/micro-vi.webp",
+      title: "vi",
+      caption: "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.",
+    },
+    {
+      src: "/shots/micro-mines.webp",
+      title: "Mines",
+      caption: "The Windows build of Simon Tatham's Mines, unmodified, with 188 KB of RAM in use, its picture included.",
+    },
+  ],
+  points: [
+    {
+      title: "PC programs on an Arm chip",
+      body: "The chip cannot run a PC's code, so gala micro translates it to the chip's own as it runs, into RAM no program is using, and answers the system calls of both Windows and Linux.",
+    },
+    {
+      title: "Programs stay in flash",
+      body: "A program's pages are read where they lie in flash. Only a page the program writes to takes RAM, 4 KB at a time.",
+    },
+    {
+      title: "The free RAM is always on screen",
+      body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 416 KB.",
+    },
+    {
+      title: "No frame buffer",
+      body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.",
+    },
+  ],
+  needs: [
+    "A Raspberry Pi Pico 2 W, powered over USB.",
+    "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.",
+    "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.",
+  ],
+  limits: [
+    "No real board has run it yet.",
+    "It runs one program at a time, with one window at most; there is no desktop.",
+    "Edit takes about a tenth of a second to show what is typed, in the emulator.",
+    "A move in Mines takes between a tenth and half a second, in the emulator.",
+    "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.",
+    "The board has no mouse yet: a Bluetooth keyboard or the script plays.",
+    "The keyboard has to be paired again after the power was off.",
+    "There is no image to download yet.",
+  ],
+};
+
+/** Where it stands. `page`: gala micro's page is part of this site. */
+export function microSteps(page: boolean): Step[] {
+  return [
+    { label: "Windows and Linux programs", status: "works", detail: "in an emulator of the chip" },
+    { label: "Programs with windows", status: "works", detail: "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator" },
+    { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
+    { label: "A Bluetooth keyboard", status: "works", detail: "pairs and types into Edit and vi, in the emulator" },
+    { label: "A real Pico 2 W", status: "planned" },
+    {
+      label: "In your browser",
+      status: page ? "works" : "planned",
+      detail: "the same demonstration, typed by you",
+    },
+  ];
+}
+
+/** gala micro's page (/micro/, Micro.tsx and micro.ts). */
+export const microPage = {
+  title: "gala micro in your browser",
+  /** The home page's link to it. */
+  link: "Try gala micro",
+  teaser: "The kernel for the $7 chip, in a browser tab: type into Microsoft Edit and play Mines in the RAM the chip has.",
+  lede: "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser.",
+  /** Two texts where a mouse and keys do it, and where fingers do. */
+  takeOver: {
+    mouse: "A demonstration runs by itself until you press a key in it or click it.",
+    touch: "A demonstration runs by itself until you tap it or type into it.",
+  },
+  start: "Start gala micro",
+  download: "Downloads {size} when you start it.",
+  screen: "gala micro's screen",
+  /** For who does not see the screen; `keys` is on it, too. */
+  screenText: "What the screen shows",
+  keysHelp: {
+    mouse: "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.",
+    touch: "Tap the screen to click in it, and hold for a right click. Shift, Ctrl and Alt hold for the next key; press twice to lock them.",
+  },
+  choose: "Programs",
+  demonstration: "Demonstration",
+  restart: "Restart",
+  keyboard: "On-screen keyboard",
+  showKeys: "Show the on-screen keyboard",
+  hideKeys: "Hide the on-screen keyboard",
+  /** The keys of it that have no letter, for who does not see them. */
+  keys: {
+    Escape: "Escape",
+    Tab: "Tab",
+    Shift: "Shift",
+    Control: "Control",
+    Alt: "Alt",
+    Enter: "Enter",
+    Backspace: "Backspace",
+    Insert: "Insert",
+    Delete: "Delete",
+    Home: "Home",
+    End: "End",
+    PageUp: "Page up",
+    PageDown: "Page down",
+    ArrowLeft: "Left arrow",
+    ArrowRight: "Right arrow",
+    ArrowUp: "Up arrow",
+    ArrowDown: "Down arrow",
+    " ": "Space",
+    "to-letters": "Letters",
+    "to-numbers": "Numbers and symbols",
+    "to-functions": "Function keys",
+    /** Shift, Ctrl or Alt, pressed twice. */
+    locked: "locked",
+  },
+  showLog: "Show the kernel's log",
+  hideLog: "Hide the kernel's log",
+  copyLog: "Copy the log",
+  copied: "Copied",
+  home: "What is gala?",
+  aboutTitle: "The same code as on the chip",
+  about: [
+    "The kernel, the terminal, the windows and the drawing of the picture are the code that the board's image has. Only what touches the hardware is the browser's: the clock, the keyboard, the mouse and the monitor.",
+    "Programs get the same 104 pages of RAM as on the board, 416 KB, so the last row of the screen is true for the chip as well.",
+    "The speed is not the chip's. Here your device interprets the programs' x64 code, and most devices are faster. The board translates it to its own code, and takes about a tenth of a second to show a key in Edit and up to half a second for a move in Mines, in the emulator of the chip.",
+    "Nothing you type leaves your browser. The files live in the tab's memory, and are gone when you restart or close it.",
+  ],
+  howTitle: "How to use it",
+  how: {
+    mouse: [
+      "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.",
+      "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.",
+    ],
+    touch: [
+      "In Edit, tap where you want to type, or a menu: File has Save and Exit.",
+      "In Mines, tap a square to open it and hold it to put a flag.",
+    ],
+  },
+  viHow: "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.",
+  licencesTitle: "What it runs, and the licences",
+  licences: {
+    edit: "Microsoft Edit 2.1.0, Microsoft's own file, unmodified",
+    mines: "Mines, from Simon Tatham's Portable Puzzle Collection, unmodified",
+    spleen: "The Spleen font",
+    gala: "gala micro",
+    busybox: "vi is BusyBox 1.36.1",
+    musl: "The musl C library, linked into BusyBox",
+  },
+  licence: "licence",
+  source: "source code",
+  notAffiliated: "gala is not affiliated with Microsoft.",
+  messages: {
+    downloading: "Downloading: {got} of {total}",
+    starting: "Starting…",
+    running: "{program} is running.",
+    ended: "The program has ended. Choose another one, or the demonstration.",
+    died: "gala micro stopped: {why} Press Restart to start it again; the log says more.",
+    failed: "gala micro could not start: {why}",
+  },
+};
+
+/** The source of the BusyBox that the page runs. */
+export const busyboxSource = "https://github.com/bjorn-ali-goransson/gala-os/tree/busybox-source";
+
+// ---------------------------------------------------------------------------
 // Downloads: the nightly images (.github/workflows/images.yml, WORKFLOW
 // "Downloadable images"). Each file has `.sha256` and `.commit` beside it.
 

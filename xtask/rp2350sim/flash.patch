@@ -1,0 +1,98 @@
+rp2350sim: what the flash and core 0 really take.
+
+Upstream a miss of the flash cache costs a constant, and core 0 takes one
+cycle for any instruction. Here a miss costs what QMI's registers make of
+it, which start as the boot ROM leaves them and which gala micro sets
+(micro/src/board/rp2350/flash.rs), and both cores pay the second cycle
+that a Cortex-M33 takes for a load of a word or a byte or for a taken branch (fetches come as halfwords, so those loads are not told apart). After
+hstx-pace.patch, cyw43.patch and ble-keyboard.patch.
+
+Changes Apache-2.0 code (github.com/akhenakh/rp2350sim).
+
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -1349,13 +1349,11 @@
+ 		c.profile.observe(c, c.core, pc, cpu.R[13], psp)
+ 	}
+ 	cpu.Step()
+-	// gala: the second core has lines to deliver in time: it pays the
+-	// second cycle that a Cortex-M33 takes for a load or a taken branch.
+-	if c.core == 1 {
+-		c.waits[1] += c.reads - reads
+-		if at := cpu.R[15]; at != pc+2 && at != pc+4 {
+-			c.waits[1]++
+-		}
++	// gala: the second cycle that a Cortex-M33 takes for a load or a taken
++	// branch.
++	c.waits[c.core] += c.reads - reads
++	if at := cpu.R[15]; at != pc+2 && at != pc+4 {
++		c.waits[c.core]++
+ 	}
+ 	if c.pendingMPU {
+ 		cpu.SetITState(cpu.FaultIT)
+--- a/internal/rp2350/psram.go
++++ b/internal/rp2350/psram.go
+@@ -166,10 +166,12 @@
+ }
+ 
+ func (q *qmiBlock) resetRegisters() {
+-	q.block.regs[0] = 0x01800000      // DIRECT_CSR reset
+-	q.block.regs[0x0c/4] = 0x40000004 // M0_TIMING reset
+-	q.block.regs[0x10/4] = 0x00001000 // M0_RFMT reset
+-	q.block.regs[0x14/4] = 0x0000a003 // M0_RCMD reset
++	q.block.regs[0] = 0x01800000 // DIRECT_CSR reset
++	// gala: window 0 as the boot ROM leaves it: quad I/O (command 0xEB), a
++	// third of clk_sys.
++	q.block.regs[0x0c/4] = 0x40000003 // M0_TIMING
++	q.block.regs[0x10/4] = 0x000492a8 // M0_RFMT
++	q.block.regs[0x14/4] = 0x000000eb // M0_RCMD
+ 	q.block.regs[0x18/4] = 0x00001000 // M0_WFMT reset
+ 	q.block.regs[0x1c/4] = 0x0000a002 // M0_WCMD reset
+ 	q.block.regs[0x20/4] = 0x40000004 // M1_TIMING reset
+--- a/internal/rp2350/xip_cache.go
++++ b/internal/rp2350/xip_cache.go
+@@ -218,7 +218,7 @@
+ 	x := c.xip
+ 	x.countAccess()
+ 	if !x.enabled {
+-		charge(uint64(c.xipLatency))
++		charge(c.flashCycles())
+ 		return
+ 	}
+ 	first := off &^ xipLineMask
+@@ -238,7 +238,7 @@
+ 			break
+ 		}
+ 	}
+-	charge(misses * uint64(c.xipLatency))
++	charge(misses * c.flashCycles())
+ }
+ 
+ // xipRawAccess services a read through a no-cache or no-translate XIP alias.
+@@ -248,7 +248,7 @@
+ 	if c.xip != nil {
+ 		c.xip.countAccess()
+ 	}
+-	c.advanceEngines(uint64(c.xipLatency))
++	c.advanceEngines(c.flashCycles())
+ }
+ 
+ // invalidateXIPLine drops the predecode entries for an 8-byte line that just
+@@ -326,3 +326,17 @@
+ 	case 7: // pin set/way: cache-as-SRAM is not modelled
+ 	}
+ }
++
++// flashCycles is gala's: what reading 8 bytes of flash takes with the
++// format and the divider that QMI's registers have for it now. The time
++// between two reads is not in it.
++func (c *Chip) flashCycles() uint64 {
++	if c.xipLatency == 0 {
++		return 0
++	}
++	timing, format := c.qmi.block.regs[0x0c/4], c.qmi.block.regs[0x10/4]
++	clocks := func(bits, width uint32) uint32 { return bits >> (format >> width & 3) }
++	cycles := clocks((format>>12&1)*8, 0) + clocks(24, 2) + clocks((format>>14&3)*4, 4) +
++		clocks((format>>16&7)*4, 6) + clocks(64, 8)
++	return uint64(cycles) * uint64(timing&0xff)
++}

@@ -1069,6 +1069,24 @@ name = "gala_lock"
 version = "0.1.0"
 
 [[package]]
+name = "gala_micro"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "lx_abi",
+ "p256",
+ "x64emu",
+ "x64thumb",
+]
+
+[[package]]
+name = "gala_micro_web"
+version = "0.1.0"
+dependencies = [
+ "gala_micro",
+]
+
+[[package]]
 name = "gala_pnp"
 version = "0.1.0"
 
@@ -1767,6 +1785,21 @@ name = "metrics_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",
+]
+
+[[package]]
+name = "micro_crt_test"
+version = "0.1.0"
+
+[[package]]
+name = "micro_gui_test"
+version = "0.1.0"
+
+[[package]]
+name = "micro_kernel32"
+version = "0.1.0"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
@@ -4221,6 +4254,13 @@ version = "0.1.0"
 
 [[package]]
 name = "x64jit"
+version = "0.1.0"
+dependencies = [
+ "x64emu",
+]
+
+[[package]]
+name = "x64thumb"
 version = "0.1.0"
 dependencies = [
  "x64emu",

@@ -1,3 +1,4 @@
+import { createContext, useContext } from "react";
 import {
   browser,
   componentGroups,
@@ -10,6 +11,9 @@ import {
   insideTools,
   linuxPrograms,
   liveCapabilities,
+  micro,
+  microPage,
+  microSteps,
   planned,
   repoTools,
   report,
@@ -27,7 +31,7 @@ import {
 import { CoverageBody } from "./Coverage";
 import { RoadmapBody } from "./Roadmap";
 import { Flow, LayerStack, Progress, TestLoop, WindowPaths } from "./Diagrams";
-import { Both, LangProvider, localize, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
+import { Both, LangProvider, localize, microPath, pagePath, translate, tryPath, useLang, useT, type Lang } from "./i18n";
 import { Section } from "./Section";
 
 
@@ -38,6 +42,7 @@ const nav = [
   { id: "components", label: "Components", top: true },
   { id: "now", label: "In progress", top: true },
   { id: "runs", label: "What runs", top: true },
+  { id: "micro", label: "gala micro" },
   { id: "coverage", label: "API coverage", top: true },
   { id: "roadmap", label: "Roadmap", top: true },
   { id: "tooling", label: "Tooling" },
@@ -97,6 +102,73 @@ function CapabilityCard({ c }: { c: Capability }) {
         </p>
       )}
     </li>
+  );
+}
+
+/** gala on a microcontroller: its screens, how it fits, where it stands. */
+function MicroSection() {
+  const lang = useLang();
+  const t = useT();
+  const m = localize(lang, micro);
+  const page = useContext(MicroPublished);
+  return (
+    <Section id="micro" title={m.title} intro={m.intro}>
+      {page && (
+        <div className="try-teaser">
+          <div>
+            <h3>{t(microPage.title)}</h3>
+            <p>{t(microPage.teaser)}</p>
+          </div>
+          <a className="btn" href={microPath[lang]}>
+            {t(microPage.link)}
+          </a>
+        </div>
+      )}
+      <div className="shots micro-shots">
+        {m.shots.map((s) => (
+          <figure key={s.src}>
+            <a href={s.src}>
+              <img src={s.src} width={640} height={480} alt={`${s.title}: ${s.caption}`} loading="lazy" />
+            </a>
+            <figcaption>
+              <b>{s.title}.</b> {s.caption}
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+      <div className="explain">
+        {m.points.map((p) => (
+          <div key={p.title}>
+            <h3>{p.title}</h3>
+            <p>{p.body}</p>
+          </div>
+        ))}
+      </div>
+      <div className="twocol">
+        <div>
+          <h3>{t("Where it stands")}</h3>
+          <Progress steps={localize(lang, microSteps(page))} />
+        </div>
+        <div>
+          <div className="usb-needs">
+            <h3>{t("What it needs")}</h3>
+            <ul>
+              {m.needs.map((n) => (
+                <li key={n}>{n}</li>
+              ))}
+            </ul>
+          </div>
+          <div className="usb-limits">
+            <h3>{t("Limits for now")}</h3>
+            <ul>
+              {m.limits.map((l) => (
+                <li key={l}>{l}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </div>
+    </Section>
   );
 }
 
@@ -185,10 +257,15 @@ function ReportPart() {
 }
 
 /** The page in `lang`. */
-export function App({ lang }: { lang: Lang }) {
+/** Whether gala micro's page is part of this site (prerender.mjs). */
+const MicroPublished = createContext(false);
+
+export function App({ lang, micro }: { lang: Lang; micro: boolean }) {
   return (
     <LangProvider lang={lang}>
-      <Page />
+      <MicroPublished.Provider value={micro}>
+        <Page />
+      </MicroPublished.Provider>
     </LangProvider>
   );
 }
@@ -530,6 +607,8 @@ function Page() {
               ))}
             </ul>
           </Section>
+
+          <MicroSection />
 
           <Section
             id="coverage"

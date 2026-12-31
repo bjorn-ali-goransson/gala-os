@@ -1032,6 +1032,90 @@ export const ar: Record<string, string> = {
     "حاسوب محمول حقيقي: gala على العتاد، بانتظار التحديثات",
   "Attaching a running process to a console window":
     "ربط عملية قيد التشغيل بنافذة طرفية",
+  "gala micro":
+    "gala micro",
+  "gala micro: a computer on a $7 chip":
+    "gala micro: حاسوب على شريحة بسبعة دولارات",
+  "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.":
+    "لوحة Raspberry Pi Pico 2 W متحكّم دقيق بنحو سبعة دولارات، فيه 520 كيلوبايت من الذاكرة و4 ميغابايت من ذاكرة الفلاش. يشغّل gala micro عليه برامج Windows وLinux دون أي تعديل، واحدًا في كل مرة: محررًا من كل منهما، ولعبة Windows بنافذتها وقوائمها. يعمل حتى الآن في محاكٍ للشريحة؛ واللوحة الحقيقية هي الخطوة التالية.",
+  "Microsoft Edit":
+    "Microsoft Edit",
+  "vi":
+    "vi",
+  "Mines":
+    "Mines",
+  "Microsoft's own edit.exe for 64-bit Windows, unmodified, here with 132 KB of RAM in use.":
+    "برنامج edit.exe من Microsoft نفسها لنظام Windows بمعمارية 64 بت، دون أي تعديل، ويستخدم هنا 132 كيلوبايت من الذاكرة.",
+  "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.":
+    "برنامج vi من BusyBox لنظام Linux بمعمارية 64 بت، على الملف الذي حفظه Edit للتو، ويستخدم هنا 40 كيلوبايت من الذاكرة.",
+  "PC programs on an Arm chip":
+    "برامج الحاسوب الشخصي على شريحة Arm",
+  "The chip cannot run a PC's code, so gala micro translates it to the chip's own as it runs, into RAM no program is using, and answers the system calls of both Windows and Linux.":
+    "لا تستطيع الشريحة تشغيل شيفرة الحاسوب الشخصي، لذا يترجمها gala micro أثناء التشغيل إلى شيفرة الشريحة نفسها، ويضعها في ذاكرة لا يستخدمها أي برنامج، ويجيب استدعاءات النظام في Windows وLinux معًا.",
+  "Programs stay in flash":
+    "البرامج تبقى في الفلاش",
+  "A program's pages are read where they lie in flash. Only a page the program writes to takes RAM, 4 KB at a time.":
+    "تُقرأ صفحات البرنامج من مكانها في الفلاش. ولا تشغل الذاكرةَ إلا الصفحة التي يكتب فيها البرنامج، 4 كيلوبايت في كل مرة.",
+  "The free RAM is always on screen":
+    "الذاكرة الحرة ظاهرة دائمًا على الشاشة",
+  "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 416 KB.":
+    "يعرض السطر الأخير من الشاشة كم بقي حرًا من الـ520 كيلوبايت وكم يستخدم البرنامج أثناء عمله. ومع شاشة ولوحة مفاتيح، يتاح للبرامج 416 كيلوبايت.",
+  "Windows and Linux programs":
+    "برامج Windows وLinux",
+  "in an emulator of the chip":
+    "في محاكٍ للشريحة",
+  "A monitor":
+    "شاشة",
+  "80 by 25 characters over HDMI, in the emulator":
+    "80 حرفًا في 25 سطرًا عبر HDMI، في المحاكي",
+  "A Bluetooth keyboard":
+    "لوحة مفاتيح Bluetooth",
+  "pairs and types into Edit and vi, in the emulator":
+    "تقترن وتكتب في Edit وvi، في المحاكي",
+  "A real Pico 2 W":
+    "لوحة Pico 2 W حقيقية",
+  "In your browser":
+    "في متصفحك",
+  "the same demonstration, typed by you":
+    "العرض نفسه، وأنت من يكتب",
+  "Where it stands":
+    "أين وصل",
+  "What it needs":
+    "ما يحتاج إليه",
+  "A Raspberry Pi Pico 2 W, powered over USB.":
+    "لوحة Raspberry Pi Pico 2 W، تتغذى عبر USB.",
+  "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.":
+    "وللشاشة، محوّل DVI (مثل DVI Sock من Adafruit للوحة Pico) يُلحم باللوحة، وكابل HDMI.",
+  "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.":
+    "لوحة مفاتيح Bluetooth Low Energy بتخطيط أمريكي. ومن دونها يكتب نصٌّ برمجي العرض التوضيحي.",
+  "No real board has run it yet.":
+    "لم يعمل بعد على لوحة حقيقية.",
+  "It runs one program at a time, with one window at most; there is no desktop.":
+    "يشغّل برنامجًا واحدًا في كل مرة، بنافذة واحدة على الأكثر؛ ولا سطح مكتب فيه.",
+  "Edit takes about a tenth of a second to show what is typed, in the emulator.":
+    "يحتاج Edit إلى نحو عُشر ثانية ليُظهر ما يُكتب، في المحاكي.",
+  "The keyboard has to be paired again after the power was off.":
+    "يجب إقران لوحة المفاتيح من جديد بعد انقطاع الطاقة.",
+  "The Windows build of Simon Tatham's Mines, unmodified, with 188 KB of RAM in use, its picture included.":
+    "نسخة Windows من لعبة Mines لـSimon Tatham، دون أي تعديل، وتستخدم هنا 188 كيلوبايت من الذاكرة، بما فيها صورتها.",
+  "No frame buffer":
+    "من دون مخزن مؤقت للإطار",
+  "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.":
+    "صورة من 640 في 480 بكسلًا بستة عشر لونًا تشغل 150 كيلوبايت. لا يحفظ gala micro إلا الأجزاء التي ليست لونًا واحدًا ولا حرفًا، ويركّب كل سطر بينما تعرضه الشاشة. وصورة Mines كلها تشغل 60 كيلوبايت.",
+  "Programs with windows":
+    "برامج ذات نوافذ",
+  "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator":
+    "نافذة واحدة، مكبّرة دائمًا، بشريط عنوان وقوائم ومربعات حوار: Mines، في المحاكي",
+  "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.":
+    "لوحة Mines الأكبر، 30 في 16، لا تتسع لها الذاكرة؛ أما 16 في 16 فتتسع.",
+  "A move in Mines takes between a tenth and half a second, in the emulator.":
+    "تستغرق النقلة في Mines بين عُشر ثانية ونصف ثانية، في المحاكي.",
+  "The board has no mouse yet: a Bluetooth keyboard or the script plays.":
+    "لا فأرة بعد: تلعب لوحة مفاتيح Bluetooth أو النص البرمجي.",
+  "There is no image to download yet.":
+    "لا توجد صورة للتنزيل بعد.",
+  "gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W":
+    "gala micro: برامج Windows وLinux على Raspberry Pi Pico 2 W",
   "A robot on gala: the hotel ombudsman":
     "روبوت يعمل على gala: أمين المظالم في الفندق",
   "Hardware and devices":
@@ -1226,4 +1310,141 @@ export const ar: Record<string, string> = {
     "خيوط النواة تتشارك ذاكرة واحدة، ولا تسمح المتصفحات بذلك إلا في صفحة معزولة عن المصادر الأخرى (cross-origin isolated). وعلى الخادم أن يطلب ذلك بترويستين، وGitHub Pages التي تخدم هذا الموقع لا تستطيع إرسالهما. لذلك تثبّت الصفحة عامل خدمة (service worker) صغيرًا يضيفهما إلى ملفات هذه الصفحة وحدها، ثم تُعيد تحميلها مرة واحدة. ولا يشمل إلا هذه الصفحة، لا شيء غيرها على gala-os.com.",
   "In a web browser":
     "في متصفح الويب",
+  // gala micro's page (Micro.tsx).
+  "gala micro in your browser":
+    "gala micro في متصفحك",
+  "Try gala micro":
+    "جرّب gala micro",
+  "The kernel for the $7 chip, in a browser tab: type into Microsoft Edit and play Mines in the RAM the chip has.":
+    "النواة المصنوعة للشريحة ذات الدولارات السبعة، في لسان المتصفح: اكتب في Microsoft Edit والعب Mines في حدود ذاكرة الشريحة.",
+  "gala micro, the kernel that runs Windows and Linux programs on a $7 chip, compiled for the browser: use Microsoft Edit and play Mines in the 416 KB of RAM the chip has for them.":
+    "gala micro، النواة التي تشغّل برامج Windows وLinux على شريحة بسبعة دولارات، مصرّفةً للمتصفح: استخدم Microsoft Edit والعب Mines في 416 كيلوبايت من الذاكرة، وهي ما تتيحه الشريحة لهما.",
+  "The kernel for a $7 chip, in a browser tab: Microsoft Edit and Mines in 416 KB of RAM.":
+    "نواة لشريحة بسبعة دولارات، في لسان المتصفح: Microsoft Edit وMines في 416 كيلوبايت من الذاكرة.",
+  "Microsoft Edit on gala micro's monitor, with the free RAM on the last row.":
+    "برنامج Microsoft Edit على شاشة gala micro، والذاكرة الحرة في السطر الأخير.",
+  "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser.":
+    "هذا gala micro نفسه، النواة التي تشغّل برامج Windows وLinux دون أي تعديل على Raspberry Pi Pico 2 W، مصرّفةً للمتصفح.",
+  "A demonstration runs by itself until you press a key in it or click it.":
+    "يعمل عرض توضيحي من تلقاء نفسه إلى أن تضغط مفتاحًا فيه أو تنقر عليه.",
+  "A demonstration runs by itself until you tap it or type into it.":
+    "يعمل عرض توضيحي من تلقاء نفسه إلى أن تلمسه أو تكتب فيه.",
+  "gala micro's screen":
+    "شاشة gala micro",
+  "Start gala micro":
+    "شغّل gala micro",
+  "Downloads {size} when you start it.":
+    "ينزّل {size} عند التشغيل.",
+  "Demonstration":
+    "العرض التوضيحي",
+  "Restart":
+    "إعادة التشغيل",
+  "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.":
+    "انقر على الشاشة لتكتب فيها. مفتاح Tab يذهب إلى البرنامج، وShift+Esc يغادر الشاشة.",
+  "What the screen shows":
+    "ما تعرضه الشاشة",
+  "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.":
+    "في Edit، يحفظ Ctrl+S الملف، وينهيه Ctrl+Q، ويفتح Alt+F أو الفأرة القوائم. وإذا احتفظ المتصفح بمفتاح لنفسه (Ctrl+W وCtrl+N) فاستخدم القوائم.",
+  "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.":
+    "في vi، اضغط i لتكتب، ثم Esc عند الانتهاء، ثم ⁦:wq⁩ وEnter للحفظ والإنهاء.",
+  "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.":
+    "في Mines، انقر على مربع لتفتحه، وانقر عليه بالزر الأيمن لتضع راية. وتؤدي مفاتيح الأسهم وEnter والمسافة الغرض نفسه.",
+  "In Edit, tap where you want to type, or a menu: File has Save and Exit.":
+    "في Edit، المس الموضع الذي تريد الكتابة فيه، أو إحدى القوائم: ففي File الحفظ (Save) والخروج (Exit).",
+  "In Mines, tap a square to open it and hold it to put a flag.":
+    "في Mines، المس مربعًا لتفتحه، واضغط عليه مطولًا لتضع راية.",
+  "The same code as on the chip":
+    "الشيفرة نفسها التي على الشريحة",
+  "The kernel, the terminal, the windows and the drawing of the picture are the code that the board's image has. Only what touches the hardware is the browser's: the clock, the keyboard, the mouse and the monitor.":
+    "النواة والطرفية والنوافذ ورسم الصورة هي الشيفرة التي في صورة اللوحة نفسها. ولا يتولى المتصفح إلا ما يلامس العتاد: الساعة ولوحة المفاتيح والفأرة والشاشة.",
+  "Programs get the same 104 pages of RAM as on the board, 416 KB, so the last row of the screen is true for the chip as well.":
+    "تحصل البرامج على الصفحات الـ104 نفسها من الذاكرة كما على اللوحة، أي 416 كيلوبايت، فالسطر الأخير من الشاشة صحيح للشريحة أيضًا.",
+  "The speed is not the chip's. Here your device interprets the programs' x64 code, and most devices are faster. The board translates it to its own code, and takes about a tenth of a second to show a key in Edit and up to half a second for a move in Mines, in the emulator of the chip.":
+    "أما السرعة فليست سرعة الشريحة. فهنا يفسّر جهازك شيفرة x64 التي في البرامج، ومعظم الأجهزة أسرع. أما اللوحة فتترجمها إلى شيفرتها، وتستغرق نحو عُشر ثانية لإظهار حرف في Edit وما يصل إلى نصف ثانية لنقلة في Mines، في محاكي الشريحة.",
+  "Nothing you type leaves your browser. The files live in the tab's memory, and are gone when you restart or close it.":
+    "لا يغادر متصفحك شيء مما تكتبه. والملفات في ذاكرة اللسان، وتزول عند إعادة التشغيل أو إغلاقه.",
+  "What it runs, and the licences":
+    "ما يشغّله، والرخص",
+  "Microsoft Edit 2.1.0, Microsoft's own file, unmodified":
+    "Microsoft Edit 2.1.0، ملف Microsoft نفسه، دون أي تعديل",
+  "Mines, from Simon Tatham's Portable Puzzle Collection, unmodified":
+    "Mines، من مجموعة Simon Tatham's Portable Puzzle Collection، دون أي تعديل",
+  "The Spleen font":
+    "خط Spleen",
+  "vi is BusyBox 1.36.1":
+    "برنامج vi هو BusyBox 1.36.1",
+  "The musl C library, linked into BusyBox":
+    "مكتبة C المسماة musl، المضمّنة في BusyBox",
+  "licence":
+    "الرخصة",
+  "source code":
+    "الشيفرة المصدرية",
+  "gala is not affiliated with Microsoft.":
+    "لا صلة لـgala بشركة Microsoft.",
+  "Copy the log":
+    "انسخ السجل",
+  "Copied":
+    "نُسخ",
+  "Starting…":
+    "جارٍ التشغيل…",
+  "{program} is running.":
+    "يعمل الآن: {program}.",
+  "The program has ended. Choose another one, or the demonstration.":
+    "انتهى البرنامج. اختر برنامجًا آخر أو العرض التوضيحي.",
+  "gala micro stopped: {why} Press Restart to start it again; the log says more.":
+    "توقف gala micro: {why} اضغط «إعادة التشغيل» لتشغيله من جديد؛ وفي السجل المزيد.",
+  "gala micro could not start: {why}":
+    "تعذّر تشغيل gala micro: {why}",
+  "On-screen keyboard":
+    "لوحة المفاتيح على الشاشة",
+  "Show the on-screen keyboard":
+    "أظهر لوحة المفاتيح على الشاشة",
+  "Hide the on-screen keyboard":
+    "أخفِ لوحة المفاتيح على الشاشة",
+  "Escape":
+    "مفتاح Escape",
+  "Tab":
+    "مفتاح Tab",
+  "Shift":
+    "مفتاح Shift",
+  "Control":
+    "مفتاح Control",
+  "Alt":
+    "مفتاح Alt",
+  "Enter":
+    "مفتاح Enter",
+  "Backspace":
+    "مسح للخلف",
+  "Insert":
+    "مفتاح Insert",
+  "Delete":
+    "حذف",
+  "Home":
+    "بداية السطر",
+  "End":
+    "نهاية السطر",
+  "Page up":
+    "صفحة لأعلى",
+  "Page down":
+    "صفحة لأسفل",
+  "Left arrow":
+    "سهم لليسار",
+  "Right arrow":
+    "سهم لليمين",
+  "Up arrow":
+    "سهم لأعلى",
+  "Down arrow":
+    "سهم لأسفل",
+  "Space":
+    "مسافة",
+  "Letters":
+    "الحروف",
+  "Numbers and symbols":
+    "الأرقام والرموز",
+  "Function keys":
+    "مفاتيح الوظائف",
+  "locked":
+    "مثبّت",
+  "Tap the screen to click in it, and hold for a right click. Shift, Ctrl and Alt hold for the next key; press twice to lock them.":
+    "المس الشاشة للنقر فيها، واضغط مطولًا للنقر بالزر الأيمن. وتبقى Shift وCtrl وAlt للمفتاح التالي؛ اضغطها مرتين لتثبيتها.",
 };

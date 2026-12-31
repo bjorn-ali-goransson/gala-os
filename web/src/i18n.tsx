@@ -19,6 +19,9 @@ export const pagePath: Record<Lang, string> = { en: "/", ar: "/ar/" };
 /** Where each language's "gala in your browser" page is served (Try.tsx). */
 export const tryPath: Record<Lang, string> = { en: "/try/", ar: "/ar/try/" };
 
+/** Where each language's page of gala micro is served (Micro.tsx). */
+export const microPath: Record<Lang, string> = { en: "/micro/", ar: "/ar/micro/" };
+
 const LangContext = createContext<Lang>("en");
 
 export function LangProvider({ lang, children }: { lang: Lang; children: ReactNode }) {
