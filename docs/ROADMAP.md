@@ -6433,17 +6433,28 @@ Next:
    killed at 60 s in one job with nothing printed, 14-18 ms in the
    others; its steps are printed now) -- the stacks say whether a writer
    waits on something the suspended thread holds, which decides whether
-   its expectation narrows. `msvcrt_test` dies with 0xc0000005 at
-   ntdll.dll+0x10f61 (a read of a wild address) in most jobs since the
-   binary that added qsort_s and _set_error_mode, and exits 0 in some.
-   Its unbuffered sections place the fault in its first one (sscanf,
-   _vsnprintf, setjmp/longjmp), and the faulting thread's stack is the
-   exception dispatcher faulting inside itself (ntdll+0x1662fe <
-   +0x129a8 < +0x102d9 < +0x10f61, again and again), so the fault that
-   started it is at the stack's outer end, which fault.py now shows
-   (the innermost and outermost frames of a deep stack). Its
+   its expectation narrows. `msvcrt_test` died with 0xc0000005 in
+   most jobs, in its first section: msvcrt's longjmp, called from main,
+   unwinding with RtlUnwindEx (mingw's setjmp passes
+   `__builtin_frame_address(0)` as the buffer's Frame), with the
+   dispatcher faulting inside itself until the stack ran out. The cause
+   is GCC's unwind data for a function that calls setjmp and saves an
+   XMM register: it gives the SAVE_XMM128 offset from the final rsp,
+   where Microsoft defines it from the frame register less its offset,
+   so the unwinder read main's xmm6 1600 bytes above main's frame
+   pointer, beyond the stack's top unless something else is mapped
+   there (WORKFLOW "Tests in C, C++ and C#"). The setjmp
+   is now in a function of its own that saves no XMM register, and
+   `unwind_checks` asks RtlVirtualUnwind where it reads such a save
+   from (the documented base, checked) and prints every frame's unwind
+   facts (`msvcrt_test: unwind:` lines). Open: the next windows run
+   confirms it (the `unwind:` lines, and exit 0 in every job), then
+   msvcrt_test joins ci-passing.txt once it has passed several runs.
+   gala's x64 longjmp restores the buffer without unwinding (ARCHITECTURE
+   "msvcrt"), so gala cannot show such a fault; an unwinding longjmp, as
+   Windows' with a Frame, is its own item, test first. Its
    `_getdrive` check follows the current directory's drive (the runner
-   works on D:). It is not in ci-passing.txt until it passes every job.
+   works on D:).
 4. **KB**'s rest: kernel32's exports of ntrt's runtime symbols
    (`__C_specific_handler`, `_fltused`, `mainCRTStartup`), which
    Windows' has not; the 32-bit kernel32/kernelbase split, asserted as
