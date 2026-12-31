@@ -1100,16 +1100,16 @@ export const ar: Record<string, string> = {
     "نسخة Windows من لعبة Mines لـSimon Tatham، دون أي تعديل، وتستخدم هنا 188 كيلوبايت من الذاكرة، بما فيها صورتها.",
   "No frame buffer":
     "من دون مخزن مؤقت للإطار",
-  "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.":
-    "صورة من 640 في 480 بكسلًا بستة عشر لونًا تشغل 150 كيلوبايت. لا يحفظ gala micro إلا الأجزاء التي ليست لونًا واحدًا ولا حرفًا، ويركّب كل سطر بينما تعرضه الشاشة. وصورة Mines كلها تشغل 60 كيلوبايت.",
+  "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 24 KB.":
+    "صورة من 640 في 480 بكسلًا بستة عشر لونًا تشغل 150 كيلوبايت. لا يحفظ gala micro إلا الأجزاء التي ليست لونًا واحدًا ولا حرفًا، ويركّب كل سطر بينما تعرضه الشاشة. وصورة Mines كلها تشغل 24 كيلوبايت.",
   "Programs with windows":
     "برامج ذات نوافذ",
   "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator":
     "نافذة واحدة، مكبّرة دائمًا، بشريط عنوان وقوائم ومربعات حوار: Mines، في المحاكي",
-  "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.":
-    "لوحة Mines الأكبر، 30 في 16، لا تتسع لها الذاكرة؛ أما 16 في 16 فتتسع.",
-  "A move in Mines takes between a tenth and half a second, in the emulator.":
-    "تستغرق النقلة في Mines بين عُشر ثانية ونصف ثانية، في المحاكي.",
+  "Mines takes 4 seconds to start, and 13 with its largest board, 30 by 16, in the emulator.":
+    "يستغرق بدء Mines أربع ثوانٍ، و13 ثانية بلوحتها الأكبر، 30 في 16، في المحاكي.",
+  "A move in Mines takes up to a third of a second, in the emulator, and up to two seconds on its largest board.":
+    "تستغرق النقلة في Mines ما يصل إلى ثلث ثانية في المحاكي، وما يصل إلى ثانيتين على لوحتها الأكبر.",
   "The board has no mouse yet: a Bluetooth keyboard or the script plays.":
     "لا فأرة بعد: تلعب لوحة مفاتيح Bluetooth أو النص البرمجي.",
   "There is no image to download yet.":

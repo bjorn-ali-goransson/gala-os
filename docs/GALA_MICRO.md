@@ -46,10 +46,10 @@ refuses an image where they, or the stack that is left, do not fit:
 |---|---|
 | Pages for the program | 416 KB |
 | Code that runs from RAM (`micro/rp2350/hot.ld`) | about 40 KB |
-| The translator's tables and thunks | 13 KB |
-| Decoded instructions | 2 KB |
+| The translator's tables and thunks | 14 KB |
+| Decoded instructions | 1 KB (2 KB without `graphics`) |
 | The monitor: text, font, two lines | 15 KB |
-| The kernel's stack; its `Kernel`, all of the kernel's tables, is on it | 28 KB |
+| The kernel's stack; its `Kernel`, all of the kernel's tables, is on it | 26 KB, of which 20 in use at most |
 
 What a program runs often is translated (below), and the translations lie
 in the pages the program does not use. They go as soon as it needs one:
@@ -113,7 +113,7 @@ goes on.
 
 | | pages at most | of them tiles | |
 |---|---|---|---|
-| Mines, 9x9 | 35 of 104 | 4 | on the host |
+| Mines, 9x9 | 37 of 104 | 6 | the emulated board, as the script plays |
 | Mines, 16x16 | 60 of 104 | 8 | on the host |
 | Mines, 30x16 | 90 of 104 | 9 | the emulated board |
 
@@ -124,21 +124,36 @@ ERROR_NOT_ENOUGH_MEMORY, as on Windows, while some pages are left for its
 stack and data; the log says so (`HeapAlloc: no RAM for`) and who holds the
 pages.
 
-A move in Mines takes 60 to 520 ms in the chip's emulator, the first of
-its kind longest; its start 5.4 s, most of which is the game making a board
-that can be solved without guessing.
+In the chip's emulator, until the program waits again:
+
+| Mines | 9x9 | 30x16 |
+|---|---|---|
+| Start | 3.7 s | 12.9 s |
+| The first click or key that opens an area | 348 ms | 1967 ms |
+| Each after it | 9 to 229 ms | 315 to 529 ms |
+| The pointer moves, nothing pressed | 2 to 9 ms | 18 ms |
+
+The start is the game making a board that can be solved without guessing,
+in double precision. The RP2350's coprocessor does that arithmetic
+(ARCHITECTURE "gala micro's translator"); in integers alone the two starts
+were 5.4 and 24.2 s with fewer pages at hand and more left to the
+interpreter. What is left: generated code, the calls to arithmetic and to
+memory, translating (182,527 instructions for 30x16, many of them more
+than once, as 673 times a page of code made room for newer code), and
+some 170,000 instructions the interpreter does alone, SBB with live flags
+and INC of two bytes in memory first.
 
 **What an image has** is chosen when it is built:
 
 | `micro-demo` | flash | pages for programs |
 |---|---|---|
-| `--only=text`: Edit and vi, no `graphics` | 1,308,961 bytes | 104 |
-| `--only=mines` | 1,355,257 bytes | 104 |
-| all three | 1,954,561 bytes | 104 |
+| `--only=text`: Edit and vi, no `graphics` | 1,306,569 bytes | 104 |
+| `--only=mines` | 1,355,217 bytes | 104 |
+| all three | 1,953,881 bytes | 104 |
 
-`graphics` costs 3.1 KB of RAM (the drawing of lines runs from there),
-which the stack's reserve gives, so Edit and vi have the same pages in
-every image. Windows' double precision arithmetic, which Mines uses, is
+`graphics` costs 3.6 KB of RAM (the drawing of lines runs from there, and
+more pages are at hand), which half the decoded instructions and the
+stack's reserve give, so Edit and vi have the same pages in every image. Windows' double precision arithmetic, which Mines uses, is
 translated in images with it only (`doubles` of `x64emu` and `x64thumb`).
 
 Limits: no printing, no file dialogs and no help (the program is told that
@@ -184,8 +199,8 @@ emulator, with the interpreter alone and as it is:
 
 | | interpreted | translated |
 |---|---|---|
-| Edit: start | 1983 ms | 536 ms |
-| 26 letters at once, which Edit draws as one | 1097 ms | 123 ms |
+| Edit: start | 1983 ms | 566 ms |
+| 26 letters at once, which Edit draws as one | 1097 ms | 120 ms |
 | Enter | 1161 ms | 111 ms |
 | Alt+F, the File menu | 1871 ms | 184 ms |
 | s, save | 1482 ms | 147 ms |
@@ -314,10 +329,14 @@ UART0 (GP0, 115200 8N1), not to the screen; else to the console.
   instruction without a translation), `for flags`. A slow program shows
   there: many of one kind beside few instructions `run so`.
 - `<program>: picture <digest>: <n> tiles at most in <n> pages, <n>
-  refused`: what a program with a window drew with. The digest is that of
-  the last picture; tiles refused are missing in it, and the first one has
-  a line of its own that says who had the RAM.
+  refused, <n> equal to another`: what a program with a window drew with.
+  The digest is that of the last picture; tiles refused are missing in it,
+  and the first one has a line of its own that says who had the RAM. A tile
+  equal to one there is takes no RAM of its own.
+- `board: double coprocessor: ...`: an operation of the chip's that did not
+  give what Rust does; Rust does it then, and Mines starts more slowly.
 - `stack: <used> of <size>`: the most the kernel's stack ever held.
+  `micro-demo` and `micro-test` fail when less than 5 KB were left.
 - `screen: <n> frames ..., <n> lines late, begun again <n> times`: whether
   the second core kept up, and the exception that stopped it if one did.
 - `radio: ` and `ble: `: the start, each step of pairing, and the step and
