@@ -156,7 +156,7 @@ fn status() -> Option<Status> {
 /// Why this boot cannot take a live handover, in words.
 fn wait_text(why: u64) -> &'static str {
     match why {
-        WAIT_NO_HANDOVER => "this boot takes no handover requests (ROADMAP R9: `handover=`)",
+        WAIT_NO_HANDOVER => "this boot takes no handover requests (`handover=0`)",
         WAIT_DESKTOP => {
             "the desktop cannot be carried across a handover yet (ROADMAP R9 \"Next\" 2)"
         }

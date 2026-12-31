@@ -303,7 +303,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows too); next the rest a desktop's programs hold (registry keys), then real machines taking handover requests |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (registry keys) |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -9160,8 +9160,12 @@ and an update's floor raised only after the updater's self-check
    Scenarios `update_refused_expired`, `_keys`, `_tampered`, `_rollback`
    (TUF's refusals), `_otherkey`, `_floor` (the kernel's), each refused
    with nothing staged or changed; `update_staged` (no handover on that
-   boot: it stays staged); `update_handover` (taken, carried, checked,
-   committed). Done, one release for both machines (the owner: one
+   boot, `handover=0`: it stays staged); `update_handover` (taken,
+   carried, checked, committed); `update_desktop` (a machine booted as
+   the downloadable images are takes the updater's request: the boot
+   thread waits for it once its work is done). Only the updater may ask
+   for a handover (ARCHITECTURE "The updater", "Who may ask for a
+   handover"). Done, one release for both machines (the owner: one
    release number, so the same gala on both, one signing step, one
    rollback floor): release.yml builds x86_64's and aarch64's trees
    from the same commit against the same pulled feed and `feed publish`
@@ -9207,7 +9211,7 @@ and an update's floor raised only after the updater's self-check
    exchanged for its new copy in one sector write, the floor raised to
    the installed release, the old loaders and releases removed (the one
    this boot reads stays until the next cold boot). Where no handover
-   can be taken (no `handover=`, or a live desktop: R9 "Next" 2) apply
+   can be taken (`handover=0`, or a live desktop: R9 "Next" 2) apply
    stages and says the release waits for a live handover, why, and that
    nothing is switched (`gala system update status`, the hardware
    report's `release:` line, the log). Scenarios `update_installed`
@@ -9218,9 +9222,8 @@ and an update's floor raised only after the updater's self-check
    refused, nothing switched), `update_cut_1` to `_8` (a power cut at
    each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`
-     as SYSTEM every 6 hours (and at boot), once R9 carries a running
-     desktop across a handover (R9 "Next" 2) and real machines take
-     handover requests (today only `handover=` boots do).
+     as SYSTEM every 6 hours (and at boot), once R9 carries the rest a
+     running desktop's programs hold (registry keys, R9 "Next" 2).
    - C:'s files in the running boot: after the commit, programs started
      before the next cold boot still map the old release's DLLs (C:'s
      boot files are the boot's); the Windows way (new processes get the
@@ -9303,10 +9306,10 @@ handover refuse cleanly with the reason.
    Explorer) -- what keeps a typical desktop from being carried today;
    the clipboard; a Linux program's windows (the
    Wayland server's connections); the Wi-Fi agent's state; no blank
-   screen on virtio-gpu (the next kernel resets the device). Then real
-   machines take handover requests (today only `handover=` boots do:
-   `syscalls::allow_handover_requests`), which R8's updater needs to
-   run by itself. Also neither carried nor refused today: byte-range
+   screen on virtio-gpu (the next kernel resets the device). Real
+   machines take the updater's handover request (only the updater's:
+   `syscalls::take_handover_requests`, `update_desktop`). Also neither
+   carried nor refused today: byte-range
    locks, a pipe client's security context, volatile registry keys.
 3. Image pages as frames across a loader change (refused today; the
    layout digest catches a difference only after the point of no
@@ -9317,10 +9320,10 @@ handover refuse cleanly with the reason.
    after the image is prepared).
 5. Free the first kernel's image and Limine's reclaimable memory.
 6. R8's rest (Secure Boot). The updater's handover (`gala system
-   update apply`, scenario `update_handover`) is R9's first user: it
-   is offered only where the boot takes handover requests, which a
-   machine with a desktop cannot until item 2 carries what its programs
-   hold (console windows, registry keys) and real machines take them.
+   update apply`, scenarios `update_handover`, `update_desktop`) is R9's
+   first user and its only requester outside test boots; a machine with
+   a desktop takes it, and refuses it while a program holds what item 2
+   does not carry yet (registry keys).
 7. The user-mode half: versioned system images behind an atomic
    pointer, processes restarted one at a time. Done: on an installed
    disk a release's boot files go into a release directory beside the

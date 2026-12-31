@@ -5080,30 +5080,40 @@ fn gala_clock_control(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
-/// Set when programs may ask for a kernel handover: the event that tells
-/// the kernel one did (`allow_handover_requests`).
+/// Set when this boot takes handover requests (every boot but
+/// `handover=0`'s): the event that tells the kernel one came
+/// (`take_handover_requests`).
 static HANDOVER_REQUEST: IrqMutex<Option<ObjectRef>> = IrqMutex::new(None);
 
-/// Lets programs ask for a kernel handover (GalaRequestHandover); returns
-/// the event their requests set (an auto-reset event the kernel waits on).
-pub fn allow_handover_requests() -> Result<ObjectRef, NtStatus> {
+/// Whether any program may ask (GalaRequestHandover): a test boot's
+/// `handover=<n>`, until n handovers are done. Otherwise only the updater
+/// may, for the release it staged (GalaUpdate's UPDATE_APPLY: elevated,
+/// with a release the kernel verified and holds).
+static TEST_REQUESTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Takes handover requests from here on: the updater's, and with `tests`
+/// (`handover=<n>`) any program's GalaRequestHandover. Returns the event
+/// they set (an auto-reset event the boot thread waits on).
+pub fn take_handover_requests(tests: bool) -> Result<ObjectRef, NtStatus> {
     let event = KObject::new(ObjectBody::Event(Event {
         kind: EventType::Synchronization,
         dispatcher: Dispatcher::new(0),
     }))
     .map_err(|_| NtStatus::NO_MEMORY)?;
+    TEST_REQUESTS.store(tests, core::sync::atomic::Ordering::Relaxed);
     *HANDOVER_REQUEST.lock() = Some(event.clone());
     Ok(event)
 }
 
-/// Whether this boot takes handover requests (`handover=`; GalaUpdate's
-/// status).
+/// Whether this boot takes handover requests (all but `handover=0`;
+/// GalaUpdate's status).
 fn handover_offered() -> bool {
     HANDOVER_REQUEST.lock().is_some()
 }
 
-/// Asks for a kernel handover as GalaRequestHandover does: false where
-/// this boot takes none.
+/// Asks for a kernel handover for the updater (UPDATE_APPLY, which has
+/// checked its caller and the staged release): false where this boot
+/// takes none.
 fn request_handover() -> bool {
     let event = HANDOVER_REQUEST.lock().clone();
     match event {
@@ -5187,17 +5197,34 @@ pub fn keyed_event_kind(number: u32) -> Option<bool> {
 }
 
 /// GalaRequestHandover(): asks the kernel to hand the machine over to a
-/// fresh copy of itself (test-only, `handover=`); it happens once every
-/// thread of every program is blocked in a wait (ROADMAP R9 (b)).
-/// STATUS_ACCESS_DENIED when the kernel was not started for that.
-fn gala_request_handover(_call: &mut Call<'_>) -> NtStatus {
+/// fresh copy of itself (test-only, `handover=<n>`); it happens once every
+/// thread of every program is at a safe point (ROADMAP R9 (b)).
+/// STATUS_ACCESS_DENIED, logged with the caller, on any other boot: only
+/// the updater asks for a handover there (GalaUpdate's UPDATE_APPLY).
+fn gala_request_handover(call: &mut Call<'_>) -> NtStatus {
     let event = HANDOVER_REQUEST.lock().clone();
     match event {
-        Some(event) => {
+        Some(event) if TEST_REQUESTS.load(core::sync::atomic::Ordering::Relaxed) => {
             wait::set_signal(&event, 1);
             NtStatus::SUCCESS
         }
-        None => NtStatus::ACCESS_DENIED,
+        _ => {
+            crate::warn!(
+                "handover: {} (pid {}) asked for a handover: refused: only the updater asks for \
+                 one (gala system update apply, for the release it staged)",
+                call.process.name,
+                call.process.id
+            );
+            crate::events::emit(
+                crate::events::Category::Update,
+                "update",
+                format_args!(
+                    r#""pid":{},"step":"request handover","outcome":"not the updater","release":0"#,
+                    call.process.id
+                ),
+            );
+            NtStatus::ACCESS_DENIED
+        }
     }
 }
 

@@ -37,7 +37,7 @@
 //!   highest release is 4, its floor 3 (the boot files are release 3's);
 //!   `status` says so, and `apply` again finds nothing newer.
 //! - `staged`: the sound feed: release 4 is fetched, checked and staged
-//!   by the kernel; this boot takes no handover (no `handover=`), so it
+//!   by the kernel; this boot takes no handover (`handover=0`), so it
 //!   stays staged (`gala` exits 3) and nothing else changes.
 //!
 //! The image as a feed's release (scenarios `update_release_image` and

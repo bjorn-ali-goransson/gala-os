@@ -40,10 +40,13 @@
 //!   point, and the caller is carried across it). STATUS_NOT_FOUND with
 //!   nothing staged; STATUS_INVALID_DEVICE_STATE on an installed disk
 //!   whose release directory is not whole yet; STATUS_NOT_SUPPORTED where
-//!   this boot cannot take a live handover (`wait_reason`: no
-//!   `handover=`, or a desktop runs, which a handover cannot carry yet,
-//!   R9 "Next" 2): the release waits, staged, and nothing is switched. An
-//!   elevated caller only.
+//!   this boot cannot take a live handover (`wait_reason`: `handover=0`,
+//!   or a desktop runs, which a handover cannot carry yet, R9 "Next" 2):
+//!   the release waits, staged, and nothing is switched. An elevated
+//!   caller only. It is the only way to ask for a handover outside test
+//!   boots (GalaRequestHandover answers only `handover=<n>`'s), and it
+//!   goes only to the staged release's kernel (`handover::next_image`);
+//!   the boot thread takes it (`run=`'s wait, or once its work is done).
 //! - UPDATE_COMMIT: the release that runs passed its self-check. Where it
 //!   came by a handover onto an installed disk, its directory is read
 //!   back and checked whole, the loader switched to it
@@ -547,7 +550,7 @@ pub fn waiting() -> Option<WaitText> {
 impl core::fmt::Display for WaitText {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self.0 {
-            WAIT_NO_HANDOVER => "this boot takes no handover requests (ROADMAP R9: `handover=`)",
+            WAIT_NO_HANDOVER => "this boot takes no handover requests (`handover=0`)",
             WAIT_DESKTOP => {
                 "a desktop runs, and a handover cannot carry the desktop across yet (ROADMAP R9 \
                  \"Next\" 2)"

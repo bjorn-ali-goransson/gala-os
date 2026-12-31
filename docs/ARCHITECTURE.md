@@ -32642,6 +32642,26 @@ x86_64's).
   Not swapped in the running boot: C:'s boot files (DLLs, programs)
   stay those the boot started with until the next cold boot (R9 "Next"
   7: a live swap of C:'s files is not built).
+- **Who may ask for a handover**: only the updater, for the release it
+  staged. Every boot but `handover=0`'s takes its request
+  (`syscalls::take_handover_requests`; `handover: requests are taken
+  from the updater only`): UPDATE_APPLY, from an elevated caller, with
+  a release the kernel verified and holds, and the handover goes to
+  that release's kernel (`next_image`). GalaRequestHandover answers
+  only test boots (`handover=<n>`, until n handovers are done); on any
+  other it is refused and logged with the caller (`handover:
+  handover_net_test.exe (pid 4) asked for a handover: refused: only the
+  updater asks for one ...`, an `update` event with `step` `request
+  handover`). The boot thread takes the request: while it waits for a
+  `run=` program, or, on a machine that keeps running (no `qemu_exit`),
+  once its work is done (`boot: the boot thread's work is done; it
+  waits for the updater's handover requests`) for as long as the
+  machine runs. A refused handover (a desktop state not carried, a
+  busy console window) is logged and the release stays staged; the
+  updater sees the generation unchanged. Scenario `update_desktop`: a
+  machine booted as the downloadable images are, `gala system update
+  apply` started at boot, the handover taken by the waiting boot thread,
+  the release checked and committed, the desktop on the screen.
 - **Refusals**: each is printed with its reason (`gala: update
   refused: timestamp.json: refused: timestamp: expired at ... : nothing
   is staged`), said to the kernel (UPDATE_REPORT: an `update: pid N:

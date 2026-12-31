@@ -8127,6 +8127,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_k32_uefi",
     "handover_net_uefi",
     "handover_desk_screen",
+    "update_desktop",
     "server_profile",
     "server_profile_windows",
     "gala_cli",
@@ -12495,7 +12496,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "Hello from user mode!",
-            "boot: the boot thread's work is done; it ends",
+            "boot: the boot thread's work is done; it waits for the updater's handover requests",
             "desktop: session 1 is live",
             "xtask: screen ok",
         ],
@@ -16814,16 +16815,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A machine as the downloadable images boot (no `qemu_exit`, no
+        // `handover=`, its desktop on UEFI's framebuffer) takes a release
+        // by itself: `gala system update apply` (a `start=` program,
+        // elevated) stages release 4; the boot thread, its work done,
+        // waits for the updater's request and hands over; gala.exe,
+        // carried, checks and commits release 4. The desktop, empty, is
+        // drawn again by the next kernel (a desktop with windows is
+        // carried: handover_desk_screen). The screen check reads the
+        // taskbar after the commit; xtask stops the machine then. (The
+        // UEFI image's own release is 1.)
+        name: "update_desktop",
+        cmdline: "as=admin start=gala.exe \
+                  start_args=system%20update%20apply%20--feed%20http://10.0.2.100/good/",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "manifest: release 1 verified",
+            "handover: requests are taken from the updater only",
+            "boot: the boot thread's work is done; it waits for the updater's handover requests",
+            "update: release 4 staged by pid ",
+            "asked for the handover to release 4",
+            "handover: generation 1 (from generation 0)",
+            "manifest: release 4 verified (handed over to by an update",
+            "handover: resumed process gala.exe",
+            "update: release 4 checked by pid ",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // The updater takes the sound feed's release 4: fetched, checked,
         // staged by the kernel (its manifest checked with the release
-        // key); with no `handover=` it stays staged.
+        // key); on a boot that takes no handover requests (`handover=0`)
+        // it stays staged.
         name: "update_staged",
-        cmdline: "qemu_exit as=admin run=update_test.exe args=staged",
+        cmdline: "qemu_exit handover=0 as=admin run=update_test.exe args=staged",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 3 verified",
             "boot/kernel: ",
             "update: release 4 staged by pid ",
+            "handover: this boot takes no handover requests (handover=0)",
             "update: release 4 stays staged (its kernel): it waits for a live handover: this boot \
              takes no handover requests",
             "update_test: staged: release 4 is staged and waits for a handover",
@@ -16841,11 +16872,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // system update check` with nothing given finds it current,
         // taking this machine's files alone; release 3 without this
         // machine's tree is refused; from the feed one release later it
-        // fetches release 3 and the kernel stages it (no `handover=`: it
+        // fetches release 3 and the kernel stages it (`handover=0`: it
         // stays staged). Its aarch64 twin, arm_update_release_image, does
         // the same with aarch64's tree (ARM64_TWINS).
         name: "update_release_image",
-        cmdline: "qemu_exit as=admin run=update_test.exe args=image",
+        cmdline: "qemu_exit handover=0 as=admin run=update_test.exe args=image",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 2 verified",
@@ -16908,17 +16939,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // ROADMAP R8 and R9: on an installed disk a boot that cannot take
-        // a live handover (here no `handover=`) stages the whole release
-        // on the disk and leaves it waiting; nothing is switched.
+        // a live handover (here `handover=0`) stages the whole release on
+        // the disk and leaves it waiting; nothing is switched.
         name: "update_waits",
-        cmdline: "qemu_exit persist as=admin run=update_test.exe args=waits",
+        cmdline: "qemu_exit persist handover=0 as=admin run=update_test.exe args=waits",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 3 verified",
             "update: release 4 staged by pid ",
             "update: release 4 is staged on the boot volume (/gala/4, its ",
             "files written and checked) and waits for a live handover: this boot takes no \
-             handover requests (ROADMAP R9: `handover=`); nothing is switched: a cold boot runs \
+             handover requests (`handover=0`); nothing is switched: a cold boot runs \
              release 3, the installed one",
             "update_test: waits: release 4 is on the disk and waits for a live handover",
             "update_test: ok",
@@ -17087,11 +17118,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // handover_net_test on its own (as on Windows, run-all.ps1): its
         // `self` thread plays the client over loopback, with no handover
-        // allowed (the answer to `handover` says so).
+        // allowed (the answer to `handover` says so): outside `handover=`
+        // boots only the updater asks for one, and the kernel says whom it
+        // refused.
         name: "handover_net_self",
         cmdline: "qemu_exit run=handover_net_test.exe args=self",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            "handover: requests are taken from the updater only",
+            "handover: handover_net_test.exe (pid ",
+            ") asked for a handover: refused: only the updater asks for one",
             "handover_net_test: connection 3: 3 line(s), 20 in all",
             "handover_net_test: self client ok",
             "handover_net_test: ok",
@@ -22737,6 +22773,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_cut_6", "update"),
     ("update_cut_7", "update"),
     ("update_cut_8", "update"),
+    ("update_desktop", "update"),
     ("procsec_lx", "procsec_test"),
     ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
@@ -30056,6 +30093,19 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ),
     ("gui_test", GUI_TEST_SCREEN),
     (
+        // The desktop on the screen after the handover the updater asked
+        // for and its commit (update_desktop): the taskbar drawn again.
+        "update_desktop",
+        ScreenCheck {
+            marker: "update: release 4 checked by pid ",
+            steps: &[ScreenStep {
+                after: "",
+                input: &[],
+                pixels: &[PixelCheck::AnyIn(880, 780, 40, 12, 0xe0e7f3)],
+            }],
+        },
+    ),
+    (
         // handover_desk_test's red window, its client area from (101,
         // 133) (user/handover_desk_test): shown before the handover, still
         // there once the next kernel has its console (the screen kept, no
@@ -32504,6 +32554,7 @@ const HOST_PAGE_SCENARIOS: &[&str] = &[
     "update_cut_6",
     "update_cut_7",
     "update_cut_8",
+    "update_desktop",
 ];
 
 /// The scenarios of gala's updater (user/update_test, ROADMAP R8):
@@ -32535,6 +32586,7 @@ const UPDATE_SCENARIOS: &[&str] = &[
     "update_cut_6",
     "update_cut_7",
     "update_cut_8",
+    "update_desktop",
 ];
 
 /// The root the update scenarios' images ship (their feeds' first root;
