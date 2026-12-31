@@ -261,6 +261,34 @@ pub unsafe extern "system" fn GetModuleHandleA(name: *const u8) -> usize {
     }
 }
 
+/// By name, or the image an address is in. Nothing is counted: no image is
+/// ever unloaded here.
+///
+/// # Safety
+/// `name` is null, a string or, with FROM_ADDRESS, any address; `module`
+/// is null or can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetModuleHandleExW(
+    flags: u32,
+    name: *const u16,
+    module: *mut usize,
+) -> Bool {
+    const FROM_ADDRESS: u32 = 4;
+    if module.is_null() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: the caller's string and output.
+    unsafe {
+        let found = if flags & FROM_ADDRESS != 0 {
+            crate::startup::RtlPcToFileHeader(name as usize, null_mut())
+        } else {
+            GetModuleHandleW(name)
+        };
+        module.write(found);
+        if found == 0 { fail(ERROR_MOD_NOT_FOUND) } else { TRUE }
+    }
+}
+
 /// Loads nothing: the DLLs there are came with the program. A program that
 /// asks for another one is told that it is not installed.
 #[unsafe(no_mangle)]

@@ -223,6 +223,12 @@ pub extern "system" fn FlsSetValue(n: u32, value: usize) -> Bool {
     TlsSetValue(n, value)
 }
 
+/// No thread becomes a fiber here: ConvertThreadToFiber is not there.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsThreadAFiber() -> Bool {
+    FALSE
+}
+
 /// The slot's callback gets its value, if it has one.
 fn call_back(n: u32) {
     // SAFETY: a slot below SLOTS.

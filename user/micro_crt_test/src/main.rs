@@ -51,6 +51,8 @@ unsafe extern "system" {
     fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize;
     fn RtlCaptureContext(context: *mut Context);
     fn GetModuleHandleW(name: *const u16) -> usize;
+    fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut usize) -> i32;
+    fn IsThreadAFiber() -> i32;
     fn FreeLibrary(module: usize) -> i32;
 }
 
@@ -87,6 +89,7 @@ unsafe extern "C" {
 #[link(name = "api-ms-win-crt-string-l1-1-0", kind = "raw-dylib")]
 unsafe extern "C" {
     fn strcpy_s(to: *mut u8, size: usize, from: *const u8) -> i32;
+    fn strlen(text: *const u8) -> usize;
     fn wcsncmp(a: *const u16, b: *const u16, count: usize) -> i32;
 }
 
@@ -263,6 +266,8 @@ pub extern "C" fn mainCRTStartup() -> ! {
         // Strings.
         let mut copy = [1; 4];
         expect(strcpy_s(copy.as_mut_ptr(), 4, c"abc".as_ptr().cast()) == 0 && copy == *b"abc\0");
+        expect(strlen(black_box(c"abc".as_ptr().cast())) == 3);
+        expect(strlen(black_box(c"".as_ptr().cast())) == 0);
         let (x, y) = ([97, 98, 0], [97, 99, 0]);
         expect(wcsncmp(x.as_ptr(), y.as_ptr(), 1) == 0 && wcsncmp(x.as_ptr(), y.as_ptr(), 3) < 0);
 
@@ -302,6 +307,22 @@ pub extern "C" fn mainCRTStartup() -> ! {
         let library = ['k', 'e', 'r', 'n', 'e', 'l', '3', '2', '\0'].map(|c| c as u16);
         let library = GetModuleHandleW(library.as_ptr());
         expect(library != 0 && FreeLibrary(library) != 0);
+
+        // By name, by an address inside (4), and neither.
+        let mut found = 1;
+        expect(GetModuleHandleExW(0, null(), &mut found) != 0 && found == me);
+        let inside = mainCRTStartup as *const () as *const u16;
+        expect(GetModuleHandleExW(4 | 2, inside, &mut found) != 0 && found == me);
+        expect(GetModuleHandleExW(4 | 2, library as *const u16, &mut found) != 0);
+        expect(found == library);
+        let nowhere = 0x10 as *const u16;
+        expect(GetModuleHandleExW(4, nowhere, &mut found) == 0 && found == 0);
+        expect(GetLastError() == 126);
+        let none = ['n', 'o', '\0'].map(|c| c as u16);
+        expect(GetModuleHandleExW(2, none.as_ptr(), &mut found) == 0 && found == 0);
+        expect(GetLastError() == 126);
+        expect(GetModuleHandleExW(0, null(), null_mut()) == 0 && GetLastError() == 87);
+        expect(IsThreadAFiber() == 0);
 
         // The end: the thread's callback, then these, the last first.
         _register_thread_local_exe_atexit_callback(Some(thread_ends));
