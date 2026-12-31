@@ -113,7 +113,7 @@ goes on.
 | Mines, 16x16 | 89 of 105 | 28 | on the host |
 | Mines, 30x16 | does not fit | | ends with STATUS_COMMITMENT_LIMIT |
 
-A move in Mines takes 60 to 510 ms in the chip's emulator, the first of
+A move in Mines takes 60 to 520 ms in the chip's emulator, the first of
 its kind longest; its start 5.4 s, most of which is the game making a board
 that can be solved without guessing.
 
