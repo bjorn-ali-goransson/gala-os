@@ -88,8 +88,9 @@ pub extern "system" fn dispatch_exception(record: *mut u8, context: *mut u8) -> 
         NtContinue(context, 0);
     }
     // Unhandled: the kernel keeps it for the crash report, whether or
-    // not anything registered a filter (a process that loads ntdll
-    // alone has none, and its crash is the one worth describing), and
+    // not anything registered a filter (a native process, which has
+    // ntdll alone, has none; every other one has kernel32's, which the
+    // startup loads), and
     // whatever status the process ends with: a filter such as
     // Crashpad's ends it with one of its own (0xffff7002).
     crate::GalaUnhandledException(record, context, &raw const walk);

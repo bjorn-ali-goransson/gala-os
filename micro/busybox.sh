@@ -54,6 +54,15 @@ for name in $options; do
 done
 make -s -j2 CC="$cc" HOSTCC=gcc EXTRA_CFLAGS=-g0 EXTRA_LDFLAGS=-Wl,--build-id=none busybox >"$tmp/log" 2>&1 ||
 	{ cat "$tmp/log" >&2; exit 1; }
+# gala micro's interpreter has no AVX. Ubuntu's amd64v3 builds of gcc and of
+# musl's libc emit it (user/lx/build.sh has the whole story).
+vex=$(objdump -d busybox | grep -cE '%[xy]mm[0-9]+,%[xy]mm[0-9]+,%[xy]mm|[[:space:]](andn|bzhi|mulx|rorx|sarx|shlx|shrx|vmov[a-z0-9]*|vp[a-z]+|vzeroupper)[[:space:]]' || true)
+if [ "$vex" != 0 ]; then
+	echo "micro/busybox.sh: BusyBox came out with $vex AVX or BMI instructions: the" >&2
+	echo "  compiler or musl is Ubuntu's amd64v3 build. Install the plain amd64 one" >&2
+	echo "  (clear APT::Architecture-Variants), as CI's job micro does." >&2
+	exit 1
+fi
 cp busybox "$out"
 cp "$tmp/source.tar.bz2" "$out.tar.bz2"
 ls -l "$out"

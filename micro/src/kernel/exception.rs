@@ -152,17 +152,38 @@ impl<P: Platform> Kernel<'_, P> {
     /// GalaRecordMissing(name, length, what, detail)
     pub(super) fn record_missing(&mut self, a: [u64; 4]) -> Call<()> {
         let mut name = [0u8; 64];
-        let name = &mut name[..(a[1] as usize).min(64)];
-        self.get_into(a[0], name)?;
-        for b in name.iter_mut().filter(|b| !matches!(b, b' '..=b'~')) {
-            *b = b'?';
-        }
-        let name = core::str::from_utf8(name).unwrap_or("?");
+        let name = self.reported_name(a[0], a[1], &mut name)?;
         // 9 and up: waits, lookups and handled exceptions, which are none.
         let kind = if matches!(a[2] as u32, 1..=8 | 11) { "gap" } else { "ntdll" };
         self.gaps = self.gaps.saturating_add(u32::from(kind == "gap"));
         log!(self, "{kind}: {name} ({}, {:#x})", a[2] as u32, a[3]);
         Ok(())
+    }
+
+    /// GalaStartupModule(name, length, status, imported): what ntdll's
+    /// startup loaded for the process, as Windows' loads kernel32 into every
+    /// one, or failed to, which ends the process.
+    pub(super) fn startup_module(&mut self, a: [u64; 4]) -> Call<()> {
+        let mut dll = [0u8; 64];
+        let dll = self.reported_name(a[0], a[1], &mut dll)?;
+        let (status, imported) = (a[2] as u32, a[3] != 0);
+        if status != 0 {
+            log!(self, "{}: {dll}, which its startup loads, did not load: {status:#x}", self.name);
+        } else {
+            let import = if imported { "which it imports too" } else { "not by an import" };
+            log!(self, "{}: {dll} loaded by its startup, {import}", self.name);
+        }
+        Ok(())
+    }
+
+    /// The name in a report, fit to print: its first 64 bytes.
+    fn reported_name<'n>(&mut self, at: u64, len: u64, to: &'n mut [u8; 64]) -> Call<&'n str> {
+        let name = &mut to[..len.min(64) as usize];
+        self.get_into(at, name)?;
+        for b in name.iter_mut().filter(|b| !matches!(b, b' '..=b'~')) {
+            *b = b'?';
+        }
+        Ok(core::str::from_utf8(name).unwrap_or("?"))
     }
 
     /// GalaUnhandledException(record, context, walk) and

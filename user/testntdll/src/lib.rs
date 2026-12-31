@@ -650,6 +650,11 @@ syscall_stubs! {
         count: usize,
         ptr32: usize
     );
+    // gala's own: a DLL the startup loads for the process whatever the
+    // executable imports (kernel32), reported when no import of the
+    // executable names it or when it did not load (`load_kernel32`).
+    // Scalars, as above.
+    GalaStartupModule = 0x7f76, fn(name: *const u8, length: usize, status: u32, imported: u32);
     // Waitable timers (gala's numbers, unverified).
     NtCreateTimer = 0xd9, fn(
         handle: *mut usize, access: u32, attributes: *const ObjectAttributes, kind: u32
@@ -3223,6 +3228,60 @@ pub extern "system" fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut u32, 
     }
 }
 
+/// IMAGE_OPTIONAL_HEADER.Subsystem (the same offset in PE32 and PE32+)
+/// of a native program (IMAGE_SUBSYSTEM_NATIVE), which the startup gives
+/// ntdll alone.
+const OPTIONAL_SUBSYSTEM: usize = 68;
+const IMAGE_SUBSYSTEM_NATIVE: u16 = 1;
+
+/// Loads kernel32 for the process, before the executable's imports, as
+/// Windows' startup does for every process but a native one whatever
+/// the executable imports (ARCHITECTURE "The module graph"): a program
+/// whose import table is empty still finds, in load order, itself,
+/// ntdll, kernel32 and kernelbase (which kernel32 imports), kernelbase
+/// initialized before kernel32 and kernel32's DllMain run before any DLL
+/// of the executable's. Loaded as an import is (pinned, DllMain with the
+/// initial context), so the executable's own import of kernel32 finds
+/// it loaded. The kernel's log hears of it (`GalaStartupModule`) when
+/// the executable does not import kernel32 itself, and when the load
+/// fails, which ends the process as a missing import would: the
+/// loader's `missing dll` or `load failed` row names the DLL.
+fn load_kernel32(image: usize) -> Result<(), u32> {
+    let pe = image + rd32(image + 0x3c) as usize;
+    // SAFETY: the executable's optional header, mapped with its image.
+    let subsystem = unsafe { ((pe + 24 + OPTIONAL_SUBSYSTEM) as *const u16).read_unaligned() };
+    if subsystem == IMAGE_SUBSYSTEM_NATIVE {
+        return Ok(());
+    }
+    const KERNEL32: &[u8] = b"kernel32.dll";
+    let loaded = load_module(KERNEL32, Search::Default).map(|_| ());
+    let imported = imports_dll(image, KERNEL32);
+    let status = loaded.err().unwrap_or(STATUS_SUCCESS);
+    if !imported || status != STATUS_SUCCESS {
+        GalaStartupModule(KERNEL32.as_ptr(), KERNEL32.len(), status, u32::from(imported));
+    }
+    loaded
+}
+
+/// Whether an import descriptor of the image at `base` names `dll` (a
+/// normalized module name: lowercase, with its extension).
+fn imports_dll(base: usize, dll: &[u8]) -> bool {
+    let (rva, _) = directory(base, 1);
+    if rva == 0 {
+        return false;
+    }
+    let mut desc = base + rva;
+    while rd32(desc + 12) != 0 {
+        let mut name = [0u8; MAX_NAME];
+        let named = c_str(base + rd32(desc + 12) as usize).iter().map(|&b| u16::from(b));
+        if normalize(named, &mut name).is_ok_and(|n| &name[..n] == dll) {
+            return true;
+        }
+        desc += 20;
+    }
+    false
+}
+
 /// The initial thread's CONTEXT while the process starts (DllMain's
 /// lpvReserved for the DLLs loaded with the program).
 static INITIAL_CONTEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -3254,7 +3313,7 @@ pub unsafe extern "system" fn LdrInitializeThunk(context: *const u8, ntdll_base:
         // imports load; its TLS callbacks after their DllMains.
         tls::process_init(image);
         STARTUP.store(true, core::sync::atomic::Ordering::Relaxed);
-        let bound = bind_imports(image, None);
+        let bound = load_kernel32(image).and_then(|()| bind_imports(image, None));
         STARTUP.store(false, core::sync::atomic::Ordering::Relaxed);
         bound?;
         tls::callbacks(image, tls::DLL_PROCESS_ATTACH);

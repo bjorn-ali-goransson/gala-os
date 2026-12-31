@@ -49,6 +49,32 @@ fn the_c_runtimes_start() {
     assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", term.log);
 }
 
+/// ntdll's startup loads kernel32 into a program that imports nothing, as
+/// Windows' does, and says so; without the file the program does not start.
+#[test]
+fn a_startup_loads_kernel32() {
+    let ntdll = common::testntdll();
+    let exe = include_bytes!("../../user/bin/startup_test.exe");
+    let start = |dll: bool| {
+        let mut pool = vec![[0u8; PAGE]; 64];
+        let mut term = Term::new();
+        let mut kernel = Kernel::new(&mut pool, &mut term).limit(1_000_000);
+        kernel.ntdll(&ntdll);
+        if dll {
+            kernel.dll(KERNEL32);
+        }
+        (kernel.run("startup_test.exe", exe), term)
+    };
+    let (outcome, term) = start(true);
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", term.log);
+    let said = "startup_test.exe: kernel32.dll loaded by its startup, not by an import";
+    assert!(term.log.contains(said), "{}", term.log);
+    let (outcome, term) = start(false);
+    assert_eq!(outcome.status, 0xc000_0135, "{}", term.log);
+    let said = "startup_test.exe: kernel32.dll, which its startup loads, did not load: 0xc0000135";
+    assert!(term.log.contains(said), "{}", term.log);
+}
+
 #[test]
 fn what_is_missing_is_said() {
     let (outcome, term) = run(MISSING, Some(DLL), 32);

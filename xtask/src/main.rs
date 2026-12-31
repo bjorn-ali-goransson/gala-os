@@ -621,6 +621,7 @@ const WRITABLE_TREES: &[&str] = &["sql/data", "fzs", "ftp"];
 /// string).
 const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("startup_test", "ntdll.dll", "Windows/System32"),
+    ("noimport_test", "ntdll.dll", "Windows/System32"),
     ("exception_test", "ntdll.dll", "Windows/System32"),
     ("xm_test", "ntdll.dll", "Windows/System32"),
     ("seh_test", "ntdll.dll", "Windows/System32"),
@@ -4392,6 +4393,7 @@ const USER_PROGRAMS: &[&str] = &[
     "image_test",
     "dir_test",
     "peb_test",
+    "noimport_test",
     "startup_test",
     "exception_test",
     "seh_test",
@@ -8409,6 +8411,7 @@ const ARM64_TWINS: &[&str] = &[
     "sysinfo_test",
     "guard_test",
     "peb_test",
+    "noimport_test",
     "dir_test",
     "image_test",
     "file_test",
@@ -8602,6 +8605,7 @@ const ARM64_X64_TWINS: &[&str] = &[
     "ledger_test",
     "object_test",
     "peb_test",
+    "noimport_test",
     "section_test",
     "smc_test",
     "chain_test",
@@ -18330,6 +18334,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["peb_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // A program that imports nothing gets kernel32 and kernelbase all
+        // the same, as on Windows, where the startup loads kernel32 into
+        // every process but a native one (ARCHITECTURE "The module
+        // graph"): PEB.Ldr's load and initialization orders, and kernel32
+        // initialized (its UnhandledExceptionFilter reaches the filter the
+        // program sets through it). The loader says it loaded kernel32 for
+        // the process, not for an import.
+        name: "noimport_test",
+        cmdline: "qemu_exit run=noimport_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "loader: noimport_test.exe (pid 4): kernel32.dll loaded for the process by its \
+             startup, not by an import (every process but a native one gets it, as on Windows)",
+            "exception continued: noimport_test.exe (pid 4)",
+            "noimport_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // WOW64 (ARCHITECTURE "Plan: WOW64"): a 32-bit program in
         // compatibility mode, its TEB32, PEB32 and parameters, NT services
         // through gala's wow64.dll.
@@ -19168,8 +19191,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // can be pointed at (`watch=<module>+<offset>`).
             ", in crash.exe+0x",
             // Nothing was registered anywhere else, which is the other
-            // half of what `crash_vectored` asserts.
-            "crash report:   vectored handlers: none registered; no top-level filter is set",
+            // half of what `crash_vectored` asserts. The top-level filter
+            // is kernel32's UnhandledExceptionFilter, which every process
+            // but a native one has, as on Windows (ntdll's startup loads
+            // kernel32 whatever the program imports); the program set no
+            // filter of its own behind it, so it declines.
+            "crash report:   vectored handlers: none registered; a top-level filter is set \
+             (asked after this report)",
             "crash report:   3 parameters: 0x8007000e, 0x",
             "(crash.exe+0x",
             ", 0xfeedface",
@@ -19252,7 +19280,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // The same raise, with every kind of handler registered and each
         // passing it on: two vectored exception handlers before the
         // frames, one continue handler after them, and no top-level
-        // filter. A program that registered nothing leaves the same
+        // filter of the program's own (the one set is kernel32's
+        // UnhandledExceptionFilter, as in every process: `crash_raise`). A program that registered nothing leaves the same
         // frames behind as one whose handlers all declined, so the
         // report must count what was asked outside the frames too --
         // which is the question Office's raise leaves open (ROADMAP OF),
@@ -19270,7 +19299,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
              (exception) in thread",
             "crash report:   no handler took it: ",
             "crash report:   vectored handlers: 2 asked before the frames, 1 after, \
-             none taking it; no top-level filter is set",
+             none taking it; a top-level filter is set (asked after this report)",
             "process crash.exe (pid 4) exited with status 0xe0000046",
             BOOT_OK_MARKER,
         ],
@@ -21723,6 +21752,20 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
     }
     let mut modules: Vec<_> =
         EXTRA_MODULES.iter().filter(|m| sets.contains(&m.0)).map(|m| (m.1, m.2)).collect();
+    // kernel32 is part of the system wherever ntdll is, as on Windows,
+    // where the process's startup loads it into every process but a
+    // native one, whatever the executable imports (ARCHITECTURE "The
+    // module graph"): gala's ntdll does too, so an image with it and
+    // without kernel32 is one where no program starts. The 32-bit ntdll
+    // loads the 32-bit kernel32 the same way.
+    for (ntdll, kernel32, dir) in [
+        ("ntdll.dll", "kernel32.dll", "Windows/System32"),
+        ("x86/ntdll.dll", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ] {
+        if modules.contains(&(ntdll, dir)) && !modules.contains(&(kernel32, dir)) {
+            modules.push((kernel32, dir));
+        }
+    }
     // kernelbase is part of the system wherever kernel32 is, as on
     // Windows, where kernel32 imports it (ARCHITECTURE "API sets"). The
     // 64-bit one is in kernel32's import table, which closes the set
@@ -21767,16 +21810,20 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
 
 /// The system DLLs a program in user/bin loads by its import table,
 /// closed over theirs (`static_imports`; kernel32's brings kernelbase),
-/// with ntdll: each as (its directory on C:, its name, the checked-in
+/// with ntdll and kernel32, which every process gets: each as (its directory on C:, its name, the checked-in
 /// copy). What gala in WebAssembly's page bundle carries for a program
 /// no scenario lists the modules of (`wasm::page_files`). A DLL a program loads by name at run time is
 /// not in its import table: name it beside the program.
 pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>> {
     let image = fs::read(exe).map_err(|e| format!("{exe:?}: {e}"))?;
     let names = import_names(&image);
-    let mut files: Vec<&'static str> = vec!["ntdll.dll"];
+    // ntdll and kernel32, which the startup loads into every process
+    // whatever it imports (`extra_modules`).
+    let mut files: Vec<&'static str> = vec!["ntdll.dll", "kernel32.dll"];
     for d in USER_DLLS.iter().filter(|d| names.iter().any(|n| n.eq_ignore_ascii_case(d.file))) {
-        files.push(d.file);
+        if !files.contains(&d.file) {
+            files.push(d.file);
+        }
     }
     let mut i = 0;
     while i < files.len() {
@@ -37818,6 +37865,34 @@ mod module_sets {
                     );
                 }
             }
+        }
+    }
+
+    /// ntdll's startup loads kernel32 into every process but a native
+    /// one, as Windows' does (ARCHITECTURE "The module graph"), so a
+    /// scenario that ships an ntdll ships the kernel32 beside it: without
+    /// it no program of that image starts. Each bitness on its own, and
+    /// the page bundle of gala in WebAssembly likewise.
+    #[test]
+    fn kernel32_comes_with_every_ntdll() {
+        for s in scenarios() {
+            let modules = extra_modules(s.name);
+            for (ntdll, kernel32) in
+                [("ntdll.dll", "kernel32.dll"), ("x86/ntdll.dll", "x86/kernel32.dll")]
+            {
+                for (_, dir) in modules.iter().filter(|(f, _)| *f == ntdll) {
+                    assert!(
+                        modules.iter().any(|(f, d)| *f == kernel32 && d == dir),
+                        "{}: {ntdll} in {dir} without {kernel32}",
+                        s.name
+                    );
+                }
+            }
+        }
+        let dlls = program_dlls(&root().join("user/bin/noimport_test.exe"))
+            .expect("the checked-in noimport_test.exe (cargo xtask export-tests)");
+        for dll in ["ntdll.dll", "kernel32.dll", "kernelbase.dll"] {
+            assert!(dlls.iter().any(|(_, f, _)| f == dll), "a program's page bundle lacks {dll}");
         }
     }
 

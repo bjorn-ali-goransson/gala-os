@@ -3571,7 +3571,13 @@ kernel32 through `raw-dylib`), run under gala and under Windows
 - **testntdll is gala's stand-in ntdll**, shipped only in scenarios that
   list it in `EXTRA_MODULES`: a small loader (LdrLoadDll and friends),
   the exception/APC dispatchers and the stubs. Adding an export there
-  changes `user/bin/testntdll.dll`.
+  changes `user/bin/testntdll.dll`. Its startup loads kernel32 (and so
+  kernelbase) into every process, as Windows' does, so a scenario that
+  ships it ships kernel32 too without saying so (`extra_modules`), and
+  every program there, ntrt's included, has both loaded and kernel32's
+  DllMain run before its entry point: its unhandled exceptions reach
+  kernel32's UnhandledExceptionFilter (ARCHITECTURE "The module
+  graph").
 - **Write each expected output line with one WriteFile call**: the
   program's output and the kernel's log share the serial port, and a
   kernel log line ("process ... exited") can land between the pieces of
@@ -3995,8 +4001,9 @@ numbers, 0x7f.., fail there).
   on the ISO). Without it the kernel refuses a program with imports
   (`wow64: <name> imports DLLs, and there is no ...`); with it, every
   32-bit program starts through it (its exceptions and APCs need it).
-  One on kernel32 ships `("<scenario>", "x86/kernel32.dll",
-  "Windows/SysWOW64")` as well (`wow64_k32_test`). Check imports with
+  The 32-bit kernel32 comes with it (`extra_modules`: its startup
+  loads kernel32 into every process, as the 64-bit one does), and
+  kernelbase with that. Check imports with
   `llvm-readobj --coff-imports`.
 - Imports on x86 are `#[link(name = "...", kind = "raw-dylib",
   import_name_type = "undecorated")]` (without it a stdcall import is

@@ -2,7 +2,7 @@
 //! and a board that notices a kernel which does not come back.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros, dead_code)]
 
-use gala_micro::kernel::{Kernel, Outcome, Platform};
+use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
 use gala_micro::mem::{CodeCache, PAGE};
 use std::any::Any;
 use std::cell::RefCell;
@@ -364,7 +364,8 @@ fn run_once(
             kernel.cache(cache);
         }
         if let Some(file) = ntdll {
-            kernel.ntdll(file);
+            // Its startup loads kernel32 and ends a process without one.
+            kernel.ntdll(file).dll(KERNEL32);
         }
         kernel.run("hostile.exe", exe)
     };
