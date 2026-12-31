@@ -769,6 +769,15 @@ pub fn update_feeds(out: &Path, kernel: &Path, now: i64) -> Result {
     Ok(())
 }
 
+/// Publishes the release tree `files` into the test feed `feed` (made
+/// with the test feed keys, whatever `GALA_FEED_KEYS` holds), as `feed
+/// publish` does: numbered by its signed manifest, which must verify with
+/// the release key (`signed_release`). For the scenarios whose image is a
+/// feed's release (`update_release_image`).
+pub fn publish_test_release(files: &Path, feed: &Path, now: i64) -> Result {
+    publish(&keys_from(None)?, files, feed, None, None, now, Manifest::Checked)
+}
+
 fn refresh(k: &Keys, feed: &Path, now: i64) -> Result {
     let Some(c) = current(feed)? else {
         return Err(format!("{}: no feed (no 1.root.json)", feed.display()));

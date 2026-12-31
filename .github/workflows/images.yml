@@ -1,18 +1,19 @@
 name: Images
 
 # Downloadable boot images (WORKFLOW "Downloadable images"): nightly, main's
-# latest commit whose CI passed, the desktop demo (`cargo xtask iso`) built for
-# x86_64 (a hybrid BIOS/UEFI ISO, also for a USB stick) and for aarch64
-# (UEFI, QEMU `virt`) and uploaded to the R2 bucket under images/latest/,
-# overwriting the previous build (only the latest is kept): each image with
-# its SHA-256 and the commit it was built from, the image first so the
-# checksum never names a file not there yet. Public at
-# https://updates.gala-os.com/images/latest/. The x86_64 job also builds
-# the hardware report image (`cargo xtask iso --report`, gala-report.iso:
-# README "First boot on hardware"), from the same build, uploaded beside
-# the others the same way. It is a download only: no feed or manifest
-# lists the images, and the installer takes the release from the image it
-# runs on (C:\gala\release.tar), the updater from the feed (release.yml).
+# latest commit whose CI passed, the aarch64 desktop demo (`cargo xtask iso
+# --arch aarch64`: UEFI, QEMU `virt`), uploaded to the R2 bucket under
+# images/latest/, overwriting the previous build (only the latest is
+# kept): the image with its SHA-256 and the commit it was built from, the
+# image first so the checksum never names a file not there yet. Public at
+# https://updates.gala-os.com/images/latest/. The x86_64 images
+# (gala-x86_64.iso and the hardware report's gala-report.iso) are not
+# built here: they are the update feed's latest release, made by
+# release.yml's publish from the very tree it publishes; the feed has no
+# aarch64 release, so this one is still release 1 of its own build's key.
+# The images are downloads only: no feed or manifest lists them, and the
+# installer takes the release from the image it runs on
+# (C:\gala\release.tar), the updater from the feed (release.yml).
 #
 # Beside them, the page bundle of "gala in your browser" (the `page` job;
 # WORKFLOW "The website"): `cargo xtask wasm-page`, the kernel compiled to
@@ -53,10 +54,10 @@ jobs:
     # The bucket's credentials, as release.yml's.
     environment: release
     timeout-minutes: 90
+    # aarch64's alone: x86_64's images are release.yml's (above).
     strategy:
-      fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: [aarch64]
     name: image (${{ matrix.arch }})
     env:
       # No incremental data (the host's xtask): smaller build caches.
@@ -64,18 +65,13 @@ jobs:
     steps:
       # The commit to build: main's newest whose CI passed on a push (a red
       # main never replaces a good image); none to build when the bucket's
-      # images are that commit's already. The x86_64 job's images: the
-      # demo and the hardware report (both rebuilt when either is behind).
+      # image is that commit's already.
       - name: Main's latest green commit, unless already built
         id: head
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ matrix.arch }}" = x86_64 ]; then
-            images="gala-x86_64 gala-report"
-          else
-            images="gala-aarch64"
-          fi
+          images="gala-${{ matrix.arch }}"
           echo "IMAGES_BUILT=$images" >> "$GITHUB_ENV"
           sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
             --event push --status success --limit 1 --json headSha --jq '.[0].headSha')
@@ -134,16 +130,9 @@ jobs:
       - name: Date the sources for cargo
         if: steps.head.outputs.current == 'true'
         run: .github/restore-mtimes.sh target/cache-stamp
-      # mtools: the hardware report image's FAT32 partition (`report_volume`).
-      - name: Install xorriso and mtools
+      - name: Install xorriso
         if: steps.head.outputs.current == 'true'
-        run: .github/apt-install.sh xorriso mtools
-      - name: Install Go (the x86_64 demo's Go programs; pinned in xtask GO_TOOLCHAIN)
-        if: steps.head.outputs.current == 'true' && matrix.arch == 'x86_64'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version: "1.24.7"
-          cache: false
+        run: .github/apt-install.sh xorriso
       - name: Install toolchain
         if: steps.head.outputs.current == 'true'
         run: rustup show active-toolchain || rustup toolchain install
@@ -151,17 +140,9 @@ jobs:
         if: steps.head.outputs.current == 'true'
         run: |
           cargo xtask iso --release --arch "${{ matrix.arch }}"
-          name=$([ "${{ matrix.arch }}" = aarch64 ] && echo gala-aarch64 || echo gala-demo)
           mkdir -p out
-          cp "target/release/$name.iso" "out/gala-${{ matrix.arch }}.iso"
-          rm "target/release/$name.iso"
-          # The hardware report image (x86_64 only: `iso --report` refuses
-          # aarch64), from the same build.
-          if [ "${{ matrix.arch }}" = x86_64 ]; then
-            cargo xtask iso --release --report
-            cp target/release/gala-report.iso out/gala-report.iso
-            rm target/release/gala-report.iso
-          fi
+          cp "target/release/gala-${{ matrix.arch }}.iso" "out/gala-${{ matrix.arch }}.iso"
+          rm "target/release/gala-${{ matrix.arch }}.iso"
           for f in $IMAGES_BUILT; do
             (cd out && sha256sum "$f.iso" > "$f.iso.sha256")
             echo "$SHA" > "out/$f.commit"
