@@ -1,12 +1,16 @@
 /* alarm_test: waits of a fraction of a millisecond end when they are due,
  * not at a timer tick: clock_nanosleep (relative and absolute), a futex's
  * timeout, ppoll's, a timerfd's expiry, and two processes that sleep at
- * the same time. For each way, ROUNDS waits: none may end early, and a
- * quarter of them end within HALF_MS of their time. Not all: a busy
- * machine holds wake-ups back after they are due. A kernel that rounds
- * waits up to whole ticks of 1 ms and one more ends hardly any of these
- * within HALF_MS, however idle the machine (gala's did: a quarter took
- * at least 0.9 ms): that is what the test tells apart. */
+ * the same time. For each way, ROUNDS waits, and none may end early.
+ *
+ * How soon they end is judged over the four ways marked TELLS together: of
+ * all their waits at least one in thirty ends before the next whole
+ * millisecond, counted from its start. Only so few: a slow or busy machine
+ * makes waits longer. A kernel that rounds waits up to whole ticks of 1 ms
+ * and one more ends almost none that soon: under an emulator on a slow
+ * host 1 or 2 of 404, and this one at least 68. The other three ways do not
+ * tell the two apart there: they set their time before the kernel sees the
+ * wait, or got up to 33 of 101 right with ticks as well. */
 #define _GNU_SOURCE
 #include "../common/lx.h"
 #include "../common/more.h"
@@ -16,9 +20,10 @@
 #define MONOTONIC 1
 #define ABSTIME 1
 #define ROUNDS 101
-#define HALF_MS 500000
+#define TELLS 1
+#define MS 1000000
 
-static i64 late[ROUNDS];
+static int told, soon;
 
 static struct lx_ts ts(i64 ns)
 {
@@ -46,40 +51,38 @@ static i64 one(int how, i64 ns, int fd)
 	return now_ns(MONOTONIC) - start - ns;
 }
 
-static void way(const char *name, int how, i64 ns, int fd)
+static void way(const char *name, int how, i64 ns, int fd, int tells)
 {
 	int early = 0;
 	for (int i = 0; i < ROUNDS; i++) {
-		i64 l = one(how, ns, fd);
-		early += l < 0;
-		int k = i;
-		for (; k > 0 && late[k - 1] > l; k--)
-			late[k] = late[k - 1];
-		late[k] = l;
+		i64 late = one(how, ns, fd);
+		early += late < 0;
+		told += tells;
+		soon += tells && late < MS - ns % MS;
 	}
 	say_text(name);
 	say("  ended early", early);
-	say_bool("  a quarter within half a millisecond", late[ROUNDS / 4] < HALF_MS);
 }
 
 int main(void)
 {
 	lx_init();
 	int fd = sys2(SYS_timerfd_create, MONOTONIC, 0);
-	way("clock_nanosleep(200 us)", 0, 200000, fd);
-	way("clock_nanosleep(ABSTIME, in 300 us)", 1, 300000, fd);
-	way("clock_nanosleep(2.3 ms)", 0, 2300000, fd);
-	way("futex(WAIT, 250 us)", 2, 250000, fd);
-	way("ppoll(no files, 400 us)", 3, 400000, fd);
-	way("timerfd read (350 us)", 4, 350000, fd);
+	way("clock_nanosleep(100 us)", 0, 100000, fd, TELLS);
+	way("clock_nanosleep(ABSTIME, in 400 us)", 1, 400000, fd, 0);
+	way("clock_nanosleep(2.1 ms)", 0, 2100000, fd, TELLS);
+	way("futex(WAIT, 120 us)", 2, 120000, fd, 0);
+	way("ppoll(no files, 150 us)", 3, 150000, fd, TELLS);
+	way("timerfd read (400 us)", 4, 400000, fd, 0);
 	say_text("-- while another process sleeps 170 us at a time");
 	i64 child = lx_fork();
 	if (child == 0)
 		for (;;)
 			one(0, 170000, fd);
-	way("clock_nanosleep(230 us)", 0, 230000, fd);
+	way("clock_nanosleep(140 us)", 0, 140000, fd, TELLS);
 	sys2(SYS_kill, child, 9);
 	sys4(SYS_wait4, child, 0, 0, 0);
+	say_bool("enough ended before the next whole millisecond", soon * 30 >= told);
 	say_text("alarm_test: ok");
 	exit_group(0);
 }

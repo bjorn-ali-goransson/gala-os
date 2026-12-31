@@ -1,24 +1,18 @@
-clock_nanosleep(200 us)
+clock_nanosleep(100 us)
   ended early = 0
-  a quarter within half a millisecond = yes
-clock_nanosleep(ABSTIME, in 300 us)
+clock_nanosleep(ABSTIME, in 400 us)
   ended early = 0
-  a quarter within half a millisecond = yes
-clock_nanosleep(2.3 ms)
+clock_nanosleep(2.1 ms)
   ended early = 0
-  a quarter within half a millisecond = yes
-futex(WAIT, 250 us)
+futex(WAIT, 120 us)
   ended early = 0
-  a quarter within half a millisecond = yes
-ppoll(no files, 400 us)
+ppoll(no files, 150 us)
   ended early = 0
-  a quarter within half a millisecond = yes
-timerfd read (350 us)
+timerfd read (400 us)
   ended early = 0
-  a quarter within half a millisecond = yes
 -- while another process sleeps 170 us at a time
-clock_nanosleep(230 us)
+clock_nanosleep(140 us)
   ended early = 0
-  a quarter within half a millisecond = yes
+enough ended before the next whole millisecond = yes
 alarm_test: ok
 -- exit status 0
