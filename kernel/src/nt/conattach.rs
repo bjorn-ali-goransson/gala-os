@@ -67,6 +67,12 @@ struct Attachment {
 
 static ATTACHED: IrqMutex<Vec<Attachment>> = IrqMutex::new(Vec::new());
 
+/// Whether any process is attached to a console by `gala console attach`
+/// (a handover cannot carry the attachment: `conhost::carry_refusal`).
+pub fn attached() -> bool {
+    !ATTACHED.lock().is_empty()
+}
+
 /// What a process's standard handles were before the attach, as the
 /// state dump shows them.
 pub struct Summary;

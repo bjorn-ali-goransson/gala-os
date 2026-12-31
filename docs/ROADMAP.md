@@ -303,7 +303,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it); next the programs a desktop runs (console windows, registry keys), then real machines taking handover requests |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows too); next the rest a desktop's programs hold (registry keys), then real machines taking handover requests |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -1442,7 +1442,8 @@ server, an interactive shell, file transfer, forwarding, a client.
 
 **Done when**: each step's scenario passes; host keys persist across
 boots (`persist`) and sessions survive a kernel handover (R9 (e)
-carries sockets and pipes; consoles not yet).
+carries sockets, pipes and console windows, `handover_desk_console`; a
+pseudo console's session across one is not tested yet).
 
 **Design**: ARCHITECTURE "Pseudo consoles"; SECURITY "Accounts and
 logon".
@@ -1555,8 +1556,7 @@ does not keep STARTF_USESTDHANDLES, so AllocConsole/AttachConsole
 replace only NULL and console standard handles (Windows replaces a pipe
 too when the process was started without the flag); a process created
 with DETACHED_PROCESS has the serial line's console, not none; a
-handover does not carry FreeConsole's "no console" (and refuses a
-process in a console window, as before).
+handover does not carry FreeConsole's "no console".
 
 **Next** (each step test first):
 3. The output before the attach: the session's window starts with what
@@ -1738,7 +1738,8 @@ already have (mstsc, the Windows App, FreeRDP).
    registry, hooks, window state and shasha's own, its window stations
    and the processes' connections (`handover_desk`, ARCHITECTURE
    "Desktops across a handover"); a non-console session's Test or Remote
-   frame is attached again. Next: console windows and registry keys (R9
+   frame is attached again; console windows (`handover_desk_console`,
+   "Console windows across a handover"). Next: registry keys (R9
    "Next" 2), remote clients reconnecting after it (rdpsrv reads the new
    frame; its TCP connection is carried as any program's).
 6. Later: several desktops per session, a secure desktop; H.264 in
@@ -9284,22 +9285,23 @@ flight, timers, hooks, input queued and keys held (released once), the
 pointer, the start menu's recent programs and the tray, window stations
 and processes' connections to them, the screen kept through the pause
 on a framebuffer (`handover_desk`, `handover_desk_upgrade`,
-`handover_desk_downgrade_refused`, `handover_desk_screen`). What cannot be carried makes the
+`handover_desk_downgrade_refused`, `handover_desk_screen`), and console
+windows with what they show, the keys typed and a half-typed line
+(`handover_desk_console`). What cannot be carried makes the
 handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
 1. Carry what is refused today: threads blocked over 3 s in calls that
-   are not restartable (pipe writes on a full pipe, console reads, pipe
-   listens); files and pipes bound to completion ports and asynchronous
-   pipe requests in flight (carry the request: status block, event,
-   port, APC); console windows and conhost sessions; jobs; registry keys;
+   are not restartable (pipe writes on a full pipe, pipe listens); files
+   and pipes bound to completion ports and asynchronous pipe requests in
+   flight (carry the request: status block, event, port, APC); `gala
+   console attach`'s attachments; jobs; registry keys;
    program-made object directories and links; writable file views; a
    handle to the AFD device.
 2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
-   "Refused"), in this order: console windows, conhost sessions and
-   threads in console reads (Command Prompt), then open registry keys
-   (Task Manager, Explorer) -- the two that keep a typical desktop from
-   being carried today; the clipboard; a Linux program's windows (the
+   "Refused"), in this order: open registry keys (Task Manager,
+   Explorer) -- what keeps a typical desktop from being carried today;
+   the clipboard; a Linux program's windows (the
    Wayland server's connections); the Wi-Fi agent's state; no blank
    screen on virtio-gpu (the next kernel resets the device). Then real
    machines take handover requests (today only `handover=` boots do:

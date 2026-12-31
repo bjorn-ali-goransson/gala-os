@@ -5138,14 +5138,25 @@ pub fn restartable(number: u32) -> bool {
             // handover").
             | GALA_WINDOW_SEND_WAIT
             | GALA_WINDOW_WAIT_IDLE
+            // A console's key records (ReadConsoleInput's wait: nothing is
+            // taken until one is queued) and a control-handler thread's
+            // wait for Ctrl+C (what it does before waiting, noting the
+            // handlers done up to *Seen, is the same when made again): the
+            // console session is carried (ARCHITECTURE "Console windows
+            // across a handover").
+            | GALA_CONSOLE_INPUT_EVENTS
+            | GALA_CONSOLE_CTRL
     )
 }
 
 /// Whether a thread of `process` blocked in system call `number` (user
 /// registers `regs` at the `syscall`) can be carried by making the call
 /// again: `restartable`, and for NtReadFile a read of a synchronous pipe
-/// end (it waits in the call for data, and takes none until it returns).
-/// A read of anything else may have done part of its work.
+/// end (it waits in the call for data, and takes none until it returns)
+/// or of a console's input (a cooked read edits keys into the session's
+/// line, which is carried, and takes a line only as it returns; a read
+/// made again finds the line where the first left it). A read of
+/// anything else may have done part of its work.
 pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> bool {
     if !restartable(number) {
         return false;
@@ -5157,7 +5168,12 @@ pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> bool {
         return false;
     };
     let entry = process.handles.lock().get(Handle(handle));
-    matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body, ObjectBody::Pipe(end) if end.synchronous))
+    // A synchronous pipe end's read, or a console's cooked read: blocked,
+    // each has taken nothing (a console read edits the keys typed into
+    // the session's line, which is carried, and takes a line only when
+    // one is finished, returning at once).
+    matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body,
+        ObjectBody::Pipe(end) if end.synchronous) || matches!(&o.body, ObjectBody::ConsoleInput))
 }
 
 /// Whether system call `number` is NtWaitForKeyedEvent (false) or

@@ -570,8 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 43 and 42 with the
-desktop's three). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 44 and 43 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -7761,6 +7760,25 @@ handover"):
 - A test that compares the frame before and after (handover_desk_test)
   reads it where the pointer is not: the pointer is drawn into a Test
   frame, down and right of its hot spot.
+
+**Console windows** (`handover_desk_console`, ARCHITECTURE "Console
+windows across a handover"):
+
+- `handover: carrying console N: ...` and `handover: console N resumed:
+  ...` give each session's host, processes and pending output; a
+  Command Prompt that stops answering after it: its thread is in a
+  console read made again (restartable), whose line is the session's
+  `editing` and `ready` (CONSOLE_SESSIONS); a window that stops drawing:
+  conhost waits on the session's carried host event.
+- `refused: a program waiting for its console window`: a start menu
+  launch of a console program waits for conhost to be input idle; it
+  passes in a second or two, so a test opens the prompt and waits for
+  its window before it asks for the handover.
+- The scenario types with injected keys (Test presenter): with `as=system`
+  the start menu starts its programs as SYSTEM in the menu's session
+  (`action::menu_token`), so the prompt is on the desktop the test
+  reads; a console window's output is also in the serial log, which is
+  where the scenario finds `C:\users>` and `C:\windows>`.
 
 **Changing the record's format** (R9 (d)): change the section's writer
 and reader (fields at the end only), raise its version in

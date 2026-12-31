@@ -255,15 +255,16 @@ fn an_older_desktops_section_is_read_with_defaults() {
     let rec = record::parse(&full).unwrap();
     let mut r = rec.section(tag::DESKTOPS).unwrap();
     // Copy the entries, dropping a version 2 trailer if there is one.
+    // The header entry (the first) is never cut: it has no trailer.
+    let mut first = true;
     while let Some(e) = r.entry() {
         let data = e.rest();
-        let keep = if version::writes(tag::DESKTOPS) >= 2 && data.len() > 24 {
+        let keep = if version::writes(tag::DESKTOPS) >= 2 && !first {
             &data[..data.len() - 4]
         } else {
             data
         };
-        // The header entry is never cut (it has no trailer).
-        let keep = if data.len() <= 24 { data } else { keep };
+        first = false;
         w.u32(keep.len() as u32).unwrap();
         w.bytes(keep).unwrap();
     }

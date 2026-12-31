@@ -164,6 +164,9 @@ pub mod tag {
     pub const WINDOW_STATIONS: u32 = 49;
     /// Each process's connection to its window station and desktops.
     pub const WINSTA_CONNECTIONS: u32 = 50;
+    /// Console sessions (conhost's: output not taken, keys, the line
+    /// being typed, modes, the processes in each).
+    pub const CONSOLE_SESSIONS: u32 = 51;
 }
 
 /// What a kept physical range is (KEPT section).

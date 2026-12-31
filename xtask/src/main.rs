@@ -1187,6 +1187,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rdp_server", "user/rdp_test/logs-placeholder.txt", "Users/Public/rdp_test"),
     // A desktop session across a kernel handover (user/handover_desk_test).
     ("handover_desk", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    // handover_desk_console: the start menu's Command Prompt.
+    ("handover_desk", "user/bin/cmd.exe", "Windows/System32"),
+    ("handover_desk", "user/bin/conhost.exe", "Windows/System32"),
     ("handover_desk", "ntdll.dll", "Windows/System32"),
     ("handover_desk", "kernel32.dll", "Windows/System32"),
     ("handover_desk", "advapi32.dll", "Windows/System32"),
@@ -16492,6 +16495,33 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // R9 "Next" 2: a desktop with a Command Prompt open (the start
+        // menu's: cmd.exe in conhost's console window) handed over. A
+        // command typed before it (`cd \users`) and one half typed
+        // (`cd \win`, in the console's line, cmd blocked in its read)
+        // finished after it (`dows`, Enter), then `exit`: the prompts
+        // after each are in the log (a console window's output is), and
+        // the window and its messages go on as in handover_desk.
+        name: "handover_desk_console",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=console",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: Command Prompt open",
+            "C:\\users>",
+            "handover_desk_test: typed before the handover",
+            "handover: carrying console ",
+            "handover: generation 1 (from generation 0)",
+            "handover: console ",
+            "C:\\windows>",
+            "handover_desk_test: typed after the handover and seen in the window",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
         // handover_desk on the machine's screen (UEFI's framebuffer, the
         // Console presenter): the next kernel attaches its console without
         // drawing, so the screen keeps the desktop's last frame through
@@ -16534,7 +16564,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 43 section kinds; with programs)",
+             extended state 0xe7, 44 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -16585,14 +16615,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 42 section kinds; with programs)",
+             extended state 0xe7, 43 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 42 section kinds)",
+             extended state 0xe7, 43 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -22846,6 +22876,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_upgrade", "handover_desk"),
     ("handover_desk_downgrade_refused", "handover_desk"),
     ("handover_desk_screen", "handover_desk"),
+    ("handover_desk_console", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),

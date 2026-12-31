@@ -140,7 +140,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   state. DESKTOPS 2 (`handover_next` only): the handovers a desktop
 ///   came through, marked must-understand to stand in for such a change
 ///   (version 1 is read with it 0).
-pub const KINDS: [Kind; 43] = [
+/// - CONSOLE_SESSIONS 1 (R9 "Next" 2): console sessions (what the kernel
+///   keeps of each console window); written only when one is carried.
+pub const KINDS: [Kind; 44] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -191,6 +193,7 @@ pub const KINDS: [Kind; 43] = [
     present(tag::DESKTOPS, "DESKTOPS", if NEXT { 2 } else { 1 }, if NEXT { 2 } else { 0 }),
     present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 1, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),
+    present(tag::CONSOLE_SESSIONS, "CONSOLE_SESSIONS", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).
@@ -747,7 +750,8 @@ mod tests {
     /// before the point of no return.
     #[test]
     fn desktops_need_a_kernel_that_reads_them() {
-        let desks = [tag::DESKTOPS, tag::WINDOW_STATIONS, tag::WINSTA_CONNECTIONS];
+        let desks =
+            [tag::DESKTOPS, tag::WINDOW_STATIONS, tag::WINSTA_CONNECTIONS, tag::CONSOLE_SESSIONS];
         let mut kinds = KINDS;
         for k in kinds.iter_mut().filter(|k| desks.contains(&k.tag)) {
             k.writes = 0;

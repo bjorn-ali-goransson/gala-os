@@ -18011,7 +18011,9 @@ session's is shown by nothing unless GalaSession attaches a presenter
   first tile) hands the program to `nt::action::start_from_menu`, which
   checks again outside the lock (`menu_request`): a program that exists
   starts (`process::launch`: the boot user, its "Start in" current, new
-  console handles) and the menu closes, else `C:\gala\gala.exe install
+  console handles; with `as=system`, SYSTEM in the menu's session,
+  `action::menu_token`, so its windows are on the desktop whose menu
+  started it rather than on session 0's) and the menu closes, else `C:\gala\gala.exe install
   <id>` runs, or, for a page's package, the web page is asked for it
   (`platform::package_ask`; GALA_WEB "Packages": the tile shows the
   page's progress and failures as a winget install's, `pkg::
@@ -31399,6 +31401,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name (REQUIRED, written only when one is carried) |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
+| 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 
 #### Memory
 
@@ -31574,7 +31577,12 @@ older entries).
     NtWaitForSingleObject, NtWaitForMultipleObjects, NtDelayExecution,
     NtRemoveIoCompletion (the packet is taken after the wait), the keyed
     event calls, NtReadFile on a synchronous pipe end (it waits for data
-    in the call and takes none until it returns), GalaWindowSendWait
+    in the call and takes none until it returns) or on a console's
+    input (a cooked read edits keys into the session's line, which is
+    carried, and takes a line only as it returns; the read made again
+    finds the line where it was), GalaConsoleInputEvents' wait for key
+    records, GalaConsoleCtrl's wait for Ctrl+C (what it notes of the handlers
+    done before waiting is the same when made again), GalaWindowSendWait
     (a SendMessage waiting for its reply) and GalaWindowWaitIdle
     (WaitForInputIdle), which wait and then read the carried window
     registry (their millisecond timeouts keep their deadline,
@@ -31698,7 +31706,7 @@ older entries).
 **Refused** (each makes the handover refuse, with the reason):
 
 - threads blocked for over 3 s in a system call that cannot be made
-  again (NtWriteFile on a full pipe, a console read, NtFsControlFile's
+  again (NtWriteFile on a full pipe, NtFsControlFile's
   pipe listen, NtWaitForDebugEvent...), terminating threads, threads not
   started by the scheduler yet;
 - I/O in flight: asynchronous pipe requests pending, files or pipes
@@ -31706,9 +31714,9 @@ older entries).
   state; sockets bound to one are carried), a handle to the AFD device
   itself, a socket request naming a socket or process that is not
   carried;
-- console windows and console sessions (conhost: the session's screen
-  buffer and input queue are kernel state; console input and output
-  objects without a window are carried);
+- a console window being made for a program (the start menu's launch
+  waits for its host) and `gala console attach`'s attachments ("Console
+  windows across a handover");
 - on a desktop ("Desktops across a handover"): a mouse button held, a
   finger on a touch screen, UAC's consent prompt up, an install or a
   launch from the start menu under way, the Wi-Fi agent's state, a Linux
@@ -31936,8 +31944,8 @@ before and during the pause), on `user/handover_desk_test`.
   carried yet), a Linux program's windows (served by the Wayland server,
   whose connections are kernel state), a window station whose clipboard
   holds anything (not carried yet), and what programs hold that the
-  programs' rules refuse (console windows: Command Prompt and Task
-  Manager's console sessions, registry keys).
+  programs' rules refuse (registry keys, a console window still being
+  made: "Console windows across a handover").
 - **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
   REQUIRED and written only when there is such state (`version::present`),
   so programs without a desktop still go to a kernel that predates them,
@@ -31949,8 +31957,55 @@ before and during the pause), on `user/handover_desk_test`.
   version)`).
 - **Limits**: the record holds every window's client pixels and the
   programs' heap copies of them while it is written (a few megabytes per
-  full-screen window); the clipboard, console windows and the
-  registry's open keys are refused, not carried.
+  full-screen window); the clipboard and the registry's open keys are
+  refused, not carried.
+
+#### Console windows across a handover
+
+A Command Prompt (or any console program in its window) carries on
+across a handover: what it showed, what was typed and not yet read, a
+half-typed line, and the program waiting for the rest. Code:
+`handover::consoles` (the format; host test: a round trip),
+`handover::carry` (`collect_consoles`, `restore_consoles`), over
+`nt::conhost::carry/adopt/carry_refusal`. Scenario
+`handover_desk_console` (`user/handover_desk_test` `console`: the start
+menu's Command Prompt over a window, a command typed before the
+handover, one half typed across it and finished after it, `cls` seen in
+the window, `exit`).
+
+- **What is carried**: the window itself is conhost.exe's, an ordinary
+  program (its screen buffer is its memory, its window the desktop's),
+  so what is kernel state is the console session between it and its
+  programs: per session (CONSOLE_SESSIONS, an entry each, after a
+  header with the next session id) its id, pseudo and owner, origin,
+  user, the output its host has not taken yet (the ring's bytes in
+  order), the key records queued, the line being edited (UTF-16), the
+  cooked lines ready, input and output modes, the Ctrl+C count and who
+  took which, the size, whether it is closed, the host's pid and its
+  wake event (an object id), which of its three events are set, and the
+  processes in it. Sessions closed with no process and no output left
+  are not carried.
+- **The reads**: a cooked NtReadFile on console input, a wait for key
+  records and the Ctrl+C handler's wait are made again in the next
+  kernel (the safe points of "Programs across a handover"): everything
+  they work on is in the session, so the read made again goes on with
+  the same line.
+- **Restore**: before the desktops, each session is made again with its
+  id (ids go on after the carried next id), its events set as they
+  were, and each carried process is put back in it (`set_console`).
+  Logged: `handover: carrying console 1: host pid 20, 1 process(es), 22
+  byte(s) of output not shown yet, 0 key(s) queued, 7 character(s) being
+  typed, 0 byte(s) of lines waiting`, `handover: console 1 resumed: host
+  pid 20, 1 process(es), 22 byte(s) of output not shown yet`.
+- **Refused**: a session whose host is not carried; a console window
+  being made (the start menu's launch waiting for conhost to be input
+  idle: short-lived, the updater tries again); `gala console attach`'s
+  attachments (their link to the attaching client is kernel state, not
+  carried).
+- **Versions**: CONSOLE_SESSIONS is REQUIRED and written only when
+  there is a session (`version::present`): a kernel that predates it is
+  refused before the point of no return while a console is open, and
+  takes programs without one.
 
 #### Versions and negotiation
 
@@ -31986,7 +32041,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 43 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 44 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

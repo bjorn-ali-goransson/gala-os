@@ -41,6 +41,11 @@
 //! generation is still 0, B's release comes from the keyboard, and the
 //! rest is the same, in the same kernel.
 //!
+//! With `console` a Command Prompt is opened from the start menu over the
+//! window: a command typed in full and one half typed before the
+//! handover, the rest after it, then `cls` (seen in the window) and
+//! `exit`; its output is in the log (`handover_desk_console`). No keys or clicks for the window then.
+//!
 //! With `screen` (the desktop on the machine's framebuffer, the Console
 //! presenter) the frame is not read here: xtask's screen check reads the
 //! screen before and during the handover (`handover_desk_screen`). No
@@ -756,6 +761,112 @@ fn ends_well(c: &Checks, process: Handle) -> Result<(), u32> {
     }
 }
 
+/// A point in the Command Prompt's window (conhost's, at (60, 60), 914 x
+/// 578) clear of the window below it and of the text, and Campbell's
+/// background there.
+const PROMPT_AT: (u32, u32) = (900, 600);
+const CAMPBELL: u32 = 0x000c_0c0c;
+
+/// Whether the Command Prompt's window shows at PROMPT_AT, within `ms`.
+fn prompt_shown(c: &Checks, shown: bool, ms: u32) -> Result<bool, u32> {
+    for _ in 0..ms / 100 {
+        if (pixel(c, PROMPT_AT.0, PROMPT_AT.1)? == CAMPBELL) == shown {
+            return Ok(true);
+        }
+        // SAFETY: a plain call.
+        unsafe { Sleep(100) };
+    }
+    Ok(false)
+}
+
+/// Types `text` (lower case letters, digits, space, `\`, `\n` for Enter)
+/// on the desktop, as the keyboard would.
+fn type_text(c: &Checks, text: &str) -> Result<(), u32> {
+    const LETTERS: &[u8; 26] = &[
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
+        0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+    ];
+    for b in text.bytes() {
+        let (vk, scan) = match b {
+            b'a'..=b'z' => (u32::from(b - 32), u32::from(LETTERS[usize::from(b - b'a')])),
+            b' ' => (0x20, 0x39),
+            b'\\' => (0xdc, 0x2b),
+            b'\n' => (0x0d, 0x1c),
+            _ => return Err(0xee),
+        };
+        key(c, vk, scan, false)?;
+        key(c, vk, scan, true)?;
+        // SAFETY: a plain call: the console's host takes each key.
+        unsafe { Sleep(30) };
+    }
+    Ok(())
+}
+
+/// The Command Prompt from the start menu, as a user starts it (the
+/// Windows key, a click on its tile at (414, 242)); once its window shows,
+/// a command typed in full (`cd \users`: its prompt `C:\users>` follows)
+/// and one half typed (`cd \win`), left in the console's line across the
+/// handover.
+fn open_prompt(c: &Checks) -> Result<(), u32> {
+    for up in [0, KEY_UP] {
+        c.eq(
+            session_input(SESSION, [INPUT_KEY, 0x5b, 0x5b, 1 | up]).into(),
+            STATUS_SUCCESS.into(),
+        )?;
+    }
+    // SAFETY: a plain call: time for the menu to open.
+    unsafe { Sleep(1000) };
+    for buttons in [0, 1, 0] {
+        c.eq(session_input(SESSION, [INPUT_POINTER, 414, 242, buttons]).into(), 0)?;
+    }
+    c.ok(prompt_shown(c, true, 30_000)?, u64::from(pixel(c, PROMPT_AT.0, PROMPT_AT.1)?))?;
+    out(b"handover_desk_test: Command Prompt open\r\n");
+    type_text(c, "cd \\users\n")?;
+    type_text(c, "cd \\win")?;
+    out(b"handover_desk_test: typed before the handover\r\n");
+    Ok(())
+}
+
+/// Whether the prompt's first text row (cmd's banner line until `cls`;
+/// the prompt after it is on the second) shows any text: the band of the
+/// console's client area (from (61, 93),
+/// rows of 19 pixels) it is drawn in.
+fn first_row_has_text(c: &Checks) -> Result<bool, u32> {
+    let mut row = [0u32; 524];
+    for y in 97..114 {
+        let (st, ..) = session_frame(SESSION, [67, y, 524, 1], &mut row);
+        c.eq(st.into(), STATUS_SUCCESS.into())?;
+        if row.iter().any(|&p| p != CAMPBELL) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// After the handover: the Command Prompt still shows, with what it
+/// showed; the half-typed command finished (`dows`, Enter: `C:\windows>`
+/// follows), then `cls` (the window is cleared: its banner row empties,
+/// which says cmd has run both) and `exit`.
+fn finish_prompt(c: &Checks) -> Result<(), u32> {
+    c.ok(prompt_shown(c, true, 5_000)?, u64::from(pixel(c, PROMPT_AT.0, PROMPT_AT.1)?))?;
+    c.ok(first_row_has_text(c)?, 0)?;
+    type_text(c, "dows\n")?;
+    type_text(c, "cls\n")?;
+    let mut cleared = false;
+    for _ in 0..300 {
+        if !first_row_has_text(c)? {
+            cleared = true;
+            break;
+        }
+        // SAFETY: a plain call.
+        unsafe { Sleep(100) };
+    }
+    c.ok(cleared, 0)?;
+    type_text(c, "exit\n")?;
+    out(b"handover_desk_test: typed after the handover and seen in the window\r\n");
+    Ok(())
+}
+
 /// Starts this program as a child (`word`, then `numbers`) in the console
 /// session (SYSTEM's own token moved there): its process handle.
 fn spawn(c: &Checks, word: &str, numbers: [usize; 6]) -> Result<Handle, u32> {
@@ -842,7 +953,11 @@ fn run() -> Result<bool, u32> {
         unsafe { [(); 6].map(|_| CreateEventW(&inherit, 1, 0, core::ptr::null())) };
     c.ok(![ready, go, pumped, clicked, quit, posted].iter().any(|h| h.is_null()), last_error())?;
     let handles = [ready, go, pumped, clicked, quit, posted].map(|h| h as usize);
-    let screen = asked("screen");
+    // `console`: a Command Prompt over the window, typed at before and
+    // after the handover; no keys or clicks for the window then (they
+    // would go to the prompt), as with `screen`.
+    let console = asked("console");
+    let screen = asked("screen") || console;
     let mut numbers = handles;
     numbers[5] = usize::from(screen);
     let window = spawn(&c, "win", numbers)?;
@@ -866,6 +981,9 @@ fn run() -> Result<bool, u32> {
         c.ok(shown, u64::from(pixel(&c, red_at.0, red_at.1)?))?;
         frame_sum(&c)?
     };
+    if console {
+        open_prompt(&c)?;
+    }
     let poster = spawn(&c, "post", [handles[5], 0, 0, 0, 0, 0])?;
     wait_for(&c, posted, poster, 30_000)?;
     out(b"handover_desk_test: message posted and sent\r\n");
@@ -907,6 +1025,9 @@ fn run() -> Result<bool, u32> {
         let (_, generation, pause) = handover_pause();
         say_number("handed over, generation", generation);
         say_number("the programs stopped for (ms)", pause);
+    }
+    if console {
+        finish_prompt(&c)?;
     }
     if !screen {
         c.eq(u64::from(pixel(&c, red_at.0, red_at.1)?), RED.1.into())?;

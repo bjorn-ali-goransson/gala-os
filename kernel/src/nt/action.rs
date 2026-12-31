@@ -715,6 +715,24 @@ fn first_existing(paths: &'static [&'static str]) -> Option<&'static str> {
     super::process::intern(path).ok()
 }
 
+/// The token a start menu tile starts its program with: None (the boot
+/// user's, whose session is the console's) unless the boot user is
+/// SYSTEM (`as=system`), whose own token is session 0's: then SYSTEM's in
+/// the menu's session, so the program's windows are on the desktop whose
+/// menu started it, not on session 0's, which nothing shows.
+fn menu_token(session: u32) -> Result<Option<super::object::ObjectRef>, NtStatus> {
+    if !super::token::boot_system() {
+        return Ok(None);
+    }
+    let mut data = super::token::TokenData::system()?;
+    data.session = session;
+    let token = super::object::KObject::new(super::object::ObjectBody::Token(
+        super::token::Token::new(data),
+    ))
+    .map_err(|_| NtStatus::NO_MEMORY)?;
+    Ok(Some(token))
+}
+
 /// A desktop's start menu asked for `program` (the mouse or keys on the
 /// console, or injected input): started as the boot user, whose session
 /// is the console's at boot; a catalog entry not installed yet runs
@@ -795,7 +813,11 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
             // A shortcut whose "Start in" is not a directory starts
             // nothing: CreateProcess fails with ERROR_DIRECTORY.
             if super::process::directory_exists(directory) {
-                ("start", path, start_in_window(path, args, Some(directory)))
+                let started = match menu_token(session) {
+                    Ok(token) => start_in_window_as(path, args, Some(directory), token, None),
+                    Err(e) => Err(e),
+                };
+                ("start", path, started)
             } else {
                 crate::warn!(
                     "desktop: start menu: {} not started: its start-in directory {directory} ({}) is not a directory",
@@ -1324,6 +1346,12 @@ struct Waiting {
 }
 
 static WAITING: crate::sync::IrqMutex<Vec<Waiting>> = crate::sync::IrqMutex::new(Vec::new());
+
+/// Whether a console program still waits for its window (a handover
+/// cannot carry the wait: `conhost::carry_refusal`).
+pub fn console_launch_pending() -> bool {
+    !WAITING.lock().is_empty()
+}
 
 /// Process `pid` has gone input idle for the first time
 /// (GalaWindowIdle): if it is a console host a program waits for, its
