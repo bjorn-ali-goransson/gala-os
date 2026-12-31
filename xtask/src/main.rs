@@ -33615,7 +33615,9 @@ fn serve_page() -> Result {
     let mut stdin = std::io::stdin().lock();
     // No request begins with a small letter: user/iobench's commands do.
     match stdin.read(&mut byte) {
-        Ok(1) if byte[0].is_ascii_lowercase() => return bench_peer(byte[0], &mut stdin),
+        Ok(1) if byte[0].is_ascii_lowercase() => {
+            return bench_peer(byte[0], &mut stdin, &mut std::io::stdout().lock());
+        }
         Ok(n) => head.extend(&byte[..n]),
         Err(_) => {}
     }
@@ -33703,10 +33705,9 @@ fn serve_page() -> Result {
 
 /// The peer of user/iobench on one connection (standard input and output),
 /// told `command` (its module's documentation).
-fn bench_peer(command: u8, from: &mut dyn std::io::Read) -> Result {
-    use std::io::{Read, Write};
+fn bench_peer(command: u8, from: &mut dyn std::io::Read, out: &mut dyn std::io::Write) -> Result {
+    use std::io::Read;
     let error = |e: std::io::Error| format!("iobench's peer: {e}");
-    let mut out = std::io::stdout().lock();
     let mut buffer = vec![0x5a; 1 << 20];
     match command {
         b'e' => loop {
