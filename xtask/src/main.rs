@@ -31930,7 +31930,12 @@ fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) ->
         ("x86_64", "aarch64", KERNEL_TARGET_AARCH64)
     };
     // Beside the feeds (`update_feeds` starts by clearing `out`).
+    // `target/update` may not exist yet: on a fresh checkout this is the
+    // first file written there.
     let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
+    if let Some(dir) = other_kernel.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    }
     copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
         .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
     feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
