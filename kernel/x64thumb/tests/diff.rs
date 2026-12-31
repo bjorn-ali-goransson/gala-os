@@ -156,7 +156,7 @@ impl Host for Machine {
     }
     fn enter(&mut self, cpu: &mut Cpu) {
         let mut guest = Guest { bytes: &mut self.short.0.bytes, given: &self.given };
-        self.cycles += sim::enter(&mut self.jit, &self.pool, cpu, &mut guest);
+        self.cycles += sim::enter(&mut self.jit, &mut self.pool, cpu, &mut guest);
     }
 }
 

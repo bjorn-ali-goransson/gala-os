@@ -182,11 +182,8 @@ impl<'a> Space<'a> {
 
     /// A store's bytes are others now: what was decoded of them is gone.
     pub(super) fn store_changes(&mut self, store: u8) {
-        if self.cache.is_some()
-            && self.runs(store)
-            && let Some(cache) = &mut self.cache
-        {
-            cache.clear();
+        if (self.cache.is_some() || self.translator.is_some()) && self.runs(store) {
+            self.forget_code();
         }
     }
 
@@ -359,7 +356,10 @@ impl<'a> Space<'a> {
     /// A free frame for `owner`; its contents are the caller's to write.
     fn new_frame(&mut self, owner: u32) -> Option<usize> {
         let limit = self.frames();
-        let i = self.owner[..limit].iter().position(|&o| o == 0)?;
+        let free = self.owner[..limit].iter().position(|&o| o == 0);
+        // Else translated code makes room.
+        let code = || self.translator.as_mut()?.jit.evict(self.frames);
+        let i = free.or_else(code)?;
         self.owner[i] = owner;
         self.clean &= !(1 << i);
         self.used += 1;

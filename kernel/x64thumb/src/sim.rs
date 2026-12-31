@@ -559,13 +559,13 @@ pub const POOL: u32 = 0x2000_0000;
 pub const JIT: u32 = 0x2008_0000;
 const CPU_AT: u32 = 0x2009_0000;
 const STACK: u32 = 0x200a_0000;
-/// The program's memory is at this and above.
+/// The program's memory outside of the frames is at this and above.
 pub const GUEST: u32 = 0x6000_0000;
 
 /// The memory of `run`: the frames, the thunks, the context and the parts
 /// of the `Cpu` generated code may touch; the rest is the program's.
 struct Whole<'a, G> {
-    pool: &'a [crate::Page],
+    pool: &'a mut [crate::Page],
     /// Frames that hold code.
     code: Vec<bool>,
     thunks: Vec<u32>,
@@ -579,6 +579,15 @@ struct Whole<'a, G> {
 const GPRS: usize = 128;
 
 impl<G: Memory> Whole<'_, G> {
+    /// The program's bytes in a frame.
+    fn frame(&mut self, addr: u32, size: u32) -> Option<&mut [u8]> {
+        let at = addr.wrapping_sub(POOL) as usize;
+        let frame = at / crate::PAGE;
+        let page = self.pool.get_mut(frame)?;
+        assert!(!self.code[frame], "generated code reaches code at {addr:x}");
+        Some(&mut page[at % crate::PAGE..][..size as usize])
+    }
+
     /// The word an address is in, but for code and the program's memory.
     fn word(&mut self, addr: u32) -> &mut u32 {
         let ctx = JIT + core::mem::offset_of!(crate::Jit, ctx) as u32;
@@ -605,12 +614,18 @@ impl<G: Memory> Memory for Whole<'_, G> {
         if addr >= GUEST {
             return self.guest.load(addr, size);
         }
+        if let Some(bytes) = self.frame(addr, size) {
+            return bytes.iter().rev().fold(0, |v, b| v << 8 | u32::from(*b));
+        }
         let v = *self.word(addr) >> (addr % 4 * 8);
         if size == 4 { v } else { v & ((1 << (size * 8)) - 1) }
     }
     fn store(&mut self, addr: u32, size: u32, v: u32) {
         if addr >= GUEST {
             return self.guest.store(addr, size, v);
+        }
+        if let Some(bytes) = self.frame(addr, size) {
+            return bytes.copy_from_slice(&v.to_le_bytes()[..size as usize]);
         }
         let shift = addr % 4 * 8;
         let mask = if size == 4 { u32::MAX } else { ((1 << (size * 8)) - 1) << shift };
@@ -641,7 +656,7 @@ fn join(v: &[u32]) -> u64 {
 /// `JIT`.)
 pub fn enter(
     jit: &mut crate::Jit,
-    pool: &[crate::Page],
+    pool: &mut [crate::Page],
     cpu: &mut Cpu,
     guest: &mut impl Memory,
 ) -> u64 {

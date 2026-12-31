@@ -48,7 +48,7 @@ mod host {
             let name = path.rsplit('/').next().unwrap_or(&path);
             let mut host = Host(Instant::now());
             let mut kernel = Kernel::new(&mut pool, &mut host).limit(300_000_000);
-            kernel.cache(&mut cache);
+            kernel.code(gala_micro::jit::Code::cached(&mut cache));
             kernel.dll(KERNEL32);
             if let Some(ntdll) = &ntdll {
                 kernel.ntdll(ntdll);

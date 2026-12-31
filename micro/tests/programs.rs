@@ -2,6 +2,7 @@
 //! with the board's memory. Their expected results are Windows' own.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+use gala_micro::jit::Code;
 use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
 use gala_micro::mem::{CodeCache, PAGE};
 
@@ -57,7 +58,7 @@ fn both_ways(
         let mut kernel = Kernel::new(&mut pool, &mut host).limit(limit);
         kernel.args(args);
         if let Some(cache) = cache {
-            kernel.cache(cache);
+            kernel.code(Code::cached(cache));
         }
         if let Some(file) = ntdll {
             // Its startup loads kernel32 and ends a process without one.

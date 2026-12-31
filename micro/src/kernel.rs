@@ -36,8 +36,9 @@ mod ntdll;
 mod section;
 mod sync;
 
+use crate::jit;
 use crate::linux::{self, Program};
-use crate::mem::{self, CodeCache, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
+use crate::mem::{self, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
 use crate::pe::{Image, u16_at, u32_at, u64_at};
 use crate::store::Store;
 use core::fmt::{self, Write};
@@ -486,11 +487,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self
     }
 
-    /// Keeps decoded instructions there; without it each is decoded every
-    /// time it runs.
-    pub fn cache(&mut self, cache: &'a mut CodeCache) -> &mut Self {
-        cache.clear(); // another program's
-        self.space.cache = Some(cache);
+    /// What runs its code (without: the interpreter alone, which decodes
+    /// each instruction every time).
+    pub fn code(&mut self, code: jit::Code<'a>) -> &mut Self {
+        self.space.code_with(code);
         self
     }
 
@@ -543,6 +543,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
             out.gaps,
             self.space.decoded
         );
+        if let Some((jit, _)) = self.space.jit() {
+            let _ = write!(Log(self.platform), "micro: {name}: {}\r\n", jit::Report(jit));
+        }
         out
     }
 
@@ -733,7 +736,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let (before, object) = (thread.cpu.stats.retired, usize::from(thread.object));
         let begun = self.space.now;
         let mut memory = Memory { space: &mut self.space, platform: &mut *self.platform };
-        let exit = x64emu::run_local(&mut thread.cpu, &mut memory, SLICE);
+        let exit = jit::run(&mut thread.cpu, &mut memory, SLICE);
         self.instructions += thread.cpu.stats.retired - before;
         self.space.now = self.platform.now();
         if let Body::Thread { life, .. } = &mut self.objects[object].body {

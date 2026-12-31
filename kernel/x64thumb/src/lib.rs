@@ -342,7 +342,7 @@ impl Jit {
                 if exits & GONE == 0 {
                     let h = head(rip_of(page, at));
                     put(page, at + NEXT, self.heads[h]);
-                    self.heads[h] = (frame << 9 | at / 8) as Block;
+                    self.heads[h] = ((frame << 9) | (at / 8)) as Block;
                     for n in 0..usize::from(exits) {
                         let site = at + usize::from(half(&pool[frame], at + len - 2 - 2 * n));
                         self.unlink(pool, frame, site, gone);
@@ -443,7 +443,7 @@ impl Jit {
         self.stats.blocks += 1;
         self.stats.translated += n as u32;
         self.stats.bytes += made.len as u32;
-        let b = (frame << 9 | at / 8) as Block;
+        let b = ((frame << 9) | (at / 8)) as Block;
         self.heads[h] = b;
         Some(b)
     }

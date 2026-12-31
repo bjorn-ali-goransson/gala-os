@@ -287,7 +287,7 @@ fn compare(scene: &demo::Scene, file: &[u8], windows: bool) {
                 files.add("/hello.txt", hello).unwrap();
                 let start =
                     linux::Program { args: scene.run.args, ..linux::Program::new("vi", file) };
-                linux::run(&mut pool, None, &mut script, &mut files, &start);
+                linux::run(&mut pool, Default::default(), &mut script, &mut files, &start);
             }
         }));
         match ended {

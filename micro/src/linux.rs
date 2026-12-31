@@ -13,12 +13,13 @@
 //! program asks for in vain is said once per call (`gap:`) and counted.
 
 use crate::elf::Image;
+use crate::jit::{self, Code};
 use crate::kernel::status::{
     DEADLOCK, LIMIT, STATUS_COMMITMENT_LIMIT, STATUS_INVALID_IMAGE_FORMAT, STOPPED,
 };
 use crate::kernel::{Log, Memory, Outcome, Platform};
 use crate::mem::linux::{Full, linux_protect};
-use crate::mem::{CodeCache, PAGE, Page, Space};
+use crate::mem::{PAGE, Page, Space};
 use crate::store::{Files, Node, ROOT, Refused};
 use crate::tty::{Event, Input, Tty};
 use core::fmt::Write;
@@ -81,20 +82,17 @@ impl<'a> Program<'a> {
 
 /// Runs a program to its end with these pages of RAM. `Outcome::status`
 /// is its exit status, or 128 and the signal's number as a shell shows it.
-/// `cache`: as `Kernel::cache`.
+/// `code`: as `Kernel::code`.
 #[inline(never)]
-pub fn run<P: Platform>(
-    frames: &mut [Page],
-    cache: Option<&mut CodeCache>,
+pub fn run<'a, P: Platform>(
+    frames: &'a mut [Page],
+    code: Code<'a>,
     platform: &mut P,
     files: &mut dyn Files,
-    program: &Program<'_>,
+    program: &Program<'a>,
 ) -> Outcome {
     let mut space = Space::new(frames);
-    if let Some(cache) = cache {
-        cache.clear(); // another program's
-        space.cache = Some(cache);
-    }
+    space.code_with(code);
     run_in(&mut space, platform, files, program)
 }
 
@@ -286,6 +284,9 @@ pub(crate) fn run_in<'a, P: Platform>(
         k.gaps,
         k.space.decoded
     );
+    if let Some((jit, _)) = k.space.jit() {
+        let _ = write!(Log(k.platform), "micro: {name}: {}\r\n", jit::Report(jit));
+    }
     Outcome {
         status,
         instructions: k.instructions,
@@ -481,7 +482,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
         if t.since.is_none() {
             let before = t.cpu.stats.retired;
             let mut memory = Memory { space: &mut *self.space, platform: &mut *self.platform };
-            let exit = x64emu::run_local(&mut t.cpu, &mut memory, SLICE);
+            let exit = jit::run(&mut t.cpu, &mut memory, SLICE);
             self.instructions += t.cpu.stats.retired - before;
             match exit {
                 Exit::Budget => return,

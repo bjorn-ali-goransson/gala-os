@@ -2,6 +2,7 @@
 //! and a board that notices a kernel which does not come back.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros, dead_code)]
 
+use gala_micro::jit::Code;
 use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
 use gala_micro::mem::{CodeCache, PAGE};
 use std::any::Any;
@@ -361,7 +362,7 @@ fn run_once(
     let run = || {
         let mut kernel = Kernel::new(&mut pool, &mut host).limit(limit);
         if let Some(cache) = cache {
-            kernel.cache(cache);
+            kernel.code(Code::cached(cache));
         }
         if let Some(file) = ntdll {
             // Its startup loads kernel32 and ends a process without one.

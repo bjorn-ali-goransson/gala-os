@@ -3,6 +3,7 @@
 //! kernel, and a debug build checks its books after every turn.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+use gala_micro::jit::Code;
 use gala_micro::kernel::{Kernel, Outcome, Platform};
 use gala_micro::mem::{CodeCache, PAGE};
 
@@ -113,7 +114,7 @@ fn run(exe: &[u8], pages: usize, files: &[(&str, &[u8])]) -> (Outcome, String) {
     let mut host = Host(0, Vec::new(), false);
     let mut cache = Box::new(CodeCache::new());
     let mut kernel = Kernel::new(&mut pool, &mut host).limit(3_000_000);
-    kernel.cache(&mut cache);
+    kernel.code(Code::cached(&mut cache));
     let outcome = kernel.files(files).run("hostile.exe", exe);
     (outcome, String::from_utf8_lossy(&host.1).into_owned())
 }
