@@ -62,10 +62,12 @@ pub type Page = [u8; PAGE];
 pub const FRAMES: usize = 128;
 /// The thunks that leave generated code.
 pub const WHYS: usize = context::ODD as usize + 1;
-const HEADS: usize = 256;
-const SEEN: usize = 256;
+const HEADS: usize = 512;
+/// Frames whose code goes together.
+const TOGETHER: u8 = 4;
+const SEEN: usize = 1024;
 /// Code is translated when it is come to for the time after this many.
-const COLD: u8 = 1;
+const COLD: u8 = 3;
 
 /// The platform: the interpreter's, and what generated code needs of it.
 pub trait Host: Local {
@@ -119,6 +121,8 @@ pub struct Jit {
     frames: [u8; FRAMES],
     first: u8,
     count: u8,
+    /// So many of the first ones have none any more.
+    empty: u8,
     /// Guest pages with translated code, hashed to a bit each.
     pages: [u32; 8],
     /// Counts the times blocks went.
@@ -202,7 +206,7 @@ fn rip_of(page: &Page, at: usize) -> u64 {
 
 fn head(rip: u64) -> usize {
     let low = rip as u32;
-    (low ^ low >> 8) as usize % HEADS
+    (low ^ low >> 9) as usize % HEADS
 }
 
 fn bit(rip: u64) -> (usize, u32) {
@@ -226,6 +230,7 @@ impl Jit {
             frames: [0; FRAMES],
             first: 0,
             count: 0,
+            empty: 0,
             pages: [0; 8],
             generation: 0,
             scratch: Scratch::NEW,
@@ -253,7 +258,7 @@ impl Jit {
         self.ctx.helpers = helpers();
         (self.pool, self.base) = (pool, base);
         self.stats = Stats::default();
-        self.count = 0;
+        (self.count, self.empty) = (0, 0);
         self.forget_code();
         self.ctx.forget();
         self.ctx.op = 0;
@@ -302,21 +307,31 @@ impl Jit {
         if self.count != 0 {
             self.stats.cleared += 1;
         }
-        self.count = 0;
+        (self.count, self.empty) = (0, 0);
         self.forget_code();
     }
 
     /// Gives up the oldest frame. None: there is none.
+    ///
+    /// To go over all code is dear, so that the code of the next few goes,
+    /// too (they stay here, the next to be given up).
     pub fn evict(&mut self, pool: &mut [Page]) -> Option<usize> {
         if self.count == 0 {
             return None;
         }
-        let frame = self.frames[usize::from(self.first)];
+        if self.empty == 0 {
+            self.empty = self.count.min(TOGETHER);
+            for i in 0..self.empty {
+                put(&mut pool[self.nth(i)], 0, 0);
+            }
+            self.rebuild(pool);
+        }
+        let frame = self.nth(0);
         self.first = (self.first + 1) % FRAMES as u8;
         self.count -= 1;
+        self.empty -= 1;
         self.stats.evicted += 1;
-        self.rebuild(pool, Some(frame.into()));
-        Some(frame.into())
+        Some(frame)
     }
 
     /// The program's bytes [addr, addr + len) were written: code made of
@@ -347,7 +362,7 @@ impl Jit {
         }
         if gone != 0 {
             self.stats.written += gone;
-            self.rebuild(pool, None);
+            self.rebuild(pool);
         }
     }
 
@@ -356,13 +371,13 @@ impl Jit {
         self.frames[(usize::from(self.first) + usize::from(i)) % FRAMES].into()
     }
 
-    /// Blocks went, all of the frame `gone` or those marked: nothing leads
+    /// Blocks went, those marked and those of frames without: nothing leads
     /// to them any more.
-    fn rebuild(&mut self, pool: &mut [Page], gone: Option<usize>) {
+    fn rebuild(&mut self, pool: &mut [Page]) {
         self.heads = [0; HEADS];
         self.generation = self.generation.wrapping_add(1);
         self.ctx.forget_jumps();
-        for i in 0..self.count {
+        for i in self.empty..self.count {
             let frame = self.nth(i);
             let end = pool.get(frame).map_or(0, |p| usize::from(half(p, 0)));
             let mut at = 8;
@@ -377,7 +392,7 @@ impl Jit {
                     for n in 0..usize::from(exits) {
                         let site = usize::from(half(&pool[frame], at + len - 2 - 2 * n));
                         let thunk = if site & 1 != 0 { FAR } else { LINK };
-                        self.unlink(pool, frame, at + (site & !1), thunk, gone);
+                        self.unlink(pool, frame, at + (site & !1), thunk);
                     }
                 }
                 at += len.next_multiple_of(8).max(8);
@@ -386,14 +401,7 @@ impl Jit {
     }
 
     /// Takes the branch at `site` back (to BL `thunk`) if it leads to a block that is gone.
-    fn unlink(
-        &self,
-        pool: &mut [Page],
-        frame: usize,
-        site: usize,
-        thunk: Thunk,
-        gone: Option<usize>,
-    ) {
+    fn unlink(&self, pool: &mut [Page], frame: usize, site: usize, thunk: Thunk) {
         let page = &pool[frame];
         let [a, b] = [half(page, site), half(page, site + 2)];
         if [a, b] == NOP || b >> 14 & 1 != 0 {
@@ -403,8 +411,9 @@ impl Jit {
         let by = if back { t32::by_if([a, b]) } else { t32::by([a, b]) };
         let to = ((frame * PAGE + site + 4) as i32 + by) as usize;
         let (page, at) = (to / PAGE, to % PAGE);
-        let dead = Some(page) == gone
-            || pool.get(page).is_none_or(|p| half(p, at - HEADER + EXITS) & GONE != 0);
+        let dead = pool
+            .get(page)
+            .is_none_or(|p| half(p, 0) == 0 || half(p, at - HEADER + EXITS) & GONE != 0);
         if dead {
             let from = self.pool + (frame * PAGE + site + 4) as u32;
             let [a, b] =
@@ -436,7 +445,8 @@ impl Jit {
         while b != 0 {
             let (frame, at) = place(b);
             let page = pool.get(frame)?;
-            if rip_of(page, at) == rip {
+            // (The lower half tells nearly always.)
+            if word(page, at + RIP) == rip as u32 && rip_of(page, at) == rip {
                 return Some(b);
             }
             b = half(page, at + NEXT);
@@ -453,7 +463,8 @@ impl Jit {
     /// The frame new code goes to, and from where in it.
     fn open(&self, pool: &[Page]) -> Option<(usize, usize)> {
         let frame = self.nth(self.count.checked_sub(1)?);
-        Some((frame, half(pool.get(frame)?, 0).into()))
+        let from = half(pool.get(frame)?, 0);
+        (from != 0).then_some((frame, from.into()))
     }
 
     /// The thunks, seen from a place in a frame.
@@ -642,15 +653,14 @@ pub fn run<H: Host>(cpu: &mut Cpu, bus: &mut H, budget: u64) -> Exit {
         };
         let Some((jit, pool)) = bus.jit() else { break Exit::Budget };
         jit.ctx.pc = jit.address(block) | 1;
-        jit.ctx.high = (cpu.rip >> 32) as u32;
+        jit.ctx.enter_at(cpu.rip);
         match core::mem::replace(&mut after, After::Nothing) {
             After::Link(from, generation) if generation == jit.generation => {
                 jit.link(pool, from, block);
             }
             After::Jump => {
                 let rip = cpu.rip;
-                let entry = Near::new(rip as u32, (rip >> 32) as u32, jit.ctx.pc);
-                jit.ctx.jumps[Context::jump(rip)] = entry;
+                jit.ctx.jumps[Context::jump(rip)] = [rip as u32, jit.ctx.pc];
             }
             _ => {}
         }

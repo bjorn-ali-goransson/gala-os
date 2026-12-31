@@ -16,7 +16,9 @@
 //! Compatibility mode and single steps (TF) are `run`'s alone.
 
 use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDX, RSP};
-use crate::decode::{ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_in};
+use crate::decode::{
+    ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_here, decode_in,
+};
 use crate::exec::{Linear, run, step_counted};
 use crate::flags::{CF, Flags, OF, Op, STATUS, TF, parity};
 use crate::single;
@@ -370,7 +372,7 @@ impl<const N: usize> Cache<N> {
 #[inline(never)]
 pub fn decode_at<B: Local>(bus: &mut B, rip: u64) -> Decoded {
     let insn = if let Some(code) = bus.code(rip) {
-        decode_in(code, false)
+        decode_here(code, false)
     } else {
         let mut code = [0u8; MAX_LEN];
         let (n, _) = bus.fetch(rip, &mut code);

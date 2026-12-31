@@ -345,13 +345,13 @@ fn by_keyboard(emulator: &Path, dir: &Path, program: &str) -> Result {
 fn make(programs: &[String], fault: Option<&str>, features: &str, file: &Path) -> Result<usize> {
     let elf = build(programs, fault, features)?;
     let parts = segments(&elf)?;
-    check_hot_code(&parts)?;
     let image = flash_image(&parts)?;
     check_image(&image)?;
     fs::write(file, uf2(&image)).map_err(|e| format!("writing {file:?}: {e}"))?;
     // Beside it for a debugger, and for the addresses in a fault's report.
     let elf_file = file.with_extension("elf");
     fs::write(&elf_file, &elf).map_err(|e| format!("writing {elf_file:?}: {e}"))?;
+    check_hot_code(&micro::Sizes::read(&elf_file)?.symbols)?;
     Ok(image.len())
 }
 
@@ -442,18 +442,34 @@ fn flash_image(segments: &[Segment<'_>]) -> Result<Vec<u8>> {
     Ok(image)
 }
 
-/// The interpreter's inner loop runs from RAM: micro/sections.ld picks its
-/// functions by name, and a name that no longer matches costs only speed,
-/// which nothing else would notice.
-fn check_hot_code(segments: &[Segment<'_>]) -> Result {
-    const LEAST: usize = 32 << 10;
-    let copied: usize =
-        segments.iter().filter(|s| RAM.contains(&s.address)).map(|s| s.bytes.len()).sum();
-    if copied < LEAST {
-        return Err(format!(
-            "only {copied} bytes are copied to RAM: the interpreter's inner loop is not among them \
-             (its functions' names in micro/sections.ld)"
-        ));
+/// Those that take most of the time (`check_hot_code`).
+const HOT: [&str; 12] = [
+    "gala_micro::jit::run",
+    "::Processor>::enter",
+    "x64emu::fast::decode_at",
+    "x64emu::decode::decode_in",
+    "x64thumb::decode",
+    "x64thumb::translate::translate",
+    "x64thumb::translate::T>::access",
+    "x64thumb::translate::T>::shelter",
+    "x64thumb::context::Context>::settle",
+    "x64thumb::Jit>::find",
+    "x64thumb::t32::Asm>::half",
+    "gala_micro::mem::Space>::check",
+];
+
+/// What decodes, translates and leaves a program's code runs from RAM:
+/// micro/rp2350/hot.ld picks its functions by name, and a name that no
+/// longer matches costs only speed, which nothing else would notice.
+fn check_hot_code(symbols: &[(u64, u64, String)]) -> Result {
+    for name in HOT {
+        // (Generic functions have their types after the name.)
+        let at = symbols.iter().find(|s| {
+            s.2.split_once(name).is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with("::<"))
+        });
+        if !at.is_some_and(|s| RAM.contains(&(s.0 as u32))) {
+            return Err(format!("{name} does not run from RAM (micro/rp2350/hot.ld): {at:x?}"));
+        }
     }
     Ok(())
 }
@@ -796,7 +812,10 @@ mod tests {
         assert_eq!(image(&elf), Ok(vec![1, 2, 0xff, 0xff, 3, 4, 5]));
         elf[52 + 12..52 + 16].copy_from_slice(&0x0fff_ffff_u32.to_le_bytes());
         assert!(image(&elf).is_err(), "below the flash");
-        assert!(check_hot_code(&segments(&elf).unwrap()).is_err(), "3 bytes in RAM");
+        let at = |start: u64| HOT.map(|name| (start, 0x40, format!("<{name}::<u8>"))).to_vec();
+        assert!(check_hot_code(&at(0x2000_0800)).is_ok(), "all in RAM");
+        assert!(check_hot_code(&at(0x1000_0800)).is_err(), "in flash");
+        assert!(check_hot_code(&at(0x2000_0800)[1..]).is_err(), "a name that is gone");
         assert!(image(b"MZ").is_err());
     }
 

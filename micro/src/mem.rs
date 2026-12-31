@@ -170,6 +170,9 @@ impl<'a> NearFile<'a> {
     }
 }
 
+/// Pages of code at hand.
+const NEAR_CODE: usize = 4;
+
 fn near_slot(addr: u64) -> usize {
     (addr as u32 >> 12) as usize % NEAR
 }
@@ -209,7 +212,7 @@ pub struct Space<'a> {
     writes: [Near; NEAR],
     /// The page of the file last read, and last executed.
     file: NearFile<'a>,
-    code: NearFile<'a>,
+    code: [NearFile<'a>; NEAR_CODE],
     cache: Option<&'a mut CodeCache>,
     translator: Option<Translator<'a>>,
     /// Instructions decoded: those `cache` did not hold.
@@ -267,7 +270,7 @@ impl<'a> Space<'a> {
             reads: [Near::NONE; NEAR],
             writes: [Near::NONE; NEAR],
             file: NearFile::NONE,
-            code: NearFile::NONE,
+            code: [NearFile::NONE; NEAR_CODE],
             cache: None,
             translator: None,
             decoded: 0,
@@ -398,7 +401,7 @@ impl<'a> Space<'a> {
         self.reads = [Near::NONE; NEAR];
         self.writes = [Near::NONE; NEAR];
         self.file = NearFile::NONE;
-        self.code = NearFile::NONE;
+        self.code = [NearFile::NONE; NEAR_CODE];
         if let Some(t) = &mut self.translator {
             t.jit.forget();
         }
@@ -502,7 +505,7 @@ impl<'a> Space<'a> {
                 return Err("a stale page at hand");
             }
         }
-        for n in [self.file, self.code].iter().filter(|n| n.base != 0) {
+        for n in self.code.iter().chain([&self.file]).filter(|n| n.base != 0) {
             if !readable((n.base >> 12) as u32, None) {
                 return Err("a stale page of the file at hand");
             }
@@ -901,14 +904,15 @@ impl<'a> Space<'a> {
 
     pub fn code<const N: usize>(&mut self, rip: u64) -> Option<&[u8; N]> {
         self.decoded = self.decoded.wrapping_add(1);
-        if let Some(bytes) = self.code.get(rip) {
+        let slot = near_slot(rip) % NEAR_CODE;
+        if let Some(bytes) = self.code[slot].get(rip) {
             return Some(bytes);
         }
         let m = self.check(rip, Access::Execute).ok()?;
         match m.source {
             Source::File(bytes) => {
-                self.code = NearFile { base: rip & !(PAGE as u64 - 1), bytes };
-                self.code.get(rip)
+                self.code[slot] = NearFile { base: rip & !(PAGE as u64 - 1), bytes };
+                self.code[slot].get(rip)
             }
             Source::Frame(i) => {
                 self.frames.get(usize::from(i))?[rip as usize % PAGE..].first_chunk()

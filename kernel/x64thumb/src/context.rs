@@ -38,7 +38,7 @@ pub const SLOTS: usize = 32;
 /// Operations that are Rust's (`x64emu::single`).
 pub const HELPERS: usize = 9;
 /// Entries for indirect jumps.
-pub const JUMPS: usize = 64;
+pub const JUMPS: usize = 256;
 
 #[derive(Clone)]
 #[repr(C, align(16))]
@@ -62,8 +62,10 @@ pub struct Context {
     pub reads: [Near; SLOTS],
     /// Pages of the program's own that hold no code.
     pub writes: [Near; SLOTS],
-    /// Where indirect jumps went: an address, and its code.
-    pub jumps: [Near; JUMPS],
+    /// Where indirect jumps went: bits 0-31 of an address, the others
+    /// being `jumps_high`, and its code.
+    pub jumps: [[u32; 2]; JUMPS],
+    pub jumps_high: u32,
 }
 
 /// `Context::regs`' index of a register.
@@ -334,17 +336,17 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
     a.alu(Sub, true, LEFT, LEFT, R(3));
     let spent = a.b_if_short(Cond::Le);
     a.alu(Eor, false, 2, 0, S(0, Shift::Lsr, 6));
-    a.alu(And, false, 2, 2, I(JUMPS as u32 - 1));
-    a.alu(Add, false, 2, CTX, S(2, Shift::Lsl, 4));
+    a.field(false, 2, 2, 0, JUMPS.ilog2() as u8);
+    a.alu(Add, false, 2, CTX, S(2, Shift::Lsl, 3));
     a.addw(2, 2, AT_JUMPS as i32);
-    a.pair(true, 3, 12, 2, 0);
-    a.cmp(3, R(0));
-    a.it(Cond::Eq, &[]);
+    // (`jumps_high` is `high` while generated code runs.)
+    a.mem(Mem::Ldr, 12, CTX, at!(high));
+    a.mem(Mem::Ldr, 3, 2, 0);
     a.cmp(12, R(1));
+    a.it(Cond::Eq, &[]);
+    a.cmp(3, R(0));
     let other = a.b_if_short(Cond::Ne);
-    // (An address in the other 4 GiB than the last block's.)
-    a.mem(Mem::Str, 1, CTX, at!(high));
-    a.mem(Mem::Ldr, PC, 2, 8);
+    a.mem(Mem::Ldr, PC, 2, 4);
     a.land_short(spent);
     a.land_short(other);
     leave(a, JUMP);
@@ -874,7 +876,8 @@ impl Context {
             helpers: [0; HELPERS],
             reads: [NONE; SLOTS],
             writes: [NONE; SLOTS],
-            jumps: [NONE; JUMPS],
+            jumps: [[0; 2]; JUMPS],
+            jumps_high: 0,
         }
     };
 
@@ -891,7 +894,16 @@ impl Context {
     /// Forgets the jumps, the same way.
     pub fn forget_jumps(&mut self) {
         for (i, s) in self.jumps.iter_mut().enumerate() {
-            *s = Near::new(i as u32 ^ 1, 0, 0);
+            *s = [i as u32 ^ 1, 0];
+        }
+    }
+
+    /// Generated code goes on in the 4 GiB of `rip`.
+    pub fn enter_at(&mut self, rip: u64) {
+        self.high = (rip >> 32) as u32;
+        if self.jumps_high != self.high {
+            self.jumps_high = self.high;
+            self.forget_jumps();
         }
     }
 

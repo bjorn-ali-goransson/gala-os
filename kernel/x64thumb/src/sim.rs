@@ -777,19 +777,18 @@ impl crate::Context {
         }
         all!(regs a b m scratch helpers);
         f(offset_of!(crate::Context, high), &mut self.high);
-        let mut near = |at: usize, n: &mut crate::Near| {
-            f(at, &mut n.low);
-            f(at + 4, &mut n.high);
-            f(at + 8, &mut n.host);
-        };
         for (at, list) in [
-            (offset_of!(crate::Context, reads), &mut self.reads[..]),
-            (offset_of!(crate::Context, writes), &mut self.writes[..]),
-            (offset_of!(crate::Context, jumps), &mut self.jumps[..]),
+            (offset_of!(crate::Context, reads), &mut self.reads),
+            (offset_of!(crate::Context, writes), &mut self.writes),
         ] {
             for (i, n) in list.iter_mut().enumerate() {
-                near(at + 16 * i, n);
+                f(at + 16 * i, &mut n.low);
+                f(at + 16 * i + 4, &mut n.high);
+                f(at + 16 * i + 8, &mut n.host);
             }
+        }
+        for (i, v) in self.jumps.as_flattened_mut().iter_mut().enumerate() {
+            f(offset_of!(crate::Context, jumps) + 4 * i, v);
         }
         f(offset_of!(crate::Context, pc), &mut self.pc);
         f(offset_of!(crate::Context, why), &mut self.why);
