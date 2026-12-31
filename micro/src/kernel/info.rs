@@ -217,6 +217,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 self.put_if(returned, &length.to_le_bytes())?;
                 self.string(out, room, &text)
             }
+            // ProcessMitigationPolicy: the buffer names the policy, and its
+            // flags come back after it. No program here has given up
+            // anything.
+            52 => {
+                let policy: [u8; 4] = self.get(out)?;
+                let info = u64::from(u32::from_le_bytes(policy));
+                self.answer(out, room as u32, returned, &info.to_le_bytes())
+            }
             _ => self.no_class(0x19, class, "a process information class"),
         }
     }

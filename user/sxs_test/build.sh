@@ -17,12 +17,15 @@ build() {
     mkdir "$out"
     flags="-Os -g0 -s -Wall -Wextra -Wl,--no-insert-timestamp -DNAME=\"$3\""
     library="$flags -shared -nostdlib -Wl,-e,$2"
-    # Each library is linked under the name its importers know it by.
-    $1-gcc $library -o "$out/b.dll" dll.c -lkernel32
-    $1-gcc $library -o "$out/e.dll" dll.c -lkernel32
-    $1-gcc $library -DNEXT -o "$out/a.dll" dll.c "$out/b.dll" -lkernel32
+    source="$ROOT/user/sxs_test/dll.c"
+    # Each library is linked under the name its importers know it by, and
+    # without the folder: ld makes a DLL's base address of the name it is
+    # given, and the folder's is another each time.
+    (cd "$out" && $1-gcc $library -o b.dll "$source" -lkernel32)
+    (cd "$out" && $1-gcc $library -o e.dll "$source" -lkernel32)
+    (cd "$out" && $1-gcc $library -DNEXT -o a.dll "$source" b.dll -lkernel32)
     echo '2 24 "own.manifest"' | $1-windres -I . -o "$out/own.o"
-    $1-gcc $library -DNEXT -o "$out/own.dll" dll.c "$out/own.o" "$out/e.dll" -lkernel32
+    (cd "$out" && $1-gcc $library -DNEXT -o own.dll "$source" own.o e.dll -lkernel32)
     echo '1 24 "child.manifest"' | $1-windres -I . -o "$out/child.o"
     $1-gcc $flags -o "$out/child.exe" child.c "$out/child.o" "$out/a.dll"
     cat > "$out/files.rc" <<'RC'

@@ -493,7 +493,10 @@ static void tokens(void) {
     LOW("a handle without TOKEN_DUPLICATE", 0xc0000022, for_query, TOKEN_ALL_ACCESS, NULL, package, 0, NULL, 0, NULL);
     LOW("no token", 0xc0000008, NULL, TOKEN_ALL_ACCESS, NULL, package, 0, NULL, 0, NULL);
     LOW("no package", 0xc000000d, own, TOKEN_ALL_ACCESS, NULL, NULL, 0, NULL, 0, NULL);
-    LOW("a count without capabilities", 0xc0000030, own, TOKEN_ALL_ACCESS, NULL, package, 1, NULL, 0, NULL);
+    /* Not on Windows: build 26100 goes down with this call, the whole
+     * machine (later builds answer as here). */
+    if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "GalaConsoleCreate"))
+        LOW("a count without capabilities", 0xc0000030, own, TOKEN_ALL_ACCESS, NULL, package, 1, NULL, 0, NULL);
     HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL), none = (HANDLE)0x7ff4;
     LOW("a handle that is no directory's", 0xc000000d, own, TOKEN_ALL_ACCESS, NULL, package, 0, NULL, 1, &event);
     LOW("no handle", 0xc0000008, own, TOKEN_ALL_ACCESS, NULL, package, 0, NULL, 1, &none);

@@ -3608,6 +3608,14 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   runner may route or hold; on QEMU's user network an address of its
   own subnet nobody holds, since QEMU answers every address off the
   subnet itself with a reset, `restrict=on` included.
+- **A call that Windows does not survive is not made there.** Build 26100
+  goes down, the whole machine, when `NtCreateLowBoxToken` is told of a
+  capability and given no list; `appcontainer_test` asks that of gala
+  alone. CI shows it as "The hosted runner lost communication with the
+  server", and there is no log. To find such a call: a workflow on a
+  scratch branch with each program a step of its own (the step that stays
+  `in_progress` is the one), then the program cut short at several points,
+  each on a runner of its own.
 - **A test must hold on an ordinary user's machine too** (run-all.ps1
   runs as a non-admin user in session 1, with many CPUs, a battery, its
   own UI language): files and directories go in `%TEMP%` (GetTempPathW),
@@ -4388,6 +4396,13 @@ check:
   the job installs) and commit what it writes. Another release's
   mingw-w64 links other CRT imports (24.04's imports `_onexit` and
   `_stat64` where 26.04's does not) and so other bytes.
+- What the job calls changed though it has "0 bytes differ" has lost its
+  executable bit: a commit from Windows makes a new file 100644. Give it
+  back with `git update-index --chmod=+x <file>`.
+- A `build.sh` must write the same bytes in any folder and at any time.
+  ld makes a DLL's base address of the name after `-o`, so a DLL linked
+  in a folder of `mktemp`'s goes by its name alone, from inside the folder
+  (`dllpath_test`, `sxs_test`); `--no-insert-timestamp` is for the rest.
 - A program rebuilt with a newer toolchain can import a function gala
   does not export yet (26.04's nginx.exe imports msvcrt's `_stat`;
   wow64_gui_test the 32-bit msvcrt's `__p___winitenv`): run the
