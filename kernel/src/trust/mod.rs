@@ -112,6 +112,7 @@ pub fn boot(info: &BootInfo) {
             }
             Some(module) => match manifest::verify(module.data, &key) {
                 Ok(m) => {
+                    *BOOT_BYTES.lock() = Some(module.data);
                     info!(
                         "manifest: release {} verified (rollback floor {}, {} files, key {:016x})",
                         m.release,
@@ -142,6 +143,8 @@ pub fn boot(info: &BootInfo) {
 #[derive(Clone, Copy)]
 struct Carried {
     manifest: Manifest<'static>,
+    /// Its signed bytes.
+    bytes: &'static [u8],
     phys: u64,
     len: u64,
 }
@@ -204,7 +207,7 @@ fn take_handed_over_release(info: &BootInfo, boot: &Manifest<'static>) {
         entry.path,
         boot.release
     );
-    *RUNNING.lock() = Some(Carried { manifest: m, phys: range.base, len: range.len });
+    *RUNNING.lock() = Some(Carried { manifest: m, bytes, phys: range.base, len: range.len });
 }
 
 /// The release that runs: the one handed over to by an update, else the
@@ -230,6 +233,46 @@ pub fn staged() -> Option<StagedInfo> {
         key_id: s.manifest.manifest.key_id,
         kernel_len: s.kernel.len() as u64,
     })
+}
+
+/// The staged release's manifest and its signed bytes.
+pub fn staged_manifest() -> Option<(Manifest<'static>, &'static [u8])> {
+    STAGED.lock().map(|s| (s.manifest.manifest, s.manifest.bytes))
+}
+
+/// The running release's manifest and its signed bytes (the boot's
+/// module, or the one a handover carried).
+pub fn running_manifest() -> Option<(Manifest<'static>, &'static [u8])> {
+    if let Some(c) = *RUNNING.lock() {
+        return Some((c.manifest, c.bytes));
+    }
+    match *STATE.lock() {
+        State::Verified(m) => BOOT_BYTES.lock().map(|b| (m, b)),
+        _ => None,
+    }
+}
+
+/// The boot manifest's bytes (the module's).
+static BOOT_BYTES: IrqMutex<Option<&'static [u8]>> = IrqMutex::new(None);
+
+/// Drops the staged release (its files refused on the way to the disk):
+/// its pages given back, nothing staged. Never while a handover to it is
+/// asked for (the caller has not asked).
+pub fn unstage() -> Option<u64> {
+    let s = STAGED.lock().take()?;
+    let hhdm = crate::mm::hhdm_offset();
+    let page = crate::mm::PAGE_SIZE;
+    let kernel = (s.kernel.as_ptr() as u64).wrapping_sub(hhdm);
+    {
+        let mut hashed = HASHED.lock();
+        if hashed.is_some_and(|(at, ..)| at == s.kernel.as_ptr() as usize) {
+            *hashed = None;
+        }
+    }
+    let round = |len: u64| len.div_ceil(page).max(1) * page;
+    crate::arch::handover::OwnedPages::kept(s.manifest.phys, round(s.manifest.len)).free();
+    crate::arch::handover::OwnedPages::kept(kernel, round(s.kernel.len() as u64)).free();
+    Some(s.manifest.manifest.release)
 }
 
 /// The staged release's kernel (the next handover's image).
@@ -303,7 +346,7 @@ pub fn stage(
         update::check(m_bytes, &key, running, k_bytes.len() as u64, &sha256::digest(k_bytes))
             .map_err(StageRefusal::Check)?;
     let staged = Staged {
-        manifest: Carried { manifest: m, phys: m_phys, len: m_bytes.len() as u64 },
+        manifest: Carried { manifest: m, bytes: m_bytes, phys: m_phys, len: m_bytes.len() as u64 },
         kernel: k_bytes,
     };
     *HASHED.lock() = Some((k_bytes.as_ptr() as usize, k_bytes.len(), hash));
@@ -340,11 +383,13 @@ pub fn release_range() -> Option<(u64, u64)> {
 
 /// What the updater's self-check commits: the disk's floor and highest
 /// release seen for the release that runs (`update::committed_floor`),
-/// None with no verified release.
-pub fn committed_floor() -> Option<crate::fs::volume::Floor> {
+/// `installed` being the release a cold boot runs (the boot volume's
+/// loader's, the boot's own where it is not known), None with no
+/// verified release.
+pub fn committed_floor(installed: Option<u64>) -> Option<crate::fs::volume::Floor> {
     let run = running()?;
     let boot = verified()?;
-    let (floor, highest) = update::committed_floor(&run, boot.release);
+    let (floor, highest) = update::committed_floor(&run, installed.unwrap_or(boot.release));
     Some(crate::fs::volume::Floor { floor, highest })
 }
 

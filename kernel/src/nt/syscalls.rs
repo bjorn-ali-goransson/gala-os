@@ -9985,6 +9985,7 @@ mod session_calls;
 
 #[path = "update_calls.rs"]
 mod update_calls;
+pub use update_calls::waiting as update_waiting;
 
 #[path = "sound_calls.rs"]
 mod sound_calls;

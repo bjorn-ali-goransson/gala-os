@@ -4278,6 +4278,7 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
         let (w, h) = DEFAULT_SIZE;
         d.s.screen = (i64::from(w), i64::from(h));
         d.s.live = true;
+        ANY_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
         d.bare = Some(why);
         crate::info!(
             "desktop: session {} keeps its windows ({w}x{h}), shown by none ({why})",
@@ -4299,6 +4300,7 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
     d.set_screen(w, h)?;
     d.set_minute(platform::system_time() / 600_000_000);
     d.s.live = true;
+    ANY_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
     let kind = presenter.kind();
     note_frame(shell.session, &presenter);
     d.set_presenter(presenter)?;
@@ -4350,6 +4352,16 @@ pub fn screen(shell: &Shell) -> Option<(u32, u32)> {
 pub fn has_shell(shell: &Shell) -> bool {
     let mut d = shell.d.lock();
     ensure_live(shell, &mut d).is_ok() && d.bare.is_none()
+}
+
+/// Whether a desktop session has gone live this boot (a desktop the
+/// kernel handover cannot carry yet: ROADMAP R9 "Next" 2, which is why
+/// the updater's release then waits for a live handover).
+static ANY_LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a desktop session has gone live this boot.
+pub fn any_live() -> bool {
+    ANY_LIVE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The end of a boot that keeps running (no `qemu_exit`: a machine, not
