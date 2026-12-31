@@ -1,0 +1,10 @@
+startup_test
+sync_test
+exception_test
+seh_test
+context_test
+apc_test
+timer_test
+xm_test
+fpu_test
+cpu_entry_test

@@ -7,17 +7,13 @@
 // wasm/js/page.mjs in the repository). Where the browser cannot run it,
 // the page says which piece is missing instead of failing silently.
 import "./styles.css";
+import { forget, isolate, resumed, session } from "./isolate";
 import type { TryTexts } from "./Try";
 
 // Where the published page bundle is (web/fetch-page.mjs puts it there),
 // the same for both languages' pages.
 const BUNDLE = "/try/";
 
-// sessionStorage keys: Start was pressed and the page reloaded to become
-// isolated (so it starts again on its own, once), and that reload
-// happened (so a page still not isolated after it explains why instead
-// of reloading again).
-const START_AFTER_RELOAD = "gala-try-start";
 // The CORS proxy the visitor chose, kept for the tab's session (not in
 // the URL: a link someone shares does not route their requests through
 // a stranger's proxy).
@@ -25,7 +21,6 @@ const HTTP_PROXY = "gala-try-proxy";
 // http.mjs's failure for plain http from a secure page (the other,
 // REFUSED, is CORS or no answer: the browser does not tell them apart).
 const INSECURE = -3;
-const RELOADED = "gala-try-reloaded";
 
 type Loader = {
   missingFeatures(): string[];
@@ -91,19 +86,6 @@ const netText = $("net-text");
 const netForm = $<HTMLFormElement>("net-form");
 const netProxy = $<HTMLInputElement>("net-proxy");
 
-function session(key: string, value?: string | null): string | null {
-  // Storage can be refused (a browser's privacy settings): then the page
-  // still works, it only forgets across its one reload.
-  try {
-    if (value === undefined) return sessionStorage.getItem(key);
-    if (value === null) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, value);
-  } catch {
-    /* no storage */
-  }
-  return null;
-}
-
 // The kernel's log, kept whether or not the pane shows it (the checks
 // read the pane's text).
 const lines: string[] = [];
@@ -136,37 +118,6 @@ function cannot(why: string) {
   log(`web: page: cannot run: ${why}\n`);
 }
 
-// Makes the page cross-origin isolated: true when it is; false when it is
-// reloading to become so; a reason when it cannot.
-async function isolate(): Promise<true | false | string> {
-  if (globalThis.crossOriginIsolated) return true;
-  if (session(RELOADED)) {
-    session(RELOADED, null);
-    return m.notIsolated;
-  }
-  if (!("serviceWorker" in navigator) || !window.isSecureContext) return m.noWorker;
-  status.textContent = m.isolating;
-  try {
-    // Its scope is this page's directory (/try/ or /ar/try/): no other
-    // page of the site is ever under it.
-    await navigator.serviceWorker.register("coi-sw.js", { scope: "./" });
-    // A browser that blocks service workers can take the registration
-    // and never activate it: waiting for ever would look like a page
-    // that hangs.
-    const ready = await Promise.race([
-      navigator.serviceWorker.ready.then(() => true),
-      new Promise<false>((done) => setTimeout(() => done(false), 15000)),
-    ]);
-    if (!ready) return `${m.noWorker} (service worker not active after 15 s)`;
-  } catch (e) {
-    return `${m.noWorker} (${(e as Error).message})`;
-  }
-  session(START_AFTER_RELOAD, "1");
-  session(RELOADED, "1");
-  location.reload();
-  return false;
-}
-
 // The desktop's size: the window's, as a monitor of that size would make
 // it (the kernel's `presenter_size=`), never under 1024x640 (a small
 // window gets the same shape, larger, scaled down to fit) nor over the
@@ -189,10 +140,10 @@ function megabytes(bytes: number) {
 
 async function start() {
   startButton.disabled = true;
-  const isolated = await isolate();
+  const isolated = await isolate("try", m, () => (status.textContent = m.isolating));
   if (isolated === false) return;
   if (isolated !== true) return cannot(isolated);
-  session(RELOADED, null);
+  forget("try");
 
   let loader: Loader;
   try {
@@ -321,8 +272,7 @@ startButton.addEventListener("click", () => void start());
 // Back from the reload that made the page isolated: carry on as if
 // Start had been pressed again. Without that reload behind it, a page
 // is never started on its own.
-if (session(START_AFTER_RELOAD)) {
-  session(START_AFTER_RELOAD, null);
+if (resumed("try")) {
   void start();
 } else if (!("serviceWorker" in navigator) && !globalThis.crossOriginIsolated) {
   // Known before Start is pressed: say so now.

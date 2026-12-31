@@ -1,0 +1,1211 @@
+diff --git a/cmd/rp2350sim/board.go b/cmd/rp2350sim/board.go
+index a96eb89..cf75b02 100644
+--- a/cmd/rp2350sim/board.go
++++ b/cmd/rp2350sim/board.go
+@@ -37,6 +37,7 @@ var boardDeviceFlags = map[string]bool{
+ 	"cyw43439-host": true, "cyw43439-no-hairpin": true,
+ 	"cyw43439-ntp-passthrough": true, "cyw43439-no-net": true,
+ 	"cyw43439-no-ble": true, "cyw43439-ble-addr": true, "cyw43439-ble-seed": true,
++	"cyw43439-ble-keys": true, "cyw43439-ble-keys-at": true, "cyw43439-ble-keys-every": true,
+ 	"ble": true, "ble-addr": true, "ble-host-wake": true, "ble-seed": true,
+ 	"ws2812":    true,
+ 	"audio-i2s": true, "audio-pdm": true, "audio-pwm": true, "audio-rate": true,
+diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
+index 1e16590..2ac6a42 100644
+--- a/cmd/rp2350sim/main.go
++++ b/cmd/rp2350sim/main.go
+@@ -289,6 +289,9 @@ func main() {
+ 		cywNoBLE     = flag.Bool("cyw43439-no-ble", false, "disable the CYW43439 Bluetooth shared-bus model")
+ 		cywBLEAddr   = flag.String("cyw43439-ble-addr", "C0:DE:12:34:56:78", "CYW43439 BLE peer address")
+ 		cywBLESeed   = flag.Int64("cyw43439-ble-seed", 42, "CYW43439 BLE controller PRNG seed")
++		cywKeys      = flag.String("cyw43439-ble-keys", "", "the CYW43439's BLE peer is a keyboard that types this text on a US layout, with {enter}, {ctrl+s}, {wait 500ms}")
++		cywKeysAt    = flag.Duration("cyw43439-ble-keys-at", 0, "the BLE keyboard's first key comes no earlier than this (it waits for the host in any case)")
++		cywKeysEvery = flag.Duration("cyw43439-ble-keys-every", 60*time.Millisecond, "from one key of the BLE keyboard to the next")
+ 		cywBLELog    = flag.String("cyw43439-ble-log", "", "write CYW43439 HCI traffic to this pcapng file")
+ 		bleAddr      = flag.String("ble-addr", "C0:DE:12:34:56:78", "advertised BLE peer address")
+ 		bleHostWake  = flag.Int("ble-host-wake", 24, "CYW43 HOST_WAKE GPIO")
+@@ -992,6 +995,14 @@ func main() {
+ 			BLEAddr:  bleArr,
+ 			BLESeed:  *cywBLESeed,
+ 		}
++		if *cywKeys != "" {
++			strokes, err := ble.ParseKeys(*cywKeys)
++			if err != nil {
++				log.Error("cyw43439 ble keys", slog.Any("err", err))
++				exit(2)
++			}
++			cfg.BLEKeyboard = &ble.KeyboardOptions{Strokes: strokes, At: *cywKeysAt, Every: *cywKeysEvery}
++		}
+ 		if *cywDNS != "" {
+ 			servers, err := parseIPv4List(*cywDNS)
+ 			if err != nil {
+@@ -2470,7 +2481,10 @@ func main() {
+ 				slog.String("peer", net.HardwareAddr(st.Peer[:]).String()),
+ 				slog.Bool("encrypted", st.Encrypted),
+ 				slog.Bool("paired", st.Paired),
+-				slog.Int("pending", st.Pending))
++				slog.Int("pending", st.Pending),
++				slog.Int("keys_sent", st.KeysSent),
++				slog.Int("keys", st.Keys),
++				slog.Int("failed", int(st.Failed)))
+ 		}
+ 	}
+ 	if bleCtrl != nil && !*quiet {
+diff --git a/internal/devices/ble/controller.go b/internal/devices/ble/controller.go
+index c82c1a0..d6e92ae 100644
+--- a/internal/devices/ble/controller.go
++++ b/internal/devices/ble/controller.go
+@@ -45,6 +45,8 @@ type Options struct {
+ 	// Seed seeds the controller's private PRNG. The global math/rand source is
+ 	// never used, so two runs with the same firmware and seed are identical.
+ 	Seed int64
++	// Keyboard: gala: the peer is a keyboard (keyboard.go).
++	Keyboard *KeyboardOptions
+ }
+ 
+ // Controller is the logical BLE controller behind the CYW43 HCI transport.
+@@ -81,6 +83,8 @@ type Controller struct {
+ 	pendingDisconnect []disconnectRequest
+ 	pendingUpdate     []uint16
+ 	pendingFeatures   []uint16
++
++	keyboard *keyboard // gala
+ }
+ 
+ type connection struct {
+@@ -100,6 +104,14 @@ type connection struct {
+ 
+ 	encrypted bool
+ 	paired    bool
++
++	// gala: the keyboard's: the host's address type, the connection's
++	// interval (1.25 ms) and start, and what is on its way.
++	ownType  byte
++	interval uint16
++	began    uint64
++	air      [][]byte
++	eventDue bool
+ }
+ 
+ type disconnectRequest struct {
+@@ -132,6 +144,9 @@ func New(c *rp2350.Chip, opts Options) *Controller {
+ 	ctrl.updateDeadline = c.AddDeadline(ctrl.updateComplete)
+ 	ctrl.featuresDeadline = c.AddDeadline(ctrl.remoteFeaturesComplete)
+ 	ctrl.probeDeadline = c.AddDeadline(ctrl.probeTick)
++	if opts.Keyboard != nil {
++		ctrl.keyboard = newKeyboard(ctrl, *opts.Keyboard)
++	}
+ 	c.AddResetHook(ctrl.Reset)
+ 	return ctrl
+ }
+@@ -161,6 +176,9 @@ func (c *Controller) resetState() {
+ 			d.Cancel()
+ 		}
+ 	}
++	if c.keyboard != nil {
++		c.keyboard.reset()
++	}
+ 	c.updateWake()
+ }
+ 
+@@ -181,6 +199,10 @@ type Status struct {
+ 	Role          byte
+ 	Encrypted     bool
+ 	Paired        bool
++	// gala: the keyboard's keys sent and in all, and why pairing or
++	// encryption last failed (SMP's reason or HCI's status).
++	KeysSent, Keys int
++	Failed         byte
+ }
+ 
+ func (c *Controller) primaryConn() *connection {
+@@ -195,6 +217,9 @@ func (c *Controller) primaryConn() *connection {
+ // Status reports the current controller state.
+ func (c *Controller) Status() Status {
+ 	s := Status{Address: c.addr, Pending: len(c.events), Connections: len(c.conns)}
++	if k := c.keyboard; k != nil {
++		s.KeysSent, s.Keys, s.Failed = k.next, len(k.opts.Strokes), k.failed
++	}
+ 	if conn := c.primaryConn(); conn != nil {
+ 		s.Connected = true
+ 		s.Peer = conn.peerAddr
+@@ -207,6 +232,9 @@ func (c *Controller) Status() Status {
+ 		} else if conn.central != nil {
+ 			s.Notifications = conn.central.notifications
+ 		}
++		if c.keyboard != nil && conn.smp != nil && conn.smp.failed != 0 {
++			s.Failed = conn.smp.failed
++		}
+ 	}
+ 	return s
+ }
+@@ -427,6 +455,9 @@ func (c *Controller) writeHCI(packetType byte, data []byte) {
+ }
+ 
+ func (c *Controller) command(opcode uint16, p []byte) {
++	if c.keyboard != nil && c.keyboard.command(opcode, p) {
++		return
++	}
+ 	switch opcode {
+ 	case opReset:
+ 		c.resetForCommand()
+@@ -516,6 +547,10 @@ func (c *Controller) command(opcode uint16, p []byte) {
+ 				c.queue(commandStatus(opcode, statusUnknownConnection))
+ 			} else {
+ 				c.queue(commandStatus(opcode, statusSuccess))
++				if c.keyboard != nil && len(p) >= 6 {
++					conn := c.conns[handle]
++					conn.interval = max(binary.LittleEndian.Uint16(p[4:]), 6)
++				}
+ 				c.pendingUpdate = append(c.pendingUpdate, handle)
+ 				if !c.updateDeadline.Live() {
+ 					c.updateDeadline.Schedule(c.chip.Cycles + 5*rp2350.CyclesPerMicrosecond)
+@@ -573,7 +608,9 @@ func (c *Controller) setScan(enable bool) {
+ 	c.scanning = enable
+ 	c.scanDeadline.Cancel()
+ 	if enable {
+-		c.sendAdvertisingReport()
++		if c.keyboard == nil { // gala: it comes after the command's answer
++			c.sendAdvertisingReport()
++		}
+ 		c.scanDeadline.Schedule(c.chip.Cycles + advInterval)
+ 	}
+ }
+@@ -587,6 +624,10 @@ func (c *Controller) scanTick() {
+ }
+ 
+ func (c *Controller) sendAdvertisingReport() {
++	if c.keyboard != nil {
++		c.keyboard.advertise()
++		return
++	}
+ 	adv := c.advData
+ 	if len(adv) == 0 {
+ 		adv = defaultAdvData()
+@@ -643,6 +684,9 @@ func (c *Controller) createConnection(p []byte) {
+ 	c.scanning = false
+ 	c.scanDeadline.Cancel()
+ 	c.queue(commandStatus(opLECreateConnection, statusSuccess))
++	if c.keyboard != nil && !c.keyboard.create(conn, p) {
++		return
++	}
+ 	c.connectDeadline.Schedule(c.chip.Cycles + 20*rp2350.CyclesPerMicrosecond)
+ }
+ 
+@@ -654,6 +698,9 @@ func (c *Controller) connectComplete() {
+ 	c.pendingOut = nil
+ 	c.conns[conn.handle] = conn
+ 	c.emitConnectionComplete(conn)
++	if c.keyboard != nil {
++		c.keyboard.connected(conn)
++	}
+ }
+ 
+ func (c *Controller) emitConnectionComplete(conn *connection) {
+@@ -664,7 +711,11 @@ func (c *Controller) emitConnectionComplete(conn *connection) {
+ 	data = append(data, conn.peerType)
+ 	a := reverse6(conn.peerAddr[:])
+ 	data = append(data, a[:]...)
+-	data = append(data, byte(defaultInterval), byte(defaultInterval>>8))
++	interval := defaultInterval
++	if conn.interval != 0 { // gala
++		interval = conn.interval
++	}
++	data = append(data, byte(interval), byte(interval>>8))
+ 	data = append(data, 0, 0)       // latency
+ 	data = append(data, 0xC8, 0x00) // supervision timeout 2 s
+ 	data = append(data, 0)          // master clock accuracy
+@@ -733,6 +784,9 @@ func (c *Controller) updateComplete() {
+ 			byte(defaultInterval), byte(defaultInterval >> 8),
+ 			0, 0,
+ 			0xC8, 0x00}
++		if interval := c.conns[handle].interval; interval != 0 { // gala
++			binary.LittleEndian.PutUint16(data[3:], interval)
++		}
+ 		c.queue(leMeta(leConnectionUpdateComplete, data))
+ 	}
+ }
+@@ -782,6 +836,10 @@ func (c *Controller) startEncryption(opcode uint16, p []byte) {
+ 	}
+ 	c.queue(commandStatus(opcode, statusSuccess))
+ 	wireLTK := p[12:28]
++	if c.keyboard != nil {
++		c.keyboard.encrypt(conn, reverseBytes(wireLTK))
++		return
++	}
+ 	if conn.smp != nil && conn.smp.hasLTK {
+ 		internal := reverseBytes(wireLTK)
+ 		if !bytes.Equal(internal, conn.smp.ltk[:]) {
+@@ -900,7 +958,11 @@ func (c *Controller) processL2CAP(conn *connection) {
+ 		conn.l2buf = conn.l2buf[4+n:]
+ 		switch cid {
+ 		case attCID:
+-			if conn.role == hciRoleCentral && conn.peer != nil {
++			if conn.role == hciRoleCentral && conn.peer != nil && c.keyboard != nil {
++				if resp := conn.peer.att(payload); resp != nil {
++					c.sendL2CAP(conn, attCID, resp)
++				}
++			} else if conn.role == hciRoleCentral && conn.peer != nil {
+ 				resp, notify := conn.peer.handleATT(payload)
+ 				if resp != nil {
+ 					c.sendL2CAP(conn, attCID, resp)
+@@ -927,6 +989,10 @@ func (c *Controller) sendL2CAP(conn *connection, cid uint16, payload []byte) {
+ 	if conn == nil {
+ 		return
+ 	}
++	if c.keyboard != nil {
++		c.keyboard.send(conn, cid, payload)
++		return
++	}
+ 	c.queue(aclPacket(conn.handle, l2cap(cid, payload)))
+ }
+ 
+diff --git a/internal/devices/ble/keyboard.go b/internal/devices/ble/keyboard.go
+new file mode 100644
+index 0000000..610d850
+--- /dev/null
++++ b/internal/devices/ble/keyboard.go
+@@ -0,0 +1,554 @@
++package ble
++
++// A Bluetooth LE keyboard as the virtual peer, for gala micro: HID over GATT
++// 1.0 behind LE Secure Connections (Just Works), typing a given text. It is
++// strict where a real one is: its reports are for an encrypted link only, it
++// answers at connection events, and what it says comes in link-layer pieces
++// of 27 bytes. Written from the Bluetooth Core Specification 5.4, the HID
++// Service 1.0 and USB HID 1.11's usage tables.
++
++import (
++	"bytes"
++	"crypto/ecdh"
++	"encoding/binary"
++	"fmt"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++// KeyboardOptions make the peer a keyboard.
++type KeyboardOptions struct {
++	Strokes []Stroke
++	// At is the earliest time of the first key, from the board's start;
++	// none is sent before the host has asked for reports.
++	At time.Duration
++	// Every is from one key's press to the next one's; it is held for half
++	// of that.
++	Every time.Duration
++}
++
++// Stroke is a key pressed and released, or (Usage 0) a pause.
++type Stroke struct {
++	Modifiers byte
++	Usage     byte
++	Wait      time.Duration
++}
++
++const (
++	keyCtrl  byte = 0x01
++	keyShift byte = 0x02
++	keyAlt   byte = 0x04
++)
++
++var namedKeys = map[string]byte{
++	"enter": 0x28, "esc": 0x29, "backspace": 0x2a, "tab": 0x2b,
++	"f1": 0x3a, "f2": 0x3b, "f3": 0x3c, "f4": 0x3d, "f5": 0x3e, "f6": 0x3f,
++	"f7": 0x40, "f8": 0x41, "f9": 0x42, "f10": 0x43, "f11": 0x44, "f12": 0x45,
++	"caps": 0x39, "insert": 0x49, "home": 0x4a, "pageup": 0x4b, "delete": 0x4c,
++	"end": 0x4d, "pagedown": 0x4e, "right": 0x4f, "left": 0x50, "down": 0x51, "up": 0x52,
++}
++
++// keyFor is the US layout: the key and whether Shift is held.
++func keyFor(r rune) (byte, bool) {
++	switch {
++	case r >= 'a' && r <= 'z':
++		return byte(r-'a') + 4, false
++	case r >= 'A' && r <= 'Z':
++		return byte(r-'A') + 4, true
++	}
++	const from = 0x1e // the key 1, and those after it
++	plain := "1234567890\n\x1b\b\t -=[]\\\x00;'`,./"
++	shifted := "!@#$%^&*()\x00\x00\x00\x00\x00_+{}|\x00:\"~<>?"
++	if i := strings.IndexRune(plain, r); i >= 0 && r != 0 {
++		return from + byte(i), false
++	}
++	if i := strings.IndexRune(shifted, r); i >= 0 && r != 0 {
++		return from + byte(i), true
++	}
++	return 0, false
++}
++
++// ParseKeys reads a text to type on a US keyboard. In braces: {enter},
++// {esc}, {up}, {f1} and the like, with modifiers ({ctrl+s}, {alt+f}), and a
++// pause ({wait 500ms}). {{} is a brace; a line's end is Enter.
++func ParseKeys(text string) ([]Stroke, error) {
++	var out []Stroke
++	for text != "" {
++		r := []rune(text)[0]
++		name := string(r)
++		text = text[len(name):]
++		if r == '{' {
++			end := strings.IndexByte(text, '}')
++			if end < 0 {
++				return nil, fmt.Errorf("no } after {%s", text)
++			}
++			name, text = text[:end], text[end+1:]
++			if wait, ok := strings.CutPrefix(name, "wait "); ok {
++				d, err := time.ParseDuration(wait)
++				if err != nil {
++					return nil, err
++				}
++				out = append(out, Stroke{Wait: d})
++				continue
++			}
++		}
++		var s Stroke
++		for {
++			if rest, ok := strings.CutPrefix(name, "ctrl+"); ok {
++				s.Modifiers, name = s.Modifiers|keyCtrl, rest
++			} else if rest, ok := strings.CutPrefix(name, "alt+"); ok {
++				s.Modifiers, name = s.Modifiers|keyAlt, rest
++			} else if rest, ok := strings.CutPrefix(name, "shift+"); ok {
++				s.Modifiers, name = s.Modifiers|keyShift, rest
++			} else {
++				break
++			}
++		}
++		s.Usage = namedKeys[name]
++		if one := []rune(name); s.Usage == 0 && len(one) == 1 {
++			usage, shift := keyFor(one[0])
++			s.Usage = usage
++			if shift {
++				s.Modifiers |= keyShift
++			}
++		}
++		if s.Usage == 0 {
++			return nil, fmt.Errorf("no key gives %q", name)
++		}
++		out = append(out, s)
++	}
++	return out, nil
++}
++
++// The keyboard's attributes.
++const (
++	kbReportMap    uint16 = 0x0023
++	kbProtocol     uint16 = 0x0025
++	kbInput        uint16 = 0x0029
++	kbInputCCCD    uint16 = 0x002a
++	kbOutput       uint16 = 0x002d
++	kbMedia        uint16 = 0x0030
++	kbMediaCCCD    uint16 = 0x0031
++	kbBootIn       uint16 = 0x0034
++	kbBootInCCCD   uint16 = 0x0035
++	kbBootOut      uint16 = 0x0037
++	kbControlPoint uint16 = 0x0039
++	kbBatteryCCCD  uint16 = 0x0043
++
++	signalCID uint16 = 0x0005
++	// pieceLen is what a link-layer packet carries without the length
++	// extension.
++	pieceLen = 27
++	// piecesPerEvent go over in one connection event.
++	piecesPerEvent = 4
++	curveTime      = 40 * 1000 * rp2350.CyclesPerMicrosecond
++
++	opLECreateConnectionCancel uint16 = 0x200E
++	opLELocalP256              uint16 = 0x2025
++	opLEGenerateDHKey          uint16 = 0x2026
++
++	leLocalP256Complete byte = 0x08
++	leDHKeyComplete     byte = 0x09
++
++	statusPINOrKeyMissing byte = 0x06
++)
++
++// Report 1 is the keyboard's (8 modifiers, a byte, six keys; five lights
++// out), report 2 the media keys'.
++var kbReportMapValue = []byte{
++	0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
++	0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
++	0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
++	0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x95, 0x05, 0x75, 0x01, 0x91, 0x02,
++	0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
++	0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65, 0x95, 0x06, 0x75, 0x08, 0x81, 0x00,
++	0xc0,
++	0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02,
++	0x15, 0x00, 0x26, 0xff, 0x03, 0x19, 0x00, 0x2a, 0xff, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
++	0xc0,
++}
++
++type task struct {
++	at  uint64
++	run func()
++}
++
++// keyboard is what the peer keeps from one connection to the next.
++type keyboard struct {
++	c    *Controller
++	opts KeyboardOptions
++	// The bond.
++	ltk    [16]byte
++	bonded bool
++	// Strokes sent.
++	next int
++	// The connection it types on.
++	typing *connection
++	failed byte
++
++	// Scanning, as the host asked for it.
++	active, once, reported bool
++	randomAddr             [6]byte
++	curve                  *ecdh.PrivateKey
++
++	tasks    []task
++	deadline *rp2350.Deadline
++}
++
++func newKeyboard(c *Controller, opts KeyboardOptions) *keyboard {
++	k := &keyboard{c: c, opts: opts}
++	k.deadline = c.chip.AddDeadline(k.tick)
++	return k
++}
++
++// reset is the controller's, not the keyboard's: that keeps its bond.
++func (k *keyboard) reset() {
++	k.tasks, k.typing, k.curve = nil, nil, nil
++	k.active, k.once, k.reported = false, false, false
++	k.deadline.Cancel()
++}
++
++func cycles(d time.Duration) uint64 {
++	return uint64(d.Microseconds()) * rp2350.CyclesPerMicrosecond
++}
++
++func (k *keyboard) at(at uint64, run func()) {
++	i := len(k.tasks)
++	for i > 0 && k.tasks[i-1].at > at {
++		i--
++	}
++	k.tasks = slices.Insert(k.tasks, i, task{at, run})
++	k.deadline.Schedule(k.tasks[0].at)
++}
++
++func (k *keyboard) after(delay uint64, run func()) { k.at(k.c.chip.Cycles+delay, run) }
++
++func (k *keyboard) tick() {
++	for len(k.tasks) > 0 && k.tasks[0].at <= k.c.chip.Cycles {
++		run := k.tasks[0].run
++		k.tasks = k.tasks[1:]
++		run()
++	}
++	if len(k.tasks) > 0 {
++		k.deadline.Schedule(k.tasks[0].at)
++	}
++}
++
++// ---- the controller's part ----
++
++// command does what the controller has beyond the other peers' needs.
++func (k *keyboard) command(opcode uint16, p []byte) bool {
++	c := k.c
++	switch {
++	case opcode == opLESetScanParams && len(p) >= 7:
++		k.active = p[0] == 1
++	case opcode == opLESetScanEnable && len(p) >= 2:
++		k.once, k.reported = p[1] == 1, false
++	case opcode == opLESetRandomAddress && len(p) >= 6:
++		k.randomAddr = reverse6(p[:6])
++	case opcode == opReadLocalSupportedCommands:
++		all := supportedCommands()
++		all[34] |= 1<<1 | 1<<2 // the two of P-256
++		c.complete(opcode, append([]byte{statusSuccess}, all...)...)
++		return true
++	case opcode == opLECreateConnectionCancel:
++		conn := c.pendingOut
++		if conn == nil {
++			c.complete(opcode, statusCommandDisallowed)
++			return true
++		}
++		c.pendingOut = nil
++		c.connectDeadline.Cancel()
++		c.complete(opcode, statusSuccess)
++		data := make([]byte, 18)
++		data[0] = statusUnknownConnection
++		c.queue(leMeta(leConnectionComplete, data))
++		return true
++	case opcode == opLELocalP256:
++		c.queue(commandStatus(opcode, statusSuccess))
++		k.after(curveTime, func() {
++			priv, pub := generateP256(c.rng)
++			k.curve = priv
++			data := append([]byte{statusSuccess}, reverseBytes(pub[:32])...)
++			c.queue(leMeta(leLocalP256Complete, append(data, reverseBytes(pub[32:])...)))
++		})
++		return true
++	case opcode == opLEGenerateDHKey:
++		if len(p) < 64 || k.curve == nil {
++			c.queue(commandStatus(opcode, statusCommandDisallowed))
++			return true
++		}
++		c.queue(commandStatus(opcode, statusSuccess))
++		pub, err := parseP256(reverseBytes(p[:32]), reverseBytes(p[32:64]))
++		k.after(curveTime, func() {
++			data := make([]byte, 33)
++			data[0] = statusInvalidParams
++			if err == nil {
++				if key, err := k.curve.ECDH(pub); err == nil {
++					data = append([]byte{statusSuccess}, reverseBytes(key)...)
++				}
++			}
++			c.queue(leMeta(leDHKeyComplete, data))
++		})
++		return true
++	}
++	return false
++}
++
++// advertise reports the keyboard, while no one is connected to it: a
++// keyboard in pairing mode, whose name is in its scan response.
++func (k *keyboard) advertise() {
++	c := k.c
++	if len(c.conns) > 0 || k.once && k.reported {
++		return
++	}
++	k.reported = true
++	report := func(kind byte, adv []byte) {
++		a := reverse6(c.addr[:])
++		data := append([]byte{1, kind, 1}, a[:]...) // a random address
++		data = append(append(data, byte(len(adv))), adv...)
++		c.queue(leMeta(leAdvertisingReport, append(data, byte(0xC0+c.rng.Intn(16)))))
++	}
++	report(0, []byte{
++		2, 0x01, 0x05, // limited discoverable, LE alone
++		3, 0x19, 0xc1, 0x03, // appearance: a keyboard
++		3, 0x03, 0x12, 0x18, // the HID service
++	})
++	if k.active {
++		name := "Emulated Keyboard"
++		report(4, append([]byte{byte(len(name) + 1), 0x09}, name...))
++	}
++}
++
++// create fills a connection in from the host's command; false: nobody has
++// that address, and it waits.
++func (k *keyboard) create(conn *connection, p []byte) bool {
++	conn.peer = newKeyboardPeer(k, conn)
++	conn.smp.authReq |= 1 // it bonds
++	conn.ownType = p[12] & 1
++	conn.interval = defaultInterval
++	if len(p) >= 17 {
++		conn.interval = max(binary.LittleEndian.Uint16(p[15:]), 6)
++	}
++	return conn.peerAddr == k.c.addr && conn.peerType == 1
++}
++
++// connected: like many keyboards it asks for encryption at once.
++func (k *keyboard) connected(conn *connection) {
++	conn.began = k.c.chip.Cycles
++	conn.smp.send([]byte{smpSecurityRequest, conn.smp.authReq})
++}
++
++// encrypt answers HCI_LE_Enable_Encryption: with the key just made, or the
++// bond's.
++func (k *keyboard) encrypt(conn *connection, key []byte) {
++	want, have := conn.smp.ltk, conn.smp.hasLTK
++	if !have {
++		want, have = k.ltk, k.bonded
++	}
++	switch {
++	case !have:
++		k.failed = statusPINOrKeyMissing
++		k.c.encryptionResult(conn, statusPINOrKeyMissing, false)
++	case !bytes.Equal(key, want[:]):
++		k.failed = statusAuthenticationFailure
++		k.c.encryptionResult(conn, statusAuthenticationFailure, false)
++	default:
++		k.ltk, k.bonded = want, true
++		k.c.encryptionResult(conn, statusSuccess, true)
++		conn.paired = true
++	}
++}
++
++// send gives a message to the air: its pieces come to the host at the
++// connection's next events.
++func (k *keyboard) send(conn *connection, cid uint16, payload []byte) {
++	frame := l2cap(cid, payload)
++	flag := uint16(0x2000)
++	for len(frame) > 0 {
++		n := min(len(frame), pieceLen)
++		piece := aclPacket(conn.handle, frame[:n])
++		binary.LittleEndian.PutUint16(piece[1:], conn.handle|flag)
++		conn.air = append(conn.air, piece)
++		frame, flag = frame[n:], 0x1000
++	}
++	k.event(conn)
++}
++
++func (k *keyboard) event(conn *connection) {
++	if conn.eventDue || len(conn.air) == 0 {
++		return
++	}
++	conn.eventDue = true
++	interval := uint64(conn.interval) * 1250 * rp2350.CyclesPerMicrosecond
++	since := k.c.chip.Cycles - conn.began
++	k.at(conn.began+(since/interval+1)*interval, func() {
++		if k.c.conns[conn.handle] != conn {
++			return
++		}
++		n := min(len(conn.air), piecesPerEvent)
++		for _, piece := range conn.air[:n] {
++			k.c.queue(piece)
++		}
++		conn.air, conn.eventDue = conn.air[n:], false
++		k.event(conn)
++	})
++}
++
++// ---- the keyboard's part ----
++
++func newKeyboardPeer(k *keyboard, conn *connection) *peer {
++	p := &peer{mtu: defaultMTU, battery: 87, cccd: make(map[uint16]uint16), keyboard: k, conn: conn}
++	p.ends = map[uint16]uint16{0x0001: 0x0005, 0x0020: kbControlPoint, 0x0040: kbBatteryCCCD}
++	const read, readWrite, notify, quiet = 0x02, 0x0e, 0x12, 0x04
++
++	p.addService(0x0001, 0x1800)
++	p.addCharDecl(0x0002, 0x0003, 0x2A00, read)
++	p.addAttr(0x0003, 0x2A00, []byte("Emulated Keyboard"), true, false)
++	p.addCharDecl(0x0004, 0x0005, 0x2A01, read)
++	p.addAttr(0x0005, 0x2A01, []byte{0xc1, 0x03}, true, false)
++
++	p.addService(0x0020, 0x1812)
++	p.addCharDecl(0x0022, kbReportMap, 0x2A4B, read)
++	p.addAttr(kbReportMap, 0x2A4B, kbReportMapValue, true, false)
++	p.addCharDecl(0x0024, kbProtocol, 0x2A4E, 0x06)
++	p.addAttr(kbProtocol, 0x2A4E, []byte{1}, true, true)
++	p.addCharDecl(0x0026, 0x0027, 0x2A4A, read)
++	p.addAttr(0x0027, 0x2A4A, []byte{0x11, 0x01, 0, 0x02}, true, false)
++	reference := func(handle uint16, id, kind byte) {
++		p.addAttr(handle, 0x2908, []byte{id, kind}, true, false)
++	}
++	p.addCharDecl(0x0028, kbInput, 0x2A4D, notify)
++	p.addAttr(kbInput, 0x2A4D, make([]byte, 8), true, false)
++	p.addCCCD(kbInputCCCD)
++	reference(0x002b, 1, 1)
++	p.addCharDecl(0x002c, kbOutput, 0x2A4D, readWrite)
++	p.addAttr(kbOutput, 0x2A4D, []byte{0}, true, true)
++	reference(0x002e, 1, 2)
++	p.addCharDecl(0x002f, kbMedia, 0x2A4D, notify)
++	p.addAttr(kbMedia, 0x2A4D, []byte{0, 0}, true, false)
++	p.addCCCD(kbMediaCCCD)
++	reference(0x0032, 2, 1)
++	p.addCharDecl(0x0033, kbBootIn, 0x2A22, notify)
++	p.addAttr(kbBootIn, 0x2A22, make([]byte, 8), true, false)
++	p.addCCCD(kbBootInCCCD)
++	p.addCharDecl(0x0036, kbBootOut, 0x2A32, readWrite)
++	p.addAttr(kbBootOut, 0x2A32, []byte{0}, true, true)
++	p.addCharDecl(0x0038, kbControlPoint, 0x2A4C, quiet)
++	p.addAttr(kbControlPoint, 0x2A4C, []byte{0}, false, true)
++
++	p.addService(0x0040, 0x180F)
++	p.addCharDecl(0x0041, 0x0042, 0x2A19, notify)
++	p.addAttr(0x0042, 0x2A19, []byte{p.battery}, true, false)
++	p.addCCCD(kbBatteryCCCD)
++	return p
++}
++
++// secret says what may only be read or written over an encrypted link: the
++// HID service's values, not what there is to be found.
++func (p *peer) secret(a *peerAttr) bool {
++	return a.handle >= 0x0020 && a.typ != gattPrimaryServiceUUID && a.typ != gattCharacteristicUUID
++}
++
++// refuses is the error for a request the link is not good enough for.
++func (p *peer) refuses(req []byte) []byte {
++	if p.conn.encrypted || len(req) < 3 {
++		return nil
++	}
++	reason := attErrInsufficientAuth
++	if p.keyboard.bonded {
++		reason = attErrInsufficientEncrypt
++	}
++	switch req[0] {
++	case attReadReq, attReadBlobReq, attWriteReq, attPrepareWriteReq, attReadMultipleReq, attWriteCommand:
++		handle := binary.LittleEndian.Uint16(req[1:])
++		if a := p.findAttr(handle); a != nil && p.secret(a) {
++			return p.errorRsp(req[0], handle, reason)
++		}
++	case attReadByTypeReq:
++		if len(req) != 7 {
++			return nil
++		}
++		start, end := binary.LittleEndian.Uint16(req[1:]), binary.LittleEndian.Uint16(req[3:])
++		for i := range p.attrs {
++			a := &p.attrs[i]
++			if a.handle >= start && a.handle <= end && a.typ == binary.LittleEndian.Uint16(req[5:]) {
++				if p.secret(a) {
++					return p.errorRsp(req[0], a.handle, reason)
++				}
++				return nil
++			}
++		}
++	}
++	return nil
++}
++
++// att answers a request; nil: there is no answer.
++func (p *peer) att(req []byte) []byte {
++	if refusal := p.refuses(req); refusal != nil {
++		if req[0] == attWriteCommand {
++			return nil
++		}
++		return refusal
++	}
++	rsp, _ := p.handleATT(req)
++	return rsp
++}
++
++func (p *peer) writeKeyboard(a *peerAttr, offset int, data []byte) byte {
++	if offset != 0 || len(data) != len(a.value) {
++		return 0x0d // an invalid length
++	}
++	copy(a.value, data)
++	if a.handle == kbInputCCCD {
++		if data[0]&1 != 0 {
++			p.keyboard.start(p.conn)
++		} else {
++			p.keyboard.typing = nil
++		}
++	}
++	return 0
++}
++
++// start types what is left of the text. The first time it also asks for the
++// connection times keyboards like.
++func (k *keyboard) start(conn *connection) {
++	if k.typing == conn {
++		return
++	}
++	k.typing = conn
++	k.send(conn, signalCID, []byte{0x12, 1, 8, 0, 12, 0, 12, 0, 20, 0, 0x2c, 0x01})
++	k.stroke(conn, max(cycles(k.opts.At), k.c.chip.Cycles+cycles(100*time.Millisecond)))
++}
++
++func (k *keyboard) stroke(conn *connection, at uint64) {
++	if k.next >= len(k.opts.Strokes) {
++		return
++	}
++	s := k.opts.Strokes[k.next]
++	if s.Usage == 0 {
++		k.next++
++		k.stroke(conn, at+cycles(s.Wait))
++		return
++	}
++	report := func(modifiers, usage byte) {
++		pdu := []byte{attHandleValueNotify, byte(kbInput), byte(kbInput >> 8), modifiers, 0, usage, 0, 0, 0, 0, 0}
++		k.send(conn, attCID, pdu)
++	}
++	k.at(at, func() {
++		if k.typing != conn || k.c.conns[conn.handle] != conn {
++			return
++		}
++		report(s.Modifiers, s.Usage)
++		k.next++
++		k.after(cycles(k.opts.Every)/2, func() {
++			if k.typing == conn && k.c.conns[conn.handle] == conn {
++				report(0, 0)
++			}
++		})
++		k.stroke(conn, at+cycles(k.opts.Every))
++	})
++}
+diff --git a/internal/devices/ble/keyboard_test.go b/internal/devices/ble/keyboard_test.go
+new file mode 100644
+index 0000000..233da1b
+--- /dev/null
++++ b/internal/devices/ble/keyboard_test.go
+@@ -0,0 +1,271 @@
++package ble
++
++import (
++	"bytes"
++	"encoding/binary"
++	"testing"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++func TestParseKeys(t *testing.T) {
++	got, err := ParseKeys("aB1!\n{ctrl+s}{up}{wait 5ms}{{}/")
++	want := []Stroke{
++		{0, 4, 0}, {keyShift, 5, 0}, {0, 0x1e, 0}, {keyShift, 0x1e, 0}, {0, 0x28, 0},
++		{keyCtrl, 0x16, 0}, {0, 0x52, 0}, {0, 0, 5 * time.Millisecond}, {keyShift, 0x2f, 0}, {0, 0x38, 0},
++	}
++	if err != nil || len(got) != len(want) {
++		t.Fatalf("%v, %v", got, err)
++	}
++	for i := range want {
++		if got[i] != want[i] {
++			t.Fatalf("stroke %d is %v, not %v", i, got[i], want[i])
++		}
++	}
++	for _, bad := range []string{"é", "{nothing}", "{up"} {
++		if _, err := ParseKeys(bad); err == nil {
++			t.Fatalf("%q was taken", bad)
++		}
++	}
++}
++
++// kbHost is a host in few words.
++type kbHost struct {
++	t    *testing.T
++	c    *Controller
++	l2   []byte
++	ltk  [16]byte
++	acls int
++}
++
++// next runs the board's time on to the next packet but Number Of Completed
++// Packets.
++func (h *kbHost) next() []byte {
++	h.t.Helper()
++	for range 20000 {
++		for pkt := h.c.popEvent(); pkt != nil; pkt = h.c.popEvent() {
++			if pkt[0] != packetEvent || pkt[1] != evtNumberOfCompletedPacket {
++				return pkt
++			}
++		}
++		h.c.chip.Cycles += 100 * rp2350.CyclesPerMicrosecond
++		if h.c.scanDeadline.Live() && h.c.scanning {
++			h.c.scanTick()
++		}
++		if h.c.pendingOut != nil && h.c.connectDeadline.Live() {
++			h.c.connectComplete()
++		}
++		h.c.keyboard.tick()
++	}
++	h.t.Fatal("silence")
++	return nil
++}
++
++func (h *kbHost) command(op uint16, params ...byte) {
++	h.c.writeHCI(packetCommand, append([]byte{byte(op), byte(op >> 8), byte(len(params))}, params...))
++}
++
++func (h *kbHost) meta(sub byte) []byte {
++	h.t.Helper()
++	for {
++		if p := h.next(); p[0] == packetEvent && p[1] == evtLEMeta && p[3] == sub {
++			return p[4:]
++		}
++	}
++}
++
++func (h *kbHost) send(cid uint16, pdu ...byte) {
++	h.c.writeHCI(packetACL, aclPacket(connHandle, l2cap(cid, pdu))[1:])
++}
++
++// message is the next whole one on that channel.
++func (h *kbHost) message(want uint16) []byte {
++	h.t.Helper()
++	for {
++		p := h.next()
++		if p[0] != packetACL {
++			continue
++		}
++		if len(p)-5 > pieceLen {
++			h.t.Fatalf("a piece of %d bytes", len(p)-5)
++		}
++		if p[2]>>4 == 2 {
++			h.l2, h.acls = nil, 0
++		}
++		h.l2 = append(h.l2, p[5:]...)
++		h.acls++
++		if len(h.l2) >= 4 && len(h.l2) == 4+int(binary.LittleEndian.Uint16(h.l2)) &&
++			binary.LittleEndian.Uint16(h.l2[2:]) == want {
++			return h.l2[4:]
++		}
++	}
++}
++
++func (h *kbHost) att(pdu ...byte) []byte {
++	h.t.Helper()
++	h.send(attCID, pdu...)
++	return h.message(attCID)
++}
++
++func (h *kbHost) connect() {
++	h.t.Helper()
++	h.command(opLECreateConnection, append(append([]byte{0x60, 0, 0x30, 0, 0, 1}, reversed6(h.c.addr)...),
++		0, 12, 0, 12, 0, 0, 0, 200, 0, 0, 0, 0, 0)...)
++	if p := h.meta(leConnectionComplete); p[0] != 0 || p[11] != 12 {
++		h.t.Fatalf("connection: % x", p)
++	}
++	if p := h.message(smCID); !bytes.Equal(p, []byte{smpSecurityRequest, 9}) {
++		h.t.Fatalf("not a security request: % x", p)
++	}
++}
++
++func reversed6(a [6]byte) []byte { r := reverse6(a[:]); return r[:] }
++
++func (h *kbHost) encrypt(key [16]byte) byte {
++	h.t.Helper()
++	h.command(opLEStartEncryption, append([]byte{byte(connHandle), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, reverseBytes(key[:])...)...)
++	for {
++		if p := h.next(); p[0] == packetEvent && p[1] == evtEncryptionChange {
++			return p[3]
++		}
++	}
++}
++
++func (h *kbHost) pair() {
++	t := h.t
++	t.Helper()
++	pair := []byte{smpPairingRequest, 3, 0, 9, 16, 0, 0}
++	h.send(smCID, pair...)
++	answer := append([]byte(nil), h.message(smCID)...)
++	if !bytes.Equal(answer, []byte{smpPairingResponse, 3, 0, 9, 16, 0, 0}) {
++		t.Fatalf("pairing response % x", answer)
++	}
++	h.command(opLELocalP256)
++	ours := h.meta(leLocalP256Complete)
++	h.send(smCID, append([]byte{smpPairingPublicKey}, ours[1:65]...)...)
++	theirs := append([]byte(nil), h.message(smCID)...)
++	if h.acls != 3 {
++		t.Fatalf("a public key in %d pieces", h.acls)
++	}
++	confirm := append([]byte(nil), h.message(smCID)...)
++	na := bytes.Repeat([]byte{7}, 16)
++	h.send(smCID, append([]byte{smpPairingRandom}, na...)...)
++	random := append([]byte(nil), h.message(smCID)...)
++	nb := reverseBytes(random[1:])
++	pka, pkb := reverseBytes(ours[1:33]), reverseBytes(theirs[1:33])
++	if want := smpF4(pkb, pka, nb, 0); !bytes.Equal(reverseBytes(confirm[1:]), want[:]) {
++		t.Fatal("the confirm value")
++	}
++	h.command(opLEGenerateDHKey, theirs[1:65]...)
++	key := h.meta(leDHKeyComplete)
++	if key[0] != 0 {
++		t.Fatalf("no DHKey: % x", key)
++	}
++	a := append([]byte{0}, h.c.hostAddr[:]...)
++	b := append([]byte{1}, h.c.addr[:]...)
++	mac, ltk := smpF5(reverseBytes(key[1:33]), na, nb, a, b)
++	zero := make([]byte, 16)
++	ea := smpF6(mac[:], na, nb, zero, smpIOcap(pair), a, b)
++	h.send(smCID, append([]byte{smpPairingDHKeyCheck}, reverseBytes(ea[:])...)...)
++	check := h.message(smCID)
++	if eb := smpF6(mac[:], nb, na, zero, smpIOcap(answer), b, a); check[0] != smpPairingDHKeyCheck ||
++		!bytes.Equal(reverseBytes(check[1:]), eb[:]) {
++		t.Fatalf("the check: % x", check)
++	}
++	h.ltk = ltk
++}
++
++func (h *kbHost) reads(n int) (out []byte) {
++	h.t.Helper()
++	for range n {
++		p := h.message(attCID)
++		if p[0] != attHandleValueNotify || p[1] != byte(kbInput) || len(p) != 11 {
++			h.t.Fatalf("not a report: % x", p)
++		}
++		out = append(out, p[3], p[5])
++	}
++	return out
++}
++
++func TestKeyboard(t *testing.T) {
++	strokes, _ := ParseKeys("aB{enter}")
++	c := New(rp2350.New(), Options{
++		HostWake: -1, Address: [6]byte{0xC0, 0xDE, 0x12, 0x34, 0x56, 0x78}, Seed: 42,
++		Keyboard: &KeyboardOptions{Strokes: strokes, Every: 60 * time.Millisecond},
++	})
++	h := &kbHost{t: t, c: c}
++	h.command(opReset)
++	h.command(opLESetScanParams, 1, 0x60, 0, 0x30, 0, 0, 0)
++	h.command(opLESetScanEnable, 1, 1)
++	if p := h.meta(leAdvertisingReport); p[2] != 1 || !bytes.Contains(p, []byte{3, 0x19, 0xc1, 3, 3, 3, 0x12, 0x18}) {
++		t.Fatalf("advertisement % x", p)
++	}
++	if p := h.meta(leAdvertisingReport); p[1] != 4 || !bytes.Contains(p, []byte("Emulated Keyboard")) {
++		t.Fatalf("scan response % x", p)
++	}
++	h.connect()
++	read := []byte{attReadReq, byte(kbReportMap), 0}
++	if p := h.att(read...); p[0] != attErrorResponse || p[4] != attErrInsufficientAuth {
++		t.Fatalf("the report map without encryption: % x", p)
++	}
++	if status := h.encrypt([16]byte{1}); status != statusPINOrKeyMissing {
++		t.Fatalf("encryption without a key: %#x", status)
++	}
++	h.pair()
++	if status := h.encrypt([16]byte{1}); status != statusAuthenticationFailure {
++		t.Fatalf("encryption with a wrong key: %#x", status)
++	}
++	if status := h.encrypt(h.ltk); status != 0 {
++		t.Fatalf("encryption: %#x", status)
++	}
++	var reportMap []byte
++	for {
++		p := h.att(attReadBlobReq, byte(kbReportMap), 0, byte(len(reportMap)), 0)
++		reportMap = append(reportMap, p[1:]...)
++		if len(p) < 23 {
++			break
++		}
++	}
++	if !bytes.Equal(reportMap, kbReportMapValue) {
++		t.Fatalf("report map % x", reportMap)
++	}
++	subscribe := []byte{attWriteReq, byte(kbInputCCCD), 0, 1, 0}
++	if p := h.att(subscribe...); p[0] != attWriteRsp {
++		t.Fatalf("subscribing: % x", p)
++	}
++	// Two of the three keys, then the link goes and comes back.
++	if got := h.reads(4); !bytes.Equal(got, []byte{0, 4, 0, 0, keyShift, 5, 0, 0}) {
++		t.Fatalf("keys % x", got)
++	}
++	h.command(opDisconnect, byte(connHandle), 0, 0x13)
++	c.disconnectComplete()
++	h.connect()
++	if p := h.att(read...); p[4] != attErrInsufficientEncrypt {
++		t.Fatalf("the report map with a bond, without encryption: % x", p)
++	}
++	if status := h.encrypt(h.ltk); status != 0 {
++		t.Fatalf("encryption with the bond's key: %#x", status)
++	}
++	h.att(subscribe...)
++	if got := h.reads(2); !bytes.Equal(got, []byte{0, 0x28, 0, 0}) {
++		t.Fatalf("keys % x", got)
++	}
++	if s := c.Status(); s.KeysSent != 3 || s.Keys != 3 || !s.Encrypted {
++		t.Fatalf("%+v", s)
++	}
++}
++
++// Nobody has the address: the connection waits until it is cancelled.
++func TestKeyboardCancel(t *testing.T) {
++	c := New(rp2350.New(), Options{HostWake: -1, Seed: 1, Address: [6]byte{0xC0}, Keyboard: &KeyboardOptions{}})
++	h := &kbHost{t: t, c: c}
++	h.command(opLECreateConnection, make([]byte, 25)...)
++	if c.connectDeadline.Live() {
++		t.Fatal("connected to nobody")
++	}
++	h.command(opLECreateConnectionCancel)
++	if p := h.meta(leConnectionComplete); p[0] != statusUnknownConnection {
++		t.Fatalf("% x", p)
++	}
++}
+diff --git a/internal/devices/ble/peer.go b/internal/devices/ble/peer.go
+index ce760e1..57faec7 100644
+--- a/internal/devices/ble/peer.go
++++ b/internal/devices/ble/peer.go
+@@ -60,6 +60,11 @@ type peer struct {
+ 	attrs        []peerAttr
+ 	cccd         map[uint16]uint16
+ 	prepared     []preparedWrite
++
++	// gala: where each service ends; the keyboard's.
++	ends     map[uint16]uint16
++	keyboard *keyboard
++	conn     *connection
+ }
+ 
+ func newPeer() *peer {
+@@ -68,6 +73,7 @@ func newPeer() *peer {
+ 		temperature: 2345,
+ 		battery:     87,
+ 		cccd:        make(map[uint16]uint16),
++		ends:        serviceEnds,
+ 	}
+ 	p.buildAttrs()
+ 	return p
+@@ -141,6 +147,9 @@ func (p *peer) findAttr(handle uint16) *peerAttr {
+ }
+ 
+ func (p *peer) value(a *peerAttr) []byte {
++	if p.keyboard != nil {
++		return a.value
++	}
+ 	switch a.handle {
+ 	case charValueHandle:
+ 		v := make([]byte, 2)
+@@ -221,7 +230,7 @@ func (p *peer) handleATT(req []byte) ([]byte, bool) {
+ 			if a.handle < start || a.handle > end || a.typ != typ || !bytes.Equal(a.value, value) {
+ 				continue
+ 			}
+-			groupEnd := serviceEnds[a.handle]
++			groupEnd := p.ends[a.handle]
+ 			if groupEnd == 0 {
+ 				groupEnd = a.handle
+ 			}
+@@ -261,7 +270,7 @@ func (p *peer) handleATT(req []byte) ([]byte, bool) {
+ 			if len(rsp)+entryLen > int(p.mtu)-1 {
+ 				break
+ 			}
+-			groupEnd := serviceEnds[a.handle]
++			groupEnd := p.ends[a.handle]
+ 			if groupEnd == 0 {
+ 				groupEnd = a.handle
+ 			}
+@@ -473,6 +482,9 @@ func (p *peer) writeValue(handle uint16, offset int, data []byte, prepared bool)
+ 	if !a.write {
+ 		return nil, false, attErrWriteNotPermitted
+ 	}
++	if p.keyboard != nil {
++		return nil, false, p.writeKeyboard(a, offset, data)
++	}
+ 	switch handle {
+ 	case cccdHandle, batteryCCCDHandle:
+ 		if offset != 0 || len(data) != 2 {
+diff --git a/internal/devices/ble/smp.go b/internal/devices/ble/smp.go
+index 5a2b3ca..d238cf2 100644
+--- a/internal/devices/ble/smp.go
++++ b/internal/devices/ble/smp.go
+@@ -193,6 +193,10 @@ func (s *smpSession) masterSlave() (master, slave [7]byte) {
+ 	if s.conn.role == hciRoleCentral {
+ 		copy(master[1:], s.ctrl.hostAddr[:])
+ 		master[0] = 0
++		if s.conn.ownType == 1 { // gala
++			copy(master[1:], s.ctrl.keyboard.randomAddr[:])
++			master[0] = 1
++		}
+ 		copy(slave[1:], s.conn.peerAddr[:])
+ 		slave[0] = s.conn.peerType
+ 	} else {
+diff --git a/internal/devices/cyw43439/bt.go b/internal/devices/cyw43439/bt.go
+index 91db9bd..9f3cc12 100644
+--- a/internal/devices/cyw43439/bt.go
++++ b/internal/devices/cyw43439/bt.go
+@@ -52,6 +52,7 @@ func newBTBus(d *Device) *btBus {
+ 		HostWake: -1,
+ 		Address:  d.cfg.BLEAddr,
+ 		Seed:     d.cfg.BLESeed,
++		Keyboard: d.cfg.BLEKeyboard,
+ 	})
+ 	if d.cfg.HCILog != nil {
+ 		if err := b.ctrl.SetHCILog(d.cfg.HCILog); err != nil {
+diff --git a/internal/devices/cyw43439/cyw43439.go b/internal/devices/cyw43439/cyw43439.go
+index 7f62bab..0d29927 100644
+--- a/internal/devices/cyw43439/cyw43439.go
++++ b/internal/devices/cyw43439/cyw43439.go
+@@ -20,6 +20,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/akhenakh/rp2350sim/internal/devices"
++	"github.com/akhenakh/rp2350sim/internal/devices/ble"
+ 	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ )
+ 
+@@ -54,7 +55,9 @@ type Config struct {
+ 	BLE     bool
+ 	BLEAddr [6]byte
+ 	BLESeed int64
+-	HCILog  io.Writer
++	// BLEKeyboard: gala: the BLE peer is a keyboard.
++	BLEKeyboard *ble.KeyboardOptions
++	HCILog      io.Writer
+ 	// Logger receives bring-up and unknown-IOCTL diagnostics.
+ 	Logger *slog.Logger
+ }

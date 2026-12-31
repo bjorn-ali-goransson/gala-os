@@ -602,6 +602,39 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["stories260K.gguf"],
         excludes: &[],
     },
+    // The firmware of the Pico 2 W's radio, a CYW43439 (gala micro's
+    // Bluetooth), as embassy distributes it: Infineon's Permissive Binary
+    // License 1.0, whose text goes with every image given to others. Never
+    // in the repository, and never disassembled. The SHA-256s are the ones
+    // we measured.
+    Prebuilt {
+        name: "cyw43-firmware",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/43439A0.bin",
+        checksum: "5555e0261da2610a500d68c18d895cace0152bbefbf76f4aa683ebce77e3d7eb",
+        members: &["43439A0.bin"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "cyw43-btfw",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/43439A0_btfw.bin",
+        checksum: "ce1992c1a6a16ae51bc012439486e9fb212623eca92d9e82a8090c2acf7ef1df",
+        members: &["43439A0_btfw.bin"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "cyw43-nvram",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/nvram_rp2040.txt",
+        checksum: "6c6fa729638b8ec80349c51ed4dd67a51d7b63688fdb60707455b7b3dfa53308",
+        members: &["nvram_rp2040.txt"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "cyw43-licence",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/LICENSE-permissive-binary-license-1.0.txt",
+        checksum: "5f65b8a496ac27afda41917c18cb6e690b4a022df1f5a12ea823eb38a287f50e",
+        members: &["LICENSE-permissive-binary-license-1.0.txt"],
+        excludes: &[],
+    },
     // The Vulkan Runtime 1.4.341.0 for x64 (LunarG's components zip of
     // the Khronos loader, Apache-2.0 and MIT; the SHA-256 is the one we
     // measured: LunarG publishes none for it): `vulkan-1.dll`, which

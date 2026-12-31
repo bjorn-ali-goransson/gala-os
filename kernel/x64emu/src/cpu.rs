@@ -58,8 +58,10 @@ pub struct Stats {
 pub const CS64: u16 = 0x33;
 pub const CS32: u16 = 0x23;
 
-/// A user-mode x86-64 processor.
+/// A user-mode x86-64 processor. (In C's order: the registers first, where
+/// a load reaches them with the shortest offset, the XMM registers last.)
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Cpu {
     pub gpr: [u64; 16],
     pub rip: u64,
@@ -71,14 +73,14 @@ pub struct Cpu {
     pub flags: Flags,
     pub fs_base: u64,
     pub gs_base: u64,
-    pub xmm: [u128; 16],
     pub mxcsr: u32,
     pub x87: X87,
     pub stats: Stats,
     /// The last branch targets (a ring), for the report of an
     /// unimplemented instruction: how the program got there.
-    pub branches: [u64; 16],
     pub branch_at: u8,
+    pub branches: [u64; 16],
+    pub xmm: [u128; 16],
 }
 
 impl Default for Cpu {
@@ -228,6 +230,18 @@ pub trait Bus {
     /// A random number for RDRAND/RDSEED (None: CF=0, "try again").
     fn rdrand(&mut self) -> Option<u64> {
         None
+    }
+    /// REP MOVS going up, many at once: copies the first bytes of
+    /// [from, from + len) to `to` as if `unit` bytes at a time, one after
+    /// the other (what was written may be read again where the two
+    /// overlap), and says how many: whole units, none that would fault.
+    /// 0, always allowed: the interpreter moves the next unit itself.
+    fn copy(&mut self, _to: u64, _from: u64, _len: usize, _unit: usize) -> usize {
+        0
+    }
+    /// REP STOS going up, the same way: writes `unit` over and over.
+    fn fill(&mut self, _to: u64, _unit: &[u8], _len: usize) -> usize {
+        0
     }
 }
 

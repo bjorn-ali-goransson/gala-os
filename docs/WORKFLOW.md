@@ -2163,6 +2163,18 @@ first when the cache has none (about 8 minutes on 4 CPUs).
   move to the same version, `lx-expect --record` records the Linux
   transcript, and `llama_win_vulkan` must give its tokens.
 
+### gala micro
+
+The kernel for microcontrollers (`micro/`) has its own tests: on the host
+(`cargo test -p gala_micro -p x64emu`, and once more with `--features
+gala_micro/graphics` for programs with windows), in QEMU (`cargo xtask micro-test`)
+and in an emulator of the Raspberry Pi Pico 2 W's chip (`cargo xtask
+micro-test --rp2350`, `cargo xtask micro-demo`). `cargo xtask test` does
+not run them; CI's job `micro` does. docs/GALA_MICRO.md has the commands
+and what they need. A change of `kernel/x64emu` reaches it too. To compare
+speeds, compare the `worked` lines of `micro-test --rp2350 edit`: the
+emulator gives the same times in every run.
+
 ### gala-um
 
 gala-um runs the real NT layer (the kernel crate with `--features
@@ -2717,6 +2729,31 @@ Pitfalls:
   the epoch never advances and no memory comes back (the `x64jit:`
   line's `KiB of the cache reused` stays 0).
 
+
+### gala micro's translator
+
+`kernel/x64thumb` (ARCHITECTURE "gala micro's translator"):
+
+- `cargo test -p x64thumb --features sim` (in `cargo xtask test` and CI's
+  job `micro`): the encoder against llvm-mc's words (`golden.rs`: a new
+  form gets its row), and `diff.rs`, random programs as generated code on
+  a simulated Cortex-M33 (`sim`) against `x64emu::run`: registers, flags,
+  memory, faults, counts. `FAST_RUNS=<n>` and `FAST_SEED=<n>`: more and
+  other programs (`--release`: 5000 take 5 s); `DIFF_TRACE=1` prints a
+  diverging run's instructions. These translate at first sight
+  (`Jit::cold`) and let exits lead "far" soon (`Jit::near`): with the
+  chip's settings random programs hardly run as generated code at all, and
+  two mistakes stayed unseen until the tests did so.
+- `cargo test -p gala_micro`: the checked-in programs, Edit and BusyBox on
+  the same simulator inside gala micro's kernel. `--test edit a_session --
+  --nocapture` prints what a session of Edit cost.
+- `cargo xtask micro-test` runs it on QEMU's processor, `micro-test
+  --rp2350 edit busybox` on the chip's emulator, which counts time: the
+  `worked` lines (GALA_MICRO "What a failure leaves behind") are what to compare.
+- What runs from RAM is a list of mangled names, `micro/rp2350/hot.ld`; the
+  build checks some of them. The emulator's `-profile` says what a name is
+  worth for its size.
+
 ### Disk space
 
 ISOs of the runtime scenarios are 120-470 MB each, about 50 MB for the
@@ -3129,6 +3166,30 @@ where the site learns it.
   the published bundle's commit is not the live page's
   (`gala-os.com/try/manifest.json`); a manual run of the Website workflow
   does it at once.
+- **gala micro's page (`/micro/`, `/ar/micro/`; docs/GALA_MICRO.md "In the
+  browser")** has a bundle of its own, `cargo xtask micro-web <dir>`:
+  images.yml's `page` job builds it with BusyBox (`micro/busybox.sh`) and
+  publishes it to `web/latest/micro/`, before the other one, and the
+  site's build takes it as it takes that. While none is published
+  the site is built without the page, its links and its sitemap entries,
+  and says so. website.yml refuses such a build once the page is live, and
+  a page with BusyBox without its notice, licences or source (the branch
+  `busybox-source`). To work on it:
+
+      sh micro/busybox.sh                    # for vi; MUSL_LICENCE=<file> if musl's
+                                             # notice is not in /usr/share/doc/musl
+      cargo xtask micro-web target/micro/web
+      cd web && GALA_PAGE_DIR=none GALA_MICRO_DIR=../target/micro/web npm run build
+      NODE_PATH="$(npm root -g)" npm run check-micro -- shot.png --keep=<dir>
+      node micro-single.mjs gala-micro.html  # the page as one file, to try it
+
+  `GALA_PAGE_DIR=none` leaves `/try/` without its bundle; such a build is
+  not published. `check-micro` plays the page in Chromium as a visitor: keys,
+  mouse, a phone's fingers and keyboard, Arabic, and that it uses no
+  processor time while a program waits. ci.yml's `micro` job runs it on a
+  change to the system, website.yml on the published bundle. The page's
+  scripts are copied beside each language's page: a Worker is under the
+  service worker of its script's directory, not of its page's.
 - **What ships GPL code ships its source.** The page bundle carries
   busybox-w32 (GPL-2.0), so `wasm-page` puts its corresponding source
   beside it: `busybox-w32-<commit>.tar.gz` (PREBUILT
@@ -3195,7 +3256,9 @@ where the site learns it.
   the project path and the apex domain 404s) and `.nojekyll` (Pages
   otherwise runs the output through Jekyll, which drops files beginning
   with an underscore). The Website workflow asserts both survive a build.
-- Screenshots live in `web/public/shots/` and are listed in `content.ts` (`shots`).
+- Screenshots live in `web/public/shots/` and are listed in `content.ts`
+  (`shots`; gala micro's are frames of `cargo xtask micro-demo`'s
+  monitor).
 - **The roadmap section is read from `docs/ROADMAP.md`** at build time:
   `vite.config.ts`'s `roadmap` plugin reads the file, parses it with
   `web/src/roadmap-parse.ts` and gives the page the result as the module
@@ -3480,10 +3543,10 @@ is arranged is easy to break:
   require, and a new ci.yml job goes in its `needs`.
 
 - The website takes two things from the system. The published page
-  bundle of "gala in your browser" (above) it takes as a file from the
-  bucket, never by starting or waiting on a system run: images.yml
-  publishes it and does nothing to the site; website.yml's schedule
-  notices a newer one and rebuilds. A system change to the loader
+  bundles of "gala in your browser" and gala micro (above) it takes as
+  files from the bucket, never by starting or waiting on a system run: images.yml
+  publishes them and does nothing to the site; website.yml's schedule
+  notices newer ones and rebuilds. A system change to the loader
   (`wasm/js/`) therefore reaches the site a night later, or at a manual
   run of the Website workflow. The page's check (`web/check-try.mjs`)
   imports `wasm/js/desktop-check.mjs`, the desktop checks `wasm-serve
@@ -4264,6 +4327,10 @@ crate instantiates, so `user_build` also remaps
 `<sysroot>/lib/rustlib/src/rust` to `/rustc/<commit>` (`rust_src_remap`),
 the paths the precompiled library has: a binary is the same with the
 component or without it.
+A `build.sh` that runs cargo itself passes the same two remaps
+(`user/micro_kernel32/build.sh`) and refuses a file that names a
+directory of this machine; what still differs on CI's runner is the
+`binaries` job's artifact, and its log says which bytes.
 Those locations carry line numbers, so **`export-tests` runs after
 `cargo fmt`, never before**: reformatting a source changes the bytes of
 every binary built from it while changing nothing it does. A `fmt` that

@@ -2620,24 +2620,14 @@ pub fn page(args: &[String]) -> Result {
         return Err(USAGE.into());
     }
     let dir = PathBuf::from(dir);
-    if dir.exists() {
-        if !dir.join("manifest.json").exists()
-            && std::fs::read_dir(&dir).map_err(|e| format!("{dir:?}: {e}"))?.next().is_some()
-        {
-            return Err(format!(
-                "wasm-page: {dir:?} is not empty and holds no page bundle (manifest.json): not replaced"
-            ));
-        }
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
-    }
+    fresh_dir(&dir, "wasm-page")?;
     let module = build()?;
     let bundle = bundle(&Scenario { name: "wasm_page", cmdline: "", exit_status: 0, expect: &[] })?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
     let js = root().join("wasm").join("js");
     let mut files: Vec<(String, PathBuf)> =
         vec![("gala_wasm.wasm".into(), module), ("bundle.bin".into(), bundle)];
     files.extend(PAGE_LOADER.iter().map(|f| (f.to_string(), js.join(f))));
-    let mut listed = Vec::new();
+    let mut lines = Vec::new();
     let mut total = 0u64;
     let download: u64 = files
         .iter()
@@ -2646,14 +2636,80 @@ pub fn page(args: &[String]) -> Result {
         .sum();
     for (name, from) in &files {
         let data = std::fs::read(from).map_err(|e| format!("{from:?}: {e}"))?;
-        std::fs::write(dir.join(name), &data).map_err(|e| format!("{dir:?}/{name}: {e}"))?;
         total += data.len() as u64;
-        listed.push(format!(
-            "    {{ \"name\": \"{name}\", \"bytes\": {}, \"sha256\": \"{}\" }}",
-            data.len(),
-            tuf::hex(&super::sha256::digest(&data))
-        ));
+        lines.push(listed(&dir, name, &data)?);
     }
+    let (commit, dirty) = commit()?;
+    // busybox-w32 is GPL-2.0: its corresponding source, its license and
+    // the page's notice of both go beside the binary (`page_licenses`).
+    for (name, from) in page_licenses(&commit)? {
+        let data = std::fs::read(&from).map_err(|e| format!("{from:?}: {e}"))?;
+        total += data.len() as u64;
+        lines.push(listed(&dir, &name, &data)?);
+        files.push((name, from));
+    }
+    // The packages a visitor can ask for (PAGE_PACKAGES): each file beside
+    // the others, listed among them (so the website's build checks and
+    // copies it as any) and in `packages`.
+    let (package_files, packages, package_bytes) = write_packages(&dir, false)?;
+    lines.extend(package_files);
+    total += package_bytes;
+    let programs = PAGE_PROGRAMS
+        .iter()
+        .map(|(file, dir, _)| format!("\"C:/{dir}/{file}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = format!(
+        "{{\n  \"format\": 1,\n  \"commit\": \"{commit}\",\n  \"dirty\": {dirty},\n  \
+         \"built\": \"{}\",\n  \"cmdline\": \"presenter=test\",\n  \"programs\": [{programs}],\n  \
+         \"bytes\": {total},\n  \"files\": [\n{}\n  ],\n  \"packages\": [\n{}\n  ]\n}}\n",
+        utc_now(),
+        lines.join(",\n"),
+        packages.join(",\n")
+    );
+    std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| format!("{dir:?}: {e}"))?;
+    eprintln!(
+        "xtask: wasm-page: {} ({} files, {:.1} MiB; commit {commit}{}): the page downloads \
+         {:.1} MiB at Start (the module and bundle.bin), the packages {:.1} MiB more when asked for",
+        dir.display(),
+        lines.len() + 1,
+        total as f64 / (1024.0 * 1024.0),
+        if dirty { ", with changes not committed" } else { "" },
+        download as f64 / (1024.0 * 1024.0),
+        package_bytes as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
+/// Makes a bundle's directory, in the place of an earlier bundle; anything
+/// else there is refused. `what`: the command.
+pub(crate) fn fresh_dir(dir: &Path, what: &str) -> Result {
+    if dir.exists() {
+        if !dir.join("manifest.json").exists()
+            && std::fs::read_dir(dir).map_err(|e| format!("{dir:?}: {e}"))?.next().is_some()
+        {
+            return Err(format!(
+                "{what}: {dir:?} is not empty and holds no page bundle (manifest.json): not replaced"
+            ));
+        }
+        std::fs::remove_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))
+}
+
+/// Writes a bundle's file: its line in the manifest's `files`.
+pub(crate) fn listed(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
+    std::fs::write(dir.join(name), data).map_err(|e| format!("{dir:?}/{name}: {e}"))?;
+    Ok(format!(
+        "    {{ \"name\": \"{name}\", \"bytes\": {}, \"sha256\": \"{}\" }}",
+        data.len(),
+        tuf::hex(&super::sha256::digest(data))
+    ))
+}
+
+/// The commit a bundle is built from, and whether there are changes not
+/// committed, which make it something no commit names.
+pub(crate) fn commit() -> Result<(String, bool)> {
     let git = |args: &[&str]| -> Result<String> {
         let out = Command::new("git")
             .args(args)
@@ -2670,52 +2726,8 @@ pub fn page(args: &[String]) -> Result {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let commit = git(&["rev-parse", "HEAD"])?;
-    // Changes not committed make the bundle something no commit names.
     let dirty = !git(&["status", "--porcelain", "--untracked-files=no"])?.is_empty();
-    // busybox-w32 is GPL-2.0: its corresponding source, its license and
-    // the page's notice of both go beside the binary (`page_licenses`).
-    for (name, from) in page_licenses(&commit)? {
-        let data = std::fs::read(&from).map_err(|e| format!("{from:?}: {e}"))?;
-        std::fs::write(dir.join(&name), &data).map_err(|e| format!("{dir:?}/{name}: {e}"))?;
-        total += data.len() as u64;
-        listed.push(format!(
-            "    {{ \"name\": \"{name}\", \"bytes\": {}, \"sha256\": \"{}\" }}",
-            data.len(),
-            tuf::hex(&super::sha256::digest(&data))
-        ));
-        files.push((name, from));
-    }
-    // The packages a visitor can ask for (PAGE_PACKAGES): each file beside
-    // the others, listed among them (so the website's build checks and
-    // copies it as any) and in `packages`.
-    let (package_files, packages, package_bytes) = write_packages(&dir, false)?;
-    listed.extend(package_files);
-    total += package_bytes;
-    let programs = PAGE_PROGRAMS
-        .iter()
-        .map(|(file, dir, _)| format!("\"C:/{dir}/{file}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let manifest = format!(
-        "{{\n  \"format\": 1,\n  \"commit\": \"{commit}\",\n  \"dirty\": {dirty},\n  \
-         \"built\": \"{}\",\n  \"cmdline\": \"presenter=test\",\n  \"programs\": [{programs}],\n  \
-         \"bytes\": {total},\n  \"files\": [\n{}\n  ],\n  \"packages\": [\n{}\n  ]\n}}\n",
-        utc_now(),
-        listed.join(",\n"),
-        packages.join(",\n")
-    );
-    std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| format!("{dir:?}: {e}"))?;
-    eprintln!(
-        "xtask: wasm-page: {} ({} files, {:.1} MiB; commit {commit}{}): the page downloads \
-         {:.1} MiB at Start (the module and bundle.bin), the packages {:.1} MiB more when asked for",
-        dir.display(),
-        listed.len() + 1,
-        total as f64 / (1024.0 * 1024.0),
-        if dirty { ", with changes not committed" } else { "" },
-        download as f64 / (1024.0 * 1024.0),
-        package_bytes as f64 / (1024.0 * 1024.0),
-    );
-    Ok(())
+    Ok((commit, dirty))
 }
 
 /// busybox-w32's pin as user/busybox/build.sh names it: (its tag, its
@@ -2929,7 +2941,7 @@ fn page_licenses(commit: &str) -> Result<Vec<(String, PathBuf)>> {
 }
 
 /// Now, as RFC 3339 in UTC to the second (the manifest's `built`).
-fn utc_now() -> String {
+pub(crate) fn utc_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

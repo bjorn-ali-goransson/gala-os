@@ -15,7 +15,8 @@ name: Website
 # (web/fetch-page.mjs, every file checked against its manifest). A newer
 # page bundle reaches the site through the nightly schedule below, which
 # rebuilds only when the published bundle's commit differs from the live
-# page's.
+# page's. gala micro's page (/micro/) comes the same way, from micro/ under
+# the same address; the site is built without it while none is published.
 
 on:
   push:
@@ -209,6 +210,61 @@ jobs:
             }
             console.log(`the page bundle of ${m.commit}: ${m.files.length} files, ${m.bytes} bytes`);
           '
+      # gala micro (/micro/ and /ar/micro/), if its bundle is published: whole
+      # and a commit's, as above. BusyBox (vi) is GPL-2.0 and has musl in it:
+      # a page that carries it says so in both languages, with the licences
+      # and a link to the source, and the source is there. A page that is
+      # live is not taken away by a build without the bundle.
+      - name: gala micro's page is published whole, and BusyBox with its notice and source
+        id: micro
+        run: |
+          set -euo pipefail
+          if [ ! -e web/dist/micro ]; then
+            live=$(curl -sS -o /dev/null -w '%{http_code}' https://gala-os.com/micro/manifest.json)
+            if [ "$live" != 404 ]; then
+              echo "::error::gala-os.com/micro/ is live ($live), and this build has no bundle for it ($PAGE_URL/micro/)"
+              exit 1
+            fi
+            if grep -rq 'href="[^"]*/micro/' web/dist --include='*.html'; then
+              echo "::error::the site links to /micro/, which is not in this build"
+              exit 1
+            fi
+            echo "::warning::no bundle of gala micro is published yet: the site has no /micro/"
+            echo "there=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "there=true" >> "$GITHUB_OUTPUT"
+          grep -q '<html lang="ar" dir="rtl">' web/dist/ar/micro/index.html
+          cmp web/dist/try/coi-sw.js web/dist/micro/coi-sw.js
+          cmp web/dist/try/coi-sw.js web/dist/ar/micro/coi-sw.js
+          grep -q 'href="/micro/"' web/dist/index.html
+          grep -q 'href="/ar/micro/"' web/dist/ar/index.html
+          grep -q "<loc>https://gala-os.com/micro/</loc>" web/dist/sitemap.xml
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const m = JSON.parse(fs.readFileSync("web/dist/micro/manifest.json", "utf8"));
+            if (m.format !== 1 || m.dirty !== false) throw new Error(`manifest: format ${m.format}, dirty ${m.dirty}`);
+            for (const f of m.files) {
+              const h = crypto.createHash("sha256").update(fs.readFileSync(`web/dist/micro/${f.name}`)).digest("hex");
+              if (h !== f.sha256) throw new Error(`${f.name}: differs from the manifest`);
+            }
+            console.log(`gala micro of ${m.commit}: ${m.files.length} files, ${m.bytes} bytes`);
+          '
+          for page in web/dist/micro/index.html web/dist/ar/micro/index.html; do
+            grep -q 'id="start"' "$page"
+            grep -q 'data-site="OXB9WfDekt0itEyVxqio"' "$page"
+            if [ -e web/dist/micro/busybox ]; then
+              for notice in 'BusyBox 1.36.1' 'GPL-2.0' 'href="/micro/licence-busybox.txt"' 'href="/micro/licence-musl.txt"' \
+                'href="https://github.com/bjorn-ali-goransson/gala-os/tree/busybox-source"'; do
+                grep -qF "$notice" "$page" || { echo "::error::$page carries BusyBox without: $notice"; exit 1; }
+              done
+            fi
+          done
+          if [ -e web/dist/micro/busybox ]; then
+            grep -q 'GNU GENERAL PUBLIC LICENSE' web/dist/micro/licence-busybox.txt
+            grep -qi 'musl' web/dist/micro/licence-musl.txt
+            git ls-remote --exit-code https://github.com/bjorn-ali-goransson/gala-os refs/heads/busybox-source
+          fi
       # The page as Pages serves it (no COOP/COEP headers), in Chromium:
       # Start installs the service worker and the page comes back
       # isolated, the desktop goes live and File Explorer starts from its
@@ -225,12 +281,18 @@ jobs:
       - name: The page isolates itself, goes live and starts File Explorer
         working-directory: web
         run: NODE_PATH="$(npm root -g)" npm run check-try -- "$RUNNER_TEMP/check-try.png"
+      # A visitor's keys, mouse and fingers in Edit, vi and Mines
+      # (web/check-micro.mjs).
+      - name: gala micro runs in its page
+        if: steps.micro.outputs.there == 'true'
+        working-directory: web
+        run: NODE_PATH="$(npm root -g)" npm run check-micro -- "$RUNNER_TEMP/check-micro.png"
       - name: Keep the page's screenshot (when the check failed)
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: check-try
-          path: ${{ runner.temp }}/check-try.png
+          path: ${{ runner.temp }}/check-*.png
           if-no-files-found: ignore
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:

@@ -1,0 +1,13 @@
+[package]
+name = "micro_gui_test"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# What windowed programs call of user32 and gdi32, for gala micro's
+# windows.dll (an image with graphics).
+[[bin]]
+name = "micro_gui_test"
+test = false
+bench = false
