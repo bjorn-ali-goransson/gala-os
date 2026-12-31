@@ -174,14 +174,6 @@ impl Host for Machine {
     }
 }
 
-/// `run_local`'s `same`, but for the branches: those of generated code are
-/// not noted.
-fn alike(a: &Cpu, b: &Cpu, what: &str) {
-    let mut b = b.clone();
-    (b.branch_at, b.branches) = (a.branch_at, a.branches);
-    same(a, &b, what);
-}
-
 /// Runs `other` for about `budget` instructions, and `cpu` for as many.
 fn both(cpu: &mut Cpu, a: &mut Mem<0>, other: &mut Cpu, b: &mut Machine, budget: u64) -> Exit {
     let before = other.stats.retired;
@@ -197,7 +189,7 @@ fn both(cpu: &mut Cpu, a: &mut Mem<0>, other: &mut Cpu, b: &mut Machine, budget:
     {
         trace(c, bytes, done);
     }
-    alike(cpu, other, &what);
+    same(cpu, other, &what);
     assert_eq!(expected, end, "{what}");
     assert!(a.bytes == b.short.0.bytes, "memory: {what}");
     end
