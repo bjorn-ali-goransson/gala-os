@@ -4298,6 +4298,10 @@ crate instantiates, so `user_build` also remaps
 `<sysroot>/lib/rustlib/src/rust` to `/rustc/<commit>` (`rust_src_remap`),
 the paths the precompiled library has: a binary is the same with the
 component or without it.
+A `build.sh` that runs cargo itself passes the same two remaps
+(`user/micro_kernel32/build.sh`) and refuses a file that names a
+directory of this machine; what still differs on CI's runner is the
+`binaries` job's artifact, and its log says which bytes.
 Those locations carry line numbers, so **`export-tests` runs after
 `cargo fmt`, never before**: reformatting a source changes the bytes of
 every binary built from it while changing nothing it does. A `fmt` that
