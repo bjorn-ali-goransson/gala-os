@@ -41,6 +41,8 @@ pub mod linux;
 pub mod mem;
 pub mod pe;
 pub mod picture;
+#[cfg(feature = "graphics")]
+pub mod pointer;
 pub mod script;
 pub mod show;
 pub mod store;

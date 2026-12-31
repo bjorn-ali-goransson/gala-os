@@ -51,6 +51,10 @@ pub struct Script<'a, P> {
     /// What the program worked for each step, the first its start, in
     /// microseconds.
     times: [u32; TIMES],
+    /// The part of it until the program first waited again, in milliseconds
+    /// and one more (0: it has not): what a person waits for. The rest is
+    /// timers and the like, until the next step.
+    firsts: [u16; TIMES],
     step: usize,
     /// When it last began to work.
     since: u64,
@@ -87,6 +91,7 @@ impl<'a, P: Platform> Script<'a, P> {
             asked: 0,
             answer: None,
             times: [0; TIMES],
+            firsts: [0; TIMES],
             step: 0,
             since,
             patience: None,
@@ -151,6 +156,17 @@ impl<'a, P: Platform> Script<'a, P> {
         person
     }
 
+    /// The terminal sent these.
+    fn came(&mut self, bytes: &[u8]) {
+        if self.asked == QUESTION.len() && bytes.contains(&0x1b) {
+            (self.asked, self.answer) = (0, None);
+        }
+        if self.patience.is_some() && self.by_person(bytes) {
+            (self.person, self.last) = (true, self.platform.now());
+            (self.steps, self.typed, self.due) = (&[], 0, None);
+        }
+    }
+
     /// A step's keys come one by one, `ms` apart, as if typed. One that
     /// starts with ESC (an arrow key, say) stays whole, or a program would
     /// take it for the Escape key: programs tell the two apart by time, so
@@ -163,8 +179,11 @@ impl<'a, P: Platform> Script<'a, P> {
     /// How long the program worked, in milliseconds: from its start until
     /// it waited for the first step, then for each step's keys. What it
     /// waited itself does not count.
-    pub fn times(&self) -> impl Iterator<Item = u64> + '_ {
-        self.times[..(self.step + 1).min(TIMES)].iter().map(|&t| u64::from(t) / 1000)
+    /// The second number: until it first waited at all.
+    pub fn times(&self) -> impl Iterator<Item = (u64, u16)> + '_ {
+        let firsts = self.firsts.iter().map(|f| f.saturating_sub(1));
+        let times = self.times.iter().map(|&t| u64::from(t) / 1000);
+        times.zip(firsts).take(self.step + 1)
     }
 
     /// The program stops to work, or ends: how long it did.
@@ -173,6 +192,9 @@ impl<'a, P: Platform> Script<'a, P> {
         let worked = now.saturating_sub(self.since);
         if let Some(time) = self.times.get_mut(self.step) {
             *time = time.saturating_add(u32::try_from(worked / 10).unwrap_or(u32::MAX));
+            if let Some(first) = self.firsts.get_mut(self.step).filter(|f| **f == 0) {
+                *first = u16::try_from(*time / 1000 + 1).unwrap_or(u16::MAX);
+            }
         }
         self.since = now;
         worked
@@ -210,17 +232,11 @@ impl<P: Platform> Platform for Script<'_, P> {
 
     fn read(&mut self, buf: &mut [u8]) -> usize {
         let n = self.platform.read(buf);
-        let now = self.platform.now();
         if n > 0 {
-            if self.asked == QUESTION.len() && buf[..n].contains(&0x1b) {
-                (self.asked, self.answer) = (0, None);
-            }
-            if self.patience.is_some() && self.by_person(&buf[..n.min(buf.len())]) {
-                (self.person, self.last) = (true, now);
-                (self.steps, self.typed, self.due) = (&[], 0, None);
-            }
+            self.came(&buf[..n.min(buf.len())]);
             return n;
         }
+        let now = self.platform.now();
         if self.answer.is_some_and(|a| a <= now) && buf.len() >= ANSWER.len() {
             (self.asked, self.answer) = (0, None);
             buf[..ANSWER.len()].copy_from_slice(ANSWER);
@@ -245,6 +261,12 @@ impl<P: Platform> Platform for Script<'_, P> {
         } else if !at_once {
             self.due = None;
         }
+        n
+    }
+
+    fn read_ahead(&mut self, buf: &mut [u8]) -> usize {
+        let n = self.platform.read_ahead(buf);
+        self.came(&buf[..n.min(buf.len())]);
         n
     }
 

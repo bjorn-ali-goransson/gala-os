@@ -15,7 +15,8 @@
 use super::*;
 use crate::font::FACES;
 use crate::gfx::{Area, FAR, Gfx, POINTS, Painter, Rect, Style};
-use crate::picture::{HEIGHT, Picture, WIDTH};
+use crate::picture::{self, HEIGHT, Picture, WIDTH};
+use crate::pointer;
 use crate::title::Watch;
 
 /// Pages drawing leaves to the program.
@@ -36,13 +37,15 @@ const BLIT: u32 = 7;
 const BITMAP: u32 = 8;
 const FREE: u32 = 9;
 const PIXEL: u32 = 10;
-const POINTER: u32 = 11;
 /// The colour a COLORREF becomes (GetNearestColor).
 const NEAREST: u32 = 12;
 /// A thread starts at `data` when the console's window is closed, as
 /// Windows' runs kernel32's CtrlRoutine, with this event for an argument.
 const CLOSE_AT: u32 = 13;
 const CTRL_CLOSE_EVENT: u64 = 2;
+/// How often a program that works is asked whether the pointer moved (100
+/// ns): 5 ms, a third of a picture's time.
+const LOOK: u64 = 50_000;
 /// How long the program may take for it (100 ns): Windows' 5 s.
 const CLOSING: u64 = 50_000_000;
 const STATUS_CONTROL_C_EXIT: u32 = 0xc000_013a;
@@ -56,11 +59,19 @@ pub(super) struct Gui<'a> {
     close_at: u64,
     /// The console is being closed: until then.
     closing: Option<u64>,
+    /// `look_ahead`'s next time.
+    look: u64,
 }
 
 impl Gui<'_> {
-    pub const NONE: Self =
-        Gui { gfx: Gfx::new(), said: false, watch: Watch::NEW, close_at: 0, closing: None };
+    pub const NONE: Self = Gui {
+        gfx: Gfx::new(),
+        said: false,
+        watch: Watch::NEW,
+        close_at: 0,
+        closing: None,
+        look: 0,
+    };
 }
 
 impl<'a, P: Platform> Kernel<'a, P> {
@@ -110,13 +121,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 let colour = self.gui.gfx.colour(b[0] as u32);
                 let colour = self.gui.gfx.colorref(colour);
                 return self.answer_gui(block, [colour, 0]);
-            }
-            POINTER => {
-                let at = (u16::try_from(b[0]).ok()).zip(u16::try_from(b[1]).ok());
-                if let Some(p) = self.platform.screen().and_then(Picture::of) {
-                    p.point(at);
-                }
-                return Ok(());
             }
             _ => {}
         }
@@ -233,13 +237,29 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// Looks for the end of the console's window in what was just typed. (A
     /// window of the program's own is the program's to close.)
-    pub(super) fn watch_close(&mut self) {
-        for n in 0..self.typed.bytes().len() {
+    pub(super) fn watch_close(&mut self, from: usize) {
+        for n in from..self.typed.bytes().len() {
             let b = self.typed.bytes()[n];
             let closes = self.gui.watch.closes(b);
             if closes && !self.gui.gfx.is_open() && self.platform.screen().is_some() {
                 self.close_console();
             }
+        }
+        // A program with windows has the pointer, and the kernel moves it.
+        if self.gui.gfx.is_open()
+            && let Some((x, y)) = self.typed.follow()
+            && let Some(p) = self.platform.screen().and_then(Picture::of)
+        {
+            let last = |v: u16, size: usize| v.saturating_sub(1).min(size as u16 - 1);
+            p.point(Some((last(x, 8 * picture::COLUMNS), last(y, 16 * (picture::ROWS + 1)))));
+        }
+    }
+
+    /// The pointer moves though the program does not look.
+    pub(super) fn look_ahead(&mut self) {
+        if self.gui.gfx.is_open() && self.space.now >= self.gui.look {
+            self.gui.look = self.space.now + LOOK;
+            while self.read_ahead(pointer::LONGEST) {}
         }
     }
 

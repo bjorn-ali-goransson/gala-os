@@ -166,8 +166,12 @@ fn say_end<P: Platform>(
     if !keys.is_empty() {
         let keys = keys.iter().map(|k| k.1);
         for (n, keys) in core::iter::once(&b"(start)"[..]).chain(keys).enumerate() {
-            let Some(ms) = script.times().nth(n) else { break };
-            say!(script, "{name}: worked {ms} ms for {}", keys.escape_ascii());
+            let Some((ms, first)) = script.times().nth(n) else { break };
+            say!(
+                script,
+                "{name}: worked {ms} ms, {first} of them before it waited again, for {}",
+                keys.escape_ascii()
+            );
         }
     }
     let (person, given_up) = script.end();

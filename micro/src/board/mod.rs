@@ -350,6 +350,10 @@ impl Platform for Board {
         }
         n
     }
+    #[cfg(feature = "graphics")]
+    fn read_ahead(&mut self, buf: &mut [u8]) -> usize {
+        self.read(buf)
+    }
     #[cfg(feature = "bluetooth")]
     fn notice(&mut self, seen: &mut u32, text: &mut [u8]) -> Option<usize> {
         self.keyboard.as_mut()?.notice(seen, text)

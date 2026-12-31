@@ -172,6 +172,11 @@ pub trait Platform {
     fn read(&mut self, _buf: &mut [u8]) -> usize {
         0
     }
+    /// The same, asked while the program works and does not look: only what
+    /// a person did. For the pointer, which moves at once (`pointer`).
+    fn read_ahead(&mut self, _buf: &mut [u8]) -> usize {
+        0
+    }
     /// A program starts to wait for the console's input.
     fn awaited(&mut self) {}
     /// The program is to end now, whatever it does. Asked often: it must
@@ -768,6 +773,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             if awaited {
                 self.poll_console();
             }
+            self.look_ahead();
             let (used, pages) = self.pages();
             self.platform.memory(self.name, used, pages);
             let ready = (1..=MAX_THREADS).map(|n| (last + n) % MAX_THREADS).find(|&i| {
