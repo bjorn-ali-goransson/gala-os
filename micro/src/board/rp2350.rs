@@ -21,6 +21,7 @@
 
 #[cfg(feature = "bluetooth")]
 pub mod cyw43;
+mod flash;
 #[cfg(feature = "dvi")]
 pub mod screen;
 mod usb;
@@ -124,6 +125,8 @@ fn restart(blocks: u32) -> bool {
 
 pub fn init() {
     let clock = clocks();
+    // At the crystal's 12 MHz the boot ROM's way is as good.
+    let flash = clock.and_then(|()| flash::start());
     // Every microsecond a tick for TIMER0, from the 12 MHz of clk_ref.
     write(TICKS + 0x1c, 12);
     write(TICKS + 0x18, 1);
@@ -136,6 +139,11 @@ pub fn init() {
         say("micro: board: ");
         say(why);
         say("; going on at the crystal's 12 MHz\r\n");
+    }
+    if let (Ok(()), Err(why)) = (clock, flash) {
+        say("micro: board: the flash stays slow: ");
+        say(why);
+        say("\r\n");
     }
     if !out {
         say("micro: board: a peripheral stayed in reset\r\n");

@@ -36,24 +36,19 @@ const EMULATOR: &str = "github.com/akhenakh/rp2350sim";
 const EMULATOR_COMMIT: &str = "1587281e62e7fea244b7b2e253374d15c1f619c4";
 
 /// What gala adds to it: HSTX's pace, and cores that wait apart.
-/// The monitor's pace; the radio's model as the chip is; and a Bluetooth
-/// keyboard that types (`-cyw43439-ble-keys TEXT`).
+/// The monitor's pace; the radio's model as the chip is; a Bluetooth
+/// keyboard that types (`-cyw43439-ble-keys TEXT`); and what the flash and
+/// core 0's loads and branches take.
 const EMULATOR_PATCH: &str = concat!(
     include_str!("../rp2350sim/hstx-pace.patch"),
     include_str!("../rp2350sim/cyw43.patch"),
     include_str!("../rp2350sim/ble-keyboard.patch"),
+    include_str!("../rp2350sim/flash.patch"),
 );
 
 const FLASH: u32 = 0x1000_0000;
 const FLASH_SIZE: usize = 4 << 20;
 const RAM: std::ops::RangeInclusive<u32> = 0x2000_0000..=0x2008_2000;
-
-/// clk_sys cycles the emulator charges for 8 bytes the flash cache lacks.
-/// The boot ROM leaves the flash in quad I/O mode (command 0xEB) at a third
-/// of clk_sys: 8 clocks of command, 6 of address, 2 of mode, 4 of waiting
-/// and 16 of data, 3 cycles each. The emulator's own default, 16, is a
-/// faster flash than the board starts with.
-const FLASH_MISS: u32 = (8 + 6 + 2 + 4 + 16) * 3;
 
 /// The last line of a good run (micro/src/board/rp2350.rs, `exit`), and
 /// what it has in common with the one of a bad run.
@@ -631,7 +626,6 @@ fn run(emulator: &Path, file: &Path, end: &str, seconds: u32, more: &[&str]) -> 
         .arg("-fw")
         .arg(file)
         .args(["-expect", end, "-stop-on-expect"])
-        .args(["-xip-latency", &FLASH_MISS.to_string()])
         // Of the board's time and of the host's: far more than it takes.
         .args(["-seconds", &seconds.to_string(), "-wall-timeout", "3600s"])
         .args(more)
