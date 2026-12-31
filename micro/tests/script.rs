@@ -81,7 +81,7 @@ fn a_person_takes_over() {
     // At 1.5 s: the last step is never typed, and 30 s count from their key.
     let (got, end, how) = typed(&[(1500 * MS, b"x"), (9000 * MS, b"\x1b[A")], STEPS);
     assert_eq!((got, end, how), (b"abx\x1b[A".to_vec(), 39_000, (true, true)));
-    for key in [&b"\x1b"[..], b"\x1bOP", b"\x1bf", b"\x1b[15~", b"\x03"] {
+    for key in [&b"\x1b"[..], b"\x1bOP", b"\x1bf", b"\x1b[15~", b"\x03", b"\x1b[<0;10;10M"] {
         assert!(typed(&[(1500 * MS, key)], STEPS).2.0, "{}", key.escape_ascii());
     }
 }
@@ -93,6 +93,7 @@ fn a_terminal_is_no_person() {
         &b"\x1b[?62;22c"[..],
         b"\x1b[5;7R",
         b"\x1b[<35;10;10M",
+        b"\x1b[<0;10;10m",
         b"\x1b[I",
         b"\x1b]11;rgb:0000/0000/0000\x1b\\",
         b"\x1b]4;1;rgb:c/0/0\x07",

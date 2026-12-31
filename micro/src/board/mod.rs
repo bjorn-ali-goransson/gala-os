@@ -45,21 +45,16 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use gala_micro::BOARD_PAGES;
 #[cfg(not(feature = "demo"))]
 use gala_micro::bar::Bar;
+use gala_micro::demo;
 #[cfg(feature = "graphics")]
 use gala_micro::gfx::TilePage;
-use gala_micro::jit::{Code, Jit, Processor, Translator};
-use gala_micro::kernel::{KERNEL32, Kernel, Platform};
+use gala_micro::jit::{Jit, Processor, Translator};
+use gala_micro::kernel::Platform;
 use gala_micro::mem::{CodeCache, PAGE, Page};
-use gala_micro::script::{Script, Step};
-use gala_micro::store::{Files, ROOT, Store};
-use gala_micro::{demo, linux};
+#[cfg(not(feature = "demo"))]
+use gala_micro::show::{Drive, first_files, run as run_program};
+use gala_micro::show::{Machine, Program};
 use x64emu::Cpu;
-
-/// A program in flash: Windows', or BusyBox.
-struct Program {
-    name: &'static str,
-    file: &'static [u8],
-}
 
 // `PROGRAMS` and `NTDLL`, made by build.rs.
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));
@@ -301,10 +296,6 @@ impl Processor for Thumb {
     }
 }
 
-/// What programs may write in files, all of them, in bytes.
-const ROOM: usize = 512;
-type Drive = Store<'static, ROOM>;
-
 struct Board {
     /// The Bluetooth one, if there is a radio.
     #[cfg(feature = "bluetooth")]
@@ -458,15 +449,24 @@ extern "C" fn main() -> ! {
     let cache = unsafe { &mut *DECODED.0.get() };
     // SAFETY: as the pool.
     let jit = unsafe { &mut *JIT.0.get() };
+    let mut thumb = Thumb;
+    let machine = Machine {
+        pool,
+        cache,
+        translator: Some(Translator { jit, processor: &mut thumb }),
+        ntdll: NTDLL,
+        patience: if cfg!(feature = "demo") { Some(demo::PATIENCE) } else { None },
+        log: "on UART0 (GP0)",
+    };
     #[cfg(feature = "demo")]
-    show::run((pool, cache, jit));
+    show::run(machine);
     #[cfg(not(feature = "demo"))]
-    test((pool, cache, jit))
+    test(machine)
 }
 
 /// Every program in flash once: the tests' run.
 #[cfg(not(feature = "demo"))]
-fn test((pool, cache, jit): Memory<'_>) -> ! {
+fn test(mut machine: Machine<'_>) -> ! {
     let mut failed = 0;
     // GALA_MICRO_FAULT=keyboard: only the Bluetooth keyboard types, into
     // the first runs of Edit and vi.
@@ -475,33 +475,25 @@ fn test((pool, cache, jit): Memory<'_>) -> ! {
     let mut bar = Bar::new(&mut board, 520);
     // The demonstration's files: what one program writes the next one reads.
     let mut files = Drive::new();
-    for (path, contents) in demo::FILES {
-        if files.add(path, contents).is_err() {
-            log!("no room for the file {path}");
-            failed += 1;
-        }
+    if let Err(path) = first_files(&mut files) {
+        log!("no room for the file {path}");
+        failed += 1;
     }
     for (n, program) in PROGRAMS.iter().enumerate() {
         RUNNING.store(n as u32 + 1, Relaxed);
-        failed += if program.file.starts_with(b"\x7fELF") {
-            let run = |run| {
-                let memory: Memory<'_> = (&mut *pool, &mut *cache, &mut *jit);
-                run_linux(memory, &mut bar, &mut files, program, run, !by_hand) != 0
-            };
-            demo::LINUX.iter().map(run).map(u32::from).sum()
+        let runs: &'static [demo::Run] = if program.file.starts_with(b"\x7fELF") {
+            demo::LINUX
         } else if program.name == "edit.exe" {
-            // The second run only shows what the first one saved.
-            let run = |(n, run)| {
-                let memory: Memory<'_> = (&mut *pool, &mut *cache, &mut *jit);
-                let typed = n > 0 || !by_hand;
-                run_windows(memory, &mut bar, &mut files, program, run, typed) != 0
-            };
-            demo::EDIT.iter().enumerate().map(run).map(u32::from).sum()
+            demo::EDIT
         } else {
-            let run = &demo::Run { args: &[], keys: &[] };
-            let memory: Memory<'_> = (&mut *pool, &mut *cache, &mut *jit);
-            u32::from(run_windows(memory, &mut bar, &mut files, program, run, true) != 0)
+            const { &[demo::Run { args: &[], keys: &[] }] }
         };
+        for (n, run) in runs.iter().enumerate() {
+            // Edit's second run only shows what the first one saved.
+            let typed = !by_hand || n > 0 && program.name == "edit.exe";
+            let status = run_program(&mut machine, &mut bar, &mut files, program, run, typed);
+            failed += u32::from(status != 0);
+        }
         bar.settle();
         let (used, size) = stack_use();
         log!("{}: stack: {used} of {size} bytes used at most so far", program.name);
@@ -509,118 +501,6 @@ fn test((pool, cache, jit): Memory<'_>) -> ! {
     RUNNING.store(0, Relaxed);
     log!("{} programs ran, {failed} failed", PROGRAMS.len());
     chip::exit(failed == 0)
-}
-
-/// The pages for a program, the decoded instructions and the translator.
-type Memory<'a> = (&'a mut [Page], &'a mut CodeCache, &'a mut Jit);
-
-// Either personality's tables are on the stack while it runs, and not the
-// other's: hence functions of their own. Both have the script for a
-// platform, keys or none: a second type would be a second copy of the
-// interpreter, in flash and (micro/rp2350/hot.ld) in RAM. `typed`: the run's
-// keys are typed by the script.
-
-#[inline(never)]
-fn run_windows(
-    memory: Memory<'_>,
-    board: &mut impl Platform,
-    files: &mut Drive,
-    program: &'static Program,
-    run: &'static demo::Run,
-    typed: bool,
-) -> u32 {
-    let (pool, cache, jit) = memory;
-    // Of the files it gets the one it is started with, as a copy: it may
-    // well write it.
-    let mut text = [0; ROOM];
-    let name = run.args.first().copied();
-    let node = name.and_then(|n| files.child(ROOT, n.as_bytes(), true));
-    let len = node.map_or(0, |n| files.read(n, 0, &mut text));
-    let disk = [(name.unwrap_or(""), &text[..len])];
-
-    let mut typist = script(board, if typed { run.keys } else { &[] });
-    let mut thumb = Thumb;
-    let mut kernel = Kernel::new(pool, &mut typist);
-    let translator = Some(Translator { jit, processor: &mut thumb });
-    kernel.code(Code { cache: Some(cache), translator });
-    if let Some(file) = NTDLL {
-        kernel.ntdll(file);
-    }
-    kernel.dll(KERNEL32).args(name.unwrap_or(""));
-    if node.is_some() {
-        kernel.files(&disk);
-    }
-    let status = kernel.run(program.name, program.file).status;
-    let mut lost = false;
-    kernel.written(|path, size, read| lost |= name == Some(path) && !keep(files, path, size, read));
-    say_end(program.name, run.keys, &mut typist);
-    if lost {
-        log!("{}: no room to keep {}", program.name, name.unwrap_or(""));
-        return 1;
-    }
-    status
-}
-
-/// What types: a person, too, in the demonstration.
-fn script<'a, P: Platform>(board: &'a mut P, keys: &'static [Step<'static>]) -> Script<'a, P> {
-    let script = Script::new(board, keys);
-    if cfg!(feature = "demo") { script.hands_over(demo::PATIENCE) } else { script }
-}
-
-/// How long the program worked for each of the script's keys, and what the
-/// script did not do itself.
-fn say_end<P: Platform>(name: &str, keys: &[Step<'_>], script: &mut Script<'_, P>) {
-    script.rest();
-    if !keys.is_empty() {
-        let keys = keys.iter().map(|k| k.1);
-        for (keys, ms) in core::iter::once(&b"(start)"[..]).chain(keys).zip(script.times()) {
-            log!("{name}: worked {ms} ms for {}", keys.escape_ascii());
-        }
-    }
-    let (person, given_up) = script.end();
-    if person {
-        log!("{name}: a person typed, and the script stopped");
-    }
-    if given_up {
-        log!("{name}: ended: no key for {} s", demo::PATIENCE / 1000);
-    }
-}
-
-/// A file a Windows program wrote, for the next programs.
-fn keep(files: &mut Drive, path: &str, size: u32, read: &dyn Fn(u32, &mut [u8])) -> bool {
-    let there = files.child(ROOT, path.as_bytes(), true);
-    let Some(node) = there.or_else(|| files.create(ROOT, path.as_bytes(), false).ok()) else {
-        return false;
-    };
-    let mut part = [0; 64];
-    let mut done = files.resize(node, 0).is_ok();
-    for at in (0..size).step_by(part.len()) {
-        let n = part.len().min((size - at) as usize);
-        read(at, &mut part[..n]);
-        done = done && files.write(node, at.into(), &part[..n]).is_ok();
-    }
-    done
-}
-
-#[inline(never)]
-fn run_linux(
-    memory: Memory<'_>,
-    board: &mut impl Platform,
-    files: &mut Drive,
-    program: &'static Program,
-    run: &'static demo::Run,
-    typed: bool,
-) -> u32 {
-    let (pool, cache, jit) = memory;
-    let mut typist = script(board, if typed { run.keys } else { &[] }).pace(demo::PACE);
-    let mut thumb = Thumb;
-    let translator = Some(Translator { jit, processor: &mut thumb });
-    let code = Code { cache: Some(cache), translator };
-    let name = run.args.first().unwrap_or(&program.name);
-    let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
-    let status = linux::run(pool, code, &mut typist, files, &start).status;
-    say_end(name, run.keys, &mut typist);
-    status
 }
 
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:

@@ -1076,6 +1076,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gala_micro_web"
+version = "0.1.0"
+dependencies = [
+ "gala_micro",
+]
+
+[[package]]
 name = "gala_pnp"
 version = "0.1.0"
 

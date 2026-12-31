@@ -11,7 +11,8 @@
 //! theirs from then on. Once nobody, script or person, has typed for a
 //! while, or the program takes that long over one key, the program ends:
 //! a demonstration goes on whatever was done to it. What a terminal sends
-//! by itself (its answers, the mouse passing over it) is no person's key.
+//! by itself (its answers, the mouse passing over it) is no person's key; a
+//! button pressed is.
 //!
 //! It also has the part of a terminal nobody is at: a program that asks
 //! what the terminal is (DA1) gets a VT100's answer, unless a real one
@@ -66,10 +67,9 @@ pub struct Script<'a, P> {
 enum Seen {
     Ground,
     Escape,
-    /// `ESC [`; whether it is a report of the mouse's.
-    Csi {
-        mouse: bool,
-    },
+    Csi,
+    /// `ESC [ <`, a report of the mouse's: its first number, until `;`.
+    Mouse(u8, bool),
     /// `ESC ]` or `ESC P`: an answer, to BEL or `ESC \`.
     Answer,
 }
@@ -116,16 +116,24 @@ impl<'a, P: Platform> Script<'a, P> {
                 (Seen::Answer, 7) => Seen::Ground,
                 (Seen::Answer, b) if b != 0x1b => Seen::Answer,
                 (_, 0x1b) => Seen::Escape,
-                (Seen::Escape, b'[') => Seen::Csi { mouse: false },
+                (Seen::Escape, b'[') => Seen::Csi,
                 (Seen::Escape, b']' | b'P') => Seen::Answer,
                 (Seen::Escape, b'\\') => Seen::Ground,
-                (Seen::Csi { .. }, b'<') => Seen::Csi { mouse: true },
-                (Seen::Csi { mouse }, b) if !(0x40..=0x7e).contains(&b) => Seen::Csi { mouse },
-                (Seen::Csi { mouse }, end) => {
+                (Seen::Csi, b'<') => Seen::Mouse(0, true),
+                (Seen::Mouse(n, true), b'0'..=b'9') => {
+                    Seen::Mouse(n.saturating_mul(10).saturating_add(b - b'0'), true)
+                }
+                (Seen::Mouse(n, _), end) if !(0x40..=0x7e).contains(&end) => Seen::Mouse(n, false),
+                (Seen::Mouse(button, _), end) => {
+                    // A button pressed; not one let go, nor a movement.
+                    person |= end == b'M' && button < 32;
+                    Seen::Ground
+                }
+                (Seen::Csi, b) if !(0x40..=0x7e).contains(&b) => Seen::Csi,
+                (Seen::Csi, end) => {
                     // Reports: attributes, the cursor's place, the status,
                     // modes, the focus, sizes.
-                    person |=
-                        !mouse && !matches!(end, b'c' | b'R' | b'n' | b'y' | b'I' | b'O' | b't');
+                    person |= !matches!(end, b'c' | b'R' | b'n' | b'y' | b'I' | b'O' | b't');
                     Seen::Ground
                 }
                 (Seen::Ground | Seen::Escape | Seen::Answer, _) => {

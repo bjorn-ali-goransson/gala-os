@@ -14,7 +14,8 @@
 //! - `linux`, `elf`: the same for an unmodified static Linux program.
 //! - `store`: the few files programs see.
 //! - `tty`: the console as a terminal; `script`: keys typed by the clock;
-//!   `demo`: which ones.
+//!   `demo`: which ones; `show`: a program's run and the demonstration's
+//!   scenes, for the board and the browser alike.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
 //! - `ble`: a Bluetooth keyboard, from the radio's packets to typed bytes.
 //! - `cdc`: the console as a serial port on a USB cable.
@@ -41,6 +42,7 @@ pub mod mem;
 pub mod pe;
 pub mod picture;
 pub mod script;
+pub mod show;
 pub mod store;
 #[cfg(feature = "graphics")]
 pub mod title;

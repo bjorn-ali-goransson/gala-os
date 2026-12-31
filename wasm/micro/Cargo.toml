@@ -1,0 +1,19 @@
+[package]
+name = "gala_micro_web"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala micro in a browser tab (docs/GALA_MICRO.md "In the browser"): the
+# library with the features of the demonstration's image, so that programs
+# get the same pages of RAM, as a module for wasm32-unknown-unknown.
+# `cargo xtask micro-web` builds it; wasm/js/micro*.mjs load it.
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+test = false
+bench = false
+
+[dependencies]
+gala_micro = { path = "../../micro", features = ["graphics", "bluetooth"] }
