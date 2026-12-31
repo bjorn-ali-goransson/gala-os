@@ -39,6 +39,7 @@ mod host {
         let mut args = std::env::args().skip(1);
         let pages = args.next().and_then(|p| p.parse().ok()).expect("pages of RAM, then programs");
         let mut pool = vec![[0u8; gala_micro::mem::PAGE]; pages];
+        let mut cache = Box::new(gala_micro::mem::CodeCache::new());
         let ntdll = std::env::var_os("GALA_MICRO_NTDLL");
         let ntdll = ntdll.map(|path| std::fs::read(path).expect("the ntdll's file"));
         let mut failed = false;
@@ -47,6 +48,7 @@ mod host {
             let name = path.rsplit('/').next().unwrap_or(&path);
             let mut host = Host(Instant::now());
             let mut kernel = Kernel::new(&mut pool, &mut host).limit(300_000_000);
+            kernel.cache(&mut cache);
             if let Some(ntdll) = &ntdll {
                 kernel.ntdll(ntdll);
             }
