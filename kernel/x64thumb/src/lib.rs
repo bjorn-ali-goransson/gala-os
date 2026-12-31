@@ -64,6 +64,7 @@ pub type Page = [u8; PAGE];
 pub const FRAMES: usize = 128;
 /// The thunks that leave generated code.
 pub const WHYS: usize = context::ODD as usize + 1;
+const RESTLESS: u8 = 16;
 const HEADS: usize = 512;
 /// Frames whose code goes together.
 const TOGETHER: u8 = 4;
@@ -99,6 +100,9 @@ pub struct Stats {
     pub cleared: u32,
     /// Blocks gone because their bytes were written.
     pub written: u32,
+    /// Pages that are the interpreter's from then on, as that happened too
+    /// often.
+    pub restless: u32,
     /// Instructions done by generated code.
     pub done: u64,
     /// Why generated code came back, by `Thunk`.
@@ -139,6 +143,10 @@ pub struct Jit {
     count: u8,
     /// So many of the first ones have none any more.
     empty: u8,
+    /// How often blocks of a guest page (by its number's low bits) went
+    /// because they were written to: from `RESTLESS` on they are not worth
+    /// it.
+    writes: [u8; 32],
     /// Guest pages with translated code, hashed to a bit each.
     pages: [u32; 8],
     /// Counts the times blocks went.
@@ -254,6 +262,7 @@ impl Jit {
             first: 0,
             count: 0,
             empty: 0,
+            writes: [0; 32],
             pages: [0; 8],
             generation: 0,
             known: [None; KNOWN],
@@ -267,6 +276,7 @@ impl Jit {
                 evicted: 0,
                 cleared: 0,
                 written: 0,
+                restless: 0,
                 done: 0,
                 left: [0; WHYS],
                 refused: 0,
@@ -323,6 +333,7 @@ impl Jit {
     fn forget_code(&mut self) {
         self.heads = [0; HEADS];
         self.seen = [0; SEEN];
+        self.writes = [0; 32];
         self.pages = [0; 8];
         self.generation = self.generation.wrapping_add(1);
         self.ctx.forget_jumps();
@@ -378,10 +389,17 @@ impl Jit {
             let Some(page) = pool.get_mut(frame) else { continue };
             let mut at = 8;
             while at < usize::from(half(page, 0)) {
-                let rip = rip_of(page, at);
-                let (exits, len) = (half(page, at + EXITS), half(page, at + LEN));
-                let span = u64::from(half(page, at + SPAN) & 0x3ff);
-                if exits & GONE == 0 && rip < end && rip + span > addr {
+                let (exits, size) = (half(page, at + EXITS), half(page, at + LEN));
+                let span = u32::from(half(page, at + SPAN) & 0x3ff);
+                // Its bytes and those written meet: by the lower halves, for
+                // most.
+                let low = word(page, at + RIP);
+                let meets = (low.wrapping_sub(addr as u32) < len as u32)
+                    || (addr as u32).wrapping_sub(low) < span;
+                if exits & GONE == 0
+                    && meets
+                    && (rip_of(page, at) < end && rip_of(page, at) + u64::from(span) > addr)
+                {
                     // (Never GONE alone: before the entry that would be half
                     // a NOP, which `link` takes for a place to write.)
                     put(page, at + EXITS, exits | GONE | 1);
@@ -392,8 +410,11 @@ impl Jit {
                         put(page, entry + 2 * i, h);
                     }
                     gone += 1;
+                    let writes = &mut self.writes[low as usize / PAGE % 32];
+                    *writes = writes.saturating_add(1);
+                    self.stats.restless += u32::from(*writes == RESTLESS);
                 }
-                at += usize::from(len).next_multiple_of(8).max(8);
+                at += usize::from(size).next_multiple_of(8).max(8);
             }
         }
         if gone != 0 {
@@ -730,6 +751,9 @@ fn block<H: Host>(bus: &mut H, rip: u64) -> Option<Block> {
         return Some(b);
     }
     let low = rip as u32;
+    if jit.writes[low as usize / PAGE % 32] >= RESTLESS {
+        return None;
+    }
     let seen = &mut jit.seen[(low ^ low >> 8) as usize % SEEN];
     if *seen < jit.cold {
         *seen += 1;

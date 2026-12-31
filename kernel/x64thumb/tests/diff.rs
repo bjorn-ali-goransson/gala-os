@@ -385,6 +385,25 @@ fn a_function_far_away_changes() {
     }
 }
 
+/// A page whose code changes all the time is the interpreter's in the end.
+#[test]
+fn a_restless_page_is_given_up() {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0xb9, 0xf4, 1, 0, 0, // mov ecx, 500
+        0x48, 0x8d, 0x15, 1, 0, 0, 0, // lea rdx, [the immediate]
+        0x05, 1, 0, 0, 0, // add eax, 1
+        0xff, 0x02, // inc dword [rdx]
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf5, // jne add
+        0xcc,
+    ];
+    let (rax, b) = runs_the_same(WRITABLE, &code);
+    assert_eq!(rax, 500 * 501 / 2);
+    let s = &b.jit.stats;
+    assert!(s.restless == 1 && s.blocks < 40, "{s:?}");
+}
+
 /// The first pages, which nobody has, up to their ends and across.
 #[test]
 fn nothing_is_at_low_addresses() {

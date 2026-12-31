@@ -74,7 +74,7 @@ impl core::fmt::Display for Report<'_> {
         let [_, link, far, step, jump, _, flags, read, write, odd] = s.left;
         write!(
             f,
-            "translated: {} instructions in {} blocks of {} bytes, {} frames now; {} run so; code gone: {} frames taken, {} times all, {} blocks written to; left {} to link, {jump} to jump, {read} for a page to read, {write} to write ({} of both refused), {odd} for odd numbers, {step} to interpret, {flags} for flags",
+            "translated: {} instructions in {} blocks of {} bytes, {} frames now; {} run so; code gone: {} frames taken, {} times all, {} blocks written to ({} pages given up for it); left {} to link, {jump} to jump, {read} for a page to read, {write} to write ({} of both refused), {odd} for odd numbers, {step} to interpret, {flags} for flags",
             s.translated,
             s.blocks,
             s.bytes,
@@ -83,6 +83,7 @@ impl core::fmt::Display for Report<'_> {
             s.evicted,
             s.cleared,
             s.written,
+            s.restless,
             link + far,
             s.refused.saturating_sub(odd)
         )
