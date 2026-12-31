@@ -1,9 +1,10 @@
 /* What every board's image has where; the board's script gives FLASH and
  * RAM their real sizes, and a build that exceeds them does not link.
  *
- * RAM, from the bottom: the fault handlers' stack, .data, .bss (the page
- * pool is most of it), and what is left is the kernel's stack. Both
- * stacks end at a stack limit register's address (board/mod.rs). */
+ * RAM, from the bottom: the fault handlers' stack, .data with the board's code
+ * that runs from RAM (<board>/hot.ld), .bss (the page pool is most of it), and
+ * what is left is the kernel's stack. Both stacks end at a stack limit
+ * register's address (board/mod.rs). */
 ENTRY(reset)
 
 /* The fault handlers' stack; the least the kernel's may be: `cargo xtask
@@ -19,10 +20,6 @@ SECTIONS
         /* The RP2350's boot block: in the first 4 KB. */
         KEEP(*(.boot_block))
     } > FLASH
-    .text : { *(.text .text.*) } > FLASH
-    .rodata : { *(.rodata .rodata.*) } > FLASH
-    .programs : ALIGN(4) { *(.programs) } > FLASH
-
     .handler_stack ORIGIN(RAM) (NOLOAD) : ALIGN(8) {
         __handler_stack_bottom = .;
         . += HANDLER_STACK;
@@ -30,13 +27,19 @@ SECTIONS
     } > RAM
     .data : ALIGN(8) {
         __data_start = .;
+        INCLUDE hot.ld
         *(.data .data.*)
         . = ALIGN(4);
         __data_end = .;
     } > RAM AT > FLASH
     __data_load = LOADADDR(.data);
+
+    .text : { *(.text .text.*) } > FLASH
+    .rodata : { *(.rodata .rodata.*) } > FLASH
+    .programs : ALIGN(4) { *(.programs) } > FLASH
+
     __flash_start = ORIGIN(FLASH);
-    __flash_end = LOADADDR(.data) + SIZEOF(.data);
+    __flash_end = LOADADDR(.programs) + SIZEOF(.programs);
     .bss (NOLOAD) : ALIGN(8) {
         __bss_start = .;
         *(.bss .bss.* COMMON)
