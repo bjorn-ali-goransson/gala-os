@@ -20924,7 +20924,12 @@ uninstall; winget's APPINSTALLER_CLI_ERROR_COMMAND_REQUIRES_ADMIN).
     a JSON array of entries with `name` and `type`), files from
     `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`;
     unauthenticated, so GitHub's rate limit (60 requests an hour per
-    address, its documentation) bounds how many installs an hour work;
+    address, its documentation) bounds how many installs an hour work.
+    An install costs two listings (`Source::latest`, `find`): the
+    package's, then the latest version's own, and one more for each
+    directory that sorts later and is another package's. Listing every
+    version (`Source::versions`) costs one each, and a browser has a
+    hundred: nothing that reads GitHub does it;
   - any other `http(s)://` URL: a tree served as files, each directory's
     listing at `<url>/<path>/` as JSON (Nginx's `autoindex_format json`).
   Listings are read by `galapkg::json` (RFC 8259 in full, nesting bounded,
@@ -20933,8 +20938,9 @@ uninstall; winget's APPINSTALLER_CLI_ERROR_COMMAND_REQUIRES_ADMIN).
   HTTP(S) is an install-log line (`source list url=`, `source read url=`,
   `source <what> bytes=`, `error source <what> code= url=`) and goes
   through `Host::fetch` (winhttp, below). A package missing from the
-  source is a 404 (exit 2); another failure is exit 4 naming the URL
-  and the WinHTTP error. The source used is kept in the ARP entry
+  source is a 404 (exit 2); another failure, of any listing or file, is
+  exit 4 naming the URL and the WinHTTP error, and GitHub's refusals
+  (403, 429) say what its limit is. The source used is kept in the ARP entry
   (`GalaSource`) for `gala upgrade`. Search (and `list`'s matching)
   walks the whole tree: fine for snapshots and small mirrors, refused
   for a GitHub source (exit 3), which needs winget's source index.

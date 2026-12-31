@@ -35,8 +35,8 @@ use core::fmt;
 /// Where dependencies come from: the source's packages and the machine's
 /// installed ones.
 pub trait Catalog {
-    /// The versions of `id` the source has (any order).
-    fn versions(&self, id: &str) -> Vec<String>;
+    /// The latest version of `id` the source has; None: no such package.
+    fn latest(&self, id: &str) -> Result<Option<String>, String>;
     /// One version's manifests, read.
     fn load(&self, id: &str, version: &str) -> Result<Package, String>;
     /// The version of `id` installed on the machine, if any.
@@ -246,23 +246,26 @@ impl<C: Catalog> Planner<'_, C> {
             });
             return Ok(());
         }
-        let versions = self.catalog.versions(id);
-        let Some(latest) = version::latest(versions.iter().map(String::as_str)) else {
+        let found = self.catalog.latest(id).map_err(|message| Error::Load {
+            id: id.to_string(),
+            version: "latest".to_string(),
+            message,
+        })?;
+        let Some(latest) = found else {
             return Err(Error::NotFound {
                 id: id.to_string(),
                 minimum: minimum.map(ToString::to_string),
                 required_by: by.to_string(),
             });
         };
-        if !version::at_least(latest, minimum) {
+        if !version::at_least(&latest, minimum) {
             return Err(Error::TooOld {
                 id: id.to_string(),
-                planned: latest.to_string(),
+                planned: latest,
                 minimum: minimum.unwrap_or("").to_string(),
                 required_by: by.to_string(),
             });
         }
-        let latest = latest.to_string();
         let package = self.catalog.load(id, &latest).map_err(|message| Error::Load {
             id: id.to_string(),
             version: latest.clone(),
@@ -331,8 +334,9 @@ mod tests {
     }
 
     impl Catalog for Src {
-        fn versions(&self, id: &str) -> Vec<String> {
-            self.pkgs.iter().filter(|p| p.0.eq_ignore_ascii_case(id)).map(|p| p.1.clone()).collect()
+        fn latest(&self, id: &str) -> Result<Option<String>, String> {
+            let its = self.pkgs.iter().filter(|p| p.0.eq_ignore_ascii_case(id));
+            Ok(version::latest(its.map(|p| p.1.as_str())).map(str::to_string))
         }
         fn load(&self, id: &str, version: &str) -> Result<Package, String> {
             let p = self
