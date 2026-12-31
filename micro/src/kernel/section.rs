@@ -124,13 +124,15 @@ impl<P: Platform> Kernel<'_, P> {
             return Err(STATUS_INVALID_PARAMETER);
         }
         mem::view_allowed(protect, protect)?;
-        let mut need = 0;
-        for (bits, access) in
-            [(0xee, SECTION_MAP_READ), (0x44, SECTION_MAP_WRITE), (0xf0, SECTION_MAP_EXECUTE)]
-        {
-            if protect & bits != 0 {
-                need |= access;
-            }
+        // To map for writing takes no right to read, though the view can be
+        // read; one with PAGE_NOACCESS takes it.
+        let mut need = match protect & 0xff {
+            0x04 | 0x40 => SECTION_MAP_WRITE,
+            0x10 => 0,
+            _ => SECTION_MAP_READ,
+        };
+        if protect & 0xf0 != 0 {
+            need |= SECTION_MAP_EXECUTE;
         }
         let (_, Body::Section(s)) = self.body(section, need)? else {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
