@@ -23472,6 +23472,9 @@ fn kernel_only(line: &str) -> bool {
         || line.starts_with("(top left 0x")
         // The machine's clock: calibration, the RTC check, xtask's timing.
         || ["clockcal:", "tsc: ", "clock: ", "xtask: clock"].iter().any(|p| line.starts_with(p))
+        // The firmware's ACPI tables, their devices and the SCI: gala-um
+        // has no firmware, so its power status is "AC, no battery".
+        || line.starts_with("acpi: ")
 }
 
 /// Seconds a gala-um program may run (they take milliseconds).
