@@ -123,7 +123,7 @@ that can be solved without guessing.
 |---|---|---|
 | `--only=text`: Edit and vi, no `graphics` | 1,308,961 bytes | 104 |
 | `--only=mines` | 1,355,257 bytes | 104 |
-| all three | 1,953,025 bytes | 104 |
+| all three | 1,954,561 bytes | 104 |
 
 `graphics` costs 3.1 KB of RAM (the drawing of lines runs from there),
 which the stack's reserve gives, so Edit and vi have the same pages in
