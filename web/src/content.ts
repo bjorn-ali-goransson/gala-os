@@ -1024,7 +1024,7 @@ export const micro: {
   points: [
     {
       title: "PC programs on an Arm chip",
-      body: "The chip cannot run a PC's code, so gala micro interprets it, one x86-64 instruction at a time, and answers the system calls of both Windows and Linux.",
+      body: "The chip cannot run a PC's code, so gala micro translates it to the chip's own as it runs, into RAM no program is using, and answers the system calls of both Windows and Linux.",
     },
     {
       title: "Programs stay in flash",
@@ -1032,7 +1032,7 @@ export const micro: {
     },
     {
       title: "The free RAM is always on screen",
-      body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 420 KB.",
+      body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 416 KB.",
     },
   ],
   steps: [
@@ -1050,7 +1050,7 @@ export const micro: {
   limits: [
     "No real board has run it yet.",
     "It runs one program at a time, in text; there is no desktop.",
-    "Edit takes more than a second to draw a typed key.",
+    "Edit takes about a tenth of a second to show what is typed, in the emulator.",
     "The keyboard has to be paired again after the power was off.",
     "There is no image to download yet.",
   ],
