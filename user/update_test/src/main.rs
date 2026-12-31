@@ -80,6 +80,9 @@
 //! - `waits` (no `handover=`): the whole release is written beside
 //!   release 3 and waits for a live handover (`gala` exits 3, saying
 //!   why); nothing is switched: the loader boots release 3.
+//! - `waits_desktop` (`handover=1`, after windc_test made the console
+//!   session's desktop live): the same, the reason a desktop that a
+//!   handover cannot carry yet (ROADMAP R9 "Next" 2).
 //! - `badfile`: a DLL of the release changed after it was signed: the
 //!   kernel refuses it, the release is dropped (`gala` exits 4), its
 //!   directory removed, nothing switched.
@@ -523,20 +526,26 @@ fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
             say(&[b"release4: release 4 runs whole from /gala/4"]);
             Ok(())
         })(),
-        b"waits" => (|| {
+        b"waits" | b"waits_desktop" => (|| {
+            // Why it waits: no `handover=`, or (`waits_desktop`, a boot
+            // that takes handovers) a desktop that a program's window
+            // made live, which a handover cannot carry yet.
+            let desktop = case == b"waits_desktop";
+            let (why, reason): (&[u8], u64) = if desktop {
+                (b"waits for a live handover: the desktop cannot be carried across a handover yet", 2)
+            } else {
+                (b"waits for a live handover: this boot takes no handover requests", 1)
+            };
             c.ok(s[0] == 3 && s[11] == 3, b"release 3 runs and is installed")?;
-            let (code, o) = apply(case, b"full");
+            let (code, o) = apply(b"waits", b"full");
             c.ok(code == 3, b"gala exits 3: the release waits")?;
             c.ok(o.has(b"written beside the release that runs"), b"its files are written")?;
-            c.ok(
-                o.has(b"waits for a live handover: this boot takes no handover requests"),
-                b"it says why it waits",
-            )?;
+            c.ok(o.has(why), b"it says why it waits")?;
             c.ok(o.has(b"nothing is switched: a cold boot runs release 3"), b"nothing switched")?;
             let a = status();
             c.ok(a[4] == 4 && a[12] == 4, b"release 4 staged, in memory and on the disk")?;
             c.ok(a[11] == 3 && a[13] == 3, b"the loader boots release 3")?;
-            c.ok(a[14] == 1, b"the reason: no handover")?;
+            c.ok(a[14] == reason, b"the reason it waits")?;
             c.ok(a[15] >> 32 == a[15] & 0xffff_ffff && a[15] != 0, b"every file written")?;
             c.ok(a[6] == s[6], b"the floor kept")?;
             let (code, o) = gala(&[b"status"]);
@@ -546,7 +555,7 @@ fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
                 b"status: staged on the disk, waiting",
             )?;
             c.ok(o.has(b"boots next: release 3"), b"status: boots next release 3")?;
-            say(&[b"waits: release 4 is on the disk and waits for a live handover"]);
+            say(&[case, b": release 4 is on the disk and waits for a live handover"]);
             Ok(())
         })(),
         b"badfile" => (|| {

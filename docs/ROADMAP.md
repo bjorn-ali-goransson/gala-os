@@ -9140,27 +9140,27 @@ and an update's floor raised only after the updater's self-check
    carry both machines' trees too. Done, the rest of a release on an
    installed disk (ARCHITECTURE "The updater", "The boot volume"), the
    same on both machines (their release trees share the layout): each
-   release's boot
-   files in `/gala/<release>/` on the EFI system partition; apply
-   writes the new release's files there beside the old ones, each
-   checked by the kernel against the signed manifest and the signed
-   list of the other files (staging: nothing the loader reads changes);
-   the switch is made only by a live handover (the owner: a machine
-   that cannot take one waits rather than takes the release at its
-   next cold boot), at the commit after the new kernel's self-check:
-   the release's directory read back and checked, each loader
-   directory exchanged for its new copy in one sector write, the floor
-   raised to the installed release, the old loaders and releases
-   removed (the one this boot reads stays until the next cold boot).
-   Where no handover can be taken (no `handover=`, or a live desktop:
-   R9 "Next" 2) apply stages and says the release waits for a live
-   handover, why, and that nothing is switched (`gala system update
-   status`, the hardware report's `release:` line, the log). Scenarios
-   `update_installed` (applied, cold boot runs release 4 whole: kernel,
-   DLLs, programs), `update_waits` (staged, waits, cold boot runs
-   release 3), `update_badfile` (a file not the manifest's: refused,
-   nothing switched), `update_cut_1` to `_8` (a power cut at each step,
-   then a cold boot: release 3 or release 4, whole). Next:
+   release's boot files in `/gala/<release>/` on the EFI system
+   partition; apply writes the new release's files there beside the old
+   ones, each checked by the kernel against the signed manifest and the
+   signed list of the other files (staging: nothing the loader reads
+   changes); the switch is made only by a live handover (the owner: a
+   machine that cannot take one waits rather than takes the release at
+   its next cold boot), at the commit after the new kernel's self-check:
+   the release's directory read back and checked, each loader directory
+   exchanged for its new copy in one sector write, the floor raised to
+   the installed release, the old loaders and releases removed (the one
+   this boot reads stays until the next cold boot). Where no handover
+   can be taken (no `handover=`, or a live desktop: R9 "Next" 2) apply
+   stages and says the release waits for a live handover, why, and that
+   nothing is switched (`gala system update status`, the hardware
+   report's `release:` line, the log). Scenarios `update_installed`
+   (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
+   `update_waits` (staged, waits, cold boot runs release 3),
+   `update_waits_desktop` (a boot that takes handovers with a live
+   desktop: staged, waits), `update_badfile` (a file not the manifest's:
+   refused, nothing switched), `update_cut_1` to `_8` (a power cut at
+   each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`
      as SYSTEM every 6 hours (and at boot), once R9 carries a running
      desktop across a handover (R9 "Next" 2) and real machines take

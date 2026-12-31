@@ -2148,6 +2148,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("update", "bcrypt.dll", "Windows/System32"),
     ("update", "ncrypt.dll", "Windows/System32"),
     ("update", UPDATE_ROOT, "Windows/System32/gala"),
+    // update_waits_desktop's windc_test, whose windows make a desktop live.
+    ("update", "user32.dll", "Windows/System32"),
+    ("update", "gdi32.dll", "Windows/System32"),
     // The image as a feed's release (update_release_image): the release
     // of the scenario's own local feed, which brings the whole system,
     // the updater's root and the feed's URL (ReleaseImage).
@@ -8053,6 +8056,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     // Updates on an installed disk (INSTALLED_UPDATE_SCENARIOS).
     "update_installed",
     "update_waits",
+    "update_waits_desktop",
     "update_badfile",
     "update_cut_1",
     "update_cut_2",
@@ -16709,6 +16713,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP R8 and R9 "Next" 2: on an installed disk whose boot takes
+        // handover requests, a desktop made live (windc_test's windows)
+        // keeps the release waiting: a handover cannot carry a desktop
+        // yet. The whole release is staged on the disk; nothing switched.
+        name: "update_waits_desktop",
+        cmdline: "qemu_exit persist handover=1 as=admin run=windc_test.exe,update_test.exe \
+                  args=,waits_desktop",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "windc_test: ok",
+            "update: release 4 staged by pid ",
+            "update: release 4 is staged on the boot volume (/gala/4, its ",
+            "files written and checked) and waits for a live handover: a desktop runs, and a \
+             handover cannot carry the desktop across yet (ROADMAP R9 \"Next\" 2); nothing is \
+             switched: a cold boot runs release 3, the installed one",
+            "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
         // ROADMAP R8: a release one of whose DLLs is not its manifest's
         // (changed after signing; the feed signed the changed file): the
         // kernel refuses it as it is written, drops the release and
@@ -22360,6 +22385,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_release_image_handover", "update_release_image"),
     ("update_installed", "update"),
     ("update_waits", "update"),
+    ("update_waits_desktop", "update"),
     ("update_badfile", "update"),
     ("update_cut_1", "update"),
     ("update_cut_2", "update"),
@@ -32085,6 +32111,7 @@ const HOST_PAGE_SCENARIOS: &[&str] = &[
     "update_release_image_handover",
     "update_installed",
     "update_waits",
+    "update_waits_desktop",
     "update_badfile",
     "update_cut_1",
     "update_cut_2",
@@ -32115,6 +32142,7 @@ const UPDATE_SCENARIOS: &[&str] = &[
     "update_release_image_handover",
     "update_installed",
     "update_waits",
+    "update_waits_desktop",
     "update_badfile",
     "update_cut_1",
     "update_cut_2",
@@ -32213,6 +32241,9 @@ fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) ->
         };
         // Beside the feeds (`update_feeds` starts by clearing `out`).
         let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
+        if let Some(dir) = other_kernel.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        }
         copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
             .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
         feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
@@ -32948,6 +32979,17 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     DiskScenario {
         // An installed disk without `handover=`: the release waits.
         name: "update_waits",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk whose boot takes handovers, with a desktop
+        // live: the release waits.
+        name: "update_waits_desktop",
         size: UPDATE_DISK_SIZE,
         host_mib: None,
         setup: |_| {},
@@ -34064,6 +34106,7 @@ const DISK_BOOT_SCENARIOS: &[&str] = &[
     "install_free_space_esp",
     "update_installed",
     "update_waits",
+    "update_waits_desktop",
     "update_badfile",
     "update_cut_1",
     "update_cut_2",
@@ -34479,6 +34522,7 @@ const UPDATE_DISK_SIZE: usize = 512 << 20;
 const INSTALLED_UPDATE_SCENARIOS: &[&str] = &[
     "update_installed",
     "update_waits",
+    "update_waits_desktop",
     "update_badfile",
     "update_cut_1",
     "update_cut_2",

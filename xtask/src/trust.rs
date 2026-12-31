@@ -86,6 +86,7 @@ pub const SCENARIO_SIGNING: &[(&str, Signing)] = &[
     ("update_handover", RELEASE_3),
     ("update_installed", RELEASE_3),
     ("update_waits", RELEASE_3),
+    ("update_waits_desktop", RELEASE_3),
     ("update_badfile", RELEASE_3),
     ("update_cut_1", RELEASE_3),
     ("update_cut_2", RELEASE_3),

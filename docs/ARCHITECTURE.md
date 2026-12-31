@@ -31872,10 +31872,15 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
      lower floor allows going back to it.
    - A release that came by an update ("The updater") is committed by
      the updater after its self-check: the highest release seen goes to
-     its number, the floor to the lower of its floor and the boot
-     files' release (`trust::update::committed_floor`): the boot volume
-     still holds the release the machine booted, which the next cold
-     boot runs, and a floor above it would refuse that boot.
+     its number, the floor to the lower of its floor and the installed
+     release (`trust::update::committed_floor`): the release the loader
+     boots, which the next cold boot runs (the new one where the commit
+     switched the loader to it, "The updater"), and a floor above it
+     would refuse that boot.
+   - `persist::floor` answers from the floor the volume was mounted with
+     or last raised to, not from the volume itself, which a sync takes
+     out while it writes: read then, the disk would seem never to have
+     committed, and an updater would commit its release again.
    - Limits: a disk wiped or rewritten offline loses the floor (no TPM
      NV index yet; a TPM index the kernel can only increase is the
      design); a kernel from before R8 rewrites the superblock without
@@ -32173,8 +32178,8 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 (user/update_test, against feeds xtask makes with the `feed publish`
 machinery and serves from the host: `feed::update_feeds`,
 `feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
-`update_installed`, `update_waits`, `update_badfile` and `update_cut_1`
-to `_8`, and `update_release_image` and
+`update_installed`, `update_waits`, `update_waits_desktop`,
+`update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
 image a local feed's release, as the downloadable image is, with nothing
@@ -32228,8 +32233,9 @@ x86_64's).
   files' release.
 - **The whole release, on an installed disk** (the boot files in
   release directories, "The boot volume"): after the stage, every file
-  of the release's targets goes to the kernel (UPDATE_INSTALL), its
-  list of other files (`boot/limine/disk/gala.others`) first. The
+  of this machine's tree (its `<arch>/` targets, given by their paths
+  in the tree) goes to the kernel (UPDATE_INSTALL), its list of other
+  files (`boot/limine/disk/gala.others`) first. The
   kernel checks each before it writes it into `/gala/<new>/` beside the
   release that runs: `gala.manifest` the staged manifest's bytes,
   `gala.pages` the manifest's lists, a manifest file its entry's size
@@ -32249,8 +32255,10 @@ x86_64's).
   UPDATE_INSTALL is STATUS_NOT_SUPPORTED and only the kernel is taken.
 - **Waiting for a live handover**: the switch to a new release is made
   only by a live handover, never at a cold boot. A boot that cannot
-  take one (`wait_reason`: no `handover=`, or a desktop session is
-  live, which a handover cannot carry yet, R9 "Next" 2) leaves the
+  take one (`wait_reason`: no `handover=`, or a desktop is live, which
+  a handover cannot carry yet, R9 "Next" 2: once a program's window
+  has made one live, `nt::desktop::any_live`, for the rest of the
+  boot, `update_waits_desktop`) leaves the
   release staged and its files on the disk, and nothing is switched: a
   cold boot runs the installed release, which a later `apply` with a
   handover replaces (the files already written are kept). Said in
