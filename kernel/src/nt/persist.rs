@@ -891,8 +891,11 @@ fn write_reglog_snapshot(now: u64) -> Result<u64, FsError> {
         chunk.clear();
         Ok(())
     };
+    // The changes recorded until the walk are in it: dropped in the same
+    // hold (`Registry::snapshot_as_log`), or a later sync would append
+    // them after the snapshot and replay them twice.
     let walked = registry::with(|r| {
-        r.snapshot_each(|op| {
+        r.snapshot_as_log(|op| {
             op.encode(&mut chunk).map_err(|_| NtStatus::NO_MEMORY)?;
             if chunk.len() >= REGLOG_CHUNK
                 && let Err(e) = flush(&mut chunk, &mut at)

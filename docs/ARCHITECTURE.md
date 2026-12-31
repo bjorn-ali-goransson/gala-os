@@ -17731,7 +17731,7 @@ rather than a format of their own.
   last snapshot (`compact_reglog`), or when records were lost, the file
   is rewritten as a snapshot (a `persist: the registry's log rewritten`
   line), written 64 KiB at a time as the registry is walked
-  (`Registry::snapshot_each`, the registry's lock then the file
+  (`Registry::snapshot_as_log`, the registry's lock then the file
   system's; the file is cut to nothing first, so nothing is read from
   the disk under the registry's lock): a snapshot needs no memory in
   proportion to the registry (a whole one encoded at once, Office's
@@ -17739,7 +17739,14 @@ rather than a format of their own.
   snapshot is never taken per sync (with a fixed bound, a registry
   whose changed keys alone passed it was snapshotted at every system
   call: Office's registry staging spent 0.65 s per NtCreateKey and
-  NtSetValueKey). **Lock order: the registry's lock is never taken
+  NtSetValueKey). Invariant: a snapshot drops the records it holds in
+  the same hold of the registry's lock as its walk
+  (`Registry::snapshot_as_log`). The sync takes the records first and
+  walks later; records a program made in between were in the snapshot
+  and appended after it too, and replaying them over it made a key
+  created and renamed in that window again under its old name (the
+  lazy sync running beside a program, seen under a loaded host).
+  **Lock order: the registry's lock is never taken
   inside the file system's.**
 - `persist::mount` replays the file after the file system's log, i.e.
   after `registry.seed` and the boot's `registry` modules. Replayed
