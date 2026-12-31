@@ -714,25 +714,91 @@ pub extern "system" fn FindFirstFileExA(
 
 // ---- Power status, prefetch, mapped file names ---------------------------
 
-/// GetSystemPowerStatus(lpSystemPowerStatus): on AC power with no system
-/// battery (BatteryFlag 128, life unknown: 255 and -1), battery saver off.
+/// GetSystemPowerStatus(lpSystemPowerStatus): the kernel's
+/// SYSTEM_BATTERY_STATE (NtPowerInformation, from the firmware's AML)
+/// in SYSTEM_POWER_STATUS's terms; battery saver off. Without a battery:
+/// BatteryFlag 128, life unknown (255 and -1).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetSystemPowerStatus(status: *mut u8) -> Bool {
     if status.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
+    #[cfg_attr(
+        target_arch = "x86",
+        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+    )]
+    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+    unsafe extern "system" {
+        fn NtPowerInformation(
+            level: u32,
+            input: *const u8,
+            input_length: u32,
+            output: *mut u8,
+            output_length: u32,
+        ) -> u32;
+    }
+    // POWER_INFORMATION_LEVEL's SystemBatteryState.
+    const SYSTEM_BATTERY_STATE: u32 = 5;
+    let mut b = [0u8; 32];
+    // SAFETY: no input; a 32-byte output.
+    let r = unsafe {
+        NtPowerInformation(SYSTEM_BATTERY_STATE, core::ptr::null(), 0, b.as_mut_ptr(), 32)
+    };
+    let s = if r == 0 { power_status(&b) } else { [1, 128, 255, 0, u32::MAX, u32::MAX] };
     // SYSTEM_POWER_STATUS: ACLineStatus, BatteryFlag, BatteryLifePercent,
     // SystemStatusFlag, BatteryLifeTime, BatteryFullLifeTime.
     // SAFETY: the caller's 12-byte structure.
     unsafe {
-        *status = 1;
-        *status.add(1) = 128;
-        *status.add(2) = 255;
-        *status.add(3) = 0;
-        status.add(4).cast::<u32>().write_unaligned(u32::MAX);
-        status.add(8).cast::<u32>().write_unaligned(u32::MAX);
+        for (i, &v) in s[..4].iter().enumerate() {
+            *status.add(i) = v as u8;
+        }
+        status.add(4).cast::<u32>().write_unaligned(s[4]);
+        status.add(8).cast::<u32>().write_unaligned(s[5]);
     }
     TRUE
+}
+
+/// SYSTEM_BATTERY_STATE (`b`) as SYSTEM_POWER_STATUS's six fields
+/// (Microsoft's documentation of both): the flag's high (1) above 66
+/// percent, low (2) below 33, critical (4, with low) below 5, charging
+/// (8); no battery, 128 with the life unknown; the life times only while
+/// on battery and discharging (-1 otherwise).
+fn power_status(b: &[u8; 32]) -> [u32; 6] {
+    let dword =
+        |i: usize| u32::from_le_bytes([b[8 + 4 * i], b[9 + 4 * i], b[10 + 4 * i], b[11 + 4 * i]]);
+    let (ac, present, charging, discharging) = (b[0] != 0, b[1] != 0, b[2] != 0, b[3] != 0);
+    let (max, remaining, estimated) = (dword(0), dword(1), dword(3));
+    if !present {
+        return [u32::from(ac), 128, 255, 0, u32::MAX, u32::MAX];
+    }
+    let percent =
+        if max == 0 { 255 } else { (u64::from(remaining.min(max)) * 100 / u64::from(max)) as u32 };
+    let mut flag = match percent {
+        255 => 0,
+        p if p > 66 => 1,
+        p if p < 5 => 2 | 4,
+        p if p < 33 => 2,
+        _ => 0,
+    };
+    if charging {
+        flag |= 8;
+    }
+    if percent == 255 && !charging {
+        flag = 255;
+    }
+    let (life, full) = if !ac && discharging && estimated != u32::MAX {
+        // The whole charge at the rate now: the remaining time scaled.
+        let full = if remaining == 0 {
+            u32::MAX
+        } else {
+            (u64::from(estimated) * u64::from(max) / u64::from(remaining))
+                .min(u64::from(u32::MAX - 1)) as u32
+        };
+        (estimated, full)
+    } else {
+        (u32::MAX, u32::MAX)
+    };
+    [u32::from(ac), flag, percent, 0, life, full]
 }
 
 /// PrefetchVirtualMemory(hProcess, NumberOfEntries, VirtualAddresses,

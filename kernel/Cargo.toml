@@ -37,6 +37,9 @@ ed25519-compact = { version = "=2.6.0", default-features = false }
 # SHA-256 for the manifest and the boot files' page lists (trust::sha256).
 gala_sha256 = { path = "sha256" }
 libc = { version = "=0.2.191", optional = true }
+# The ACPI Machine Language interpreter (kernel/aml, host-tested on
+# gala's own ASL): the firmware's DSDT and SSDTs (kernel/src/acpi).
+aml = { path = "aml" }
 # The Linux personality's ABI data (signals, layouts; kernel/lx_abi,
 # host-tested against transcripts recorded on Linux).
 lx_abi = { path = "lx_abi" }

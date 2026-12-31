@@ -457,7 +457,19 @@ pub fn run_ap(index: u32) -> ! {
 
 /// Creates a thread running `entry(arg)`. It starts on the next switch.
 pub fn spawn(name: &'static str, entry: fn(usize), arg: usize) -> Result<ThreadId, SpawnError> {
-    spawn_inner(name, entry, arg, None)
+    spawn_inner(name, entry, arg, None, crate::arch::context::STACK_PAGES)
+}
+
+/// `spawn` with a kernel stack of `pages` pages (at most
+/// `arch::context::MAX_STACK_PAGES`), for work that nests deeper than a
+/// thread's usual 64 KiB allows (the AML interpreter's thread).
+pub fn spawn_with_stack(
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+    pages: usize,
+) -> Result<ThreadId, SpawnError> {
+    spawn_inner(name, entry, arg, None, pages)
 }
 
 /// Creates a thread that runs `entry(arg)` in kernel mode inside the user
@@ -488,6 +500,7 @@ pub fn spawn_user(
             client,
             debug: DebugRegs::default(),
         }),
+        crate::arch::context::STACK_PAGES,
     )
 }
 
@@ -496,6 +509,7 @@ fn spawn_inner(
     entry: fn(usize),
     arg: usize,
     user: Option<UserThread>,
+    stack_pages: usize,
 ) -> Result<ThreadId, SpawnError> {
     // Ended threads give back their kernel stacks first: the idle threads
     // reap only when a CPU has nothing to do, and on a machine that never
@@ -505,7 +519,7 @@ fn spawn_inner(
     // spawn reaps up to a batch, more than the one thread it adds.
     reap();
     // Allocate outside the scheduler lock.
-    let stack = KernelStack::new().map_err(SpawnError::Stack)?;
+    let stack = KernelStack::with_pages(stack_pages).map_err(SpawnError::Stack)?;
     let context = Context::new_thread(&stack, thread_start).map_err(|_| SpawnError::OutOfMemory)?;
     let thread = Thread {
         name,

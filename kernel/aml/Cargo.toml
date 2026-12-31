@@ -1,0 +1,16 @@
+[package]
+name = "aml"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala's ACPI Machine Language interpreter (ARCHITECTURE "ACPI: the AML
+# interpreter"), written from the ACPI 6.5 specification (chapters 5, 6,
+# 19 and 20): the namespace, the definition blocks' parser and method
+# evaluation, operation regions through a platform trait. Safe, no_std,
+# fallible allocation only (kernel/clippy.toml applies), never panics on
+# a table's bytes; host-tested against tables compiled from gala's own ASL
+# (fixtures/) and hand-assembled AML.
+[lib]
+bench = false

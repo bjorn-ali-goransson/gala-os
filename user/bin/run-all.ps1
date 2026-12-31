@@ -219,6 +219,17 @@ if (-not (Test-Path (Join-Path $here "schannel_test.exe"))) {
         -ArgumentList @("-p", "$prefix\", "-c", "conf/nginx.conf")
 }
 
+# shutdown_test runs without an argument here: `poweroff` and `reboot`
+# (gala's shutdown_poweroff and shutdown_reboot) would end the run with
+# the machine, and `refused` asks a shutdown of a machine that, if
+# Windows granted it, would go down. Without one it checks only that its
+# token holds SeShutdownPrivilege (enabled and disabled again).
+
+# power_test runs without an argument too: it accepts a machine with a
+# battery or without one and prints what GetSystemPowerStatus and
+# CallNtPowerInformation(SystemBatteryState) answer (`button` would wait
+# a minute for the power button).
+
 # serial_test needs a serial port whose transmit line is wired to its
 # receive line (under gala xtask's peer answers on COM2 instead): name it
 # in GALA_SERIAL_PORT (e.g. COM3, a USB adapter with TX and RX jumpered).
