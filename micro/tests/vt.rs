@@ -306,10 +306,13 @@ fn compare(scene: &demo::Scene, file: &[u8], windows: bool) {
 fn the_demonstration_shows_as_on_another_terminal() {
     for scene in demo::SCENES {
         let windows = scene.program.ends_with(".exe");
-        let (variable, file) =
-            if windows { ("GALA_EDIT_EXE", "edit.exe") } else { ("GALA_MICRO_BUSYBOX", "busybox") };
+        let (variable, file) = if windows {
+            ("GALA_EDIT_EXE", "programs/edit/edit.exe")
+        } else {
+            ("GALA_MICRO_BUSYBOX", "../target/micro/busybox")
+        };
         let named = std::env::var_os(variable);
-        let path = named.unwrap_or_else(|| format!("{HERE}/../target/micro/{file}").into());
+        let path = named.unwrap_or_else(|| format!("{HERE}/{file}").into());
         match std::fs::read(&path) {
             Ok(file) => compare(scene, &file, windows),
             Err(_) => eprintln!("skipped: there is no {path:?} ({variable})"),

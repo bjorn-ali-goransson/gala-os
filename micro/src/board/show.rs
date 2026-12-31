@@ -19,6 +19,9 @@ pub fn run((pool, cache): Memory<'_>) -> ! {
     #[cfg(feature = "dvi")]
     let mut terminal = gala_micro::vt::Vt::new(&mut terminal, &chip::screen::TEXT);
     let mut before: Failure = None;
+    // Nothing asks it for a keyboard yet.
+    #[cfg(feature = "bluetooth")]
+    let _radio = chip::cyw43::start();
     loop {
         round = round.wrapping_add(1);
         log!("demo: round {round}");

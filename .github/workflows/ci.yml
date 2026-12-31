@@ -701,6 +701,63 @@ jobs:
             target/wasm/*.log
             target/wasm/*.png
 
+  # gala micro, for the Raspberry Pi Pico 2 W (micro/): its tests on the
+  # host, its programs in QEMU's Cortex-M33 board, and the demonstration's
+  # image in an emulator of the chip. The image that passed is kept with
+  # the licences and the source that go with it (micro/package.sh).
+  micro:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install QEMU for Arm and musl-tools (BusyBox)
+        run: .github/apt-install.sh qemu-system-arm musl-tools linux-libc-dev
+      - name: Install Go (it builds the chip's emulator, pinned in xtask/src/micro_rp2350.rs)
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Clippy
+        run: |
+          cargo clippy -p gala_micro -p x64emu --tests -- -D warnings
+          cargo clippy -p gala_micro --bin gala-micro --features dvi --target thumbv8m.main-none-eabi -- -D warnings
+          cargo clippy --release --target x86_64-pc-windows-msvc -p micro_kernel32 -p micro_crt_test -- -D warnings
+      - name: Build BusyBox from its source
+        run: sh micro/busybox.sh
+      - name: Tests on the host
+        run: cargo test -p gala_micro -p x64emu
+      - name: Every program in QEMU, then Edit and vi
+        run: |
+          cargo xtask micro-test
+          cargo xtask micro-test edit busybox
+      - name: The board's keyboard and radio in the RP2350's emulator
+        run: cargo xtask micro-test --rp2350 hello
+      - name: Clippy with the radio (its firmware is fetched by now)
+        run: cargo clippy -p gala_micro --bin gala-micro --features dvi,bluetooth --target thumbv8m.main-none-eabi -- -D warnings
+      - name: The demonstration, a round of it in the RP2350's emulator
+        run: cargo xtask micro-demo
+      - name: The image and what goes with it
+        run: sh micro/package.sh
+      - name: Keep it, for a Pico 2 W
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gala-micro-pico2w
+          path: target/micro/package/
+      - name: Keep what explains a failure (the logs, the monitor's picture)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: micro-failed
+          path: |
+            target/micro/*.log
+            target/micro/*.png
+            target/micro/*.emulator
+
   # The same test programs (the checked-in user/bin) on real Windows: Windows
   # Server 2025 is build 26100, the pinned build. The report has the schema
   # of `cargo xtask report`, so `cargo xtask compare` reads it.
@@ -798,7 +855,7 @@ jobs:
   # A new job goes in `needs` (WORKFLOW "Before committing").
   ci-ok:
     if: always()
-    needs: [changes, linux, binaries, debs, mesa, llama, boot, wasm, windows]
+    needs: [changes, linux, binaries, debs, mesa, llama, boot, wasm, micro, windows]
     runs-on: ubuntu-26.04
     steps:
       - name: Every job passed, or was skipped because the change is website-only

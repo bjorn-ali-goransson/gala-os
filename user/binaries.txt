@@ -99,3 +99,5 @@ user/wintrust_test/data/selfsigned.cab pinned 0d8182b7ca091f5be085bbdcd71445fa16
 # gala micro (micro/): the DLL its programs import from.
 micro/dlls/kernel32.dll              build user/micro_kernel32/build.sh
 micro/dlls/micro_crt_test.exe        build user/micro_kernel32/build.sh
+# Microsoft Edit 2.1.0, Microsoft's signed file (gala micro's demonstration).
+micro/programs/edit/edit.exe         vendored

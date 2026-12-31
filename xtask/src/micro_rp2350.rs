@@ -129,7 +129,8 @@ pub fn demo(args: &[String]) -> Result {
     let dir = target_dir().join("micro");
     fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
     let file = dir.join("gala-micro-demo.uf2");
-    let size = make(&programs, None, if screen { "dvi" } else { "demo" }, &file)?;
+    let size =
+        make(&programs, None, if screen { "dvi,bluetooth" } else { "demo,bluetooth" }, &file)?;
     println!("micro-demo: {}: {size} of {FLASH_SIZE} bytes of flash", file.display());
     if screen {
         check_screen_code(&micro::Sizes::read(&file.with_extension("elf"))?.symbols)?;
@@ -140,19 +141,18 @@ pub fn demo(args: &[String]) -> Result {
     let picture = file.with_extension("png");
     let _ = fs::remove_file(&picture);
     let name = picture.to_str().ok_or("the target directory's name is not UTF-8")?;
-    let more: &[&str] = if screen { &["-dvi-png", name] } else { &[] };
-    let run = run(&emulator()?, &file, DEMO_END, 300, more)?;
+    let picture_to: &[&str] = if screen { &["-dvi-png", name] } else { &[] };
+    let more = [WITH_RADIO, picture_to].concat();
+    let run = run(&emulator()?, &file, DEMO_END, 300, &more)?;
     let verdict = demo_verdict(&run)
         .and_then(|()| if screen { screen_verdict(&run.log, &picture) } else { Ok(()) });
     if let Err(why) = verdict {
         return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
     }
     micro::print_steps(&run.log);
-    for line in run
-        .log
-        .lines()
-        .filter(|l| [": exit ", ": stack: ", "micro: screen: "].iter().any(|s| l.contains(s)))
-    {
+    for line in run.log.lines().filter(|l| {
+        [": exit ", ": stack: ", "micro: screen: ", "micro: radio: "].iter().any(|s| l.contains(s))
+    }) {
         println!("  {}", line.trim_start_matches("micro: "));
     }
     println!("micro-demo: ok: a round of the demonstration passed on the RP2350's emulator");
@@ -204,6 +204,9 @@ fn demo_verdict(run: &Run) -> Result {
     let mut left = screen.as_str();
     for text in DEMO_SHOWS {
         left = left.split_once(&close(text)).ok_or(format!("the screen did not show `{text}`"))?.1;
+    }
+    if !log.iter().any(|l| l.starts_with("micro: radio: started")) {
+        return Err("the board's radio did not start".into());
     }
     for name in ["edit.exe", "vi"] {
         let ends = log.iter().filter(|l| l.starts_with(&format!("micro: {name}: exit "))).count();

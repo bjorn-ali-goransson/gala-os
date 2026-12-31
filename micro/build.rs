@@ -30,7 +30,7 @@ fn main() {
     // The programs of `programs.txt`, or those GALA_MICRO_PROGRAMS names
     // (separated by commas): `user/bin/<name>.exe`,
     // or for `busybox` target/micro/busybox (busybox.sh), and for `edit`
-    // Microsoft Edit, GALA_EDIT_EXE or target/micro/edit.exe.
+    // Microsoft Edit, programs/edit/edit.exe or GALA_EDIT_EXE.
     println!("cargo:rerun-if-changed=programs.txt");
     println!("cargo:rerun-if-env-changed=GALA_MICRO_PROGRAMS");
     let list = env::var("GALA_MICRO_PROGRAMS")
@@ -47,7 +47,7 @@ fn main() {
             ),
             "edit" => (
                 env::var("GALA_EDIT_EXE")
-                    .unwrap_or_else(|_| format!("{here}/../target/micro/edit.exe")),
+                    .unwrap_or_else(|_| format!("{here}/programs/edit/edit.exe")),
                 "edit.exe".to_string(),
             ),
             _ => (format!("{here}/../user/bin/{name}.exe"), format!("{name}.exe")),
