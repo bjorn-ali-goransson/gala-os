@@ -64,7 +64,7 @@ pub const CODE: usize = 16;
 /// the operand size in bytes, N: 1 or 2 (`Decoded::wide`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Kind {
+pub enum Kind {
     /// `exec`'s.
     Slow,
     AluRR4,
@@ -192,22 +192,22 @@ enum Kind {
 }
 
 /// ExtendR's and ExtendM's `op`.
-const ZX1: u32 = 0;
-const ZX2: u32 = 1;
-const SX1: u32 = 2;
-const SX2: u32 = 3;
-const SX4: u32 = 4;
+pub const ZX1: u32 = 0;
+pub const ZX2: u32 = 1;
+pub const SX1: u32 = 2;
+pub const SX2: u32 = 3;
+pub const SX4: u32 = 4;
 /// To 64 bits (a zero extension's are always 0).
-const TO8: u32 = 8;
+pub const TO8: u32 = 8;
 
 /// `parts`' base register, beyond the sixteen.
-const BASE_NONE: u32 = 16;
-const BASE_RIP: u32 = 17;
-const BASE_GS: u32 = 18;
-const INDEX_NONE: u32 = 16;
+pub const BASE_NONE: u32 = 16;
+pub const BASE_RIP: u32 = 17;
+pub const BASE_GS: u32 = 18;
+pub const INDEX_NONE: u32 = 16;
 /// `small` when the immediate does not fit: it is the instruction's last
 /// four bytes.
-const WIDE: i32 = -2048;
+pub const WIDE: i32 = -2048;
 
 /// An instruction decoded for `fast`, 16 bytes.
 #[derive(Clone, Copy, Debug)]
@@ -233,53 +233,59 @@ const _: () = assert!(size_of::<Decoded>() == 16);
 impl Decoded {
     /// All zeros, so that a cache can lie in .bss. It is a hit at address
     /// 0 alone, where it is right: `exec`'s.
-    const EMPTY: Decoded =
+    pub const EMPTY: Decoded =
         Decoded { low: 0, high: 0, kind: Kind::Slow, len: 0, value: 0, parts: 0 };
 
     #[inline(always)]
     fn address(&self) -> u64 {
         u64::from(self.high) << 32 | u64::from(self.low)
     }
+
+    /// Its parts, for a translator (kernel/x64thumb).
+    pub fn fields(&self) -> Fields {
+        Fields { kind: self.kind, len: self.len, value: self.value, parts: self.parts }
+    }
 }
 
 /// What `fast` needs of a `Decoded`.
-#[derive(Clone, Copy)]
-struct Fields {
-    kind: Kind,
-    len: u8,
-    value: i32,
-    parts: u32,
+#[derive(Clone, Copy, Debug)]
+pub struct Fields {
+    pub kind: Kind,
+    /// 0: it does not decode.
+    pub len: u8,
+    pub value: i32,
+    pub parts: u32,
 }
 
 impl Fields {
     #[inline(always)]
-    fn reg(&self) -> usize {
+    pub fn reg(&self) -> usize {
         (self.parts & 15) as usize
     }
     /// The r/m operand's register.
     #[inline(always)]
-    fn rm(&self) -> usize {
+    pub fn rm(&self) -> usize {
         (self.parts >> 4 & 15) as usize
     }
     #[inline(always)]
-    fn op(&self) -> u32 {
+    pub fn op(&self) -> u32 {
         self.parts >> 16 & 15
     }
     /// An N operand is a word, not a byte.
     #[inline(always)]
-    fn wide(&self) -> bool {
+    pub fn wide(&self) -> bool {
         self.parts >> 19 & 1 != 0
     }
     #[inline(always)]
-    fn small(&self) -> i32 {
+    pub fn small(&self) -> i32 {
         self.parts as i32 >> 20
     }
     #[inline(always)]
-    fn size_n(&self) -> u8 {
+    pub fn size_n(&self) -> u8 {
         if self.wide() { 2 } else { 1 }
     }
     #[inline(always)]
-    fn mask_n(&self) -> u32 {
+    pub fn mask_n(&self) -> u32 {
         if self.wide() { 0xffff } else { 0xff }
     }
 }
@@ -355,7 +361,7 @@ impl<const N: usize> Cache<N> {
 /// not without a fault, is `exec`'s (and not kept: the pages that say so
 /// may change without a word).
 #[inline(never)]
-fn decode_at<B: Local>(bus: &mut B, rip: u64) -> Decoded {
+pub fn decode_at<B: Local>(bus: &mut B, rip: u64) -> Decoded {
     let insn = if let Some(code) = bus.code(rip) {
         decode_in(code, false)
     } else {

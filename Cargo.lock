@@ -4221,6 +4221,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "x64thumb"
+version = "0.1.0"
+dependencies = [
+ "x64emu",
+]
+
+[[package]]
 name = "x64wasm"
 version = "0.1.0"
 dependencies = [

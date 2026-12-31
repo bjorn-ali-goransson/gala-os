@@ -67,7 +67,7 @@ pub fn sign(size: u8) -> u64 {
 }
 
 /// PF of a result: set when its low byte has an even number of ones.
-pub(crate) fn parity(v: u64) -> u64 {
+pub fn parity(v: u64) -> u64 {
     // Bit n of the constant: whether n (4 bits) has an odd number.
     let v = v as u32 & 0xff;
     let odd = 0x6996u32 >> ((v ^ v >> 4) & 15) & 1;
