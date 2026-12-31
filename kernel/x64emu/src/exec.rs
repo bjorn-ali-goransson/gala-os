@@ -69,23 +69,9 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Exit {
     let mode = cpu.cs;
     while left > 0 && cpu.cs == mode {
         let trap = cpu.flags.bits & TF != 0;
-        match step(cpu, bus) {
-            Ok(n) => {
-                cpu.stats.retired += n;
-                left = left.saturating_sub(n);
-            }
-            Err(Exit::Syscall) => {
-                cpu.stats.retired += 1;
-                cpu.stats.syscalls += 1;
-                return Exit::Syscall;
-            }
-            Err(e) => {
-                cpu.stats.exceptions += 1;
-                if let Exit::Unimplemented { .. } = e {
-                    cpu.stats.unimplemented += 1;
-                }
-                return e;
-            }
+        match step_counted(cpu, bus) {
+            Ok(n) => left = left.saturating_sub(n),
+            Err(e) => return e,
         }
         // TF (as it was before the instruction): a debug trap after it.
         if trap {
@@ -94,6 +80,27 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u64) -> Exit {
         }
     }
     Exit::Budget
+}
+
+/// `step`, and what it adds to the counts.
+#[inline]
+pub(crate) fn step_counted<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> R<u64> {
+    let done = step(cpu, bus);
+    let stats = &mut cpu.stats;
+    match &done {
+        Ok(n) => stats.retired += n,
+        Err(Exit::Syscall) => {
+            stats.retired += 1;
+            stats.syscalls += 1;
+        }
+        Err(e) => {
+            stats.exceptions += 1;
+            if let Exit::Unimplemented { .. } = e {
+                stats.unimplemented += 1;
+            }
+        }
+    }
+    done
 }
 
 /// 32-bit code's linear addresses: 4 GiB, past which an address wraps.
@@ -110,9 +117,9 @@ const WRAP: u64 = 1 << 32;
 /// neither (the first part is put back as it was when the second
 /// faults). Named limit: a LOCKed access split this way is not atomic
 /// (its compare and its two stores are separate accesses).
-struct Linear<'a, B: Bus> {
-    bus: &'a mut B,
-    m32: bool,
+pub(crate) struct Linear<'a, B: Bus> {
+    pub(crate) bus: &'a mut B,
+    pub(crate) m32: bool,
 }
 
 impl<B: Bus> Linear<'_, B> {
@@ -195,6 +202,14 @@ impl<B: Bus> Bus for Linear<'_, B> {
 
     fn rdrand(&mut self) -> Option<u64> {
         self.bus.rdrand()
+    }
+
+    fn copy(&mut self, to: u64, from: u64, len: usize, unit: usize) -> usize {
+        if self.m32 { 0 } else { self.bus.copy(to, from, len, unit) }
+    }
+
+    fn fill(&mut self, to: u64, unit: &[u8], len: usize) -> usize {
+        if self.m32 { 0 } else { self.bus.fill(to, unit, len) }
     }
 }
 
@@ -1285,6 +1300,31 @@ fn string<B: Bus>(c: &mut Cpu, bus: &mut B, i: &Insn, iterations: &mut u64) -> R
     loop {
         if rep && c.gpr[RCX] & am == 0 {
             break;
+        }
+        // Many at once, where the platform can: what the iterations
+        // would do, up to where one could fault.
+        if rep && am == u64::MAX && step == u64::from(size) {
+            let bytes = c.gpr[RCX].min(REP_CHUNK - done) as usize * usize::from(size);
+            let (rsi, rdi) = (c.gpr[RSI], c.gpr[RDI]);
+            let moved = match i.op {
+                0xa4 | 0xa5 => bus.copy(rdi, src_base.wrapping_add(rsi), bytes, size.into()),
+                0xaa | 0xab => bus.fill(rdi, &c.gpr[RAX].to_le_bytes()[..usize::from(size)], bytes),
+                _ => 0,
+            };
+            if moved != 0 {
+                c.gpr[RDI] = rdi.wrapping_add(moved as u64);
+                if i.op < 0xaa {
+                    c.gpr[RSI] = rsi.wrapping_add(moved as u64);
+                }
+                let n = moved as u64 / u64::from(size);
+                c.gpr[RCX] -= n;
+                done += n;
+                if done >= REP_CHUNK {
+                    *iterations = done;
+                    return Ok(if c.gpr[RCX] == 0 { Step::Next } else { Step::Stay });
+                }
+                continue;
+            }
         }
         let rsi = c.gpr[RSI] & am;
         let rdi = lin(i, c.gpr[RDI] & am);
