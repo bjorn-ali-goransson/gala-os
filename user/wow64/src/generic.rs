@@ -286,6 +286,7 @@ const GALA_CREATE_PROCESS: u32 = 0x7f02;
 /// argument). The x64 numbers, as `kernel/src/nt/syscalls.rs`.
 pub static TABLE: &[(u32, &[K])] = &[
     (0x0004, &[H, U, U]),                            // NtWaitForSingleObject
+    (0x7f67, &[H, H, U, U]),                         // NtSignalAndWaitForSingleObject
     (0x0006, &[H, H, Apc, U, U, U, U, U, U]),        // NtReadFile
     (0x0007, &[H, H, Apc, U, U, U, U, U, U, U]),     // NtDeviceIoControlFile
     (0x0008, &[H, H, Apc, U, U, U, U, U, U]),        // NtWriteFile

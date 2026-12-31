@@ -394,6 +394,43 @@ pub extern "system" fn RtlDowncaseUnicodeString(
     map_case(dst, src, alloc_new, downcase)
 }
 
+/// RtlAnsiStringToUnicodeString(dst, src, Allocate): from UTF-8 (gala's
+/// ANSI code page), NUL-terminated. Nothing is changed when there is no
+/// room, and a string whose bytes no UNICODE_STRING counts is refused.
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlAnsiStringToUnicodeString(
+    dst: *mut UnicodeString,
+    src: *const AnsiString,
+    alloc_new: u8,
+) -> u32 {
+    const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+    const STATUS_INVALID_PARAMETER_2: u32 = 0xc000_00f0;
+    // SAFETY: the caller's strings.
+    unsafe {
+        let (bytes, length) = ((*src).buffer, u32::from((*src).length));
+        // Each byte makes one code unit at most, so 2 * length always fits.
+        let mut units = 0;
+        RtlUTF8ToUnicodeN(core::ptr::null_mut(), 0, &mut units, bytes, length);
+        let need = units as usize + 2;
+        let Ok(maximum) = u16::try_from(need) else { return STATUS_INVALID_PARAMETER_2 };
+        let d = &mut *dst;
+        if alloc_new != 0 {
+            let p = alloc(need).cast::<u16>();
+            if p.is_null() {
+                return STATUS_NO_MEMORY;
+            }
+            d.buffer = p;
+            d.maximum = maximum;
+        } else if usize::from(d.maximum) < need {
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        RtlUTF8ToUnicodeN(d.buffer, units, &mut units, bytes, length);
+        *d.buffer.add(units as usize / 2) = 0;
+        d.length = units as u16;
+    }
+    STATUS_SUCCESS
+}
+
 /// RtlUnicodeStringToAnsiString(dst, src, Allocate): UTF-8 (gala's ANSI
 /// code page), NUL-terminated.
 #[unsafe(no_mangle)]

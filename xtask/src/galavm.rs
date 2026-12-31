@@ -173,8 +173,7 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
         command.args(&net.args);
     }
     if screen.is_some() {
-        command.args(["--screen", "1280x800", "--monitor"]);
-        command.stdin(Stdio::piped()).stderr(Stdio::piped());
+        command.args(["--screen", "1280x800"]).stderr(Stdio::piped());
     }
     let mut child = command
         .arg("--tree")
@@ -184,6 +183,8 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
         .arg(m.events)
         .arg("--phases")
         .arg(m.phases)
+        .arg("--monitor")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("starting galavm: {e}"))?;
@@ -212,8 +213,9 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
         });
         (kind, client)
     });
+    let mut monitor = child.stdin.take().ok_or("galavm: no stdin")?;
     let checked = screen.map(|c| {
-        let mut monitor = Monitor::new(&mut child)?;
+        let mut monitor = Monitor::new(&mut monitor, &mut child)?;
         check_screen(&mut monitor, c, &said, t0 + timeout, log)
     });
     // The check failed, or passed on a machine that does not end by
@@ -223,7 +225,7 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
         Some(Err(_)) => true,
         None => false,
     };
-    let mut stopped = false;
+    let (mut stopped, mut dumped) = (false, String::new());
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("waiting for galavm: {e}"))? {
             break status.code();
@@ -234,7 +236,12 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
         if served {
             std::thread::sleep(Duration::from_millis(500));
         }
-        if stop || served || t0.elapsed() > timeout {
+        let late = !stop && !served && t0.elapsed() > timeout;
+        if late {
+            let note = state_dump(&mut monitor, &mut child, &said);
+            dumped = format!("\nxtask: timed out after {}s; {note}\n", timeout.as_secs());
+        }
+        if stop || served || late {
             let _ = child.kill();
             let _ = child.wait();
             stopped = served;
@@ -245,6 +252,7 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
     over.store(true, Ordering::Relaxed);
     let _ = reader.join();
     let mut serial = String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
+    serial += &dumped;
     match checked {
         Some(Ok(note)) => {
             serial += &format!("\n{note}xtask: screen ok\n");
@@ -269,15 +277,52 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
     Ok((status, serial, t0.elapsed().as_secs_f64()))
 }
 
+/// Asks a machine whose time has passed for the kernel's state dump (an
+/// NMI to every processor) and waits for it, as long as it prints
+/// (`STATEDUMP_WAIT`, `STATEDUMP_CAP`: boot-test's rule): what came of it.
+fn state_dump(
+    monitor: &mut std::process::ChildStdin,
+    child: &mut Child,
+    said: &Mutex<Vec<u8>>,
+) -> String {
+    if let Err(e) = writeln!(monitor, "nmi") {
+        return format!("no state dump (monitor: {e})");
+    }
+    let asked = Instant::now();
+    let (start, mark) = (said.lock().unwrap().len(), crate::STATEDUMP_END.as_bytes());
+    let (mut len, mut grown) = (start, asked);
+    loop {
+        let (now, done) = {
+            let said = said.lock().unwrap();
+            (said.len(), said[start..].windows(mark.len()).any(|w| w == mark))
+        };
+        let took = asked.elapsed().as_secs_f64();
+        if done {
+            let kib = (now - start) / 1024;
+            return format!("the guest's state dump (NMI) took {took:.1}s and printed {kib} KiB");
+        }
+        if now > len {
+            (len, grown) = (now, Instant::now());
+        }
+        let silent = grown.elapsed() > crate::STATEDUMP_WAIT;
+        if silent
+            || asked.elapsed() > crate::STATEDUMP_CAP
+            || matches!(child.try_wait(), Ok(Some(_)))
+        {
+            return format!("no whole state dump after {took:.1}s: {} bytes of it", now - start);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// galavm's `--monitor`: a command in, a line back.
-struct Monitor {
-    stdin: std::process::ChildStdin,
+struct Monitor<'a> {
+    stdin: &'a mut std::process::ChildStdin,
     replies: mpsc::Receiver<String>,
 }
 
-impl Monitor {
-    fn new(child: &mut Child) -> Result<Monitor> {
-        let stdin = child.stdin.take().ok_or("galavm: no stdin")?;
+impl<'a> Monitor<'a> {
+    fn new(stdin: &'a mut std::process::ChildStdin, child: &mut Child) -> Result<Monitor<'a>> {
         let stderr = child.stderr.take().ok_or("galavm: no stderr")?;
         let (send, replies) = mpsc::channel();
         std::thread::spawn(move || {

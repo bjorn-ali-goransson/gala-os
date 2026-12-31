@@ -611,7 +611,10 @@ once:
   wait with a timeout and a window's timer end on Windows' 15.6 ms clock
   tick (31 pictures a second), and timer and paint messages come only
   when no input is left, so the looks are posted and painted at once.
-- **The monitor** (`monitor.rs`, `--monitor`): `screendump <file>` and
+- **The monitor** (`monitor.rs`, `--monitor`): `nmi` (an NMI to every
+  processor, sent by each processor's own thread once it has left the
+  guest: the kernel's state dump, which `galavm-test` asks for when a
+  scenario's time has passed), `screendump <file>` and
   `changes` on standard input, a line back on standard error. Its
   picture is a viewer's, kept as the window's is, so a screen check
   tests the change tracking as well as the pixels. `sendkey`,
@@ -5715,7 +5718,10 @@ address-space teardown never free.
   file system), so a changed or replaced file is never served stale; a
   read-only data section leaves the version alone. A layout of 8 MB or
   more, and a failed one, is logged ("section: laid out ...").
-  NtCreateSection(SEC_IMAGE) and process creation both use it. A layout
+  NtCreateSection(SEC_IMAGE) and process creation both use it. The
+  handle's rights are the protection's, an image's as data's: reading for
+  all but PAGE_EXECUTE, which takes FILE_EXECUTE alone (`file_rights`,
+  `ntdll_test`); a refusal is a `security:` line. A layout
   is the image once: its pages are page-sized heap allocations
   (`ramfs::Page`, frames by `frame_of_heap_page`, as a file's pages are)
   that views at the preferred base map borrowed, so processes of one
@@ -5862,6 +5868,16 @@ access, as Windows does. Handle values are `(slot + 1) * 4`.
   protect-from-close bit; file opens keep OBJ_INHERIT from
   OBJECT_ATTRIBUTES. NtQueryObject also answers basic and name
   information.
+- **Names** (NtQueryObject's class 1, `object_name`): a file's is its
+  device's followed by its path there, by the hard link it was opened
+  by; any other object's is its place in the object directory. Room for
+  less than the UNICODE_STRING is STATUS_INFO_LENGTH_MISMATCH, for the
+  string alone STATUS_BUFFER_OVERFLOW (`ntdll_test`). Chromium's sandbox
+  makes its rules from these names and starts no renderer without them.
+- **A process's handles** (NtQueryInformationProcess's class 58,
+  ProcessHandleTable): their values, ascending, as many as fit
+  (`procinfo_test`). A sandboxed Chromium process closes what it should
+  not have by that list.
 - **NtDuplicateObject**: source and target process are
   NtCurrentProcess() or process handles with PROCESS_DUP_HANDLE (else
   STATUS_ACCESS_DENIED); the source handle is looked up in the source
@@ -8433,6 +8449,10 @@ reads like a gap in the DLL and not a gap in the list.
   be reused by a large request that fits, where Windows coalesces its
   segments for anything, so a program whose large requests keep growing
   holds more than Windows would.
+- **C strings** (`strings.rs`, `ntdll_test`): the comparisons and the
+  length that programs take from ntdll because no C runtime is there yet
+  (Chromium's sandbox in a child it patches). Most of Windows' other C
+  functions in ntdll are not there.
 - **Run-time library** (`rtl.rs`, `rtl_test`; the MSYS2 runtime calls
   ntdll directly): counted strings (init, compare, prefix, copy, append,
   upcase/downcase, to ANSI as UTF-8; ASCII case folding), SIDs, ACLs,
@@ -8548,7 +8568,7 @@ ntdll imports.
   one kind; GlobalUnlock and LocalUnlock differ for fixed memory and bad
   handles.
 - **Language runtimes' needs** (`runtime.rs`): alertable multi-object
-  waits, SignalObjectAndWait (not atomic here; TODO a kernel service),
+  waits,
   user APCs, the stack guarantee and error mode in the TEB, cycle times
   scaled from thread times, remembered VirtualLock ranges, memory
   resource notifications that never report low memory, WER registration
@@ -12555,7 +12575,13 @@ is the transport's. x86-64's debug console (`arch::x86_64::debugcon`)
 holds a line until its newline and hands it to the virtio console
 (`virtio_console.rs`) when the machine has one, which every boot
 scenario's QEMU does; otherwise, and for the lines before the device
-starts, it writes the line to port 0xe9. aarch64 writes the stream to a
+starts, it writes the line to port 0xe9. galavm has no virtio console and
+KVM hands `rep outsb` over a byte at a time, so there the line goes by its
+address: a 32-bit read of the port that gives "gala" says the machine takes
+it, and then one 32-bit write is a line (the low half of the address of
+`Line`'s buffer, which is aligned to its 1024 bytes in the kernel's image,
+with the length less one in the low 10 bits; galavm's `Ports::line` finds
+the buffer in the page tables once). aarch64 writes the stream to a
 file by semihosting (the file the host names, `events_host`) and has no
 virtio console.
 
@@ -31219,7 +31245,9 @@ older entries).
     NtWaitForSingleObject, NtWaitForMultipleObjects, NtDelayExecution,
     NtRemoveIoCompletion (the packet is taken after the wait), the keyed
     event calls, NtReadFile on a synchronous pipe end (it waits for data
-    in the call and takes none until it returns);
+    in the call and takes none until it returns), and
+    NtSignalAndWaitForSingleObject, whose signal is given: it makes a
+    plain NtWaitForSingleObject instead;
   - suspended on the way back to user mode (its parked context);
   - created suspended and never run (its start context).
   A keyed event call whose partner already came (paired, woken, not run)

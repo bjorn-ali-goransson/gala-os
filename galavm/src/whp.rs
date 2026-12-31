@@ -127,6 +127,8 @@ type CreateVirtualProcessor = unsafe extern "system" fn(Partition, u32, u32) -> 
 type DeleteVirtualProcessor = unsafe extern "system" fn(Partition, u32) -> HRESULT;
 type RunVirtualProcessor =
     unsafe extern "system" fn(Partition, u32, *mut core::ffi::c_void, u32) -> HRESULT;
+type RequestInterrupt =
+    unsafe extern "system" fn(Partition, *const WHV_INTERRUPT_CONTROL, u32) -> HRESULT;
 type CancelRun = unsafe extern "system" fn(Partition, u32, u32) -> HRESULT;
 type GetRegisters =
     unsafe extern "system" fn(Partition, u32, *const WHV_REGISTER_NAME, u32, *mut Value) -> HRESULT;
@@ -167,6 +169,7 @@ struct Api {
     delete_virtual_processor: DeleteVirtualProcessor,
     run_virtual_processor: RunVirtualProcessor,
     cancel_run: CancelRun,
+    request_interrupt: RequestInterrupt,
     get_registers: GetRegisters,
     set_registers: SetRegisters,
     get_counters: GetCounters,
@@ -224,6 +227,7 @@ impl Api {
             ),
             run_virtual_processor: function!("WHvRunVirtualProcessor", RunVirtualProcessor),
             cancel_run: function!("WHvCancelRunVirtualProcessor", CancelRun),
+            request_interrupt: function!("WHvRequestInterrupt", RequestInterrupt),
             get_registers: function!("WHvGetVirtualProcessorRegisters", GetRegisters),
             set_registers: function!("WHvSetVirtualProcessorRegisters", SetRegisters),
             get_counters: function!("WHvGetVirtualProcessorCounters", GetCounters),
@@ -660,6 +664,26 @@ pub fn run(
 }
 
 impl Processor<'_> {
+    /// An NMI to this processor.
+    fn send_nmi(&self) -> Result<(), String> {
+        // The bits: Type 8, DestinationMode 4 (0: by APIC id), TriggerMode
+        // 4 (0: edge), TargetVtl 8.
+        let control = WHV_INTERRUPT_CONTROL {
+            _bitfield: WHvX64InterruptTypeNmi as u64,
+            Destination: self.index,
+            Vector: 0,
+        };
+        // SAFETY: the interrupt's description and its size.
+        let hr = unsafe {
+            (self.m.api.request_interrupt)(
+                self.m.partition,
+                &raw const control,
+                size_of::<WHV_INTERRUPT_CONTROL>() as u32,
+            )
+        };
+        check(hr, "WHvRequestInterrupt")
+    }
+
     /// Enters the kernel with `entry`, the rest as at a processor's reset.
     fn enter(&self, entry: &Entry) -> Result<(), String> {
         let data = segment(entry.data_selector, whpbits::data_segment(), 0xffff_ffff);
@@ -696,6 +720,9 @@ impl Processor<'_> {
         // The exits that came here and the time they took.
         let (mut exits, mut serving, mut halts) = (0u64, Duration::ZERO, 0u64);
         while !shared.over() {
+            if shared.take_nmi(self.index) {
+                self.send_nmi()?;
+            }
             // SAFETY: a zeroed exit context is a valid value of it.
             let mut exit: Aligned<WHV_RUN_VP_EXIT_CONTEXT> = unsafe { std::mem::zeroed() };
             // SAFETY: the exit context and its size.
@@ -864,7 +891,7 @@ impl Processor<'_> {
                     self.state()
                 ));
             }
-            WHvRunVpExitReasonCanceled if shared.over() => {}
+            WHvRunVpExitReasonCanceled if shared.over() || shared.nmi_waits(self.index) => {}
             // Else only the ticker cancels: a sample.
             WHvRunVpExitReasonCanceled => {
                 let [rbp, cr3, gs, other_gs] = self.get([

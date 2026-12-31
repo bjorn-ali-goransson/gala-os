@@ -2446,6 +2446,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("thunk_test", "kernel32.dll", "Windows/System32"),
     ("thunk_test", "msvcrt.dll", "Windows/System32"),
     ("thunk_test", "user/bin/thunk_test.exe", "gala"),
+    ("ntdll_test", "ntdll.dll", "Windows/System32"),
+    ("ntdll_test", "kernel32.dll", "Windows/System32"),
+    ("ntdll_test", "msvcrt.dll", "Windows/System32"),
+    ("ntdll_test", "user/bin/ntdll_test.exe", "gala"),
+    ("wow64_ntdll_test", "wow64.dll", "Windows/System32"),
+    ("wow64_ntdll_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "user/bin/wow64_ntdll_test.exe", "gala"),
     ("mitigation_test", "ntdll.dll", "Windows/System32"),
     ("mitigation_test", "kernel32.dll", "Windows/System32"),
     ("mitigation_test", "advapi32.dll", "Windows/System32"),
@@ -15433,6 +15442,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["thunk_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // What programs look up in ntdll by name: its C string functions,
+        // ANSI strings, signal and wait (user/ntdll_test, mingw).
+        name: "ntdll_test",
+        cmdline: "qemu_exit run=ntdll_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["ntdll_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_ntdll_test",
+        cmdline: "qemu_exit run=wow64_ntdll_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_ntdll_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // App containers: their names, tokens and access rules, and what a
         // program started in one finds (user/appcontainer_test, mingw).
         name: "appcontainer_test",
@@ -16027,7 +16051,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "handover_k32_test: ready",
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0)",
             "handover: resumed process handover_k32_test.exe",
             "handover_k32_test: slept",
@@ -16044,7 +16068,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit handover=2 run=handover_k32_test.exe args=twice",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0)",
             "handover_k32_test: writer wrote lines:",
             "handover: carrying 1 process(es), 1 thread(s)",
@@ -16076,7 +16100,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
              extended state 0xe7, 40 section kinds; with programs)",
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
              (no WRITER section)",
@@ -16376,7 +16400,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "firmware: UEFI x86_64",
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: resumed process handover_k32_test.exe",
             "handover_k32_test: ok",
             "exited with status 0x00000000",

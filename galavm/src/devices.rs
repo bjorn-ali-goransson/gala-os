@@ -10,7 +10,9 @@
 //!   that a log line is two exits, not eight.
 //! - QEMU's isa-debug-exit (0xf4): a write ends the machine with status
 //!   `(value << 1) | 1`, as QEMU does, so scenarios judge it the same way.
-//! - QEMU's debug console (0xe9): the event stream, to a file if asked.
+//! - QEMU's debug console (0xe9): the event stream, to a file if asked. KVM
+//!   hands string output over a byte at a time, so a line may also be
+//!   written by its address (`line`).
 //! - The boot phase port (0x403, OBSERVABILITY "Early boot"): the
 //!   kernel's boot phases, to a file if asked, so the last step reached
 //!   is on the host when the machine dies before the serial log says why.
@@ -30,7 +32,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::acpi::PM_TIMER_PORT;
 use crate::events::Events;
 use crate::input::{self, Input};
+use crate::memory::Ram;
 use crate::pci::Pci;
+use crate::portio;
 
 const COM1: u16 = 0x3f8;
 /// The UART's registers past its data (Texas Instruments' TL16C750 data
@@ -44,7 +48,12 @@ const FIFOS_ENABLED: u8 = 0b11 << 6;
 const LINE_CONTROL: u16 = COM1 + 3;
 const DIVISOR_LATCH: u8 = 1 << 7;
 const DEBUG_EXIT: u16 = 0xf4;
-const DEBUGCON: u16 = 0xe9;
+pub const DEBUGCON: u16 = 0xe9;
+/// What a 32-bit read of the debug console gives: it takes a line by its
+/// address (the kernel's `arch::debugcon`).
+const BY_ADDRESS: u32 = u32::from_le_bytes(*b"gala");
+/// Where such a line is held: at a multiple of this, its longest.
+const LINE: u64 = 1024;
 const PHASES: u16 = 0x403;
 const CMOS_INDEX: u16 = 0x70;
 const CMOS_DATA: u16 = 0x71;
@@ -63,6 +72,9 @@ pub enum Action {
 pub struct Ports {
     serial: Box<dyn Write + Send>,
     events: Option<Events>,
+    /// Where the last line written by its address was: its address, and that
+    /// in the machine's memory.
+    line_at: Option<(u64, u64)>,
     phases: Option<Box<dyn Write + Send>>,
     input: Option<Arc<Input>>,
     pci: Option<Arc<Pci>>,
@@ -84,6 +96,7 @@ impl Ports {
         Ports {
             serial,
             events: events.map(Events::new),
+            line_at: None,
             phases: None,
             input: None,
             pci: None,
@@ -143,6 +156,28 @@ impl Ports {
     /// `write` may then be called once.
     pub fn takes_stream(port: u16) -> bool {
         matches!(port, COM1 | DEBUGCON | PHASES)
+    }
+
+    /// A 32-bit `out` to the debug console: a line of the event stream by
+    /// its address, whose upper half is all ones, its length less one in the
+    /// low 10 bits. It is one place in the kernel's image, looked up in the
+    /// page tables at `cr3` the first time.
+    pub fn line(
+        &mut self,
+        value: u32,
+        ram: &Ram,
+        cr3: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<(), String> {
+        let at = !u64::from(u32::MAX) | u64::from(value) & !(LINE - 1);
+        let len = u64::from(value) % LINE + 1;
+        let pa = match self.line_at {
+            Some((known, pa)) if known == at => pa,
+            _ => portio::physical(ram, cr3()?, at, false)?,
+        };
+        self.line_at = Some((at, pa));
+        let bytes = ram.read(pa, len).ok_or(format!("an event at {pa:#x}, which is not RAM"))?;
+        self.write(DEBUGCON, &bytes);
+        Ok(())
     }
 
     /// An `out` of `data` (a string instruction's bytes for `rep outs`).
@@ -227,6 +262,7 @@ impl Ports {
                 (ns * PM_TIMER_HZ / 1_000_000_000) as u64 & 0xffff_ffff
             }
             CMOS_DATA => u64::from(self.cmos()),
+            DEBUGCON if data.len() == 4 => u64::from(BY_ADDRESS),
             input::DATA | input::COMMAND if self.input.is_some() => {
                 self.input.as_ref().map_or(0xff, |i| {
                     u64::from(if port == input::DATA { i.data() } else { i.status() })

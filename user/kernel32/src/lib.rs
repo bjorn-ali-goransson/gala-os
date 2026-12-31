@@ -165,6 +165,12 @@ pub static _fltused: i32 = 0;
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn NtWaitForSingleObject(h: Handle, alertable: u8, timeout: *const i64) -> u32;
+    fn NtSignalAndWaitForSingleObject(
+        signal: Handle,
+        wait: Handle,
+        alertable: u8,
+        timeout: *const i64,
+    ) -> u32;
     fn NtWriteFile(
         h: Handle,
         event: usize,

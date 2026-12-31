@@ -4,7 +4,7 @@
 //! the whole machine is in `Shared`: the ports, how each processor starts,
 //! and how the machine ended.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,17 @@ pub fn usual() -> u32 {
 /// is run again.
 const DEAD_WAIT: Duration = Duration::from_millis(10);
 
+/// How many times an NMI to every processor was asked for (`ask_nmi`), and
+/// how often the machine looks.
+static NMI_ASKED: AtomicU64 = AtomicU64::new(0);
+const NMI_LOOK: Duration = Duration::from_millis(20);
+
+/// Sends an NMI to every processor that runs, a moment later: the kernel
+/// answers with a state dump.
+pub fn ask_nmi() {
+    NMI_ASKED.fetch_add(1, Ordering::AcqRel);
+}
+
 pub struct Shared<'a> {
     pub ram: &'a Ram,
     /// How the processors enter the kernel.
@@ -45,6 +56,10 @@ pub struct Shared<'a> {
     /// with interrupts off just now.
     started: AtomicU32,
     dead: AtomicU32,
+    /// A bit for each processor that has entered the kernel, and for each
+    /// that is still to be sent an NMI.
+    entered: AtomicU64,
+    nmi: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,6 +83,8 @@ impl<'a> Shared<'a> {
             is_over: AtomicBool::new(false),
             started: AtomicU32::new(0),
             dead: AtomicU32::new(0),
+            entered: AtomicU64::new(0),
+            nmi: AtomicU64::new(0),
         }
     }
 
@@ -129,7 +146,19 @@ impl<'a> Shared<'a> {
             }
         };
         self.started.fetch_add(1, Ordering::AcqRel);
+        self.entered.fetch_or(1 << index, Ordering::AcqRel);
         Some(entry)
+    }
+
+    /// Whether processor `index` was made to leave the guest for an NMI.
+    pub fn nmi_waits(&self, index: u32) -> bool {
+        self.nmi.load(Ordering::Acquire) & 1 << index != 0
+    }
+
+    /// The same, once: its backend then sends it.
+    pub fn take_nmi(&self, index: u32) -> bool {
+        self.nmi_waits(index)
+            && self.nmi.fetch_and(!(1 << index), Ordering::AcqRel) & 1 << index != 0
     }
 
     /// A processor halted with interrupts off (a panic's halt): only an NMI
@@ -158,6 +187,7 @@ impl<'a> Shared<'a> {
         processor: impl Fn(u32) -> Result<(), String> + Sync,
         kick: impl Fn(u32),
     ) -> Result<i32, String> {
+        let asked = NMI_ASKED.load(Ordering::Acquire);
         let here = Here { count: Mutex::new(self.count()), fewer: Condvar::new() };
         std::thread::scope(|s| {
             for index in 0..self.count() {
@@ -174,9 +204,18 @@ impl<'a> Shared<'a> {
                     *lock(&here.count) -= 1;
                 }
             }
+            let mut asked = asked;
             let mut over = lock(&self.over);
             while over.is_none() {
-                over = self.ended.wait(over).unwrap_or_else(PoisonError::into_inner);
+                let waited = self.ended.wait_timeout(over, NMI_LOOK);
+                over = waited.unwrap_or_else(PoisonError::into_inner).0;
+                let now = NMI_ASKED.load(Ordering::Acquire);
+                if std::mem::replace(&mut asked, now) != now {
+                    self.nmi.store(self.entered.load(Ordering::Acquire), Ordering::Release);
+                }
+                // Again until it has: a kick just before it enters does
+                // nothing.
+                (0..self.count()).filter(|&index| self.nmi_waits(index)).for_each(&kick);
             }
             drop(over);
             let mut count = lock(&here.count);
@@ -267,6 +306,37 @@ mod tests {
             |index| kicked[index as usize].store(true, Ordering::Relaxed),
         );
         assert_eq!(ran, Ok(33));
+    }
+
+    #[test]
+    fn an_nmi_goes_once_to_each_that_runs() {
+        let (ram, report, mut ports) = (Ram::zeroed(1 << 20), loaded(3), ports());
+        let shared = Shared::new(&ram, &report, &mut ports, None);
+        ram.write_u64(0x1000, 0x99).unwrap();
+        let sent = AtomicU32::new(0);
+        let ran = shared.run(
+            |index| {
+                let Some(_) = shared.entry(index) else { return Ok(()) };
+                while shared.started.load(Ordering::Relaxed) != 2 {
+                    std::thread::yield_now();
+                }
+                if index == 0 {
+                    ask_nmi();
+                }
+                while !shared.take_nmi(index) {
+                    std::thread::yield_now();
+                }
+                assert!(!shared.take_nmi(index));
+                // The third never entered the kernel.
+                if sent.fetch_add(1, Ordering::Relaxed) == 1 {
+                    assert!(!shared.nmi_waits(2));
+                    shared.end(Ok(0));
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(ran, Ok(0));
     }
 
     #[test]

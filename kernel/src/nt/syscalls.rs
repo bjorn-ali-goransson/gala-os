@@ -111,6 +111,7 @@ pub const NT_CREATE_LOW_BOX_TOKEN: u32 = 0x7f57;
 pub const NT_PRIVILEGE_CHECK: u32 = 0x7f1e;
 pub const NT_ACCESS_CHECK: u32 = 0x7f59;
 pub const NT_IMPERSONATE_ANONYMOUS_TOKEN: u32 = 0x7f66;
+pub const NT_SIGNAL_AND_WAIT_FOR_SINGLE_OBJECT: u32 = 0x7f67;
 pub const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = 0x7f5f;
 // Security descriptors (docs/SECURITY.md S2): gala's numbers until verified.
 pub const NT_QUERY_SECURITY_OBJECT: u32 = 0x7f1f;
@@ -409,6 +410,12 @@ type Handler = fn(&mut Call<'_>) -> NtStatus;
 /// (number, name, argument count, handler) of every system service.
 const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_WAIT_FOR_SINGLE_OBJECT, "NtWaitForSingleObject", 3, nt_wait_for_single_object),
+    (
+        NT_SIGNAL_AND_WAIT_FOR_SINGLE_OBJECT,
+        "NtSignalAndWaitForSingleObject",
+        4,
+        nt_signal_and_wait_for_single_object,
+    ),
     (NT_READ_FILE, "NtReadFile", 9, nt_read_file),
     (NT_WRITE_FILE, "NtWriteFile", 9, nt_write_file),
     (NT_QUERY_INFORMATION_FILE, "NtQueryInformationFile", 5, nt_query_information_file),
@@ -3637,6 +3644,22 @@ const OBJECT_TYPE_INFORMATION_SIZE: usize = 0x68;
 const OBJECT_HANDLE_FLAG_INFORMATION: u64 = 4;
 const OBJECT_BASIC_INFORMATION_SIZE: usize = 56;
 
+/// The name of `object`: its place in the object directory or, for a file,
+/// its device's followed by its path there (the hard link it was opened by).
+pub fn object_name(object: &ObjectRef) -> Result<Vec<u16>, NtStatus> {
+    let (device, path) = match &object.body {
+        ObjectBody::File(f) => (file::VOLUME_DEVICE, file::handle_path(f)?),
+        ObjectBody::VolumeFile(_) => (file::VOLUME_DEVICE, Vec::new()),
+        ObjectBody::Null(_) => ("\\Device\\Null", Vec::new()),
+        _ => return namespace::full_name(object).map_err(|_| NtStatus::NO_MEMORY),
+    };
+    let mut name = Vec::new();
+    name.try_reserve_exact(device.len() + path.len()).map_err(|_| NtStatus::NO_MEMORY)?;
+    name.extend(device.encode_utf16());
+    name.try_extend_from_slice(&path).map_err(|_| NtStatus::NO_MEMORY)?;
+    Ok(name)
+}
+
 /// NtQueryObject(Handle, ObjectInformationClass, Buffer, Length, *ReturnLength)
 fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
     let entry = tri!(call.handle(Handle(arg!(call, 0))));
@@ -3671,9 +3694,7 @@ fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
             }
         }
         OBJECT_NAME_INFORMATION => {
-            let Ok(mut name) = namespace::full_name(&entry.object) else {
-                return NtStatus::NO_MEMORY;
-            };
+            let mut name = tri!(object_name(&entry.object));
             if matches!(entry.object.body, ObjectBody::File(_)) {
                 super::sysview::shown(call.process.guest, &mut name);
             }
@@ -3739,7 +3760,10 @@ fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_u32(ret_ptr, out.len() as u32));
     }
     if length < out.len() {
-        return NtStatus::INFO_LENGTH_MISMATCH;
+        // Room for a name's UNICODE_STRING but not for the name is another
+        // status.
+        let string = class == OBJECT_NAME_INFORMATION && length >= 16;
+        return if string { NtStatus::BUFFER_OVERFLOW } else { NtStatus::INFO_LENGTH_MISMATCH };
     }
     if call.process.write(buffer, &out).is_err() {
         return NtStatus::ACCESS_VIOLATION;
@@ -3854,6 +3878,15 @@ fn nt_wait_for_single_object(call: &mut Call<'_>) -> NtStatus {
     let object = tri!(waitable(call, Handle(arg!(call, 0))));
     let timeout = tri!(call.timeout(arg!(call, 2)));
     let alertable = arg!(call, 1) as u8 != 0;
+    wait_for_one(call, object, timeout, alertable)
+}
+
+fn wait_for_one(
+    call: &mut Call<'_>,
+    object: ObjectRef,
+    timeout: Timeout,
+    alertable: bool,
+) -> NtStatus {
     let objects = [object];
     let status = wait::wait_for_alertable(
         &objects,
@@ -3864,6 +3897,35 @@ fn nt_wait_for_single_object(call: &mut Call<'_>) -> NtStatus {
     );
     drop(objects);
     deliver_apc_after(call, status)
+}
+
+/// NtSignalAndWaitForSingleObject(SignalHandle, WaitHandle, Alertable,
+/// *Timeout): sets an event, releases a semaphore by one or a mutex, then
+/// waits. Nothing is signaled unless everything asked for is right, and
+/// signaling a mutex needs no right to it, as on Windows. Another thread
+/// may run between the two, which Windows documents too. A handover goes
+/// on with the wait alone (`restart_as`).
+fn nt_signal_and_wait_for_single_object(call: &mut Call<'_>) -> NtStatus {
+    use super::object::{SEMAPHORE_MODIFY_STATE, semaphore_release};
+    let timeout = tri!(call.timeout(arg!(call, 3)));
+    let signal = tri!(call.handle(Handle(arg!(call, 0))));
+    let object = tri!(waitable(call, Handle(arg!(call, 1))));
+    let alertable = arg!(call, 2) as u8 != 0;
+    match &signal.object.body {
+        ObjectBody::Event(_) => {
+            wait::set_signal(tri!(signal.require(EVENT_MODIFY_STATE)), 1);
+        }
+        ObjectBody::Semaphore(s) => {
+            let semaphore = tri!(signal.require(SEMAPHORE_MODIFY_STATE));
+            tri!(wait::update_signal(semaphore, |count| semaphore_release(count, s.maximum, 1)));
+        }
+        ObjectBody::Mutant(_) => {
+            tri!(release_mutant(&signal.object));
+        }
+        _ => return NtStatus::OBJECT_TYPE_MISMATCH,
+    }
+    drop(signal);
+    wait_for_one(call, object, timeout, alertable)
 }
 
 const MAXIMUM_WAIT_OBJECTS: u64 = 64;
@@ -4140,7 +4202,6 @@ const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
 /// NtDuplicateObject(SourceProcess, SourceHandle, TargetProcess,
 ///                   *TargetHandle, DesiredAccess, HandleAttributes, Options)
 fn nt_duplicate_object(call: &mut Call<'_>) -> NtStatus {
-    const PROCESS_DUP_HANDLE: u32 = 0x40;
     let source_process = tri!(call.dup_process(arg!(call, 0), PROCESS_DUP_HANDLE));
     let source = Handle(arg!(call, 1));
     let (target_process, out, access, attributes, options) = (
@@ -5365,6 +5426,8 @@ fn request_handover() -> bool {
 /// packet is taken after the wait); the keyed event calls (the pairing is
 /// done by the partner: `handover::carry` checks the thread is still
 /// unpaired); NtReadFile on a synchronous pipe end (`restart_as`).
+/// NtSignalAndWaitForSingleObject is none of them: blocked, it has
+/// signaled, and `restart_as` makes the wait it is in of it.
 pub fn restartable(number: u32) -> bool {
     matches!(
         number,
@@ -5379,22 +5442,31 @@ pub fn restartable(number: u32) -> bool {
 }
 
 /// Whether a thread of `process` blocked in system call `number` (user
-/// registers `regs` at the `syscall`) can be carried by making the call
-/// again: `restartable`, and for NtReadFile a read of a synchronous pipe
-/// end (it waits in the call for data, and takes none until it returns).
-/// A read of anything else may have done part of its work.
-pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> bool {
+/// registers `regs` at the `syscall`) can be carried by making a call
+/// again, and which, with what registers: its own if `restartable`, for
+/// NtReadFile a read of a synchronous pipe end (it waits in the call for
+/// data, and takes none until it returns; a read of anything else may have
+/// done part of its work); for NtSignalAndWaitForSingleObject, which has
+/// signaled when it blocks, the wait for its second object.
+pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> Option<(u32, UserRegs)> {
+    if number == NT_SIGNAL_AND_WAIT_FOR_SINGLE_OBJECT {
+        let regs = super::abi::without_first_arg(process.guest, regs);
+        return Some((NT_WAIT_FOR_SINGLE_OBJECT, regs));
+    }
     if !restartable(number) {
-        return false;
+        return None;
     }
-    if number != NT_READ_FILE {
-        return true;
+    if number == NT_READ_FILE {
+        let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
+            return None;
+        };
+        let entry = process.handles.lock().get(Handle(handle));
+        if !matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body, ObjectBody::Pipe(end) if end.synchronous))
+        {
+            return None;
+        }
     }
-    let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
-        return false;
-    };
-    let entry = process.handles.lock().get(Handle(handle));
-    matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body, ObjectBody::Pipe(end) if end.synchronous))
+    Some((number, *regs))
 }
 
 /// Whether system call `number` is NtWaitForKeyedEvent (false) or
@@ -5572,6 +5644,7 @@ fn nt_query_information_process(call: &mut Call<'_>) -> NtStatus {
             let n = p.handles.lock().iter().count() as u32;
             return call.return_info(&n.to_le_bytes(), buffer, length, ret_ptr);
         }
+        PROCESS_HANDLE_TABLE => return handle_table(call, &entry, p, buffer, length, ret_ptr),
         PROCESS_QUOTA_LIMITS => {
             // QUOTA_LIMITS { PagedPoolLimit, NonPagedPoolLimit,
             // MinimumWorkingSetSize, MaximumWorkingSetSize, PagefileLimit,
@@ -5677,9 +5750,51 @@ const PROCESS_IMAGE_FILE_NAME: u64 = 27;
 const PROCESS_EXECUTE_FLAGS: u64 = 34;
 const PROCESS_PAGE_PRIORITY: u64 = 39;
 const PROCESS_MITIGATION_POLICY: u64 = 52;
+const PROCESS_HANDLE_TABLE: u64 = 58;
+const PROCESS_DUP_HANDLE: u32 = 0x40;
 const PROCESS_POWER_THROTTLING: u64 = 77;
 const PROCESS_SET_LIMITED_INFORMATION: u32 = 0x2000;
 const PROCESS_IMAGE_FILE_NAME_WIN32: u64 = 43;
+
+/// ProcessHandleTable: the values of the process's handles as ULONGs,
+/// ascending, as many as there is room for (that it was too short for the
+/// rest shows only in the count beside it). It takes both rights to look
+/// into the process and to duplicate its handles.
+fn handle_table(
+    call: &Call<'_>,
+    entry: &super::object::HandleEntry,
+    p: &Process,
+    buffer: u64,
+    length: u64,
+    ret_ptr: u64,
+) -> NtStatus {
+    tri!(entry.require(PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE));
+    if length < 4 {
+        return NtStatus::INFO_LENGTH_MISMATCH;
+    }
+    let mut values: Vec<u8> = Vec::new();
+    {
+        let handles = p.handles.lock();
+        let room = (length / 4) as usize;
+        for (h, _) in handles.iter().take(room) {
+            tri!(
+                values
+                    .try_extend_from_slice(&(h.0 as u32).to_le_bytes())
+                    .map_err(|_| NtStatus::NO_MEMORY)
+            );
+        }
+    }
+    if ret_ptr != 0 {
+        tri!(call.write_u32(ret_ptr, values.len() as u32));
+    }
+    if p.exit_status().is_some() {
+        return NtStatus::PROCESS_IS_TERMINATING;
+    }
+    match call.process.write(buffer, &values) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(_) => NtStatus::ACCESS_VIOLATION,
+    }
+}
 
 /// SystemProcessInformation for a buffer at user address `buffer`: the
 /// idle process (id 0), then each running process with its threads.
@@ -6232,10 +6347,19 @@ fn nt_open_mutant(call: &mut Call<'_>) -> NtStatus {
 /// NtReleaseMutant(MutantHandle, *PreviousCount)
 fn nt_release_mutant(call: &mut Call<'_>) -> NtStatus {
     let entry = tri!(call.handle(Handle(arg!(call, 0))));
-    let object = entry.object.clone();
+    let previous = tri!(release_mutant(&entry.object));
+    let ptr = arg!(call, 1);
+    if ptr != 0 {
+        tri!(call.write_u32(ptr, previous as u32));
+    }
+    NtStatus::SUCCESS
+}
+
+/// Releases the mutant once for the calling thread: its count before.
+fn release_mutant(object: &ObjectRef) -> Result<i32, NtStatus> {
     let me = thread::current_id();
     // Checked, changed and signaled in one hold of the dispatcher lock.
-    let released = wait::change_mutant(&object, |state| {
+    let released = wait::change_mutant(object, |state| {
         if state.owner.is_none() || state.owner != me {
             return Err(NtStatus::MUTANT_NOT_OWNED);
         }
@@ -6246,16 +6370,11 @@ fn nt_release_mutant(call: &mut Call<'_>) -> NtStatus {
         }
         Ok((previous, state.count == 0))
     });
-    let Some(released) = released else { return NtStatus::OBJECT_TYPE_MISMATCH };
-    let (previous, free) = tri!(released);
+    let (previous, free) = released.ok_or(NtStatus::OBJECT_TYPE_MISMATCH)??;
     if free {
-        thread::note_mutant_released(&object);
+        thread::note_mutant_released(object);
     }
-    let ptr = arg!(call, 1);
-    if ptr != 0 {
-        tri!(call.write_u32(ptr, previous as u32));
-    }
-    NtStatus::SUCCESS
+    Ok(previous)
 }
 
 /// NtQueryMutant(MutantHandle, Class, Buffer, Length, *ReturnLength):
@@ -6487,10 +6606,7 @@ fn file_section(
     if f.directory {
         return Err(NtStatus::INVALID_FILE_FOR_SECTION);
     }
-    let need = file_rights(protect)?;
-    if entry.access & need != need {
-        return Err(NtStatus::ACCESS_DENIED);
-    }
+    may_make_section(call, &entry, protect)?;
     let file_size = file::with_fs(|fs| fs.node(f.node).map_or(0, |n| n.size()));
     let size = if size == 0 { file_size } else { size };
     if size == 0 {
@@ -6508,12 +6624,29 @@ fn file_section(
 
 const FILE_EXECUTE: u32 = 0x0020;
 
-/// The rights to a file that a section on it with `protect` takes.
+/// The rights to a file that a section on it with `protect` takes, an
+/// image's too: PAGE_EXECUTE takes FILE_EXECUTE alone, which is how a
+/// program is mapped from a handle that may not read it (Windows 11's whole
+/// table: ntdll_test).
 fn file_rights(protect: u32) -> Result<u32, NtStatus> {
     let a = vad::section_access(protect)?;
+    let read = if a.read { file::FILE_READ_DATA } else { 0 };
     let write = if a.write { file::FILE_WRITE_DATA } else { 0 };
     let execute = if a.execute { FILE_EXECUTE } else { 0 };
-    Ok(file::FILE_READ_DATA | write | execute)
+    match read | write | execute {
+        0 => Err(NtStatus::INVALID_PAGE_PROTECTION),
+        need => Ok(need),
+    }
+}
+
+/// Whether the handle `entry` to a file has them.
+fn may_make_section(call: &Call<'_>, entry: &HandleEntry, protect: u32) -> Result<(), NtStatus> {
+    let need = file_rights(protect)?;
+    if entry.access & need != need {
+        security_calls::section_denied(call, &entry.object, need);
+        return Err(NtStatus::ACCESS_DENIED);
+    }
+    Ok(())
 }
 
 /// Builds a SEC_IMAGE section from the whole contents of an open file; one
@@ -6538,10 +6671,7 @@ fn image_section(
     if f.directory {
         return Err(NtStatus::INVALID_FILE_FOR_SECTION);
     }
-    let need = file_rights(protect)?;
-    if entry.access & need != need {
-        return Err(NtStatus::ACCESS_DENIED);
-    }
+    may_make_section(call, &entry, protect)?;
     section::Section::of_image(f.node, no_execute)
 }
 

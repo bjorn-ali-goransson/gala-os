@@ -1331,6 +1331,13 @@ impl core::fmt::Display for Who {
 /// hundredth, are log lines).
 static OPEN_DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Says that a handle to `file` lacks some of `need`, which a section of it
+/// takes.
+pub fn section_denied(call: &Call<'_>, file: &ObjectRef, need: u32) {
+    let name = super::object_name(file).unwrap_or_default();
+    denied_open(call, "file", "", &name, "map by this handle", need, NtStatus::ACCESS_DENIED);
+}
+
 /// Records that `call`'s process may not `what` (open, create, create a
 /// subkey of) file or key `name` (`prefix` before it: `C:` for a volume
 /// path) with `access` (for a file's creation: of its directory): an `access denied` event

@@ -1239,7 +1239,11 @@ const CHROMIUM_EXE: &str = "\\Chromium\\Application\\chrome.exe";
 /// in %LOCALAPPDATA%\Chromium\Application, its files in a directory named
 /// after the version, setup.exe and its archive in `Installer` below that,
 /// the uninstall entry `Chromium` under HKCU and the Start menu's
-/// shortcut. Then the installed browser prints a page's document.
+/// shortcut. Then the installed browser, its sandbox on as a user runs it,
+/// prints a page's document, a script's work in it. The installer grants the
+/// browser's app containers its folder, so that its network service (which
+/// runs in one) keeps running: unpacked by hand it ends and the browser
+/// starts one without a sandbox, saying so in its log.
 fn chromium_test() -> Result<(), u32> {
     let mut c = Checks(0);
     let src = "--source C:\\pk_source";
@@ -1264,17 +1268,20 @@ fn chromium_test() -> Result<(), u32> {
     c.ok(exists(roaming(link)), 0, "the Start menu's shortcut")?;
     let mut e = [0u8; 300];
     let exe = local_text(&mut e, CHROMIUM_EXE);
-    let line = "chrome.exe --headless --no-sandbox --disable-gpu --no-first-run \
-                --user-data-dir=C:\\tmp\\chr --dump-dom about:blank";
+    let line = "chrome.exe --headless --disable-gpu --no-first-run --enable-logging=stderr \
+                --user-data-dir=C:\\tmp\\chr --dump-dom \
+                data:text/html,<p></p><script>document.querySelector('p').append(6*7)</script>";
     let (got, o) = run(Some(exe), line);
-    let page = o.has(b"<html><head></head><body></body></html>");
-    if !page {
+    let page = o.has(b"<p>42</p>");
+    let sandboxed = !o.has(b"Network service crashed");
+    if !page || !sandboxed {
         out(b"pk_install_test: ");
         out(line.as_bytes());
         out(b":\r\n");
         out(o.text());
     }
     c.ok(page && got == 0, got, "the installed browser prints a page")?;
+    c.ok(sandboxed, 0, "its network service runs in its app container")?;
     c.gala("list", 0, &[b"Hibbiki.Chromium", CHROMIUM_VERSION.as_bytes()])?;
     Ok(())
 }

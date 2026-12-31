@@ -86,8 +86,9 @@ const DEEP_WORDS: usize = 128;
 /// Words kept at each general register that points to readable memory.
 const REG_WORDS: usize = 8;
 /// Registers whose memory is kept (x86 or x64 numbering: ax, cx, dx, bx,
-/// sp skipped, bp, si, di).
-const REG_DUMPED: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
+/// sp skipped, bp, si, di, and x64's other two argument registers: what a
+/// failed call was given, an exception's record among it).
+const REG_DUMPED: [usize; 9] = [0, 1, 2, 3, 5, 6, 7, 8, 9];
 
 /// ntdll's own account of its search for a handler, as
 /// `GalaUnhandledException` passes it (`Walk` in gala's ntdll, which
@@ -2038,7 +2039,7 @@ pub(super) fn report_register_targets(
 const ENTRIES_SHOWN: usize = 4;
 
 /// x86-64's general registers in `Gpr` order, for the readings below
-/// (the register dump names the seven whose memory it shows).
+/// (the register dump names those whose memory it shows).
 const GPR_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
@@ -2222,9 +2223,9 @@ pub(crate) fn function_entry(process: &Process, module: &Module, addr: u64) -> u
 fn report_memory(process: &Process, note: &Note) {
     let width = if note.wow64 { 4 } else { 8 };
     let names: [&str; REG_DUMPED.len()] = if note.wow64 {
-        ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"]
+        ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi", "", ""]
     } else {
-        ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi"]
+        ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9"]
     };
     for (k, name) in names.iter().enumerate() {
         let len = note.mem_len[k];

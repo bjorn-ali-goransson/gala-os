@@ -140,6 +140,15 @@ pub fn saved_arg(regs: &UserRegs, i: usize) -> ArgSlot {
     }
 }
 
+/// `regs` with arguments 1 to 3 in the places of 0 to 2.
+pub fn without_first_arg(regs: &UserRegs) -> UserRegs {
+    let mut moved = *regs;
+    for (to, from) in [(R10, Rdx), (Rdx, R8), (R8, R9)] {
+        moved.set_gpr(to, regs.gpr(from));
+    }
+    moved
+}
+
 /// Where the system call stub a thread is in (registers `regs`, as
 /// `saved_arg` takes them) was called from: the return address on top of
 /// the user stack.

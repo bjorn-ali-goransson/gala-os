@@ -171,6 +171,16 @@ pub fn saved_arg(guest: Guest, regs: &UserRegs, i: usize) -> ArgSlot {
     by_guest!(guest, native::saved_arg(regs, i), x64::saved_arg(&from_carrier(regs), i))
 }
 
+/// `regs` as if the call had been made without its first argument, the
+/// second first and so on (register arguments only).
+pub fn without_first_arg(guest: Guest, regs: &UserRegs) -> UserRegs {
+    by_guest!(
+        guest,
+        native::without_first_arg(regs),
+        to_carrier(&x64::without_first_arg(&from_carrier(regs)))
+    )
+}
+
 /// Where the system call stub a thread of `process` is in was called from.
 pub fn stub_return_address(process: &Process, regs: &UserRegs) -> Option<u64> {
     by_guest!(

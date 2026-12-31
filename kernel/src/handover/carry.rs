@@ -11,8 +11,9 @@
 //! timer tick, one in a system call when the call returns) with its full
 //! user context (every register, the x87/SSE state) kept as data; a thread
 //! blocked in a call that has done nothing yet (a wait, a synchronous pipe
-//! read, `syscalls::restart_as`) stays blocked and makes the call again in
-//! the next kernel with its absolute deadline; a suspended thread, or one
+//! read, `syscalls::restart_as`; of a signal and wait, the wait) stays
+//! blocked and makes the call again in the next kernel with its absolute
+//! deadline; a suspended thread, or one
 //! created suspended, is carried as it is.
 //!
 //! What cannot be carried yet makes the handover refuse, before the point
@@ -357,9 +358,9 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
             Resume::User { regs: p.regs, fx: p.fx.clone() }
         } else if let Some((number, regs)) = snap.in_syscall {
             let call = Some(syscalls::service_name(number));
-            if !syscalls::restart_as(&snap.process, number, &regs) {
+            let Some((number, regs)) = syscalls::restart_as(&snap.process, number, &regs) else {
                 return Err(refuse("is in a system call that cannot be made again", call));
-            }
+            };
             let (UserWait::Waiting(deadline), Some(fx)) = (state, fx) else {
                 return Err(refuse("is not blocked yet", call));
             };

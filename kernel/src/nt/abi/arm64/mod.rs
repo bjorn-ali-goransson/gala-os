@@ -66,6 +66,15 @@ pub fn saved_arg(regs: &UserRegs, i: usize) -> ArgSlot {
     }
 }
 
+/// `regs` with arguments 1 to 3 in the places of 0 to 2.
+pub fn without_first_arg(regs: &UserRegs) -> UserRegs {
+    let mut moved = *regs;
+    for (to, from) in [(Gpr::X0, Gpr::X1), (Gpr::X1, Gpr::X2), (Gpr::X2, Gpr::X3)] {
+        moved.set_gpr(to, regs.gpr(from));
+    }
+    moved
+}
+
 /// The stub's caller: the link register.
 pub fn stub_return_address(_process: &Process, regs: &UserRegs) -> Option<u64> {
     Some(regs.gpr(Gpr::X30))

@@ -12,7 +12,7 @@
 //! runs in long mode with 64-bit addresses, which is all this handles.
 
 use crate::boot::translate;
-use crate::devices::{Action, Ports};
+use crate::devices::{Action, DEBUGCON, Ports};
 use crate::memory::Ram;
 
 /// The access an I/O port exit describes.
@@ -93,6 +93,10 @@ pub fn emulate(
     if !access.string {
         if access.write {
             let bytes = regs.rax.to_le_bytes();
+            if access.port == DEBUGCON && size == 4 {
+                ports.line(regs.rax as u32, ram, || Ok(regs.cr3))?;
+                return Ok(Action::Continue);
+            }
             return Ok(ports.write(access.port, &bytes[..size]));
         }
         let mut data = [0u8; 4];
@@ -150,7 +154,7 @@ pub fn emulate(
 }
 
 /// The guest physical address of guest virtual `va`, or why not.
-fn physical(ram: &Ram, cr3: u64, va: u64, write: bool) -> Result<u64, String> {
+pub fn physical(ram: &Ram, cr3: u64, va: u64, write: bool) -> Result<u64, String> {
     match translate(ram, cr3, va) {
         Some((pa, writable, _)) if writable || !write => Ok(pa),
         Some(_) => Err(format!("a port string instruction writes read-only {va:#x}")),
@@ -283,6 +287,31 @@ mod tests {
         assert!(e.unwrap_err().contains("unmapped 0x800000"));
         assert_eq!(out.0.lock().unwrap().len(), 2);
         assert_eq!((regs.rsi, regs.rcx), (0x80_0000, 3));
+    }
+
+    #[test]
+    fn an_event_goes_by_its_address() {
+        let (ram, _, _) = machine();
+        // The kernel's half: the top 2 GiB, by the same page directory.
+        ram.write_u64(0x1000 + 511 * 8, 0x2000 | 3).unwrap();
+        ram.write_u64(0x2000 + 510 * 8, 0x3000 | 3).unwrap();
+        ram.write(0x40_0400, b"{\"t\":1}\nmore").unwrap();
+        let events = Shared::default();
+        let mut ports = Ports::new(Box::new(std::io::sink()), Some(Box::new(events.clone())));
+        // The kernel asks first.
+        let mut regs = Regs { cr3: CR3, ..Regs::default() };
+        emulate(access(DEBUGCON, 4, false, false, false), &mut regs, &ram, &mut ports).unwrap();
+        assert_eq!(regs.rax as u32, u32::from_le_bytes(*b"gala"));
+        // Eight bytes at 0x...80400400, twice (the second by the place known).
+        for _ in 0..2 {
+            regs.rax = 0x8040_0400 | (8 - 1);
+            emulate(access(DEBUGCON, 4, true, false, false), &mut regs, &ram, &mut ports).unwrap();
+        }
+        assert_eq!(events.0.lock().unwrap().as_slice(), b"{\"t\":1}\n{\"t\":1}\n");
+        // A place that is not mapped is an error, not silence.
+        regs.rax = 0x8080_0000;
+        let e = emulate(access(DEBUGCON, 4, true, false, false), &mut regs, &ram, &mut ports);
+        assert!(e.unwrap_err().contains("unmapped"));
     }
 
     #[test]

@@ -11,12 +11,15 @@
 //! - `sendkey <key>[-<key>...]`, `mouse_move <dx> <dy> [<dz>]`,
 //!   `mouse_button <mask>`: input, as QEMU's commands of those names. Each
 //!   waits for the guest to listen and answers once it has read it all.
+//! - `nmi`: an NMI to every processor, as QEMU's; the kernel answers with a
+//!   state dump in its log.
 
 use std::io::BufRead;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::input::{Input, key_named};
+use crate::processors;
 use crate::screen::{self, Screen, Viewer};
 
 /// How long the guest may take to listen, or to read its input.
@@ -82,6 +85,10 @@ fn send(input: &Input, name: &str, argument: &str) -> Result<String, String> {
 
 fn command(line: &str, shown: Option<(&Screen, &Input, &mut Viewer)>) -> Result<String, String> {
     let (name, argument) = line.split_once(' ').unwrap_or((line, ""));
+    if name == "nmi" {
+        processors::ask_nmi();
+        return Ok("nmi".into());
+    }
     if !matches!(name, "screendump" | "changes" | "sendkey" | "mouse_move" | "mouse_button") {
         return Err(format!("no command {name:?}"));
     }

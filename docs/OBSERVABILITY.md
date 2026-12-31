@@ -916,6 +916,7 @@ each one that left the guest. So on x86-64 the stream now leaves by DMA
 through a virtio console when the machine has one, which every boot
 scenario's machine does (ARCHITECTURE "The event stream's transport"):
 a line is copied into a buffer the device reads, and costs one notify.
+On galavm a line is one 32-bit write to the port, its address.
 The measurements below are the port's, which is what a machine without
 the device still pays. `user/import_cost_test` makes calls through one traced import
 (5 000; the table was measured with 20 000 on a laptop under KVM),
@@ -2078,8 +2079,8 @@ callback makes end before the call it was made from (host unit tests in
 
 A read-only "what are you doing" with no channel of its own
 (`kernel/src/statedump.rs`; cheap: nothing runs until asked). When a
-boot test times out, xtask injects an NMI (QEMU monitor `nmi`, every
-CPU) before killing the VM and waits for as long as the dump keeps
+boot test times out, xtask injects an NMI (`nmi`, to QEMU's monitor or
+galavm's, every CPU) before killing the VM and waits for as long as the dump keeps
 printing -- 20 s of run time with nothing printed, or 180 s in all, ends
 the wait, since what says a dump is working is that the log still grows,
 and part 2's last step prints whole files (aarch64:

@@ -11,10 +11,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use super::arch::*;
 use super::files::WaitForSingleObjectEx;
 use super::process::GetThreadTimes;
-use super::sync::{CreateEventW, ReleaseMutex, ReleaseSemaphore};
+use super::sync::CreateEventW;
 use super::{
-    Bool, FALSE, GetLastError, Handle, NtWaitForMultipleObjects, STATUS_SUCCESS, STATUS_TIMEOUT,
-    SetEvent, TRUE, fail, fail_with, timeout, unsupported,
+    Bool, FALSE, Handle, NtSignalAndWaitForSingleObject, NtWaitForMultipleObjects, STATUS_SUCCESS,
+    STATUS_TIMEOUT, TRUE, fail, fail_with, timeout, unsupported,
 };
 
 const WAIT_FAILED: u32 = u32::MAX;
@@ -46,9 +46,7 @@ pub extern "system" fn WaitForMultipleObjectsEx(
 }
 
 /// SignalObjectAndWait: signals an event, semaphore (by one) or mutex,
-/// then waits for the other object. On Windows the two steps are one
-/// atomic operation; here another thread may run between them (TODO: a
-/// kernel service).
+/// then waits for the other object (NtSignalAndWaitForSingleObject).
 #[unsafe(no_mangle)]
 pub extern "system" fn SignalObjectAndWait(
     signal: Handle,
@@ -56,13 +54,15 @@ pub extern "system" fn SignalObjectAndWait(
     ms: u32,
     alertable: Bool,
 ) -> u32 {
-    let signaled = SetEvent(signal) != FALSE
-        || ReleaseSemaphore(signal, 1, core::ptr::null_mut()) != FALSE
-        || ReleaseMutex(signal) != FALSE;
-    if !signaled {
-        return fail_with(GetLastError(), WAIT_FAILED);
+    let t = timeout(ms);
+    let p = t.as_ref().map_or(core::ptr::null(), |t| t as *const i64);
+    // SAFETY: valid or null timeout pointer.
+    let status =
+        unsafe { NtSignalAndWaitForSingleObject(signal, wait, u8::from(alertable != 0), p) };
+    match status {
+        0 | 0x80 | 0xc0 | STATUS_TIMEOUT => status, // 0xc0: STATUS_USER_APC
+        _ => fail(status, WAIT_FAILED),
     }
-    WaitForSingleObjectEx(wait, ms, alertable)
 }
 
 /// QueueUserAPC: the routine runs with `data` in the thread's next

@@ -2744,8 +2744,12 @@ samples).
    they give up for good (`mitigation_test`), and app containers, which
    the network service runs in (`appcontainer_test`), and ntdll's system
    call stubs in the layout the broker compares before it patches them
-   (`thunk_test`). Left, in the order the
-   browser needs them:
+   (`thunk_test`), and what its processes ask of files, handles and
+   ntdll's C functions (`ntdll_test`, `procinfo_test`): `chromium_sandbox`
+   passes, and `pk_install_chromium` runs the installed browser so, its
+   network service in the app container the installer grants the folder.
+   Left:
+   - `--no-sandbox` dropped from the other scenarios;
    - the renderer's life without window and drawing calls: the policy is
      kept, the kernel does not hold a program to it yet, and user32 and
      gdi32 do not load then on Windows.
@@ -11205,13 +11209,12 @@ Each entry: what, why it matters, the structural fix, the owning item.
 - **`--no-sandbox` in the Chromium scenarios**: Chromium's renderers
   normally run in a sandbox (restricted, low-integrity and
   AppContainer/LowBox tokens, job objects, process mitigation
-  policies, handle inheritance lists, an alternate desktop); gala lacks
-  a part of it (LowBox tokens), so the browser ends when it sets its
-  network service up. The switch,
-  Chromium's own, runs every Chromium process on the user's ordinary
-  token (the browser shows its "unsupported command-line flag" bar).
-  Structural fix: BR stage 3, the sandbox's pieces; then the switch
-  goes.
+  policies, handle inheritance lists, an alternate desktop). It works
+  (`chromium_sandbox`), but the scenarios made before it still have the
+  switch,
+  Chromium's own, which runs every Chromium process on the user's
+  ordinary token (the browser shows its "unsupported command-line flag" bar).
+  Structural fix: drop it from each and run them (BR stage 3).
 
 - **`--disable-direct-composition` in `chromium_window`**: on Windows 11
   22H2 and later Chromium draws even software frames through a D3D11
@@ -11693,7 +11696,7 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
     dependency search; NtCreateThread applying FltSave beyond MxCsr and
     the XSTATE area; SEH's nested exceptions and collided unwinds.
   - Waits: wait-all satisfied only when all objects are signaled at its
-    re-check; an atomic SignalObjectAndWait; the thread pool's
+    re-check; the thread pool's
     persistent callbacks (TP_CALLBACK_ENVIRON's Persistent, recorded)
     and ntdll's Tp* exports (gala's pool is kernel32's).
   - Pipes: PIPE_NOWAIT, pipe security.

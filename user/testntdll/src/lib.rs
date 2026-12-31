@@ -50,6 +50,7 @@ mod seh;
 #[cfg(target_arch = "x86")]
 #[path = "seh_x86.rs"]
 mod seh;
+mod strings;
 mod sync;
 mod tls;
 mod trace;
@@ -293,6 +294,8 @@ syscall_stubs! {
     );
     NtPrivilegeCheck = 0x7f1e, fn(token: usize, set: *mut u8, result: *mut u8);
     NtImpersonateAnonymousToken = 0x7f66, fn(thread: usize);
+    NtSignalAndWaitForSingleObject = 0x7f67, fn(
+        signal: usize, wait: usize, alertable: u8, timeout: *const i64);
     NtAccessCheck = 0x7f59, fn(
         descriptor: *const u8, token: usize, access: u32, mapping: *const u32, set: *mut u8,
         length: *mut u32, granted: *mut u32, status: *mut u32

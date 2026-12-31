@@ -15,7 +15,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
 use crate::boot::{Entry, Report};
-use crate::devices::{Action, Ports};
+use crate::devices::{Action, DEBUGCON, Ports};
 use crate::memory::Ram;
 use crate::output::say;
 use crate::pci::Pci;
@@ -341,7 +341,15 @@ fn processor(vcpu: &mut VcpuFd, index: u32, shared: &Shared) -> Result<(), Strin
     let Some(entry) = shared.entry(index) else { return Ok(()) };
     set_entry(vcpu, &entry)?;
     while !shared.over() {
+        if shared.take_nmi(index) {
+            vcpu.nmi().map_err(|e| format!("KVM_NMI: {e}"))?;
+        }
         match vcpu.run() {
+            Ok(VcpuExit::IoOut(DEBUGCON, &[a, b, c, d])) => {
+                let line = u32::from_le_bytes([a, b, c, d]);
+                let cr3 = || vcpu.get_sregs().map(|s| s.cr3).map_err(|e| e.to_string());
+                shared.ports(|ports| ports.line(line, shared.ram, cr3))?;
+            }
             Ok(VcpuExit::IoOut(port, data)) => {
                 if let Action::Exit(status) = shared.ports(|ports| ports.write(port, data)) {
                     shared.end(Ok(status));
@@ -385,10 +393,11 @@ fn processor(vcpu: &mut VcpuFd, index: u32, shared: &Shared) -> Result<(), Strin
                 let what = format!("{other:?}");
                 return Err(format!("an exit galavm does not handle ({what}): {}", state(vcpu)));
             }
-            // A kick: the machine is over, or it is the ticker's, a sample.
+            // A kick: the machine is over, an NMI is to be sent, or it is
+            // the ticker's, a sample.
             Err(e) if e.errno() == libc::EINTR => {
                 let at = Instant::now();
-                if !shared.over() {
+                if !shared.over() && !shared.nmi_waits(index) {
                     let sample = samples::event(shared.ram, index, &stopped(vcpu)?);
                     shared.ports(|ports| ports.event(at, sample));
                 }

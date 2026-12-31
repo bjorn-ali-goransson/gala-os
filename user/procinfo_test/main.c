@@ -2,7 +2,7 @@
  * priorities, absolute priorities and what may be throttled to save power
  * (Set- and GetProcessInformation, Set- and GetThreadInformation), with the
  * services below, the rights they need, and what threads and children have
- * of it. The expected values are Windows 11's, the same for x64 and x86
+ * of it; and the list of a process's handles. The expected values are Windows 11's, the same for x64 and x86
  * programs, except that x86 ones cannot ask for a thread's throttling.
  *
  * The dynamic code policy of threads is mitigation_test's. Children are
@@ -346,6 +346,48 @@ static void natively(void) {
     }
 }
 
+/* The values of a process's handles (ProcessHandleTable). */
+static void handles(void) {
+    enum { TABLE = 58, ROOM = 4096 };
+    static DWORD table[ROOM];
+    const HANDLE me = GetCurrentProcess();
+    ULONG length = 0;
+    DWORD count = 0;
+    BOOL ordered = TRUE, found = FALSE;
+    HANDLE h, mine = CreateEventW(NULL, FALSE, FALSE, NULL);
+    is("the handles", (DWORD)query_process(me, TABLE, table, sizeof table, &length), 0);
+    GetProcessHandleCount(me, &count);
+    is("as many as counted", length, 4 * count);
+    for (DWORD i = 0; i < length / 4; i++) {
+        ordered = ordered && !(table[i] & 3) && (!i || table[i] > table[i - 1]);
+        found = found || table[i] == (DWORD)(ULONG_PTR)mine;
+    }
+    is("ascending", ordered, TRUE);
+    is("the new one among them", found, TRUE);
+    static const struct { ULONG room; DWORD status; ULONG length; } rooms[] = {
+        { 0, LENGTH_MISMATCH, 77 }, { 3, LENGTH_MISMATCH, 77 }, { 4, 0, 4 }, { 7, 0, 4 }, { 8, 0, 8 },
+    };
+    for (unsigned i = 0; i < ARRAYSIZE(rooms); i++) {
+        length = 77;
+        table[rooms[i].length / 4 % 16] = 0xcccccccc;
+        is("little room", (DWORD)query_process(me, TABLE, table, rooms[i].room, &length), rooms[i].status);
+        is("how much of it", length, rooms[i].length);
+        if (!rooms[i].status) is("and no more", table[rooms[i].length / 4], 0xcccccccc);
+    }
+    is("nowhere to put them", (DWORD)query_process(me, TABLE, NULL, 400, NULL), 0xc0000005);
+    static const struct { DWORD rights, status; } rights[] = {
+        { PROCESS_QUERY_LIMITED_INFORMATION, 0xc0000022 }, { PROCESS_QUERY_INFORMATION, 0xc0000022 },
+        { PROCESS_DUP_HANDLE, 0xc0000022 }, { PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE, 0 },
+    };
+    for (unsigned i = 0; i < ARRAYSIZE(rights); i++) {
+        DuplicateHandle(me, me, me, &h, rights[i].rights, FALSE, 0);
+        is("a right to them", (DWORD)query_process(h, TABLE, table, sizeof table, &length), rights[i].status);
+        CloseHandle(h);
+    }
+    is("a thread's", (DWORD)query_process(GetCurrentThread(), TABLE, table, sizeof table, &length), 0xc0000024);
+    CloseHandle(mine);
+}
+
 int wmain(int argc, WCHAR **argv);
 int wmain(int argc, WCHAR **argv) {
     const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll"), ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -371,6 +413,7 @@ int wmain(int argc, WCHAR **argv) {
     processes();
     another();
     natively();
+    handles();
     if (differ) printf(NAME ": %d of %d checks differ\n", differ, checks);
     else printf(NAME ": ok (%d checks)\n", checks);
     return differ != 0;

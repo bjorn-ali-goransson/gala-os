@@ -279,7 +279,7 @@ fn query_process(a: &Args) -> Res<NtStatus> {
         ),
         // Laid out alike: IO_COUNTERS, KERNEL_USER_TIMES, ULONGs,
         // PROCESS_MITIGATION_POLICY_INFORMATION, the throttling state.
-        2 | 4 | 12 | 18 | 20 | 24 | 29 | 31 | 34 | 36 | 39 | 52 | 77 => {
+        2 | 4 | 12 | 18 | 20 | 24 | 29 | 31 | 34 | 36 | 39 | 52 | 58 | 77 => {
             pass(NT_QUERY_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U, K::U])
         }
         _ => no_class(b"wow64.dll!NtQueryInformationProcess(class)", class),
@@ -735,7 +735,13 @@ fn query_object(a: &Args) -> Res<NtStatus> {
         |b: u64, l: u32, r: u64| syscall(NT_QUERY_OBJECT, &[handle, class.into(), b, l.into(), r]);
     match class {
         // OBJECT_NAME_INFORMATION: a UNICODE_STRING and the name.
-        1 => variable(length, buffer, ret, STATUS_INFO_LENGTH_MISMATCH, query, convert_name),
+        1 => {
+            // Room for the UNICODE_STRING but not for the name is another
+            // status.
+            let too_small =
+                if length < 8 { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_BUFFER_OVERFLOW };
+            variable(length, buffer, ret, too_small, query, convert_name)
+        }
         // OBJECT_TYPE_INFORMATION: TypeName, then ULONGs (0x58 bytes in
         // both), then the name.
         2 => variable(length, buffer, ret, STATUS_INFO_LENGTH_MISMATCH, query, |d, b64, o, b32| {
