@@ -149,6 +149,11 @@ pub enum Fault {
     TypesInClear,
     /// Its report map never ends.
     EndlessMap,
+    /// No fault: asks for our packet size in the middle of pairing.
+    Asks,
+    /// None either: a read past a value's end is an error, though exactly
+    /// at its end.
+    NotLong,
 }
 
 pub struct Attribute {
@@ -346,11 +351,14 @@ impl Keyboard {
         if matches!(self.fault, Fault::Silent(n) if self.said >= n) {
             return Vec::new();
         }
-        let said: Said = match channel {
+        let mut said: Said = match channel {
             4 => self.att(message).into_iter().map(|m| (4, m)).collect(),
             6 => self.smp(message).into_iter().map(|m| (6, m)).collect(),
             _ => Vec::new(),
         };
+        if self.fault == Fault::Asks && message[0] == 1 {
+            said.push((4, vec![2, 23, 0]));
+        }
         self.said += said.len();
         said
     }
@@ -577,6 +585,9 @@ impl Keyboard {
                 match self.attributes.iter().find(|a| a.handle == handle) {
                     None => refuse(handle, 1),
                     Some(a) if at > a.value.len() => refuse(handle, 7),
+                    Some(a) if at == a.value.len() && self.fault == Fault::NotLong => {
+                        refuse(handle, 0x0b)
+                    }
                     Some(a) => cut([&[message[0] + 1][..], &a.value[at..]].concat()),
                 }
             }
@@ -609,7 +620,12 @@ pub struct Radio {
     /// It answers nothing.
     pub dead: bool,
     pub acl_len: usize,
+    /// Its buffers for our packets, and how many are free.
+    pub buffers: u8,
     credits: usize,
+    /// It keeps what it has to say of elliptic curves.
+    pub holds: bool,
+    pub held: Option<Vec<u8>>,
     key: Option<SecretKey>,
     /// The host's message in the making.
     partial: Vec<u8>,
@@ -641,7 +657,10 @@ impl Radio {
             shared_buffers: false,
             dead: false,
             acl_len: 27,
+            buffers: 3,
             credits: 3,
+            holds: false,
+            held: None,
             key: None,
             partial: Vec::new(),
             busy: false,
@@ -658,6 +677,15 @@ impl Radio {
         self.to_host.push_back([&[4, code, data.len() as u8][..], data].concat());
     }
 
+    fn curve_event(&mut self, data: &[u8]) {
+        assert!(self.held.is_none(), "it is still busy with the last one");
+        if self.holds {
+            self.held = Some(data.to_vec());
+        } else {
+            self.event(0x3e, data);
+        }
+    }
+
     fn complete(&mut self, code: u16, values: &[u8]) {
         let [a, b] = code.to_le_bytes();
         self.event(0x0e, &[&[1, a, b][..], values].concat());
@@ -671,7 +699,9 @@ impl Radio {
     pub fn hang_up(&mut self, reason: u8) {
         if self.linked {
             self.linked = false;
-            self.credits = 3;
+            // What it had not sent is gone, and nothing says so.
+            self.credits = self.buffers.into();
+            self.to_host.retain(|p| p[..2] != [4, 0x13]);
             self.partial.clear();
             self.keyboard.encrypted = false;
             let [a, b] = HANDLE.to_le_bytes();
@@ -782,12 +812,13 @@ impl Radio {
             }
             0x2002 => {
                 let len = (self.acl_len as u16).to_le_bytes();
-                let own = [0, len[0], len[1], 3];
+                let own = [0, len[0], len[1], self.buffers];
+                self.credits = self.buffers.into();
                 self.complete(code, if self.shared_buffers { &[0; 4] } else { &own });
             }
             0x1005 => {
                 let len = (self.acl_len as u16).to_le_bytes();
-                self.complete(code, &[0, len[0], len[1], 64, 3, 0, 1, 0]);
+                self.complete(code, &[0, len[0], len[1], 64, self.buffers, 0, 1, 0]);
             }
             0x200b => {
                 assert_eq!(p.len(), 7);
@@ -851,7 +882,7 @@ impl Radio {
                 let key = self.keyboard.rng.key();
                 let (x, y) = point(&key);
                 self.key = Some(key);
-                self.event(0x3e, &[&[8, 0][..], &rev(&x), &rev(&y)].concat());
+                self.curve_event(&[&[8, 0][..], &rev(&x), &rev(&y)].concat());
             }
             0x2026 if self.curve => {
                 assert_eq!(p.len(), 64);
@@ -859,7 +890,7 @@ impl Radio {
                 let key = self.key.as_ref().expect("a key pair");
                 let out = shared(key, &rev(&p[..32]), &rev(&p[32..]));
                 let out = out.map_or(vec![0xff; 32], |s| rev(&s));
-                self.event(0x3e, &[&[9, 0][..], &out].concat());
+                self.curve_event(&[&[9, 0][..], &out].concat());
             }
             0x2025 | 0x2026 => self.status(code, 1),
             0x2019 => {
@@ -939,7 +970,7 @@ impl Hci for Radio {
         let packet = self.to_host.pop_front()?;
         match packet[..] {
             [4, 0x0e | 0x0f, ..] => self.outstanding = false,
-            [4, 0x13, ..] => self.credits += 1,
+            [4, 0x13, _, _, _, _, 1, ..] => self.credits += 1,
             _ => {}
         }
         let len = packet.len().min(buf.len());

@@ -31,6 +31,7 @@ struct World {
     now: u64,
     /// The person types the digits that are shown, plus this.
     slip: u32,
+    types: bool,
     log: Vec<Event>,
     shown: Vec<Show>,
     lines: Vec<String>,
@@ -43,6 +44,7 @@ impl World {
             radio: Radio::new(keyboard),
             now: 0,
             slip: 0,
+            types: true,
             log: Vec::new(),
             shown: Vec::new(),
             lines: Vec::new(),
@@ -64,7 +66,7 @@ impl World {
         if self.shown.last() != Some(&show) {
             self.shown.push(show);
             self.lines.push(self.ble.caption().0.to_string());
-            if let Show::Type(digits) = show {
+            if let (Show::Type(digits), true) = (show, self.types) {
                 self.radio.types((digits + self.slip) % 1_000_000);
             }
         }
@@ -612,6 +614,26 @@ fn a_keyboard_that_forgot() {
     }
 }
 
+/// A bond without a key for private addresses is no key of zeros, with
+/// which anybody could make one.
+#[test]
+fn no_key_for_addresses() {
+    let mut w = World::new(Keyboard::new());
+    w.connects();
+    w.radio.keyboard.asleep = true;
+    w.radio.hang_up(8);
+    assert!(w.until(5 * SECOND, |w| w.radio.scanning));
+    let hash = keyboard::ah(&[0; 16], &[0x41, 2, 3]);
+    let address = [hash[2], hash[1], hash[0], 3, 2, 0x41];
+    w.log.clear();
+    w.radio.hears_of(0, 1, &address, &[2, 1, 6, 3, 3, 0x12, 0x18], -20);
+    // The keyboard itself, but nobody can connect to what it sends.
+    let (kind, address) = w.radio.keyboard.address;
+    w.radio.hears_of(3, kind, &address, &[2, 1, 4, 3, 3, 0x12, 0x18], -20);
+    w.wait(10 * SECOND);
+    assert!(w.log.is_empty() && w.radio.scanning, "{:?}", w.log);
+}
+
 /// Others in pairing mode are left alone while there is a bond, and
 /// looked for once it is forgotten.
 #[test]
@@ -676,6 +698,7 @@ fn what_is_no_keyboard() {
     w.radio.hears_of(3, 0, &[8; 6], &[2, 1, 6, 3, 3, 0x12, 0x18], -30);
     w.wait(10 * SECOND);
     assert!(w.shows(Show::PairingMode) && w.radio.scanning, "{:?}", w.log);
+    assert_eq!(w.log.len(), 1, "{:?}", w.log);
 }
 
 /// The nearest of several.
@@ -738,25 +761,41 @@ fn the_boot_protocol() {
     }
 }
 
-/// Two HID services, the keyboard in the second one, up to the last
-/// handle there is.
+/// Two HID services, one right after the other, the keyboard in the
+/// second one, up to the last handle there is.
 #[test]
 fn a_second_service() {
     let mut keyboard = Keyboard::new();
     let mouse = [5, 1, 9, 2, 0xa1, 1, 0xc0];
     let mut all = attributes(&mouse);
     all.retain(|a| a.kind != [0x22, 0x2a]);
-    let last = all.last().unwrap().handle;
+    let apart = all.last().unwrap().handle - 0x1f;
     all.extend(attributes(MAP).into_iter().skip(3).map(|mut a| {
-        a.handle += last;
+        a.handle += apart;
         a
     }));
+    all.last_mut().unwrap().handle = 0xffff;
     keyboard.attributes = all;
     let mut w = World::new(keyboard);
     w.connects();
-    w.radio.report(KEYS + last, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    w.radio.report(KEYS + apart, &[0, 0, 4, 0, 0, 0, 0, 0]);
     w.wait(10 * MS);
     assert_eq!(w.read(), b"a");
+}
+
+/// A map that fills its last response: what comes after is empty, or an
+/// error.
+#[test]
+fn a_map_of_whole_responses() {
+    for fault in [Fault::None, Fault::NotLong] {
+        let mut keyboard = Keyboard::new();
+        let mut map = MAP.to_vec();
+        map.resize(110, 0xc0);
+        (keyboard.attributes, keyboard.fault) = (attributes(&map), fault);
+        let mut w = World::new(keyboard);
+        w.connects();
+        assert!(w.log.contains(&Event::Ready { boot: false }));
+    }
 }
 
 /// A map without an end is read as far as an attribute can go.
@@ -769,6 +808,66 @@ fn an_endless_map() {
     let reads = w.radio.keyboard.got.iter().filter(|g| g.1[..3] == [0x0c, 0x33, 0]).count();
     assert!((20..30).contains(&reads), "{reads}");
     assert!(w.log.contains(&Event::Ready { boot: true }));
+}
+
+/// A controller with one buffer, and a keyboard that asks something while
+/// our public key is on its way: the answer does not get in between.
+#[test]
+fn one_buffer() {
+    let mut keyboard = Keyboard::new();
+    keyboard.fault = Fault::Asks;
+    let mut w = World::new(keyboard);
+    w.radio.buffers = 1;
+    assert!(w.until(5 * SECOND, |w| w.radio.linked));
+    // It gives back more than there are.
+    w.radio.event(0x13, &[1, 0x42, 0, 50, 0]);
+    w.connects();
+    assert!(w.radio.keyboard.got.contains(&(4, vec![3, 65, 0])));
+}
+
+/// The controller's answer about elliptic curves for a connection that is
+/// gone does no harm to the next one.
+#[test]
+fn a_late_answer() {
+    let mut w = World::new(Keyboard::new());
+    w.radio.holds = true;
+    assert!(w.until(5 * SECOND, |w| w.radio.held.is_some()));
+    w.radio.hang_up(8);
+    w.wait(20 * MS);
+    w.log.clear();
+    assert!(w.until(20 * SECOND, |w| w.radio.linked));
+    w.wait(SECOND);
+    w.radio.holds = false;
+    let mut late = w.radio.held.take().unwrap();
+    late[1] = 0x1f;
+    w.radio.event(0x3e, &late);
+    w.connects();
+    assert!(!w.log.iter().any(|e| matches!(e, Event::Failed(..))), "{:?}", w.log);
+    // One that never comes: the controller starts again.
+    let mut w = World::new(Keyboard::new());
+    w.radio.holds = true;
+    let late = Event::Failed(Step::LocalKey, Code::Silence);
+    assert!(w.until(60 * SECOND, |w| w.log.contains(&late)));
+    (w.radio.holds, w.radio.held) = (false, None);
+    w.connects();
+}
+
+/// A keyboard that says for ever that somebody is typing the digits does
+/// not keep others out for ever.
+#[test]
+fn endless_typing() {
+    let mut keyboard = Keyboard::new();
+    keyboard.io = 2;
+    let mut w = World::new(keyboard);
+    w.types = false;
+    assert!(w.until(5 * SECOND, |w| matches!(w.shown.last(), Some(Show::Type(_)))));
+    for _ in 0..11 {
+        w.wait(10 * SECOND);
+        assert!(w.radio.linked, "{:?}", w.log);
+        w.radio.says(vec![(6, vec![0x0e, 1])]);
+    }
+    w.wait(15 * SECOND);
+    assert!(w.log.contains(&Event::Failed(Step::Confirm, Code::Silence)), "{:?}", w.log);
 }
 
 /// What a keyboard may ask of us gets its answer.
@@ -841,7 +940,7 @@ fn report_maps() {
     // usage page in the usages, between Push and Pop.
     let mut map = Map::new();
     map.parse(&[
-        0xfe, 3, 0x10, 0x81, 0x02, 0xc0, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x75, 1, 0x95, 8,
+        0xfe, 3, 0x10, 0x81, 0x02, 0x96, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x75, 1, 0x95, 8,
         0x81, 2, 0xa4, 0x05, 0x0c, 0x95, 4, 0x81, 1, 0x1b, 0, 0, 7, 0, 0x2b, 0x67, 0, 7, 0, 0x95,
         0x68, 0x81, 2, 0xb4, 0x95, 1, 0x09, 0x90, 0x81, 2,
     ]);
