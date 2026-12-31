@@ -3,7 +3,8 @@
 //! A name is a row of a small table, gone with the object's last handle.
 //! The directories are fixed: there is one session and no program here
 //! makes directories of its own. Names compare as Windows' do, but only
-//! ASCII letters have a case.
+//! ASCII letters have a case. An object's name is ASCII, too: another is a
+//! gap.
 
 use super::*;
 
@@ -25,7 +26,10 @@ pub(super) const ANY_DIRECTORY: Body = Body::Directory(0);
 
 /// What the generic rights mean (read, write, execute, all).
 const EVENT_RIGHTS: [u32; 4] = [0x2_0001, 0x2_0002, 0x12_0000, 0x1f_0003];
+pub(super) const THREAD_RIGHTS: [u32; 4] = [0x2_0048, 0x2_0433, 0x12_0800, 0x1f_ffff];
+pub(super) const FILE_RIGHTS: [u32; 4] = [0x12_0089, 0x12_0116, 0x12_00a0, 0x1f_01ff];
 const DIRECTORY_RIGHTS: [u32; 4] = [0x2_0003, 0x2_000c, 0x2_0003, 0xf_000f];
+const MUTANT_RIGHTS: [u32; 4] = [0x2_0001, 0x2_0000, 0x12_0000, 0x1f_0001];
 const SECTION_RIGHTS: [u32; 4] = [0x2_0005, 0x2_0002, 0x2_0008, 0xf_001f];
 
 /// The access a handle gets.
@@ -86,12 +90,12 @@ struct Name {
     object: u8,
     directory: u8,
     len: u8,
-    units: [u16; NAME],
+    text: [u8; NAME],
 }
 
 impl Name {
-    fn units(&self) -> &[u16] {
-        &self.units[..usize::from(self.len)]
+    fn text(&self) -> &[u8] {
+        &self.text[..usize::from(self.len)]
     }
 }
 
@@ -99,15 +103,18 @@ pub(super) struct Names([Name; NAMES]);
 
 impl Names {
     pub const NONE: Self =
-        Names([Name { object: u8::MAX, directory: 0, len: 0, units: [0; NAME] }; NAMES]);
+        Names([Name { object: u8::MAX, directory: 0, len: 0, text: [0; NAME] }; NAMES]);
 
     fn find(&self, directory: u8, name: &[u16], any_case: bool) -> Option<u8> {
-        let same = |&(&a, &b): &(&u16, &u16)| a == b || any_case && upper(a) == upper(b);
+        let same = |(&a, &b): (&u8, &u16)| {
+            let a = a.into();
+            a == b || any_case && upper(a) == upper(b)
+        };
         let row = self.0.iter().find(|n| {
             n.object != u8::MAX
                 && n.directory == directory
-                && n.units().len() == name.len()
-                && n.units().iter().zip(name).all(|p| same(&p))
+                && n.text().len() == name.len()
+                && n.text().iter().zip(name).all(same)
         });
         row.map(|n| n.object)
     }
@@ -115,9 +122,17 @@ impl Names {
     fn add(&mut self, object: u8, directory: u8, name: &[u16]) -> Call<()> {
         let row = self.0.iter_mut().find(|n| n.object == u8::MAX);
         let row = row.ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        row.units.get_mut(..name.len()).ok_or(STATUS_NAME_TOO_LONG)?.copy_from_slice(name);
+        let text = row.text.get_mut(..name.len()).ok_or(STATUS_NAME_TOO_LONG)?;
+        for (to, &c) in text.iter_mut().zip(name) {
+            *to = u8::try_from(c).ok().filter(u8::is_ascii).ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        }
         (row.object, row.directory, row.len) = (object, directory, name.len() as u8);
         Ok(())
+    }
+
+    /// The objects that have a name.
+    pub fn objects(&self) -> impl Iterator<Item = u8> {
+        self.0.iter().map(|n| n.object).filter(|&o| o != u8::MAX)
     }
 
     pub fn forget(&mut self, object: u8) {
@@ -210,11 +225,14 @@ impl<P: Platform> Kernel<'_, P> {
         }
     }
 
-    fn rights(body: &Body) -> [u32; 4] {
+    pub(super) fn rights(body: &Body) -> [u32; 4] {
         match body {
             Body::Directory(_) => DIRECTORY_RIGHTS,
             Body::Section(_) => SECTION_RIGHTS,
-            _ => EVENT_RIGHTS, // a timer's are the same bits
+            Body::Thread { .. } => THREAD_RIGHTS,
+            Body::File(_) | Body::Console => FILE_RIGHTS,
+            Body::Mutant { .. } => MUTANT_RIGHTS,
+            _ => EVENT_RIGHTS, // a timer's and a semaphore's are the same bits
         }
     }
 
@@ -260,7 +278,13 @@ impl<P: Platform> Kernel<'_, P> {
             Place::Name(d, name) => {
                 match self.names.find(d, name, a.flags & OBJ_CASE_INSENSITIVE != 0) {
                     Some(there) => there,
-                    None => return self.names.add(object, d, name).map(|()| None),
+                    None => {
+                        let added = self.names.add(object, d, name);
+                        if added.is_err() {
+                            self.gap("more than 12 named objects, or a name of one that is long or not ASCII");
+                        }
+                        return added.map(|()| None);
+                    }
                 }
             }
         };
@@ -276,7 +300,7 @@ impl<P: Platform> Kernel<'_, P> {
         }
     }
 
-    /// NtOpenEvent, NtOpenSection, NtOpenDirectoryObject(out, access,
+    /// NtOpenEvent, NtOpenSection, NtOpenMutant and the like (out, access,
     /// attributes): an object of `body`'s type.
     pub(super) fn open(&mut self, out: u64, access: u32, at: u64, body: Body) -> Call<()> {
         let a = self.attributes(at)?;
@@ -336,7 +360,7 @@ impl<P: Platform> Kernel<'_, P> {
                                 text.push_ascii(directory.as_bytes())?;
                             }
                             text.push_ascii(b"\\")?;
-                            n.units().iter().try_for_each(|&c| text.push(c))?;
+                            text.push_ascii(n.text())?;
                         }
                     }
                 }

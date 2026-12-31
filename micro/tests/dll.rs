@@ -8,11 +8,11 @@ mod common;
 mod term;
 
 use common::Rng;
-use gala_micro::kernel::{Dll, Kernel, Outcome};
+use gala_micro::kernel::{Dll, KERNEL32, Kernel, Outcome};
 use gala_micro::mem::PAGE;
 use term::Term;
 
-const KERNEL32: &[u8] = include_bytes!("../dlls/kernel32.dll");
+const DLL: &[u8] = KERNEL32.file;
 /// Writes with NtWriteFile and with kernel32's WriteFile.
 const WRITES: &[u8] = include_bytes!("../../user/bin/stack_at_test.exe");
 const MISSING: &[u8] = include_bytes!("../../user/bin/missing_import_test.exe");
@@ -21,29 +21,42 @@ const TWO_DLLS: &[u8] = include_bytes!("../../user/bin/trace_from_test.exe");
 fn run(exe: &[u8], dll: Option<&[u8]>, pages: usize) -> (Outcome, Term) {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut term = Term::new();
-    let mut kernel = Kernel::new(&mut pool, &mut term);
+    let mut kernel = Kernel::new(&mut pool, &mut term).limit(200_000);
     if let Some(file) = dll {
         kernel.dll(Dll { names: &["kernel32.dll"], file });
     }
-    let outcome = kernel.limit(200_000).run("test.exe", exe);
+    let outcome = kernel.run("test.exe", exe);
     (outcome, term)
 }
 
 #[test]
 fn imports_are_bound() {
-    let (outcome, term) = run(WRITES, Some(KERNEL32), 32);
+    let (outcome, term) = run(WRITES, Some(DLL), 32);
     assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", term.log);
     assert!(term.screen().contains("stack_at_test: ok"), "{}", term.screen());
 }
 
+/// The start-up code of the C++ compiler's that is in programs like Edit.
+#[test]
+fn the_c_runtimes_start() {
+    let exe = include_bytes!("../dlls/micro_crt_test.exe");
+    let mut pool = vec![[0u8; PAGE]; 32];
+    let mut term = Term::new();
+    let mut kernel = Kernel::new(&mut pool, &mut term).limit(1_000_000);
+    kernel.dll(KERNEL32).args(r#""a b" c\"d "" e\\ "f""g""#);
+    let outcome = kernel.run("micro_crt_test.exe", exe);
+    assert!(term.screen().contains("micro_crt_test: ok"), "{}{}", term.log, term.screen());
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", term.log);
+}
+
 #[test]
 fn what_is_missing_is_said() {
-    let (outcome, term) = run(MISSING, Some(KERNEL32), 32);
+    let (outcome, term) = run(MISSING, Some(DLL), 32);
     assert_eq!((outcome.status, outcome.instructions), (0xc000_0139, 0));
     for name in ["GalaNoSuchFunctionOne", "GalaNoSuchFunctionTwo"] {
         assert!(term.log.contains(&format!("gap: no kernel32.dll!{name}")), "{}", term.log);
     }
-    let (outcome, term) = run(TWO_DLLS, Some(KERNEL32), 32);
+    let (outcome, term) = run(TWO_DLLS, Some(DLL), 32);
     assert_eq!((outcome.status, outcome.instructions), (0xc000_0135, 0));
     assert!(term.log.contains("gap: no d2d1.dll"), "{}", term.log);
     let (outcome, _) = run(WRITES, None, 32);
@@ -53,7 +66,7 @@ fn what_is_missing_is_said() {
 #[test]
 fn little_memory() {
     for pages in 1..12 {
-        let (outcome, _) = run(WRITES, Some(KERNEL32), pages);
+        let (outcome, _) = run(WRITES, Some(DLL), pages);
         assert!(outcome.pages <= pages);
     }
 }
@@ -69,12 +82,12 @@ fn damaged_files() {
     let mut started = 0;
     for seed in seeds.unwrap_or(0..3000) {
         let mut rng = Rng::new(seed);
-        let (mut exe, mut dll) = (WRITES.to_vec(), KERNEL32.to_vec());
+        let (mut exe, mut dll) = (WRITES.to_vec(), DLL.to_vec());
         // The program's .rdata (its imports) and the DLL's exports.
         let (file, tables) = if rng.below(2) == 0 {
             (&mut exe, table(WRITES, 1))
         } else {
-            (&mut dll, table(KERNEL32, 0))
+            (&mut dll, table(DLL, 0))
         };
         for _ in 0..=rng.below(4) {
             let at = match rng.below(4) {

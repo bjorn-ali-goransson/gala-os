@@ -84,6 +84,8 @@ pub const SCRIPTS: usize = 4;
 pub const SCRIPT: u64 = 0x8000;
 pub const CONTEXTS: u64 = DATA + 0x1000;
 pub const TEBS: u64 = DATA + 0x2800;
+/// OBJECT_ATTRIBUTES with names, 0x80 bytes apart.
+pub const NAMES: u64 = DATA + 0x2a00;
 pub const ME: u64 = u64::MAX - 1;
 pub const PROCESS: u64 = u64::MAX;
 
@@ -165,6 +167,19 @@ pub fn program(calls: &[Call]) -> Vec<u8> {
         }
         for (n, v) in [0, 0, DATA + 0x5000, DATA + 0x4000, DATA + 0x3000].iter().enumerate() {
             put(&mut data, TEBS - DATA + 0x40 * s as u64 + 8 * n as u64, *v);
+        }
+    }
+    // OBJECT_ATTRIBUTES, its UNICODE_STRING and the text.
+    for (n, name) in ["a", "A", "b", "a"].iter().enumerate() {
+        let at = NAMES + 0x80 * n as u64;
+        let text = format!("\\BaseNamedObjects\\{name}");
+        put(&mut data, at - DATA, 0x30);
+        put(&mut data, at - DATA + 0x10, at + 0x30);
+        put(&mut data, at - DATA + 0x18, [0xc0, 0x80, 0x40, 0][n]);
+        put(&mut data, at - DATA + 0x30, 2 * text.len() as u64);
+        put(&mut data, at - DATA + 0x38, at + 0x40);
+        for (i, c) in text.bytes().enumerate() {
+            data[(at - DATA) as usize + 0x40 + 2 * i] = c;
         }
     }
     // What pointers to a size, a base, a time or handles find.
@@ -252,7 +267,7 @@ pub const VALUES: [u64; 64] = [
 /// When the board starts (2026-01-01).
 pub const EPOCH: u64 = 134_116_992_000_000_000;
 
-/// The end of a program that only sleeps.
+/// The end of a program that only sleeps, or waits for a key.
 struct Asleep;
 
 /// Time moves with the kernel's calls and jumps over idle time.
@@ -263,11 +278,13 @@ pub struct Host {
     /// Bytes written since the kernel last asked for the time: it does for
     /// every turn.
     burst: usize,
+    /// The program asked for a key; nobody types.
+    awaited: bool,
 }
 
 impl Host {
     pub fn new() -> Self {
-        Host { now: 0, out: Vec::new(), idles: 0, burst: 0 }
+        Host { now: 0, out: Vec::new(), idles: 0, burst: 0, awaited: false }
     }
 }
 
@@ -285,20 +302,46 @@ impl Platform for Host {
         }
     }
     fn idle(&mut self, until: Option<u64>) {
-        let until = until.expect("idle with nothing to wait for");
+        let Some(until) = until else {
+            assert!(self.awaited, "idle with nothing to wait for");
+            panic_any(Asleep);
+        };
         self.idles += 1;
         if until > 1 << 60 || self.idles > 2000 {
             panic_any(Asleep);
         }
         self.now = until.max(self.now);
     }
+    fn awaited(&mut self) {
+        self.awaited = true;
+    }
 }
 
 /// How a run ended: None, a program that only sleeps; Err, a panic.
 pub fn run(exe: &[u8], pages: usize, limit: u64) -> Result<(Option<Outcome>, Vec<u8>), String> {
+    run_with(exe, None, pages, limit)
+}
+
+pub fn testntdll() -> Vec<u8> {
+    std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../user/bin/testntdll.dll")).unwrap()
+}
+
+/// `run`, next to an ntdll.
+pub fn run_with(
+    exe: &[u8],
+    ntdll: Option<&[u8]>,
+    pages: usize,
+    limit: u64,
+) -> Result<(Option<Outcome>, Vec<u8>), String> {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host::new();
-    let run = || Kernel::new(&mut pool, &mut host).limit(limit).run("hostile.exe", exe);
+    let run = || {
+        let mut kernel = Kernel::new(&mut pool, &mut host).limit(limit);
+        if let Some(file) = ntdll {
+            kernel.ntdll(file);
+        }
+        kernel.run("hostile.exe", exe)
+    };
     let outcome = match quietly(run) {
         Ok(o) => Some(o),
         Err(e) if e.is::<Asleep>() => None,

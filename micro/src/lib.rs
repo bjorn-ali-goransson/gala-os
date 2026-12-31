@@ -6,23 +6,37 @@
 //!
 //! - `mem`: the program's address space.
 //! - `pe`: the program's file.
-//! - `kernel`: threads, objects, waits and the system calls.
-//! - `script`: keys typed by the clock.
+//! - `kernel`: threads, objects, waits and the system calls. Its parts:
+//!   `file` (drive C:), `section`, `names` (named objects), `info` (the
+//!   information classes), `sync` (mutants, semaphores, timers), `ntdll`
+//!   (where a program that has one starts), `exception`, `apc` and `context`.
+//! - `linux`, `elf`: the same for an unmodified static Linux program.
+//! - `store`: the few files programs see.
+//! - `tty`: the console as a terminal; `script`: keys typed by the clock;
+//!   `demo`: which ones.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
+//! - `cdc`: the console as a serial port on a USB cable.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod bar;
+pub mod cdc;
+pub mod demo;
+pub mod elf;
 pub mod kernel;
+pub mod linux;
 pub mod mem;
 pub mod pe;
 pub mod script;
+pub mod store;
+pub mod tty;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
 /// refuses a build where they, or the stack that is left, do not fit). The
-/// stack holds the kernel's tables twice while they are made: 30 KB in all.
-pub const BOARD_PAGES: usize = 120;
+/// RP2350 gives 10 of them for the interpreter's inner loop, which its
+/// flash is too slow for (micro/rp2350/hot.ld).
+pub const BOARD_PAGES: usize = if cfg!(feature = "rp2350") { 113 } else { 123 };
 
 /// The terminal a program sees; the row below is the status bar's (`bar`).
 pub const COLUMNS: usize = 80;

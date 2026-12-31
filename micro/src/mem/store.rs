@@ -15,7 +15,7 @@
 use super::*;
 
 /// In `owner`: a page of a store, not of the address space.
-pub(super) const STORE: u32 = 1 << 31;
+const STORE: u32 = 1 << 31;
 pub(super) const MAX_STORES: usize = 32;
 /// Frames that files do not take: a program whose disk is full can still
 /// say so.
@@ -68,13 +68,6 @@ pub struct View {
     pub status: u32,
 }
 
-/// What is mapped at an address.
-pub enum Mapped {
-    /// The program's own image.
-    Program,
-    Store(u8),
-}
-
 /// What is needed of the headers of an image in a store. They are read
 /// again for each page: they take no RAM, and a file that changed under its
 /// image cannot do harm.
@@ -92,6 +85,11 @@ struct Head {
 
 fn key(store: u8, page: u32) -> u32 {
     STORE | u32::from(store) << 20 | page
+}
+
+/// Whether an `owner` is a store's page.
+pub(super) fn is_page(owner: u32) -> bool {
+    owner & STORE != 0
 }
 
 fn page_of(at: u32) -> u32 {
@@ -129,26 +127,44 @@ pub(super) fn view_protection(seg: &Seg, new: u16) -> Result<u16, u32> {
 }
 
 impl<'a> Space<'a> {
-    /// `sections`: how many hold a store for its data and for an image.
-    #[cfg(debug_assertions)]
-    pub fn audit(&self, sections: impl Fn(u8) -> [usize; 2]) {
-        assert_eq!(self.used, self.owner.iter().filter(|&&o| o != 0).count(), "frames in use");
-        assert!(self.segs().windows(2).all(|s| s[0].end() <= s[1].start), "overlapping segments");
+    /// The frame that shows at `page`: its own, or its view's store's.
+    pub(super) fn frame_of(&self, page: u32) -> Option<usize> {
+        let own = self.owner.iter().position(|&o| o == page);
+        own.or_else(|| match self.seg(page)?.kind {
+            Kind::Data { store, first } => {
+                self.store_frame(store, u32::from(first) * 16 + (page - self.seg(page)?.alloc))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether every hold on a store is a section's or a view's; `sections`
+    /// says how many hold it for its data and for an image.
+    pub fn holds_consistent(
+        &self,
+        sections: impl Fn(u8) -> [usize; 2],
+    ) -> Result<(), &'static str> {
         for (n, s) in (0..).zip(&self.stores) {
             let views = |image: bool| {
                 let is = move |s: &&Seg| match s.kind {
                     Kind::Data { store, .. } => !image && store == n,
-                    Kind::ImageView { store } => image && store == n,
-                    Kind::Private | Kind::Image => false,
+                    Kind::Image { store } => image && store == n,
+                    Kind::Private | Kind::Elf => false,
                 };
                 self.segs().iter().filter(is).filter(|s| s.start == s.alloc).count()
             };
             let [data, image] = sections(n);
-            assert_eq!(usize::from(s.maps), data + views(false), "data holds of store {n}");
-            assert_eq!(usize::from(s.images), image + views(true), "image holds of store {n}");
-            let frames = self.owner.iter().filter(|&&o| o >= key(n, 0) && o < key(n + 1, 0));
-            assert!(!s.is_free() || frames.count() == 0, "frames of store {n}, which is free");
+            if usize::from(s.maps) != data + views(false) {
+                return Err("a store's data sections and views are miscounted");
+            }
+            if usize::from(s.images) != image + views(true) {
+                return Err("a store's image sections and views are miscounted");
+            }
+            if s.is_free() && self.owner.iter().any(|&o| o >= key(n, 0) && o < key(n + 1, 0)) {
+                return Err("a frame of a store that is gone");
+            }
         }
+        Ok(())
     }
 
     // --- Contents --------------------------------------------------------
@@ -460,7 +476,7 @@ impl<'a> Space<'a> {
             Err(_) if base == 0 && head.movable => self.place(0, pages)?,
             place => place?,
         };
-        let kind = Kind::ImageView { store };
+        let kind = Kind::Image { store };
         self.map(start, pages, start, EXECUTE_WRITECOPY, READONLY, kind);
         self.hold(store, Use::Image);
         for i in 0..head.count {
@@ -470,8 +486,8 @@ impl<'a> Space<'a> {
             if from >= end {
                 continue;
             }
-            if let Err(e) = self.room_for(1) {
-                self.unmap(u64::from(start) << 12)?;
+            if let Err(e) = self.room_for(2) {
+                self.unmap_view(u64::from(start) << 12)?;
                 return Err(e);
             }
             self.set(start + from, start + end, section_protect(s.flags));
@@ -485,8 +501,8 @@ impl<'a> Space<'a> {
         Ok(View { base: at, size: u64::from(pages) << 12, status })
     }
 
-    /// NtUnmapViewOfSection: the view (or the program's image) at `addr`.
-    pub fn unmap(&mut self, addr: u64) -> Result<(), u32> {
+    /// NtUnmapViewOfSection: the view at `addr`.
+    pub fn unmap_view(&mut self, addr: u64) -> Result<(), u32> {
         let seg = vpn(addr).and_then(|page| self.seg(page)).copied();
         let seg = seg.filter(|s| s.kind != Kind::Private).ok_or(STATUS_NOT_MAPPED_VIEW)?;
         while let Some(i) = self.segs().iter().position(|s| s.alloc == seg.alloc) {
@@ -497,17 +513,17 @@ impl<'a> Space<'a> {
         self.tlb = [None; TLB];
         match seg.kind {
             Kind::Data { store, .. } => self.let_go(store, Use::Data(0)),
-            Kind::ImageView { store } => self.let_go(store, Use::Image),
-            Kind::Private | Kind::Image => {}
+            Kind::Image { store } => self.let_go(store, Use::Image),
+            Kind::Private | Kind::Elf => {}
         }
         Ok(())
     }
 
-    pub fn mapped(&self, addr: u64) -> Option<Mapped> {
+    /// The store that is mapped at `addr`.
+    pub fn mapped(&self, addr: u64) -> Option<u8> {
         match self.seg(vpn(addr)?)?.kind {
-            Kind::Private => None,
-            Kind::Image => Some(Mapped::Program),
-            Kind::Data { store, .. } | Kind::ImageView { store } => Some(Mapped::Store(store)),
+            Kind::Private | Kind::Elf => None,
+            Kind::Data { store, .. } | Kind::Image { store } => Some(store),
         }
     }
 
@@ -522,8 +538,8 @@ impl<'a> Space<'a> {
                     None => (Source::File(self.store_flash(store, at)), false),
                 })
             }
-            Kind::ImageView { store } => self.image_source(store, seg.alloc, page),
-            Kind::Private | Kind::Image => None,
+            Kind::Image { store } => self.image_source(store, seg.alloc, page),
+            Kind::Private | Kind::Elf => None,
         }
     }
 
@@ -656,8 +672,18 @@ impl<'a> Space<'a> {
     }
 
     fn image_source(&mut self, store: u8, start: u32, page: u32) -> Option<(Source<'a>, bool)> {
-        let head = self.head(store).ok()?;
         let rva = (page - start) << 12;
+        // Nearly every image: x64, at its base, and in flash as it was.
+        let s = &self.stores[usize::from(store)];
+        let (first, last) = (key(store, 0), key(store + 1, 0));
+        if s.size as usize == s.base.len()
+            && !self.owner.iter().any(|o| (first..last).contains(o))
+            && let Ok(image) = Image::parse(s.base)
+            && image.base == u64::from(start) << 12
+        {
+            return Some((Source::File(image.page(rva)), false));
+        }
+        let head = self.head(store).ok()?;
         let delta = (u64::from(start) << 12).wrapping_sub(head.base);
         let moved = delta != 0 && self.relocate(store, &head, rva, delta, None);
         let (raw, len) = self.raw_page(store, &head, rva);

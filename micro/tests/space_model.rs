@@ -7,8 +7,7 @@
 mod common;
 use common::{BASE, R, RW, RX, Rng, pe, quietly, shorten, text};
 use gala_micro::kernel::status::*;
-use gala_micro::mem::{PAGE, Space, USER_TOP};
-use gala_micro::pe::Image;
+use gala_micro::mem::{PAGE, Space, USER_TOP, Use};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -47,25 +46,6 @@ struct Model {
     pages: HashMap<u64, Page>,
 }
 
-impl Page {
-    /// Its bytes, in RAM from now on.
-    fn written(&mut self) -> &mut Vec<u8> {
-        self.bytes.get_or_insert_with(|| {
-            let mut b = self.file.to_vec();
-            b.resize(PAGE, 0);
-            b
-        })
-    }
-    /// What Windows shows: a copy-on-write page that was written is an
-    /// ordinary writable one.
-    fn shown(&self) -> u32 {
-        match self.protect & 0xff {
-            8 | 0x80 if self.bytes.is_some() => self.protect & !0xff | (self.protect & 0xff) >> 1,
-            _ => self.protect,
-        }
-    }
-}
-
 /// The protections Windows takes for private memory.
 fn valid(p: u32) -> bool {
     let modifier = p & !0xff;
@@ -77,6 +57,31 @@ fn valid(p: u32) -> bool {
 fn round(base: u64, size: u64) -> Option<(u64, u64)> {
     let end = base.checked_add(size)?;
     (size != 0 && end <= USER_TOP).then_some((base >> 12, end.div_ceil(4096)))
+}
+
+impl Page {
+    /// The protection a query tells: an image's copy-on-write page is an
+    /// ordinary writable one once it was written (cow_test).
+    fn shown(&self) -> u32 {
+        let copied = self.image && self.bytes.is_some() && matches!(self.protect & 0xff, 8 | 0x80);
+        if copied { self.protect & !0xff | (self.protect & 0xff) >> 1 } else { self.protect }
+    }
+    /// Its bytes in RAM.
+    fn copy(&mut self) -> &mut Vec<u8> {
+        let file = self.file;
+        self.bytes.get_or_insert_with(|| {
+            let mut b = file.to_vec();
+            b.resize(PAGE, 0);
+            b
+        })
+    }
+    /// NtProtectVirtualMemory takes copy-on-write for an image, and no
+    /// caching.
+    fn takes(&self, p: u32) -> bool {
+        let base =
+            if self.image && matches!(p & 0xff, 8 | 0x80) { (p & 0xff) >> 1 } else { p & 0xff };
+        valid(p & !0xff | base) && (!self.image || p & 0x600 == 0)
+    }
 }
 
 impl Model {
@@ -144,7 +149,9 @@ fn check(ops: &[Op]) -> Result<(), String> {
 fn replay(ops: &[Op]) -> Result<(), String> {
     let mut pool = vec![[0xa5u8; PAGE]; FRAMES];
     let mut s = Space::new(&mut pool);
-    s.load(Image::parse(image())?)?;
+    let file = s.new_store(image(), image().len() as u32, Use::File).unwrap();
+    let base = s.load(file).map_err(|e| format!("{e:#x}"))?.base;
+    expect(base == BASE, "the image's base", base)?;
     let mut m = Model::default();
     let first = BASE >> 12;
     for n in 0..10u64 {
@@ -288,17 +295,10 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
         }
         Op::Protect { base, size, protect } => {
             let got = s.protect(base, size, protect);
-            // An image's pages can be made copy-on-write (again).
-            let plain = match protect & 0xff {
-                p @ (8 | 0x80) => protect & !0xff | p >> 1,
-                _ => protect,
-            };
             let range = round(base, size).filter(|&(a, b)| {
                 m.one_allocation(a, b)
-                    && valid(if m.pages[&a].image { plain } else { protect })
+                    && m.pages[&a].takes(protect)
                     && m.pages[&a].alloc != KUSER
-                    // Caching is for private memory.
-                    && !(m.pages[&a].image && protect & 0x600 != 0)
                     && (a..b).all(|p| m.pages[&p].protect != 0)
             });
             let Some((start, end)) = range else {
@@ -330,10 +330,9 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
                     expect((r.state, r.alloc, r.protect) == (0x1_0000, 0, 1), "free", r.state)?;
                 }
                 Some(p) => {
-                    let same = |q: &u64| {
-                        m.pages.get(q).is_some_and(|q| (q.alloc, q.shown()) == (p.alloc, p.shown()))
-                    };
-                    let next = (start..).find(|q| !same(q)).unwrap();
+                    let shown = |q: u64| m.pages.get(&q).map(Page::shown);
+                    let next = (start..).find(|&q| !m.same(start, q) || shown(q) != shown(start));
+                    let next = next.unwrap();
                     expect(end == next, "a range's end", end)?;
                     expect(r.alloc == p.alloc << 12, "its allocation", r.alloc)?;
                     expect(r.alloc_protect == p.alloc_protect, "allocated as", r.alloc_protect)?;
@@ -359,11 +358,14 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
         Op::Write { at, len, value } => {
             let got = s.write(at, &vec![value; len]);
             if let Some(refusal) = m.refusal(at, len, 0xcc) {
+                if s.out_of_memory {
+                    return Ok(true);
+                }
                 let got = got.err().map(|f| (f.addr, f.present));
                 expect(got == Some(refusal), "not as the model", (got, refusal))?;
-                // The pages before it were taken already, with what they had.
-                for p in at >> 12..refusal.0 >> 12 {
-                    m.pages.get_mut(&p).unwrap().written();
+                // The pages before it were copied, if not written.
+                for p in (at >> 12)..(refusal.0 >> 12) {
+                    m.pages.get_mut(&p).unwrap().copy();
                 }
                 return Ok(false);
             }
@@ -377,8 +379,7 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
             expect(got.is_ok(), "refused", got)?;
             for n in 0..len as u64 {
                 let p = m.pages.get_mut(&((at + n) >> 12)).unwrap();
-                let bytes = p.written();
-                bytes[(at + n) as usize % PAGE] = value;
+                p.copy()[(at + n) as usize % PAGE] = value;
             }
         }
         Op::Guard(at) => {

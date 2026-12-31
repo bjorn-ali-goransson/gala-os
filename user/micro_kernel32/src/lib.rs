@@ -2,7 +2,7 @@
 //! over the NT system calls of gala micro's kernel (`micro/`). One file
 //! answers to several DLL names (`micro/src/dll.rs`): kernel32.dll, the
 //! ntdll.dll functions such programs import by name, the synchronization
-//! API set and the C runtime's pow.
+//! API set, and what a program's start needs of the C runtime (`ucrt`).
 //!
 //! Written from Microsoft's documentation and the public NT layouts, as
 //! gala's own kernel32 (`user/kernel32`), which is 600 KB and needs all of
@@ -17,6 +17,7 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_snake_case)]
 
+mod compiler;
 mod console;
 mod crt;
 mod file;
@@ -24,6 +25,8 @@ mod heap;
 mod misc;
 mod nt;
 mod path;
+mod startup;
+mod ucrt;
 
 use core::cell::UnsafeCell;
 
@@ -46,6 +49,8 @@ pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
 pub struct State {
     pub heap: heap::Heap,
     pub console: console::Console,
+    pub crt: ucrt::Crt,
+    pub startup: startup::Startup,
 }
 
 pub struct Shared(UnsafeCell<State>);
@@ -55,8 +60,12 @@ pub struct Shared(UnsafeCell<State>);
 // setting a console's mode are.
 unsafe impl Sync for Shared {}
 
-static STATE: Shared =
-    Shared(UnsafeCell::new(State { heap: heap::Heap::new(), console: console::Console::new() }));
+static STATE: Shared = Shared(UnsafeCell::new(State {
+    heap: heap::Heap::new(),
+    console: console::Console::new(),
+    crt: ucrt::Crt::new(),
+    startup: startup::Startup::new(),
+}));
 
 pub fn state() -> *mut State {
     STATE.0.get()

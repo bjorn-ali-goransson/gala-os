@@ -6,7 +6,14 @@
 //! scrolling region (DECSTBM). The bar never splits an escape sequence or
 //! a UTF-8 character of the program's, and puts the cursor back with
 //! DECSC/DECRC; the terminal has one place to save it, so while a program
-//! keeps its own cursor there the bar waits.
+//! keeps its own cursor there the bar waits. The last row is not the
+//! program's: a region that takes it in is set again without it, and a
+//! cursor sent there goes to the row above, as on a terminal of `ROWS`.
+//!
+//! Named limits: a program that restores one saved cursor twice may find
+//! the bar's the second time; a line feed or a cursor-down below a region
+//! of the program's own can reach the last row; the 8-bit controls (C1)
+//! are not followed.
 //!
 //! What it says is exact: free is the page frames nobody holds, and the
 //! rest of the board's RAM is the kernel's and the program's.
@@ -28,20 +35,63 @@ enum Text {
     /// Inside a UTF-8 character: bytes still to come.
     Utf8(u8),
     Escape,
-    /// `ESC (` and the like: one more byte.
-    Charset,
-    /// `ESC [`: parameters seen or not.
-    Csi {
-        empty: bool,
+    /// `ESC (` and the like, to a byte that is no intermediate one.
+    Intermediate {
+        hash: bool,
     },
-    /// `ESC ]` and other strings, to BEL or `ESC \`.
-    Str,
-    StrEscape,
+    /// `ESC [`: its parameters in `Bar::csi`.
+    Csi,
+    /// `ESC ]` and other strings, to `ESC \` (`osc`: or to BEL).
+    Str {
+        osc: bool,
+    },
+}
+
+/// A control sequence's parameters as far as the bar needs them.
+#[derive(Clone, Copy, Default)]
+struct Csi {
+    /// The first two (0: left out), and which is being read.
+    args: [u16; 2],
+    at: usize,
+    /// The one being read.
+    arg: u16,
+    /// `?`, `!` and the like (0: none).
+    mark: u8,
+    any: bool,
+    /// Among them: a screen buffer's mode, the saved cursor's.
+    screen: bool,
+    cursor: bool,
+}
+
+impl Csi {
+    fn end_arg(&mut self) {
+        if let Some(a) = self.args.get_mut(self.at) {
+            *a = self.arg;
+        }
+        self.screen |= matches!(self.arg, 3 | 47 | 1047 | 1049);
+        self.cursor |= self.arg == 1048;
+        self.at = self.at.saturating_add(1);
+        self.arg = 0;
+    }
+}
+
+/// What the program's output did to the last row, to be put right.
+#[derive(Clone, Copy)]
+enum Repair {
+    /// The scrolling region from this row on reached it.
+    Region(u16),
+    /// The region is gone, the cursor where it was.
+    Reset,
+    /// The cursor is there, to be in this column.
+    Cursor(u16),
+    /// The same, in the column it has.
+    Row,
 }
 
 pub struct Bar<'p, P> {
     board: &'p mut P,
     text: Text,
+    csi: Csi,
     /// The program holds the terminal's saved cursor.
     saved: bool,
     /// The board's RAM in KiB, and what the program and the pool are.
@@ -51,7 +101,7 @@ pub struct Bar<'p, P> {
     name: [u8; 16],
     /// The bar on the screen is not the current one.
     stale: bool,
-    /// The program's output removed it: draw at the next chance.
+    /// The program's output removed it.
     gone: bool,
     drawn: u64,
 }
@@ -63,6 +113,7 @@ impl<'p, P: Platform> Bar<'p, P> {
         let mut bar = Bar {
             board,
             text: Text::Ground,
+            csi: Csi::default(),
             saved: false,
             ram,
             used: 0,
@@ -83,73 +134,145 @@ impl<'p, P: Platform> Bar<'p, P> {
         let _ = write!(Out(&mut *self.board), "\x1b[1;{ROWS}r");
     }
 
-    /// Follows one byte of the program's output. True: after this byte the
-    /// region must be set again.
-    fn follow(&mut self, b: u8) -> bool {
+    /// A program has ended: whatever it left open or set must not outlive
+    /// it (a string without its end, a saved cursor, a region, a mode).
+    pub fn settle(&mut self) {
+        // Its ESC ends any sequence and string; DECSTR, the modes.
+        self.board.write(b"\x1b[!p\x1b[0m");
+        self.repair(Repair::Reset);
+        (self.text, self.saved, self.gone) = (Text::Ground, false, true);
+    }
+
+    fn repair(&mut self, what: Repair) {
+        let mut out = Out(&mut *self.board);
+        let _ = match what {
+            Repair::Region(top) => {
+                let top = if usize::from(top) < ROWS { top.max(1) } else { 1 };
+                write!(out, "\x1b[{top};{ROWS}r")
+            }
+            Repair::Reset => write!(out, "\x1b7\x1b[1;{ROWS}r\x1b8"),
+            Repair::Cursor(column) => write!(out, "\x1b[{ROWS};{}H", column.max(1)),
+            Repair::Row => write!(out, "\x1b[{ROWS}d"),
+        };
+    }
+
+    /// Follows one byte of the program's output: what to put right after
+    /// it.
+    fn follow(&mut self, b: u8) -> Option<Repair> {
         // ESC, CAN and SUB end whatever was going on.
-        if b == 0x1b && self.text != Text::Str {
-            self.text = Text::Escape;
-            return false;
+        if matches!(b, 0x1b | 0x18 | 0x1a) {
+            self.text = if b == 0x1b { Text::Escape } else { Text::Ground };
+            return None;
         }
-        if matches!(b, 0x18 | 0x1a) {
-            self.text = Text::Ground;
-            return false;
-        }
+        let ground = match b {
+            0xc0..=0xdf => Text::Utf8(1),
+            0xe0..=0xef => Text::Utf8(2),
+            0xf0..=0xf7 => Text::Utf8(3),
+            _ => Text::Ground,
+        };
+        let mut repair = None;
         self.text = match self.text {
-            Text::Ground => match b {
-                0xc0..=0xdf => Text::Utf8(1),
-                0xe0..=0xef => Text::Utf8(2),
-                0xf0..=0xf7 => Text::Utf8(3),
-                _ => Text::Ground,
-            },
-            Text::Utf8(n) if n > 1 && b & 0xc0 == 0x80 => Text::Utf8(n - 1),
-            Text::Utf8(_) => Text::Ground,
-            Text::Escape => match b {
-                b'[' => Text::Csi { empty: true },
-                b']' | b'P' | b'_' | b'^' | b'X' => Text::Str,
-                b'(' | b')' | b'*' | b'+' | b'#' | b'%' | b' ' => Text::Charset,
-                _ => {
-                    self.text = Text::Ground;
-                    match b {
-                        b'7' => self.saved = true,
-                        b'8' => self.saved = false,
-                        b'c' => {
-                            // Reset: the screen, the region and the saved
-                            // cursor are gone.
-                            (self.saved, self.gone) = (false, true);
-                            return true;
-                        }
-                        _ => {}
-                    }
+            Text::Utf8(n) if b & 0xc0 == 0x80 => {
+                if n > 1 {
+                    Text::Utf8(n - 1)
+                } else {
                     Text::Ground
                 }
+            }
+            // A character cut short: this byte begins another.
+            Text::Ground | Text::Utf8(_) => ground,
+            // The terminal acts on control characters inside a sequence.
+            Text::Escape | Text::Intermediate { .. } | Text::Csi if b < 0x20 => self.text,
+            Text::Escape => match b {
+                b'[' => {
+                    self.csi = Csi::default();
+                    Text::Csi
+                }
+                b']' | b'P' | b'_' | b'^' | b'X' => Text::Str { osc: b == b']' },
+                0x20..=0x2f => Text::Intermediate { hash: b == b'#' },
+                b'7' | b'8' => {
+                    self.saved = b == b'7';
+                    Text::Ground
+                }
+                b'c' => {
+                    // Reset: the screen, the region and the saved cursor
+                    // are gone.
+                    (self.saved, self.gone) = (false, true);
+                    repair = Some(Repair::Region(1));
+                    Text::Ground
+                }
+                _ => Text::Ground,
             },
-            Text::Charset => Text::Ground,
-            Text::Csi { .. } if !(0x40..=0x7e).contains(&b) => Text::Csi { empty: false },
-            Text::Csi { empty } => {
-                self.text = Text::Ground;
-                match b {
-                    b's' if empty => self.saved = true,
-                    b'u' if empty => self.saved = false,
-                    b'J' => self.gone = true,
-                    // Another screen buffer, or back (?1049h, ?1049l).
-                    b'h' | b'l' => self.gone = true,
-                    b'r' if empty => return true,
-                    _ => {}
+            Text::Intermediate { .. } if (0x20..=0x2f).contains(&b) => {
+                Text::Intermediate { hash: false }
+            }
+            Text::Intermediate { hash } => {
+                if hash && b == b'8' {
+                    // DECALN: the screen full of E, the region gone.
+                    self.gone = true;
+                    repair = Some(Repair::Region(1));
                 }
                 Text::Ground
             }
-            Text::Str if b == 7 => Text::Ground,
-            Text::Str if b == 0x1b => Text::StrEscape,
-            Text::Str | Text::StrEscape => Text::Str,
+            Text::Csi if !(0x40..=0x7e).contains(&b) => {
+                let c = &mut self.csi;
+                c.any = true;
+                match b {
+                    b'0'..=b'9' => {
+                        c.arg = c.arg.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+                    }
+                    b';' | b':' => c.end_arg(),
+                    _ => c.mark = b,
+                }
+                Text::Csi
+            }
+            Text::Csi => {
+                self.csi.end_arg();
+                repair = self.control(b);
+                Text::Ground
+            }
+            Text::Str { osc: true } if b == 7 => Text::Ground,
+            Text::Str { .. } => self.text,
         };
-        false
+        repair
+    }
+
+    /// The control sequence in `csi`, which ends with `b`.
+    fn control(&mut self, b: u8) -> Option<Repair> {
+        let Csi { args: [first, second], mark, any, screen, cursor, .. } = self.csi;
+        let below = |row: u16| usize::from(row) > ROWS;
+        match (mark, b) {
+            (0, b's') if !any => self.saved = true,
+            (0, b'u') if !any => self.saved = false,
+            (0 | b'?', b'J') => self.gone |= first != 1,
+            (b'?', b'h' | b'l') => {
+                self.gone |= screen;
+                if cursor {
+                    self.saved = b == b'h';
+                }
+            }
+            (0, b'r') if second == 0 || below(second) => return Some(Repair::Region(first)),
+            (0, b'H' | b'f') if below(first) => return Some(Repair::Cursor(second)),
+            (0, b'd') if below(first) => return Some(Repair::Row),
+            // DECSTR takes the region and the saved cursor away.
+            (b'!', b'p') => {
+                self.saved = false;
+                return Some(Repair::Reset);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Whether the bar must and can be drawn; then, from when on.
+    fn due(&self) -> Option<u64> {
+        let wanted = self.stale || self.gone;
+        let can = self.total != 0 && self.text == Text::Ground && !self.saved;
+        let first = self.drawn == 0;
+        (wanted && can).then(|| if first { 0 } else { self.drawn.saturating_add(INTERVAL) })
     }
 
     fn draw(&mut self, now: u64) {
-        if self.total == 0 || self.text != Text::Ground || self.saved {
-            return;
-        }
         let kib = |pages: usize| pages * PAGE / 1024;
         let free = kib(self.total - self.used);
         let full = (self.ram.saturating_sub(free) * GAUGE).div_ceil(self.ram.max(1)).min(GAUGE);
@@ -164,7 +287,12 @@ impl<'p, P: Platform> Bar<'p, P> {
         let _ = write!(row, "] {name} uses {} KB", kib(self.used));
         let text = core::str::from_utf8(&row.text).unwrap_or("");
         let last = ROWS + 1;
-        let _ = write!(Out(&mut *self.board), "\x1b7\x1b[{last};1H\x1b[0;7m{text}\x1b[0m\x1b8");
+        // Absolute rows and plain letters, whatever the program has set
+        // (DECOM, its character sets): DECRC puts that back too.
+        let _ = write!(
+            Out(&mut *self.board),
+            "\x1b7\x1b[?6l\x0f\x1b(B\x1b[{last};1H\x1b[0;7m{text}\x1b[0m\x1b8"
+        );
         (self.stale, self.gone, self.drawn) = (false, false, now);
     }
 }
@@ -177,30 +305,33 @@ impl<P: Platform> Platform for Bar<'_, P> {
     fn write(&mut self, bytes: &[u8]) {
         let mut from = 0;
         for (i, &b) in bytes.iter().enumerate() {
-            if self.follow(b) {
+            if let Some(what) = self.follow(b) {
                 self.board.write(&bytes[from..=i]);
                 from = i + 1;
-                self.region();
+                self.repair(what);
             }
         }
         self.board.write(&bytes[from..]);
     }
 
-    /// Draws first what is not on the screen yet: the board may sleep long.
+    /// Draws what is not on the screen yet, or sleeps only until it may.
     fn idle(&mut self, until: Option<u64>) {
-        if self.stale || self.gone {
-            let now = self.board.now();
+        let Some(due) = self.due() else { return self.board.idle(until) };
+        let now = self.board.now();
+        if now >= due {
             self.draw(now);
+            self.board.idle(until);
+        } else {
+            self.board.idle(Some(until.map_or(due, |u| u.min(due))));
         }
-        self.board.idle(until);
     }
 
     fn read(&mut self, buf: &mut [u8]) -> usize {
         self.board.read(buf)
     }
 
-    fn awaited(&mut self) -> bool {
-        self.board.awaited()
+    fn awaited(&mut self) {
+        self.board.awaited();
     }
 
     fn memory(&mut self, name: &str, used: usize, total: usize) {
@@ -212,9 +343,9 @@ impl<P: Platform> Platform for Bar<'_, P> {
             (self.used, self.total, self.name) = (used.min(total), total, short);
             self.stale = true;
         }
-        if self.stale || self.gone {
+        if let Some(due) = self.due() {
             let now = self.board.now();
-            if self.gone || self.drawn == 0 || now.saturating_sub(self.drawn) >= INTERVAL {
+            if now >= due {
                 self.draw(now);
             }
         }

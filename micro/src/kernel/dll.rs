@@ -1,9 +1,9 @@
 //! A DLL next to the program: the loader's part Windows does in ntdll.
 //!
 //! The one DLL stays in flash like the program and answers to every name
-//! the program imports from that `Dll::names` lists. It is linked at an
-//! address of its own, so nothing is relocated: only the program's import
-//! table and thread-local block take RAM.
+//! the program imports from that `Dll::names` lists. It has an address of
+//! its own, so that nothing is relocated: only the program's import table
+//! and thread-local block take RAM.
 //!
 //! As on Windows, a program that imports a DLL or a function that is not
 //! there does not start. Everything missing is said first.
@@ -16,6 +16,27 @@ pub struct Dll<'a> {
     pub names: &'a [&'a str],
     pub file: &'a [u8],
 }
+
+/// The one gala micro comes with (user/micro_kernel32), and all it stands
+/// for.
+pub const KERNEL32: Dll<'static> =
+    Dll { names: &NAMES, file: include_bytes!("../../dlls/kernel32.dll") };
+const NAMES: [&str; 14] = [
+    "kernel32.dll",
+    "ntdll.dll",
+    "api-ms-win-core-synch-l1-2-0.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-private-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+];
 
 const MAX_DLLS: u32 = 32;
 const MAX_IMPORTS: u32 = 1024;
@@ -63,11 +84,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let Some(table) = program.directory(1) else { return Ok(None) };
         let no_dll = Refusal(STATUS_DLL_NOT_FOUND, "it imports DLLs, and there is none");
         let dll = self.dll.ok_or(no_dll)?;
-        let image = Image::parse(dll.file)?;
+        let mut image = Image::parse(dll.file)?;
         if image.directory(1).is_some() {
             return Err("the DLL has imports of its own".into());
         }
-        self.space.load(image)?;
+        let view = self.space.map_image(self.dll_store, 0);
+        image.base = view.map_err(|_| "the DLL does not fit the address space")?.base;
         let base = program.base;
         let word = |k: &mut Self, at: u32| -> Result<u32, &'static str> {
             k.get(base + u64::from(at)).map(u32::from_le_bytes).map_err(|_| DAMAGED)
@@ -144,8 +166,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             let value = image.base + u64::from(export);
             self.put(at + 8 * u64::from(n), &value.to_le_bytes()).map_err(|_| FULL)?;
         }
-        // Unlike a program, the loader may put any protection back.
-        self.space.reprotect(start, whole, old);
+        let _ = self.space.protect(start, whole, old);
         Ok(missing)
     }
 

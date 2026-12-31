@@ -32,16 +32,19 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use gala_micro::BOARD_PAGES;
 use gala_micro::bar::Bar;
-use gala_micro::kernel::{Kernel, Platform};
+use gala_micro::kernel::{KERNEL32, Kernel, Platform};
 use gala_micro::mem::{PAGE, Page};
+use gala_micro::script::Script;
+use gala_micro::store::{Files, ROOT, Store};
+use gala_micro::{demo, linux};
 
-/// A Windows program in flash.
+/// A program in flash: Windows', or BusyBox.
 struct Program {
     name: &'static str,
     file: &'static [u8],
 }
 
-// `PROGRAMS`, made by build.rs.
+// `PROGRAMS` and `NTDLL`, made by build.rs.
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
 /// What the stack holds where nothing has used it.
@@ -119,8 +122,8 @@ unsafe impl Sync for Vectors {}
 
 const FAULT: Vector = Vector { code: fault_entry };
 
-/// The vector table (Armv8-M ARM, B3.30). No board enables an interrupt of
-/// its own; one that comes all the same is reported as a fault.
+/// The vector table (Armv8-M ARM, B3.30). The one interrupt a board has
+/// is the RP2350's USB port's; any other is reported as a fault.
 #[unsafe(link_section = ".vectors")]
 #[used]
 static VECTORS: Vectors = Vectors {
@@ -142,7 +145,15 @@ static VECTORS: Vectors = Vectors {
         FAULT, // PendSV
         Vector { code: systick::handler },
     ],
-    interrupts: [FAULT; 64],
+    interrupts: {
+        #[allow(unused_mut)]
+        let mut interrupts = [FAULT; 64];
+        #[cfg(feature = "rp2350")]
+        {
+            interrupts[chip::INTERRUPT.0] = Vector { code: chip::INTERRUPT.1 };
+        }
+        interrupts
+    },
 };
 
 /// The first code to run: memory as Rust expects it, the stack painted,
@@ -215,6 +226,10 @@ unsafe impl Sync for Pool {}
 
 static POOL: Pool = Pool(UnsafeCell::new([[0; PAGE]; BOARD_PAGES]));
 
+/// What programs may write in files, all of them, in bytes.
+const ROOM: usize = 512;
+type Drive = Store<'static, ROOM>;
+
 struct Board;
 
 impl Platform for Board {
@@ -276,7 +291,7 @@ extern "C" fn main() -> ! {
     let data = at(&raw const __bss_end) - at(&raw const __data_start);
     let programs: usize = PROGRAMS.iter().map(|p| p.file.len()).sum();
     log!(
-        "gala micro: {} programs ({programs} bytes) in {flash} bytes of flash; {BOARD_PAGES} pages for the program, {} bytes of other data, {} of stack",
+        "gala micro: {} programs ({programs} bytes) in {flash} bytes of flash; {BOARD_PAGES} pages for the program, {} bytes of other data and of code in RAM, {} of stack",
         PROGRAMS.len(),
         data - BOARD_PAGES * PAGE,
         stack_use().1
@@ -288,10 +303,26 @@ extern "C" fn main() -> ! {
     let mut failed = 0;
     let mut board = Board;
     let mut bar = Bar::new(&mut board, 520);
+    // The demonstration's files: what one program writes the next one reads.
+    let mut files = Drive::new();
+    for (path, contents) in demo::FILES {
+        if files.add(path, contents).is_err() {
+            log!("no room for the file {path}");
+            failed += 1;
+        }
+    }
     for (n, program) in PROGRAMS.iter().enumerate() {
         RUNNING.store(n as u32 + 1, Relaxed);
-        let outcome = Kernel::new(pool, &mut bar).run(program.name, program.file);
-        failed += u32::from(outcome.status != 0);
+        failed += if program.file.starts_with(b"\x7fELF") {
+            run_linux(pool, &mut bar, &mut files, program)
+        } else if program.name == "edit.exe" {
+            let run = |run| run_windows(pool, &mut bar, &mut files, program, run) != 0;
+            demo::EDIT.iter().map(run).map(u32::from).sum()
+        } else {
+            let run = &demo::Run { args: &[], keys: &[] };
+            u32::from(run_windows(pool, &mut bar, &mut files, program, run) != 0)
+        };
+        bar.settle();
         let (used, size) = stack_use();
         log!("{}: stack: {used} of {size} bytes used at most so far", program.name);
     }
@@ -300,11 +331,94 @@ extern "C" fn main() -> ! {
     chip::exit(failed == 0)
 }
 
+// Either personality's tables are on the stack while it runs, and not the
+// other's: hence functions of their own. Both have the script for a
+// platform, keys or none: a second type would be a second copy of the
+// interpreter, in flash and (micro/rp2350/hot.ld) in RAM.
+
+#[inline(never)]
+fn run_windows(
+    pool: &mut [Page],
+    board: &mut impl Platform,
+    files: &mut Drive,
+    program: &'static Program,
+    run: &'static demo::Run,
+) -> u32 {
+    // Of the files it gets the one it is started with, as a copy: it may
+    // well write it.
+    let mut text = [0; ROOM];
+    let name = run.args.first().copied();
+    let node = name.and_then(|n| files.child(ROOT, n.as_bytes(), true));
+    let len = node.map_or(0, |n| files.read(n, 0, &mut text));
+    let disk = [(name.unwrap_or(""), &text[..len])];
+
+    let mut typist = Script::new(board, run.keys);
+    let mut kernel = Kernel::new(pool, &mut typist);
+    if let Some(file) = NTDLL {
+        kernel.ntdll(file);
+    }
+    kernel.dll(KERNEL32).args(name.unwrap_or(""));
+    if node.is_some() {
+        kernel.files(&disk);
+    }
+    let status = kernel.run(program.name, program.file).status;
+    let mut lost = false;
+    kernel.written(|path, size, read| lost |= name == Some(path) && !keep(files, path, size, read));
+    typist.rest();
+    if !run.keys.is_empty() {
+        let keys = run.keys.iter().map(|k| k.1);
+        for (keys, ms) in core::iter::once(&b"(start)"[..]).chain(keys).zip(typist.times()) {
+            log!("{}: worked {ms} ms for {}", program.name, keys.escape_ascii());
+        }
+    }
+    if lost {
+        log!("{}: no room to keep {}", program.name, name.unwrap_or(""));
+        return 1;
+    }
+    status
+}
+
+/// A file a Windows program wrote, for the next programs.
+fn keep(files: &mut Drive, path: &str, size: u32, read: &dyn Fn(u32, &mut [u8])) -> bool {
+    let there = files.child(ROOT, path.as_bytes(), true);
+    let Some(node) = there.or_else(|| files.create(ROOT, path.as_bytes(), false).ok()) else {
+        return false;
+    };
+    let mut part = [0; 64];
+    let mut done = files.resize(node, 0).is_ok();
+    for at in (0..size).step_by(part.len()) {
+        let n = part.len().min((size - at) as usize);
+        read(at, &mut part[..n]);
+        done = done && files.write(node, at.into(), &part[..n]).is_ok();
+    }
+    done
+}
+
+/// BusyBox's part of the demonstration: how many of its runs failed.
+#[inline(never)]
+fn run_linux(
+    pool: &mut [Page],
+    board: &mut impl Platform,
+    files: &mut Drive,
+    program: &'static Program,
+) -> u32 {
+    let mut failed = 0;
+    for run in demo::LINUX {
+        let mut typist = Script::new(board, run.keys).pace(demo::PACE);
+        let name = run.args.first().unwrap_or(&program.name);
+        let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
+        failed += u32::from(linux::run(pool, &mut typist, files, &start).status != 0);
+    }
+    failed
+}
+
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:
 /// `cargo xtask micro-test` reads the reports.
 fn trip() {
     // Opaque, so that the rest of such a build is the ordinary one.
     match core::hint::black_box(option_env!("GALA_MICRO_FAULT")) {
+        #[cfg(feature = "rp2350")]
+        Some("echo") => chip::echo(),
         Some("panic") => panic!("on purpose"),
         Some("stack") => {
             #[allow(unconditional_recursion)]
@@ -331,6 +445,8 @@ fn first_report() {
         log!("a failure while reporting a failure");
         chip::exit(false);
     }
+    // A program may have left the terminal inside a string or a line.
+    let _ = Console.write_str("\x1b[!p\x1b[0m\r\n");
 }
 
 fn say_context() {
@@ -391,6 +507,7 @@ unsafe extern "C" fn fault(frame: *const [u32; 8], saved: &[u32; 8]) -> ! {
         (cfsr >> 10 & 1, "an access the bus refused, some instructions before pc"),
         (cfsr >> 16 & 1, "an undefined instruction"),
         (cfsr >> 17 & 1, "a jump to an address without the Thumb bit"),
+        (cfsr >> 18 & 1, "an exception return that is not valid"),
         (cfsr >> 19 & 1, "a coprocessor or FPU instruction with none enabled"),
         (cfsr >> 20 & 1, "STACK OVERFLOW: the stack reached its limit"),
         (cfsr >> 24 & 1, "an unaligned access"),
@@ -409,7 +526,9 @@ unsafe extern "C" fn fault(frame: *const [u32; 8], saved: &[u32; 8]) -> ! {
     if on_stack && !(overflow && frame as usize - bottom < 8) {
         // SAFETY: 32 bytes of the kernel's stack, checked above.
         let [r0, r1, r2, r3, r12, lr, pc, xpsr] = unsafe { frame.read() };
-        log!("  pc={pc:#010x} lr={lr:#010x} xpsr={xpsr:#010x} sp={:#010x}", frame as usize + 32);
+        // xPSR's bit 9: the processor left out a word to align the frame.
+        let sp = frame as usize + 32 + 4 * (xpsr >> 9 & 1) as usize;
+        log!("  pc={pc:#010x} lr={lr:#010x} xpsr={xpsr:#010x} sp={sp:#010x}");
         log!("  r0={r0:#010x} r1={r1:#010x} r2={r2:#010x} r3={r3:#010x} r12={r12:#010x}");
     } else {
         log!("  its registers are lost: no frame on the stack at {frame:?}");

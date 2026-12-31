@@ -13,3 +13,16 @@ smp_test
 wake_test
 shootdown_test
 clockcal_test
+section_test
+file_test
+object_test
+peb_test
+sysinfo_test
+threadinfo_test
+threadchurn_test
+dir_test
+filemap_test
+async_test
+cow_test
+image_test
+xmodify_test

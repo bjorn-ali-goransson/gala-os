@@ -1064,6 +1064,7 @@ version = "0.1.0"
 name = "gala_micro"
 version = "0.1.0"
 dependencies = [
+ "lx_abi",
  "x64emu",
 ]
 
@@ -1766,6 +1767,10 @@ version = "0.1.0"
 dependencies = [
  "ntrt",
 ]
+
+[[package]]
+name = "micro_crt_test"
+version = "0.1.0"
 
 [[package]]
 name = "micro_kernel32"

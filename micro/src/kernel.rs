@@ -6,35 +6,49 @@
 //! one stack and no context switches of its own.
 //!
 //! - `names`: named objects, and what they tell about themselves.
-//! - `file`: the file system.
-//! - `section`: sections and their views.
 //! - `console`: the console's input.
 //! - `dll`: the DLL a program imports from.
+//! - `file`: the file system.
+//! - `section`: sections and their views.
 //! - `info`: the program's parameters and the information classes.
 //!
 //! Service numbers are the pinned build's (`kernel/src/nt/syscalls.rs`,
 //! `user/ntrt`). What is not implemented is said once per service
 //! (`gap:`) and counted in the program's last line.
 
-use crate::mem::{self, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
-use crate::pe::{Image, u16_at, u32_at, u64_at};
-use core::fmt::{self, Write};
-use x64emu::cpu::{BP, DB, DE, GP, PF, RAX, RCX, RDX, RSP, UD, XM};
-use x64emu::{Bus, Cpu, Exit, MemFault};
+macro_rules! log {
+    ($k:expr, $($arg:tt)*) => {
+        // The console's writes do not fail.
+        let _ = write!(Log(&mut *$k.platform), "micro: {}\r\n", format_args!($($arg)*));
+    };
+}
 
-#[cfg(debug_assertions)]
+mod apc;
 mod audit;
 mod console;
+mod context;
 mod dll;
+mod exception;
 mod file;
 mod info;
 mod names;
+mod ntdll;
 mod section;
+mod sync;
 
-pub use dll::Dll;
+use crate::linux::{self, Program};
+use crate::mem::{self, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
+use crate::pe::{Image, u16_at, u32_at, u64_at};
+use crate::store::Store;
+use core::fmt::{self, Write};
+pub use dll::{Dll, KERNEL32};
+use x64emu::cpu::{RAX, RCX, RDX, RSP};
+use x64emu::{Bus, Cpu, Exit, MemFault};
 
 pub mod status {
     pub const STATUS_SUCCESS: u32 = 0;
+    pub const STATUS_ABANDONED_WAIT_0: u32 = 0x80;
+    pub const STATUS_USER_APC: u32 = 0xc0;
     pub const STATUS_TIMEOUT: u32 = 0x102;
     pub const STATUS_PENDING: u32 = 0x103;
     pub const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
@@ -45,6 +59,7 @@ pub mod status {
     pub const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
     pub const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
     pub const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
+    pub const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
     pub const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
     pub const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
     pub const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
@@ -65,8 +80,8 @@ pub mod status {
     pub const STATUS_ALREADY_COMMITTED: u32 = 0xc000_0021;
     pub const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
     pub const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xc000_0024;
-    pub const STATUS_INVALID_PARAMETER_MIX: u32 = 0xc000_0030;
     pub const STATUS_NOT_COMMITTED: u32 = 0xc000_002d;
+    pub const STATUS_INVALID_PARAMETER_MIX: u32 = 0xc000_0030;
     pub const STATUS_OBJECT_NAME_INVALID: u32 = 0xc000_0033;
     pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
     pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xc000_0035;
@@ -75,12 +90,23 @@ pub mod status {
     pub const STATUS_SECTION_TOO_BIG: u32 = 0xc000_0040;
     pub const STATUS_SHARING_VIOLATION: u32 = 0xc000_0043;
     pub const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
+    pub const STATUS_MUTANT_NOT_OWNED: u32 = 0xc000_0046;
+    pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xc000_0047;
+    pub const STATUS_SUSPEND_COUNT_EXCEEDED: u32 = 0xc000_004a;
+    pub const STATUS_THREAD_IS_TERMINATING: u32 = 0xc000_004b;
     pub const STATUS_SECTION_PROTECTION: u32 = 0xc000_004e;
     pub const STATUS_EAS_NOT_SUPPORTED: u32 = 0xc000_004f;
     pub const STATUS_DELETE_PENDING: u32 = 0xc000_0056;
     pub const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
     pub const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
     pub const STATUS_DISK_FULL: u32 = 0xc000_007f;
+    pub const STATUS_FLOAT_DENORMAL_OPERAND: u32 = 0xc000_008d;
+    pub const STATUS_FLOAT_DIVIDE_BY_ZERO: u32 = 0xc000_008e;
+    pub const STATUS_FLOAT_INEXACT_RESULT: u32 = 0xc000_008f;
+    pub const STATUS_FLOAT_INVALID_OPERATION: u32 = 0xc000_0090;
+    pub const STATUS_FLOAT_OVERFLOW: u32 = 0xc000_0091;
+    pub const STATUS_FLOAT_STACK_CHECK: u32 = 0xc000_0092;
+    pub const STATUS_FLOAT_UNDERFLOW: u32 = 0xc000_0093;
     pub const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
     pub const STATUS_FILE_INVALID: u32 = 0xc000_0098;
     pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
@@ -94,6 +120,7 @@ pub mod status {
     pub const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
     pub const STATUS_INVALID_PARAMETER_5: u32 = 0xc000_00f3;
     pub const STATUS_INVALID_PARAMETER_6: u32 = 0xc000_00f4;
+    pub const STATUS_STACK_OVERFLOW: u32 = 0xc000_00fd;
     pub const STATUS_DIRECTORY_NOT_EMPTY: u32 = 0xc000_0101;
     pub const STATUS_NOT_A_DIRECTORY: u32 = 0xc000_0103;
     pub const STATUS_NAME_TOO_LONG: u32 = 0xc000_0106;
@@ -122,19 +149,17 @@ pub trait Platform {
     /// The console.
     fn write(&mut self, bytes: &[u8]);
     /// Nothing to run until then (None: ever). It may return early.
-    /// While a program waits for input (`awaited`) it also returns when
-    /// some has come.
+    ///
+    /// While a program waits for input (`awaited`) it must also return
+    /// when some has come.
     fn idle(&mut self, until: Option<u64>);
     /// What was typed on the console since the last call, as much as fits:
     /// how many bytes. It never waits.
     fn read(&mut self, _buf: &mut [u8]) -> usize {
         0
     }
-    /// A program starts to wait for the console's input. False: there will
-    /// never be any.
-    fn awaited(&mut self) -> bool {
-        false
-    }
+    /// A program starts to wait for the console's input.
+    fn awaited(&mut self) {}
     /// The program holds `used` of its `total` pages of RAM. Said often,
     /// changed or not: it must be cheap.
     fn memory(&mut self, _program: &str, _used: usize, _total: usize) {}
@@ -156,6 +181,8 @@ const MAX_THREADS: usize = 8;
 const MAX_OBJECTS: usize = 32;
 const MAX_HANDLES: usize = 48;
 /// Windows allows 64 (MAXIMUM_WAIT_OBJECTS).
+/// NtCurrentThread().
+const CURRENT_THREAD: u64 = u64::MAX - 1;
 const MAX_WAIT: usize = 8;
 /// Instructions a thread runs before the next one's turn.
 const SLICE: u64 = 2000;
@@ -204,6 +231,16 @@ enum Body {
     Section(section::Section),
     /// A directory of the object namespace (`names`).
     Directory(u8),
+    /// The slot of the thread that owns it, and how many times it does.
+    Mutant {
+        owner: Option<u8>,
+        count: u32,
+        abandoned: bool,
+    },
+    Semaphore {
+        count: i32,
+        maximum: i32,
+    },
 }
 
 /// What a thread's object still tells after its end; times since the start.
@@ -233,6 +270,8 @@ struct Wait {
     objects: [u8; MAX_WAIT],
     count: usize,
     all: bool,
+    /// A user APC ends it.
+    alertable: bool,
     /// What the end of its time means: STATUS_TIMEOUT, or success for a
     /// delay.
     late: u32,
@@ -258,9 +297,9 @@ struct Thread {
 }
 
 /// The interpreter's memory: the program's space and the clock.
-struct Memory<'k, 'a, P> {
-    space: &'k mut Space<'a>,
-    platform: &'k mut P,
+pub(crate) struct Memory<'k, 'a, P> {
+    pub space: &'k mut Space<'a>,
+    pub platform: &'k mut P,
 }
 
 impl<P: Platform> Bus for Memory<'_, '_, P> {
@@ -300,30 +339,6 @@ impl<P: Platform> Write for Log<'_, P> {
     }
 }
 
-/// The rights generic ones (and MAXIMUM_ALLOWED) stand for: those of
-/// events and timers, whose bits 0 and 1 are query and modify.
-fn specific(access: u32) -> u32 {
-    let generic = [
-        (0x8000_0000, 0x2_0000 | EVENT_QUERY),
-        (0x4000_0000, 0x2_0000 | EVENT_MODIFY),
-        (0x2000_0000, 0x2_0000 | SYNCHRONIZE),
-        (0x1000_0000, 0x1f_ffff),
-        (0x0200_0000, 0x1f_ffff),
-    ];
-    let granted = generic.iter().filter(|(bit, _)| access & bit != 0);
-    granted.fold(access & 0x01ff_ffff, |all, (_, rights)| all | rights)
-}
-
-macro_rules! log {
-    ($k:expr, $($arg:tt)*) => {
-        // The console's writes do not fail.
-        let _ = write!(Log(&mut *$k.platform), "micro: {}\r\n", format_args!($($arg)*));
-    };
-}
-
-// For the modules below.
-use log;
-
 /// Why a program does not start: its exit status, and in words.
 struct Refusal(u32, &'static str);
 
@@ -357,6 +372,8 @@ pub struct Kernel<'a, P> {
     current: usize,
     objects: [Object; MAX_OBJECTS],
     handles: [Option<Handle>; MAX_HANDLES],
+    ntdll: Option<ntdll::Ntdll<'a>>,
+    apcs: apc::Queue,
     next_tid: u32,
     instructions: u64,
     syscalls: u64,
@@ -367,6 +384,7 @@ pub struct Kernel<'a, P> {
     files: file::Files,
     disk: &'a [(&'a str, &'a [u8])],
     dll: Option<Dll<'a>>,
+    dll_store: u8,
     typed: console::Typed,
     args: &'a str,
     limit: u64,
@@ -375,36 +393,43 @@ pub struct Kernel<'a, P> {
 }
 
 impl<'a, P: Platform> Kernel<'a, P> {
-    /// Not inlined: the caller's frame then holds one kernel (17 KB on a host), not
-    /// a second one in the making for as long as the program runs.
+    /// Not inlined: the caller's frame then holds one kernel (16 KB), not
+    /// a second one in the making for as long as the program runs. The parts
+    /// are constants, which are copied to their places from flash: made
+    /// here, each would first take its size of the stack again.
     #[inline(never)]
     pub fn new(frames: &'a mut [Page], platform: &'a mut P) -> Self {
-        Kernel {
-            space: Space::new(frames),
+        let mut kernel = Kernel {
+            space: const { Space::new(&mut []) },
             platform,
             name: "",
-            threads: [const { None }; MAX_THREADS],
+            threads: const { [const { None }; MAX_THREADS] },
             current: 0,
-            objects: [Object { refs: 0, body: Body::Free }; MAX_OBJECTS],
-            handles: [None; MAX_HANDLES],
+            objects: const { [Object { refs: 0, body: Body::Free }; MAX_OBJECTS] },
+            handles: const { [None; MAX_HANDLES] },
+            ntdll: None,
+            apcs: const { apc::Queue::new() },
             next_tid: 8,
             instructions: 0,
             syscalls: 0,
             gaps: 0,
             reported: [0; 16],
-            names: names::Names::NONE,
-            files: file::Files::EMPTY,
+            names: const { names::Names::NONE },
+            files: const { file::Files::EMPTY },
             disk: &[],
             dll: None,
-            typed: Default::default(),
+            dll_store: 0,
+            typed: console::Typed::NONE,
             args: "",
             limit: u64::MAX,
             exit: None,
-        }
+        };
+        kernel.space.frames = frames;
+        kernel
     }
 
     /// Ends the program after so many instructions.
-    pub fn limit(&mut self, instructions: u64) -> &mut Self {
+    pub fn limit(mut self, instructions: u64) -> Self {
         self.limit = instructions;
         self
     }
@@ -416,7 +441,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     /// Files on drive C: ("dir\\name" and contents). They stay where they
-    /// are (flash) and are read-only.
+    /// are (flash): the pages a program writes are copies in its memory.
     pub fn files(&mut self, files: &'a [(&'a str, &'a [u8])]) -> &mut Self {
         self.disk = files;
         self
@@ -426,6 +451,11 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// program's. (By reference: it is too big to move about a board's
     /// stack.)
     pub fn run(&mut self, name: &'a str, file: &'a [u8]) -> Outcome {
+        if file.starts_with(b"\x7fELF") {
+            // By itself, without files: `linux::run` has more to offer.
+            let program = Program { limit: self.limit, ..Program::new(name, file) };
+            return linux::run_in(&mut self.space, self.platform, &mut Store::<0>::new(), &program);
+        }
         self.name = name;
         let start = self.platform.now();
         let status = match self.start(file) {
@@ -435,8 +465,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 status
             }
         };
-        #[cfg(debug_assertions)]
-        self.audit();
         let ms = (self.platform.now() - start) / 10_000;
         let out = Outcome {
             status,
@@ -461,15 +489,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     fn start(&mut self, file: &'a [u8]) -> Result<(), Refusal> {
         const FULL: &str = "no memory for its process";
-        let image = Image::parse(file)?;
-        self.space.load(image)?;
+        let mut image = Image::parse(file)?;
         self.mount(file)?;
+        const BAD: &str = "its image does not fit the address space";
+        image.base = self.space.load(file::PROGRAM).map_err(|_| BAD)?.base;
+        self.load_ntdll()?;
         let console = self.new_object(Body::Console).ok_or(FULL)?;
         let stdout = self.new_handle(console, 0x12_019f).ok_or(FULL)?;
-        // Input has a handle of its own, as on Windows: a console's modes are
-        // asked for by handle.
-        self.objects[usize::from(console)].refs += 1;
-        let stdin = self.own_handle(console, 0x12_019f).ok_or(FULL)?;
+        let stdin = self.input_handle(console);
         self.parameters(&image, [stdin, stdout])?;
         let first = self.bind(&image)?;
 
@@ -496,14 +523,13 @@ impl<'a, P: Platform> Kernel<'a, P> {
         }
         let life = Life::default();
         let object = self.new_object(Body::Thread { tid: 0, exit: None, life }).ok_or(FULL)?;
-        let tid = self.new_thread(cpu, object, [top, limit, bottom], 0).map_err(|_| {
+        self.new_thread(cpu, object, [top, limit, bottom], 0).map_err(|_| {
             self.release(object);
             FULL
         })?;
-        let slot = self.thread_slot(tid).and_then(|i| self.threads[i].as_ref());
-        let teb = slot.map_or(0, |t| t.teb);
+        let teb = self.threads[0].as_ref().map_or(0, |t| t.teb);
         self.thread_locals(&image, teb).map_err(|_| "its thread-local variables")?;
-        Ok(())
+        Ok(self.start_in_ntdll(0).ok_or(FULL)?)
     }
 
     /// A thread in a free slot with its TEB: its id.
@@ -535,6 +561,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         }
         self.next_tid += 4;
         cpu.gs_base = teb;
+        cpu.x87.fcw = 0x27f; // Windows' default: 53-bit precision
         // Its start address is in RAX (what NtCreateThread's callers give
         // RtlUserThreadStart).
         let life = Life { start: cpu.gpr[RAX], created: self.space.now, ..Life::default() };
@@ -576,7 +603,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 return LIMIT;
             }
             let next_time = self.expire();
-            self.poll_console();
+            let awaited = self.console_awaited();
+            if awaited {
+                self.poll_console();
+            }
             self.platform.memory(self.name, self.space.used(), self.space.frames());
             let ready = (1..=MAX_THREADS).map(|n| (last + n) % MAX_THREADS).find(|&i| {
                 self.threads[i].as_ref().is_some_and(|t| t.suspended == 0 && t.wait.is_none())
@@ -585,7 +615,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 last = i;
                 self.turn(i);
                 debug_assert_eq!(self.consistent(), Ok(()));
-            } else if self.console_awaited() && self.platform.awaited() || next_time.is_some() {
+            } else if awaited || next_time.is_some() {
                 self.platform.idle(next_time);
             } else {
                 log!(self, "{}: every thread waits for ever", self.name);
@@ -612,6 +642,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                     }
                     again.into_iter().for_each(&mut soonest);
                     self.signaled(i as u8);
+                    self.timer_fired(i as u8);
                 } else {
                     soonest(at);
                 }
@@ -631,6 +662,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// Thread `i` runs until its slice, a system call or a fault ends it.
     fn turn(&mut self, i: usize) {
         self.current = i;
+        self.special_apc(i);
         let Some(thread) = &mut self.threads[i] else { return };
         let (before, object) = (thread.cpu.stats.retired, usize::from(thread.object));
         let begun = self.space.now;
@@ -651,67 +683,48 @@ impl<'a, P: Platform> Kernel<'a, P> {
                     t.cpu.gpr[RAX] = status.into();
                 }
             }
-            Exit::Exception { vector, cr2, .. } => self.exception(i, vector, cr2),
+            Exit::Exception { vector, error, cr2 } => self.exception(i, vector, error, cr2),
             Exit::Unimplemented { bytes, len } => {
                 self.gaps += 1;
                 let bytes = &bytes[..usize::from(len).min(15)];
                 log!(self, "gap: an instruction not implemented: {bytes:02x?}");
-                self.fatal(i, STATUS_ILLEGAL_INSTRUCTION, None);
+                self.raise(i, STATUS_ILLEGAL_INSTRUCTION, &[], None);
             }
         }
-    }
-
-    fn exception(&mut self, i: usize, vector: u8, cr2: Option<u64>) {
-        if self.space.out_of_memory {
-            return; // `schedule` says so and ends the program
-        }
-        let status = match vector {
-            PF => {
-                let addr = cr2.unwrap_or(0);
-                if self.space.take_guard(addr) {
-                    if self.grow_stack(i, addr) {
-                        return;
-                    }
-                    STATUS_GUARD_PAGE_VIOLATION
-                } else {
-                    STATUS_ACCESS_VIOLATION
-                }
-            }
-            GP => STATUS_ACCESS_VIOLATION,
-            DE => STATUS_INTEGER_DIVIDE_BY_ZERO,
-            DB => STATUS_SINGLE_STEP,
-            BP => STATUS_BREAKPOINT,
-            UD => STATUS_ILLEGAL_INSTRUCTION,
-            XM => STATUS_FLOAT_MULTIPLE_TRAPS,
-            0x29 => STATUS_STACK_BUFFER_OVERRUN,
-            _ => STATUS_ACCESS_VIOLATION,
-        };
-        self.fatal(i, status, cr2);
     }
 
     /// The guard page at `addr` was its stack's: the next page below
-    /// becomes the guard. (Windows keeps the last pages of the reservation
-    /// back for a stack overflow's handler; here the stack ends there.)
-    fn grow_stack(&mut self, i: usize, addr: u64) -> bool {
+    /// becomes the guard. The last page above the reservation's bottom has
+    /// no guard below it: it is for the handler of the stack overflow that
+    /// is raised. Err: what to raise.
+    fn grow_stack(&mut self, i: usize, addr: u64) -> Call<()> {
         let page = addr >> 12 << 12;
-        let Some(t) = &mut self.threads[i] else { return false };
+        let Some(t) = &mut self.threads[i] else { return Err(STATUS_GUARD_PAGE_VIOLATION) };
         if page + PAGE as u64 != t.stack_limit {
-            return false;
+            return Err(STATUS_GUARD_PAGE_VIOLATION);
         }
         t.stack_limit = page;
         let (teb, bottom) = (t.teb, t.stack_bottom);
-        let below = page - PAGE as u64;
+        let below = page.saturating_sub(PAGE as u64);
         if below > bottom {
             let guard = 4 | u32::from(GUARD);
-            if self.space.allocate(below, PAGE as u64, MEM_COMMIT, guard).is_err() {
-                return false;
-            }
+            let grown = self.space.allocate(below, PAGE as u64, MEM_COMMIT, guard);
+            grown.map_err(|_| STATUS_STACK_OVERFLOW)?;
         }
-        self.space.write(teb + 0x10, &page.to_le_bytes()).is_ok()
+        // Not `put`, which would come back here for a guard page.
+        let told = self.space.write(teb + 0x10, &page.to_le_bytes());
+        told.map_err(|_| STATUS_GUARD_PAGE_VIOLATION)?;
+        if below > bottom {
+            return Ok(());
+        }
+        // One page is all its handler has: said here, since a handler that
+        // needs more ends the program with an access violation.
+        log!(self, "{}: stack overflow at {addr:#x} (stack from {bottom:#x})", self.name);
+        Err(STATUS_STACK_OVERFLOW)
     }
 
-    /// An exception no handler can take (there is no ntdll to deliver it
-    /// to): the program ends, and the log says where.
+    /// An exception no handler can take (no ntdll, or no room on the stack
+    /// for its frame): the program ends, and the log says where.
     fn fatal(&mut self, i: usize, status: u32, addr: Option<u64>) {
         if let Some(t) = &self.threads[i] {
             let (rip, rsp, tid) = (t.cpu.rip, t.cpu.gpr[RSP], t.tid);
@@ -730,6 +743,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// what has happened already.
     fn consistent(&self) -> Result<(), &'static str> {
         self.space.consistent()?;
+        self.stores_consistent()?;
         let threads = || self.threads.iter().flatten();
         for (n, o) in self.objects.iter().enumerate() {
             let here = |&&i: &&u8| usize::from(i) == n;
@@ -750,12 +764,19 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 return Err("a thread's object does not say whether it runs");
             }
         }
-        for w in threads().filter_map(|t| t.wait.as_ref()).filter(|w| w.count > 0) {
+        self.apcs.consistent(|i| self.threads[i].is_some(), |o| self.is_timer(o))?;
+        if self.names.objects().any(|o| !self.has_handle(o)) {
+            return Err("a name without a handle to its object");
+        }
+        for (i, t) in self.threads.iter().enumerate() {
+            let Some(w) = t.as_ref().and_then(|t| t.wait.as_ref()).filter(|w| w.count > 0) else {
+                continue;
+            };
             let mut objects = w.objects[..w.count].iter();
             let over = if w.all {
-                objects.all(|&o| self.is_signaled(o))
+                objects.all(|&o| self.is_signaled(o, i))
             } else {
-                objects.any(|&o| self.is_signaled(o))
+                objects.any(|&o| self.is_signaled(o, i))
             };
             if over {
                 return Err("a thread waits for what has happened");
@@ -781,20 +802,13 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 Body::Section(s) => self.space.let_go(s.store, s.hold()),
                 _ => {}
             }
+            self.apcs.forget_timer(object);
         }
     }
 
     /// A handle that takes over the caller's reference.
     fn new_handle(&mut self, object: u8, access: u32) -> Option<u64> {
         let i = self.handles.iter().position(Option::is_none)?;
-        self.handles[i] = Some(Handle { object, access });
-        Some((i as u64 + 1) * 4)
-    }
-
-    /// One the program is born with, from the table's end: those it opens
-    /// count from the start.
-    fn own_handle(&mut self, object: u8, access: u32) -> Option<u64> {
-        let i = self.handles.iter().rposition(Option::is_none)?;
         self.handles[i] = Some(Handle { object, access });
         Some((i as u64 + 1) * 4)
     }
@@ -813,7 +827,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     fn give(&mut self, out: u64, object: u8, access: u32) -> Call<()> {
-        let Some(h) = self.new_handle(object, specific(access)) else {
+        let Some(h) = self.new_handle(object, access) else {
             self.release(object);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
@@ -827,7 +841,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn close(&mut self, handle: u64) -> Call<()> {
         let h = self.handle(handle)?;
         self.handles[handle as usize / 4 - 1] = None;
-        if !self.handles.iter().flatten().any(|o| o.object == h.object) {
+        if !self.has_handle(h.object) {
             self.names.forget(h.object);
         }
         self.release(h.object);
@@ -841,36 +855,37 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     // --- Waits -----------------------------------------------------------------
 
-    fn is_signaled(&self, object: u8) -> bool {
+    /// For thread `i`: a mutant is to its owner, too.
+    fn is_signaled(&self, object: u8, i: usize) -> bool {
         match self.objects[usize::from(object)].body {
             Body::Event { signaled, .. } | Body::Timer { signaled, .. } => signaled,
             Body::Thread { exit, .. } => exit.is_some(),
             Body::File(open) => self.files.is_signaled(open),
+            Body::Mutant { owner, .. } => owner.is_none_or(|o| usize::from(o) == i),
+            Body::Semaphore { count, .. } => count > 0,
             Body::Console => self.has_input(),
             Body::Section(_) | Body::Directory(_) | Body::Free => false,
         }
     }
 
-    /// The wait's status if it is over, having taken what it waited for.
-    fn satisfy(&mut self, w: &Wait) -> Option<u32> {
+    /// The status of thread `i`'s wait if it is over, having taken what it
+    /// waited for.
+    fn satisfy(&mut self, i: usize, w: &Wait) -> Option<u32> {
         let objects = &w.objects[..w.count];
         let (first, taken) = if w.all {
-            if w.count == 0 || !objects.iter().all(|&o| self.is_signaled(o)) {
+            if w.count == 0 || !objects.iter().all(|&o| self.is_signaled(o, i)) {
                 return None;
             }
             (0, objects)
         } else {
-            let i = objects.iter().position(|&o| self.is_signaled(o))?;
-            (i as u32, &objects[i..=i])
+            let n = objects.iter().position(|&o| self.is_signaled(o, i))?;
+            (n as u32, &objects[n..=n])
         };
+        let mut abandoned = false;
         for &o in taken {
-            if let Body::Event { auto: true, signaled } | Body::Timer { auto: true, signaled, .. } =
-                &mut self.objects[usize::from(o)].body
-            {
-                *signaled = false;
-            }
+            abandoned |= sync::take(&mut self.objects[usize::from(o)].body, i);
         }
-        Some(first)
+        Some(if abandoned { STATUS_ABANDONED_WAIT_0 + first } else { first })
     }
 
     /// `object` was signaled: the threads waiting for it at this moment
@@ -879,7 +894,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         for i in 0..MAX_THREADS {
             let Some(w) = self.threads[i].as_ref().and_then(|t| t.wait) else { continue };
             if w.objects[..w.count].contains(&object)
-                && let Some(status) = self.satisfy(&w)
+                && let Some(status) = self.satisfy(i, &w)
             {
                 self.end_wait(i, status);
             }
@@ -918,12 +933,25 @@ impl<'a, P: Platform> Kernel<'a, P> {
         }
     }
 
-    fn wait(&mut self, i: usize, handles: &[u64], all: bool, timeout: u64) -> Call<Answer> {
+    fn wait(
+        &mut self,
+        i: usize,
+        handles: &[u64],
+        all: bool,
+        alertable: bool,
+        timeout: u64,
+    ) -> Call<Answer> {
         let until = self.deadline(timeout)?;
-        let mut w =
-            Wait { objects: [0; MAX_WAIT], count: handles.len(), all, late: STATUS_TIMEOUT, until };
+        let mut w = Wait {
+            objects: [0; MAX_WAIT],
+            count: handles.len(),
+            all,
+            alertable,
+            late: STATUS_TIMEOUT,
+            until,
+        };
         for (slot, &h) in w.objects.iter_mut().zip(handles) {
-            let object = if h == u64::MAX - 1 {
+            let object = if h == CURRENT_THREAD {
                 self.threads[i].as_ref().map_or(0, |t| t.object)
             } else {
                 let (object, body) = self.body(h, SYNCHRONIZE)?;
@@ -934,11 +962,19 @@ impl<'a, P: Platform> Kernel<'a, P> {
             };
             *slot = object;
         }
+        // One object twice would be taken twice.
         let objects = &w.objects[..w.count];
         if all && (1..w.count).any(|n| objects[..n].contains(&objects[n])) {
             return Err(STATUS_INVALID_PARAMETER_MIX);
         }
-        if let Some(status) = self.satisfy(&w) {
+        if alertable && let Some(answer) = self.alerted(i) {
+            return Ok(answer);
+        }
+        let input = self.is_for_input(&w);
+        if input {
+            self.poll_console();
+        }
+        if let Some(status) = self.satisfy(i, &w) {
             return Ok(Answer::Status(status));
         }
         if until.is_some_and(|t| t <= self.space.now) {
@@ -946,6 +982,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
         }
         for &o in &w.objects[..w.count] {
             self.objects[usize::from(o)].refs += 1;
+        }
+        if input {
+            self.platform.awaited();
         }
         if let Some(t) = &mut self.threads[i] {
             t.wait = Some(w);
@@ -955,6 +994,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     fn end_thread(&mut self, i: usize, status: u32) {
         self.end_wait(i, status);
+        self.drop_apcs(i);
+        self.abandon_mutants(i);
         let Some(t) = self.threads[i].take() else { return };
         if let Body::Thread { exit, life, .. } = &mut self.objects[usize::from(t.object)].body {
             *exit = Some(status);
@@ -984,10 +1025,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn refused(&mut self, f: MemFault) -> Call<()> {
         if !self.space.take_guard(f.addr) {
             Err(STATUS_ACCESS_VIOLATION)
-        } else if self.grow_stack(self.current, f.addr) {
-            Ok(())
         } else {
-            Err(STATUS_GUARD_PAGE_VIOLATION)
+            match self.grow_stack(self.current, f.addr) {
+                // The page is there, if the last one.
+                Ok(()) | Err(STATUS_STACK_OVERFLOW) => Ok(()),
+                Err(e) => Err(e),
+            }
         }
     }
 
@@ -1053,11 +1096,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.dispatch(i, number, a, rsp).unwrap_or_else(Answer::Status)
     }
 
-    /// Argument `n` (4 and up).
-    fn arg(&mut self, rsp: u64, n: u64) -> Call<u64> {
-        self.get_u64(rsp.wrapping_add(0x28 + 8 * (n - 4)))
-    }
-
     fn dispatch(&mut self, i: usize, number: u32, a: [u64; 4], rsp: u64) -> Call<Answer> {
         let [a0, a1, a2, a3] = a;
         // The fifth argument and on, above the return address and the home
@@ -1065,7 +1103,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let more = |k: &mut Self, n: u64| k.arg(rsp, n);
         Ok(match number {
             // NtWaitForSingleObject(handle, alertable, timeout)
-            0x04 => self.wait(i, &[a0], false, a2)?,
+            0x04 => self.wait(i, &[a0], false, a1 as u8 != 0, a2)?,
             // NtWaitForMultipleObjects(count, handles, type, alertable, timeout)
             0x5b => {
                 let timeout = more(self, 4)?;
@@ -1084,7 +1122,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 for (n, h) in handles[..count].iter_mut().enumerate() {
                     *h = self.get_u64(a1.wrapping_add(8 * n as u64))?;
                 }
-                self.wait(i, &handles[..count], a2 as u32 == 0, timeout)?
+                self.wait(i, &handles[..count], a2 as u32 == 0, a3 as u8 != 0, timeout)?
             }
             // NtDelayExecution(alertable, interval)
             0x34 => {
@@ -1092,13 +1130,23 @@ impl<'a, P: Platform> Kernel<'a, P> {
                     return Err(STATUS_ACCESS_VIOLATION);
                 }
                 let until = self.deadline(a1)?;
+                let alertable = a0 as u8 != 0;
+                if alertable && let Some(answer) = self.alerted(i) {
+                    return Ok(answer);
+                }
                 if until.is_none_or(|t| t <= self.space.now) {
                     return Ok(Answer::Status(STATUS_SUCCESS)); // its turn is over
                 }
                 if let Some(t) = &mut self.threads[i] {
                     let objects = [0; MAX_WAIT];
-                    t.wait =
-                        Some(Wait { objects, count: 0, all: true, late: STATUS_SUCCESS, until });
+                    t.wait = Some(Wait {
+                        objects,
+                        count: 0,
+                        all: true,
+                        alertable,
+                        late: STATUS_SUCCESS,
+                        until,
+                    });
                 }
                 Answer::Nothing
             }
@@ -1148,11 +1196,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 let body = Body::Timer { auto, signaled: false, due: None, period: 0 };
                 self.create(a0, a1 as u32, a2, body).into()
             }
-            0x19e => {
-                let x = more(self, 5)?;
-                let y = more(self, 6)?;
-                self.set_timer(a0, a1, a2, x, y).into()
-            }
             0x3c => {
                 let x = more(self, 4)?;
                 let y = more(self, 6)?;
@@ -1173,7 +1216,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 let x = more(self, 4)?;
                 self.query_thread(i, a0, a1 as u32, a2, a3 as u32, x).into()
             }
-            0x4e => self.create_thread(a0, a1 as u32, a3, rsp).into(),
+            0x4e => self.create_thread(a, rsp).into(),
             0x52 => self.resume_thread(i, a0, a1).into(),
             // NtTerminateThread(thread, status)
             0x53 => {
@@ -1222,7 +1265,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 let y = more(self, 5)?;
                 self.query_memory(a, x, y).into()
             }
-            0x7f00 => self.record_missing(a0, a1).into(),
             0x7f2e => Answer::Status(STATUS_SUCCESS), // NtFlushInstructionCache: nothing cached
             0x10 => self.query_object(a, rsp).into(),
             0x11 => self.query_file(a, rsp).into(),
@@ -1231,7 +1273,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             // NtUnmapViewOfSection(process, address)
             0x2a => {
                 self.own_process(a0)?;
-                self.space.unmap(a1).into()
+                self.space.unmap_view(a1).into()
             }
             0x33 => {
                 let (share, options) = (more(self, 4)? as u32, more(self, 5)? as u32);
@@ -1247,7 +1289,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             0x51 => self.query_section(a, rsp).into(),
             0x55 => self.create_file(a, rsp).into(),
             0x58 => self.open(a0, a1 as u32, a2, names::ANY_DIRECTORY).into(),
-            _ => self.unknown(number, "a system service"),
+            _ => self.more_services(i, number, a, rsp)?,
         })
     }
 
@@ -1267,16 +1309,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn no_class(&mut self, service: u32, class: u32, what: &str) -> Call<()> {
         self.unknown(service << 16 | class & 0xffff, what);
         Err(STATUS_INVALID_INFO_CLASS)
-    }
-
-    /// GalaRecordMissing(name, length, what, detail): a gap a DLL ran into.
-    fn record_missing(&mut self, name: u64, length: u64) -> Call<()> {
-        let mut text = [0u8; 80];
-        let n = length.min(text.len() as u64) as usize;
-        let read = self.space.read(name, &mut text[..n]);
-        read.map_err(|_| STATUS_ACCESS_VIOLATION)?;
-        self.gap(core::str::from_utf8(&text[..n]).unwrap_or("?"));
-        Ok(())
     }
 
     fn own_process(&self, handle: u64) -> Call<()> {
@@ -1299,7 +1331,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             done += n as u64;
         }
         self.put(iosb, &0u64.to_le_bytes())?;
-        self.put(iosb + 8, &length.to_le_bytes())
+        self.put(iosb.wrapping_add(8), &length.to_le_bytes())
     }
 
     /// NtSetEvent (its previous state to `previous`) and NtClearEvent.
@@ -1315,27 +1347,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
         Ok(())
     }
 
-    /// NtSetTimer(timer, due, apc, context, resume, period, previous).
-    fn set_timer(&mut self, h: u64, due: u64, apc: u64, period: u64, previous: u64) -> Call<()> {
-        let (object, Body::Timer { auto, signaled, .. }) = self.body(h, EVENT_MODIFY)? else {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
-        };
-        if due == 0 {
-            return Err(STATUS_INVALID_PARAMETER_2);
-        }
-        let period = u64::try_from(period as i32).map_err(|_| STATUS_INVALID_PARAMETER_6)?;
-        if apc != 0 {
-            self.gap("a timer's APC");
-            return Err(STATUS_NOT_SUPPORTED);
-        }
-        let due = Some(self.get_u64(due)? as i64).map(|t| self.time_of(t));
-        self.put_if(previous, &[u8::from(signaled)])?;
-        self.objects[usize::from(object)].body =
-            Body::Timer { auto, signaled: false, due, period: period * 10_000 };
-        self.expire();
-        Ok(())
-    }
-
     /// NtDuplicateObject within the process. DUPLICATE_CLOSE_SOURCE (1)
     /// closes the source whatever else happens; without a target it is all
     /// that happens.
@@ -1347,13 +1358,21 @@ impl<'a, P: Platform> Kernel<'a, P> {
             return self.close(source);
         }
         let made = self.own_process(to).and_then(|()| {
-            let h = if source == u64::MAX - 1 {
-                Handle { object: self.thread(i, source)?.0, access: 0x1f_ffff }
-            } else {
-                self.handle(source)?
+            let h = match source {
+                u64::MAX => {
+                    self.gap("a handle to the process");
+                    return Err(STATUS_NOT_SUPPORTED);
+                }
+                CURRENT_THREAD => Handle { object: self.thread(i, source)?.0, access: 0x1f_ffff },
+                _ => self.handle(source)?,
             };
             self.objects[usize::from(h.object)].refs += 1;
-            self.give(out, h.object, if options & 2 != 0 { h.access } else { access })
+            let access = if options & 2 != 0 {
+                h.access
+            } else {
+                names::granted(access, Self::rights(&self.objects[usize::from(h.object)].body))
+            };
+            self.give(out, h.object, access)
         });
         if close {
             let _ = self.close(source); // a pseudo-handle has nothing to close
@@ -1363,7 +1382,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// A thread's object, and its slot while it runs.
     fn thread(&self, i: usize, handle: u64) -> Call<(u8, Option<usize>)> {
-        if handle == u64::MAX - 1 {
+        if handle == CURRENT_THREAD {
             return Ok((self.threads[i].as_ref().map_or(0, |t| t.object), Some(i)));
         }
         let (object, Body::Thread { .. }) = self.body(handle, 0)? else {
@@ -1375,23 +1394,19 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// NtCreateThread(out, access, attributes, process, client id, context,
     /// initial TEB, suspended).
-    fn create_thread(&mut self, out: u64, access: u32, process: u64, rsp: u64) -> Call<()> {
+    fn create_thread(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
+        let [out, access, attributes, process] = a;
         let mut args = [0; 4];
         for (n, arg) in (0..).zip(&mut args) {
             *arg = self.arg(rsp, 4 + n)?;
         }
         let [client_id, context, initial_teb, suspended] = args;
         self.own_process(process)?;
-        // CONTEXT's control and integer registers (public x64 offsets).
-        let c: [u8; 0x100] = self.get(context)?;
-        let mut cpu = Cpu::default();
-        for (n, r) in cpu.gpr.iter_mut().enumerate() {
-            *r = u64_at(&c, 0x78 + 8 * n).unwrap_or(0);
+        if attributes != 0 {
+            self.get::<48>(attributes)?; // nothing in it counts for a thread
         }
-        cpu.rip = u64_at(&c, 0xf8).unwrap_or(0);
-        cpu.mxcsr = u32_at(&c, 0x34).unwrap_or(0) & x64emu::cpu::MXCSR_MASK;
-        cpu.set_rflags(u32_at(&c, 0x44).unwrap_or(0).into());
-        debug_assert!(u16_at(&c, 0x38).is_some());
+        let head = self.get(context)?;
+        let cpu = context::new_cpu(&head);
         let mut stack = [0; 3];
         for (n, v) in (2..).zip(&mut stack) {
             *v = self.get_u64(initial_teb.wrapping_add(8 * n))?;
@@ -1412,7 +1427,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         id[8..12].copy_from_slice(&tid.to_le_bytes());
         // The handle last: it is not left behind when the other fails.
         let given = match self.put_if(client_id, &id) {
-            Ok(()) => self.give(out, object, access),
+            Ok(()) => self.give(out, object, names::granted(access as u32, names::THREAD_RIGHTS)),
             Err(e) => {
                 self.release(object);
                 Err(e)
@@ -1516,7 +1531,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         p[0x48..0x4c].copy_from_slice(&8u32.to_le_bytes());
         p[0x50..0x58].copy_from_slice(&PID.to_le_bytes());
         self.put(out, &p)?;
-        let mut at = out + 0x100;
+        let mut at = out.wrapping_add(0x100);
         for n in 0..MAX_THREADS {
             let Some(t) = &self.threads[n] else { continue };
             // KTHREAD_STATE and KWAIT_REASON: Waiting for a UserRequest or
@@ -1592,6 +1607,10 @@ pub(crate) fn kuser(now: u64, pages: usize, offset: usize, out: &mut [u8]) {
     put(0x264, &1u32.to_le_bytes()); // NtProductWinNt
     put(0x268, &[1, 0, 9]); // ProductTypeIsValid, NativeProcessorArchitecture
     put(0x26c, &10u32.to_le_bytes());
+    // ProcessorFeatures: SSE, RDTSC, SSE2, NX, CMPXCHG16B, fast fail.
+    for n in [6, 8, 10, 12, 14, 23] {
+        put(0x274 + n, &[1]);
+    }
     put(0x2e8, &(pages as u32).to_le_bytes());
     put(0x300, &10_000_000u64.to_le_bytes()); // QpcFrequency
     put(0x3c0, &1u32.to_le_bytes()); // ActiveProcessorCount

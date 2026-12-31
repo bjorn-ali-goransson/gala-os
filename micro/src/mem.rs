@@ -15,9 +15,10 @@
 use crate::pe::Image;
 use x64emu::MemFault;
 
+pub mod linux;
 mod store;
 use store::{MAX_STORES, Store};
-pub use store::{Mapped, Use, View, view_allowed};
+pub use store::{Use, View, view_allowed};
 
 pub const PAGE: usize = 4096;
 pub type Page = [u8; PAGE];
@@ -54,17 +55,17 @@ use crate::kernel::status::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Private,
-    /// The program's own image.
-    Image,
     /// A data view: `first` is its offset in 64 KiB.
     Data {
         store: u8,
         first: u16,
     },
-    /// A view of the image in a file.
-    ImageView {
+    /// The image in a file: the program's, its ntdll's or a view of one.
+    Image {
         store: u8,
     },
+    /// A Linux program's file (`linux`).
+    Elf,
 }
 
 /// Pages in a row with the same state.
@@ -93,7 +94,7 @@ impl Seg {
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Frame(u8),
-    /// The program's file; past these bytes, zeros.
+    /// An image's file; past these bytes, zeros.
     File(&'a [u8]),
     /// KUSER_SHARED_DATA: computed when read.
     Kuser,
@@ -127,7 +128,7 @@ pub struct Region {
 }
 
 pub struct Space<'a> {
-    frames: &'a mut [Page],
+    pub(crate) frames: &'a mut [Page],
     owner: [u32; MAX_FRAMES],
     /// Frames of image pages no write has reached: a bit each (`store`).
     clean: u128,
@@ -137,14 +138,14 @@ pub struct Space<'a> {
     segs: [Seg; MAX_SEGS],
     count: usize,
     tlb: [Option<Mapping<'a>>; TLB],
-    /// The program, then its DLL.
-    images: [Option<Image<'a>>; 2],
+    elf: Option<crate::elf::Image<'a>>,
     /// The time KUSER_SHARED_DATA shows (100 ns since the start).
     pub now: u64,
     pub out_of_memory: bool,
 }
 
 fn slot(vpn: u32) -> usize {
+    // The last term: a program's pages and ntdll's differ from bit 18 on.
     ((vpn ^ (vpn >> 4) ^ (vpn >> 9) ^ (vpn >> 18)) as usize) % TLB
 }
 
@@ -174,7 +175,7 @@ fn valid_protect(p: u32) -> Option<u16> {
 }
 
 impl<'a> Space<'a> {
-    pub fn new(frames: &'a mut [Page]) -> Self {
+    pub const fn new(frames: &'a mut [Page]) -> Self {
         const NONE: Seg =
             Seg { start: 0, pages: 0, alloc: 0, alloc_protect: 0, protect: 0, kind: Kind::Private };
         Space {
@@ -187,7 +188,7 @@ impl<'a> Space<'a> {
             segs: [NONE; MAX_SEGS],
             count: 0,
             tlb: [None; TLB],
-            images: [None; 2],
+            elf: None,
             now: 0,
             out_of_memory: false,
         }
@@ -349,17 +350,13 @@ impl<'a> Space<'a> {
             if self.owner[..i].contains(o) {
                 return Err("a page with two frames");
             }
-            // (A store's pages are `audit`'s.)
-            if *o & store::STORE == 0 && self.seg(*o).is_none_or(|s| s.protect == 0) {
+            if !store::is_page(*o) && self.seg(*o).is_none_or(|s| s.protect == 0) {
                 return Err("a frame of a page that is not committed");
             }
         }
         for m in self.tlb.iter().flatten() {
-            let frame = self.owner.iter().position(|&o| o == m.vpn);
+            let frame = self.frame_of(m.vpn);
             let same = match m.source {
-                Source::Frame(i) if self.owner[usize::from(i)] & store::STORE != 0 => {
-                    frame.is_none()
-                }
                 Source::Frame(i) => frame == Some(i.into()),
                 _ => frame.is_none(),
             };
@@ -423,9 +420,8 @@ impl<'a> Space<'a> {
         match self.in_one_allocation(start, end) {
             // KUSER_SHARED_DATA stays the kernel's.
             Some(s) if s.kind == Kind::Private && s.alloc != KUSER => {}
-            Some(s) if s.kind == Kind::Private => return Err(STATUS_CONFLICTING_ADDRESSES),
-            Some(s) => return Err(self.commit_in_view(&s, protect)),
-            None => return Err(STATUS_CONFLICTING_ADDRESSES),
+            Some(s) if s.kind != Kind::Private => return Err(self.commit_in_view(&s, protect)),
+            _ => return Err(STATUS_CONFLICTING_ADDRESSES),
         }
         self.room(start, end)?;
         self.set(start, end, committed);
@@ -546,44 +542,19 @@ impl<'a> Space<'a> {
             state: if s.protect == 0 { MEM_RESERVE } else { MEM_COMMIT },
             protect: self.shown_protect(s, page).into(),
             kind: match s.kind {
-                Kind::Private => 0x2_0000,
+                Kind::Private | Kind::Elf => 0x2_0000,
                 Kind::Data { .. } => 0x4_0000,
-                Kind::Image | Kind::ImageView { .. } => 0x100_0000,
+                Kind::Image { .. } => 0x100_0000,
             },
         })
     }
 
     // --- What the kernel maps --------------------------------------------
 
-    /// Maps an image where it asks to be: the program's (and
-    /// KUSER_SHARED_DATA), then its DLL's.
-    pub fn load(&mut self, image: Image<'a>) -> Result<(), &'static str> {
-        const BAD: &str = "its image does not fit the address space";
-        let start = vpn(image.base).ok_or(BAD)?;
-        let pages = image.size.div_ceil(PAGE as u32);
-        let end = start.checked_add(pages).filter(|&e| u64::from(e) <= MAX_VPN).ok_or(BAD)?;
-        let slot = self.images.iter().position(Option::is_none).ok_or("one image too many")?;
-        if slot == 0 {
-            self.map(KUSER, 1, KUSER, READONLY, READONLY, Kind::Private);
-        }
-        if !self.is_free(start, end) {
-            return Err(BAD);
-        }
-        self.room_for(1).map_err(|_| BAD)?;
-        self.map(start, pages, start, EXECUTE_WRITECOPY, READONLY, Kind::Image);
-        for s in image.sections() {
-            self.room_for(2).map_err(|_| "it has too many sections")?;
-            let from = start + (s.rva >> 12);
-            self.set(from, from + s.size.div_ceil(PAGE as u32), section_protect(s.flags));
-        }
-        self.images[slot] = Some(image);
-        Ok(())
-    }
-
-    /// The loader's: gives pages back the protection they had.
-    pub fn reprotect(&mut self, base: u64, size: u64, old: u32) {
-        let start = (base >> 12) as u32;
-        self.set(start, start + (size >> 12) as u32, old as u16);
+    /// KUSER_SHARED_DATA, and the program's image next to it.
+    pub fn load(&mut self, program: u8) -> Result<View, u32> {
+        self.map(KUSER, 1, KUSER, READONLY, READONLY, Kind::Private);
+        self.map_image(program, 0)
     }
 
     /// The page at `addr` was a guard page: it is an ordinary one from now
@@ -610,17 +581,12 @@ impl<'a> Space<'a> {
         let seg = *self.seg(page).filter(|s| s.protect != 0)?;
         let (source, own) = if let Some(i) = self.owner.iter().position(|&o| o == page) {
             (Source::Frame(i as u8), self.clean >> i & 1 == 0)
-        } else if page == KUSER {
+        } else if page == KUSER && seg.alloc == KUSER {
             (Source::Kuser, false)
         } else {
             match seg.kind {
                 Kind::Private => (Source::File(&[]), false),
-                Kind::Image => {
-                    let base = u64::from(seg.alloc) << 12;
-                    let image = self.images.iter().flatten().find(|i| i.base == base);
-                    let bytes = image.map_or(&[][..], |i| i.page((page - seg.alloc) << 12));
-                    (Source::File(bytes), false)
-                }
+                Kind::Elf => (Source::File(self.elf.as_ref().map_or(&[], |i| i.page(page))), false),
                 _ => self.view_source(&seg, page)?,
             }
         };

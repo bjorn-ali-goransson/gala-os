@@ -5,6 +5,10 @@
 use gala_micro::kernel::Platform;
 use gala_micro::{COLUMNS, ROWS};
 use std::collections::VecDeque;
+use std::panic::panic_any;
+
+/// A program waits for a key that nobody will type.
+pub struct Waiting;
 
 enum State {
     Ground,
@@ -24,9 +28,6 @@ pub struct Term {
     /// The most pages the program held, and bytes it wrote.
     pub pages: usize,
     pub bytes: usize,
-    /// (used pages, bytes) each time it began to wait for a key.
-    pub waits: Vec<(usize, usize)>,
-    used: usize,
     pub log: String,
     logging: bool,
 }
@@ -43,8 +44,6 @@ impl Term {
             part: Vec::new(),
             pages: 0,
             bytes: 0,
-            waits: Vec::new(),
-            used: 0,
             log: String::new(),
             logging: false,
         }
@@ -170,7 +169,8 @@ impl Platform for Term {
         self.part = rest.to_vec();
     }
     fn idle(&mut self, until: Option<u64>) {
-        self.now = until.expect("idle with nothing to wait for").max(self.now);
+        // Nobody types: the test has seen what it came for.
+        self.now = until.unwrap_or_else(|| panic_any(Waiting)).max(self.now);
     }
     fn read(&mut self, buf: &mut [u8]) -> usize {
         let n = self.answers.len().min(buf.len());
@@ -179,12 +179,7 @@ impl Platform for Term {
         }
         n
     }
-    fn awaited(&mut self) -> bool {
-        self.waits.push((self.used, self.bytes));
-        false
-    }
     fn memory(&mut self, _: &str, used: usize, _: usize) {
-        self.used = used;
         self.pages = self.pages.max(used);
     }
 }

@@ -70,6 +70,9 @@ fn join<const N: usize>(l: [u64; N]) -> u128 {
 }
 
 /// Lane-wise `f(a, b)` with `N` lanes.
+/// Not inlined: each operation's lanes would have their own place in its
+/// caller's frame, 3 KB of a microcontroller's stack.
+#[inline(never)]
 fn map2<const N: usize>(a: u128, b: u128, f: impl Fn(u64, u64) -> u64) -> u128 {
     let (x, y) = (lanes::<N>(a), lanes::<N>(b));
     join::<N>(core::array::from_fn(|k| f(x[k], y[k])))

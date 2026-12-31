@@ -61,6 +61,7 @@ mod llama;
 mod lx_expect;
 mod mesa;
 mod micro;
+mod micro_rp2350;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
@@ -4946,8 +4947,12 @@ commands:
   x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
                every golden word must disassemble to its text
   micro-test   build gala micro (micro/) for a Cortex-M33 within the RP2350's RAM and
-               flash and run the programs of micro/programs.txt on it in QEMU:
-               micro-test [program...] [--opt-level=<s|z|1|2|3>]
+               flash and run the programs of micro/programs.txt and, next to an
+               ntdll, micro/ntdll_programs.txt on it in QEMU:
+               micro-test [program...] [--opt-level=<s|z|1|2|3>]; for the
+               Raspberry Pi Pico 2 W: micro-test --rp2350 [program...] [--no-run]
+               writes its UF2 file (target/micro) and runs it in an emulator of
+               the chip (all the programs take it a quarter of an hour)
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):

@@ -5,10 +5,13 @@
 
 use super::*;
 
-#[derive(Default)]
 pub(super) struct Typed {
-    bytes: [u8; 32],
+    bytes: [u8; 64],
     len: usize,
+}
+
+impl Typed {
+    pub const NONE: Self = Typed { bytes: [0; 64], len: 0 };
 }
 
 impl<P: Platform> Kernel<'_, P> {
@@ -16,7 +19,8 @@ impl<P: Platform> Kernel<'_, P> {
         self.typed.len > 0
     }
 
-    /// Takes what was typed. True: some thread may go on.
+    /// Takes what was typed. Only when a program looks: keys typed by the
+    /// clock (`script`) come no sooner.
     pub(super) fn poll_console(&mut self) {
         if self.typed.len == 0 {
             let n = self.platform.read(&mut self.typed.bytes);
@@ -30,12 +34,15 @@ impl<P: Platform> Kernel<'_, P> {
         }
     }
 
+    /// `w` ends when something is typed.
+    pub(super) fn is_for_input(&self, w: &Wait) -> bool {
+        let console = |&o: &u8| matches!(self.objects[usize::from(o)].body, Body::Console);
+        !w.all && w.objects[..w.count].iter().any(console)
+    }
+
     /// Some thread waits for the console.
     pub(super) fn console_awaited(&self) -> bool {
-        self.threads.iter().flatten().filter_map(|t| t.wait.as_ref()).any(|w| {
-            let console = |&o: &u8| matches!(self.objects[usize::from(o)].body, Body::Console);
-            w.objects[..w.count].iter().any(console)
-        })
+        self.threads.iter().flatten().filter_map(|t| t.wait.as_ref()).any(|w| self.is_for_input(w))
     }
 
     /// NtReadFile of the console: what there is, or the call is made again
@@ -48,6 +55,7 @@ impl<P: Platform> Kernel<'_, P> {
         buffer: u64,
         length: u32,
     ) -> Call<Answer> {
+        self.poll_console();
         let n = self.typed.len.min(length as usize);
         if n == 0 && length > 0 {
             let mut objects = [0; MAX_WAIT];
@@ -55,9 +63,17 @@ impl<P: Platform> Kernel<'_, P> {
             self.objects[usize::from(object)].refs += 1;
             if let Some(t) = &mut self.threads[i] {
                 let late = STATUS_TIMEOUT;
-                t.wait = Some(Wait { objects, count: 1, all: false, late, until: None });
+                t.wait = Some(Wait {
+                    objects,
+                    count: 1,
+                    all: false,
+                    alertable: false,
+                    late,
+                    until: None,
+                });
                 t.again = true;
             }
+            self.platform.awaited();
             return Ok(Answer::Nothing);
         }
         let bytes = self.typed.bytes;

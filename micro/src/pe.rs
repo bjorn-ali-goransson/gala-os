@@ -12,6 +12,7 @@ pub struct Image<'a> {
     pub entry: u32,
     pub stack_reserve: u64,
     headers: u32,
+    optional: usize,
     sections: usize,
     count: u16,
 }
@@ -51,7 +52,7 @@ pub fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 }
 
 impl<'a> Image<'a> {
-    /// The program, or why it cannot run here.
+    /// An x64 image, or why the file is none.
     pub fn parse(file: &'a [u8]) -> Result<Self, &'static str> {
         const SHORT: &str = "the file is cut short";
         if file.get(..2) != Some(b"MZ") {
@@ -73,6 +74,7 @@ impl<'a> Image<'a> {
             entry: u32_at(h, 24 + 16).ok_or(SHORT)?,
             stack_reserve: u64_at(h, 24 + 72).ok_or(SHORT)?,
             headers: u32_at(h, 24 + 60).ok_or(SHORT)?,
+            optional: pe + 24,
             sections: pe + 24 + optional,
             count: u16_at(h, 6).ok_or(SHORT)?,
         };
@@ -129,9 +131,8 @@ impl<'a> Image<'a> {
 
     /// Data directory `n`'s address in the image, if there is one.
     pub fn directory(&self, n: usize) -> Option<u32> {
-        let at = u32_at(self.file, 0x3c)? as usize + 24;
-        let count = u32_at(self.file, at + 108)? as usize;
-        let rva = u32_at(self.file, at + 112 + 8 * n).filter(|_| n < count)?;
+        let count = u32_at(self.file, self.optional + 108)? as usize;
+        let rva = u32_at(self.file, self.optional + 112 + 8 * n).filter(|_| n < count)?;
         (rva != 0).then_some(rva)
     }
 

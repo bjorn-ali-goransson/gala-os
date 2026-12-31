@@ -2,7 +2,7 @@
 //! file or an image. Their contents are `mem`'s stores.
 
 use super::*;
-use crate::mem::{Mapped, Use};
+use crate::mem::Use;
 
 const SEC_FILE: u32 = 0x80_0000;
 const SEC_IMAGE: u32 = 0x100_0000;
@@ -162,7 +162,7 @@ impl<P: Platform> Kernel<'_, P> {
             .put(base_at, &view.base.to_le_bytes())
             .and_then(|()| self.put(size_at, &view.size.to_le_bytes()));
         if let Err(e) = written {
-            self.space.unmap(view.base)?;
+            self.space.unmap_view(view.base)?;
             return Err(e);
         }
         if view.status == STATUS_SUCCESS { Ok(()) } else { Err(view.status) }
@@ -198,13 +198,13 @@ impl<P: Platform> Kernel<'_, P> {
             return self.no_class(0x23, class, "a memory information class");
         }
         let mut text = names::Text::EMPTY;
-        match self.space.mapped(at).ok_or(STATUS_INVALID_ADDRESS)? {
-            Mapped::Program => self.program_path(&mut text)?,
-            Mapped::Store(store) => {
-                self.files.path_of_store(store, &mut text).ok_or(STATUS_FILE_INVALID)??;
-            }
+        let store = self.space.mapped(at).ok_or(STATUS_INVALID_ADDRESS)?;
+        self.files.path_of_store(store, &mut text).ok_or(STATUS_FILE_INVALID)??;
+        let length = 18 + 2 * text.units().len() as u64;
+        self.put_if(returned, &length.to_le_bytes())?;
+        if room < length {
+            return Err(STATUS_BUFFER_OVERFLOW);
         }
-        self.put_if(returned, &(18 + 2 * text.units().len() as u64).to_le_bytes())?;
         self.string(out, room, &text)
     }
 

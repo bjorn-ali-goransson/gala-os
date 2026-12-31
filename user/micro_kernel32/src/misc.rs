@@ -42,6 +42,7 @@ fn callbacks(reason: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ExitProcess(status: u32) -> ! {
+    startup::end_of_fibers();
     callbacks(0);
     loop {
         // SAFETY: ends the process.
@@ -67,7 +68,7 @@ pub extern "system" fn GetCommandLineW() -> *const u16 {
 // --- The environment --------------------------------------------------------
 
 /// The variables, each `name=value`.
-fn environment() -> impl Iterator<Item = &'static [u16]> {
+pub fn environment() -> impl Iterator<Item = &'static [u16]> {
     let mut at: *const u16 = parameter(0x80);
     core::iter::from_fn(move || {
         // SAFETY: the kernel's block: strings, and an empty one at its end.
@@ -205,7 +206,7 @@ unsafe extern "C" {
     static __ImageBase: u8;
 }
 
-fn this_module() -> usize {
+pub fn this_module() -> usize {
     &raw const __ImageBase as usize
 }
 
@@ -219,6 +220,11 @@ fn is_this(name: &[u16]) -> bool {
         base.len() == text.len()
             && base.iter().zip(text.bytes()).all(|(&a, b)| upper(a) == u16::from(b))
     };
+    // An API set's name, whatever it is a set of.
+    let set = "API-MS-WIN-".bytes().map(u16::from);
+    if base.len() > set.len() && base.iter().map(|&c| upper(c)).zip(set).all(|(a, b)| a == b) {
+        return true;
+    }
     ascii("KERNEL32") || ascii("KERNELBASE") || ascii("NTDLL")
 }
 
