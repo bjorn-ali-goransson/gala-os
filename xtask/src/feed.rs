@@ -1,14 +1,19 @@
 //! `cargo xtask feed`: the update feed (R8 step 4; ARCHITECTURE "The update
 //! feed"), TUF metadata over content-addressed files, written to a
 //! directory and uploaded from it to object storage:
-//! - `publish <files> <feed>`: a release of every file under `<files>`;
+//! - `publish <release dir> <feed>`: a release of every machine's tree,
+//!   `<release dir>/<arch>` for each of `tuf::arch::ARCHITECTURES`, each
+//!   file under its machine's directory (and x86-64's at their own paths
+//!   as well, for the updaters from before: `tuf::arch`), numbered by the
+//!   trees' signed manifests, which must agree;
 //! - `refresh <feed>`: snapshot and timestamp re-signed with nothing new
 //!   (on a schedule, so clients tell a frozen feed from a quiet one), and
 //!   targets re-signed when it nears its expiry;
 //! - `renew-root <feed>`: root N+1 with the same keys and a fresh expiry;
 //! - `check <feed> [--over <source>] [--root <trusted root.json>]`: the
 //!   feed checked the way gala's client checks it (user/tuf's `update`),
-//!   every file included;
+//!   every file included, then what each machine's updater takes of the
+//!   release;
 //! - `pull <source> <dir>`: the metadata a client follows, from a bucket's
 //!   public URL (or a directory), verified, into an empty directory;
 //! - `push <feed> <dest>`: what changed since the pull, to `s3://<bucket>`
@@ -66,7 +71,7 @@ const KEY_ROLES: [&str; ROOT_KEYS + 3] =
 const PULLED: &str = ".pulled";
 
 pub fn cli(args: &[String]) -> Result {
-    let usage = "usage: cargo xtask feed publish <files dir> <feed dir> [--release N] [--floor F]\n\
+    let usage = "usage: cargo xtask feed publish <release dir: <arch>/ for each machine> <feed dir> [--release N] [--floor F]\n\
                  \x20      cargo xtask feed refresh <feed dir>\n\
                  \x20      cargo xtask feed renew-root <feed dir>\n\
                  \x20      cargo xtask feed check <feed> [--over <source>] [--root <trusted root.json>]\n\
@@ -473,9 +478,14 @@ fn status(feed: &Path, now: i64) -> Result {
     let Some(c) = current(feed)? else { return Ok(()) };
     let mut line = format!("root {} (expires {})", c.root.version, Time(c.root.expires));
     if let (Some(t), Some(s), Some(ts)) = (&c.targets, &c.snapshot, &c.timestamp) {
+        let machines = if t.architectures.is_empty() {
+            String::from("x86_64's alone, from before per-architecture releases")
+        } else {
+            t.architectures.join(" and ")
+        };
         line = format!(
-            "release {} (floor {}), {} files: targets {} (expires {}), snapshot {} (expires {}), \
-             timestamp {} (expires {}), {line}",
+            "release {} (floor {}) for {machines}, {} files: targets {} (expires {}), snapshot {} \
+             (expires {}), timestamp {} (expires {}), {line}",
             t.release.number,
             t.release.floor,
             t.files.len(),
@@ -538,6 +548,10 @@ enum Manifest {
     /// `feed publish`: a tree's manifest must verify with the release key
     /// and follow the previous release; its numbers are the release's.
     Checked,
+    /// As `Checked`, but a release may lack a machine's tree: the
+    /// scenarios' release that has no files for the machine that asks
+    /// (`publish_test_release`).
+    CheckedLacking,
     /// A test feed that serves what a feed holder could serve: a manifest
     /// signed by another key or numbered otherwise (`update_feeds`), or
     /// no real manifest at all (this module's tests).
@@ -569,12 +583,66 @@ fn publish(
         }
     }
     let prev = old.as_ref().and_then(|c| c.targets.as_ref());
+    let trees = trees_of(files_dir)?;
+    if manifest != Manifest::Unchecked {
+        // A release carries every machine's tree (the owner: one release
+        // number, one signing step, one rollback floor for both).
+        let Some(trees) = &trees else {
+            return Err(format!(
+                "{}: one tree, but a release is one tree per machine ({}; `cargo xtask \
+                 release-tree {}/<arch> --arch <arch>` makes each)",
+                files_dir.display(),
+                tuf::arch::ARCHITECTURES.map(|a| format!("{}/{a}", files_dir.display())).join(", "),
+                files_dir.display()
+            ));
+        };
+        for arch in tuf::arch::ARCHITECTURES {
+            if manifest == Manifest::Checked && !trees.iter().any(|(a, _)| a == arch) {
+                return Err(format!(
+                    "{}: no {arch} tree: every release carries every machine's ({})",
+                    files_dir.display(),
+                    tuf::arch::ARCHITECTURES.join(", ")
+                ));
+            }
+        }
+    }
     // A release tree's signed manifest says which release it is: the feed
     // takes its number, floor and key rather than counting on its own, so
-    // the targets and the manifest the kernels check never disagree.
-    let signed = match manifest {
-        Manifest::Checked => signed_release(files_dir, prev.map(|t| t.release))?,
-        Manifest::Unchecked => None,
+    // the targets and the manifest the kernels check never disagree. Each
+    // machine's tree has its own manifest; they must all say the same.
+    let signed = match (manifest, &trees) {
+        (Manifest::Unchecked, _) => None,
+        (_, None) => signed_release(files_dir, prev.map(|t| t.release))?,
+        (_, Some(trees)) => {
+            let mut first: Option<(String, Release)> = None;
+            for (arch, dir) in trees {
+                let Some(r) = signed_release(dir, prev.map(|t| t.release))? else {
+                    return Err(format!(
+                        "{}: no {MANIFEST}: {arch}'s tree is not a release tree",
+                        dir.display()
+                    ));
+                };
+                match &first {
+                    None => first = Some((arch.clone(), r)),
+                    Some((a, f)) if *f != r => {
+                        return Err(format!(
+                            "{arch}'s tree is release {} (floor {}, key {:016x}) but {a}'s is \
+                             release {} (floor {}, key {:016x}): one release carries the same \
+                             number, floor and key for every machine (build both against the \
+                             same feed)",
+                            r.number,
+                            r.floor,
+                            r.key.unwrap_or(0),
+                            f.number,
+                            f.floor,
+                            f.key.unwrap_or(0)
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            first.map(|(_, r)| r)
+        }
     };
     if let Some(s) = &signed {
         for (flag, given, signed) in [("--release", release, s.number), ("--floor", floor, s.floor)]
@@ -600,44 +668,67 @@ fn publish(
             p.release.number, p.release.floor
         ));
     }
-    let mut list = Vec::new();
     let mut new_blobs = 0;
     let mut bytes_total = 0u64;
-    for (name, path) in files(files_dir)? {
-        let bytes = read(&path)?;
-        let t = Target::of(&bytes);
-        bytes_total += t.length;
-        let blob = feed.join(t.blob_path());
-        // Blobs are not pulled (content-addressed, they never change): one
-        // absent here is written, and `push` uploads only those the
-        // bucket lacks.
-        match fs::read(&blob) {
-            // Content-addressed: one already there must be these bytes.
-            Ok(have) if Target::of(&have) == t => {}
-            Ok(_) => {
-                return Err(format!("{}: not the file its name is the digest of", blob.display()));
+    // Each file kept as a blob (by content: the same file in two trees,
+    // or in two releases, is one blob).
+    let mut tree_targets = |dir: &Path| -> Result<Vec<(String, Target)>> {
+        let mut list = Vec::new();
+        for (name, path) in files(dir)? {
+            let bytes = read(&path)?;
+            let t = Target::of(&bytes);
+            bytes_total += t.length;
+            let blob = feed.join(t.blob_path());
+            // Blobs are not pulled (content-addressed, they never change):
+            // one absent here is written, and `push` uploads only those
+            // the bucket lacks.
+            match fs::read(&blob) {
+                // Content-addressed: one already there must be these bytes.
+                Ok(have) if Target::of(&have) == t => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "{}: not the file its name is the digest of",
+                        blob.display()
+                    ));
+                }
+                Err(_) => {
+                    write(&blob, &bytes)?;
+                    new_blobs += 1;
+                }
             }
-            Err(_) => {
-                write(&blob, &bytes)?;
-                new_blobs += 1;
-            }
+            list.push((name, t));
         }
-        list.push((name, t));
-    }
-    if list.is_empty() {
-        return Err(format!("{}: no files: an empty release is refused", files_dir.display()));
-    }
+        if list.is_empty() {
+            return Err(format!("{}: no files: an empty release is refused", dir.display()));
+        }
+        Ok(list)
+    };
+    let (architectures, list, machines) = match &trees {
+        None => (Vec::new(), tree_targets(files_dir)?, String::from("one tree, x86_64's layout")),
+        Some(trees) => {
+            let mut each = Vec::new();
+            let mut said = Vec::new();
+            for (arch, dir) in trees {
+                let list = tree_targets(dir)?;
+                said.push(format!("{arch} {} files", list.len()));
+                each.push((arch.as_str(), list));
+            }
+            let (arches, list) = tuf::arch::listing(&each);
+            (arches, list, said.join(", "))
+        }
+    };
     let refs: Vec<(&str, Target)> = list.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+    let arch_refs: Vec<&str> = architectures.iter().map(String::as_str).collect();
     let targets_v = prev.map_or(0, |t| t.version) + 1;
     let release = Release { number, floor, key: signed.and_then(|s| s.key) };
     let targets = tuf::sign(
-        &tuf::targets(targets_v, now + TARGETS_DAYS * DAY, release, &refs),
+        &tuf::targets_of(targets_v, now + TARGETS_DAYS * DAY, release, &arch_refs, &refs),
         &[&k.targets],
     );
     write(&feed.join(format!("{targets_v}.targets.json")), &targets)?;
     report(&format!(
-        "release {number} (floor {floor}) as targets {targets_v}: {} files, {bytes_total} bytes, \
-         {new_blobs} blobs not in {} before",
+        "release {number} (floor {floor}) as targets {targets_v}: {} files ({machines}), \
+         {bytes_total} bytes, {new_blobs} blobs not in {} before",
         list.len(),
         feed.display()
     ));
@@ -647,6 +738,38 @@ fn publish(
 
 /// Where a release tree keeps its signed manifest.
 const MANIFEST: &str = "boot/gala.manifest";
+
+/// The machines' trees of a release directory (`<dir>/<arch>`, every
+/// entry of it an architecture's directory: `tuf::arch::ARCHITECTURES`),
+/// sorted; None for a directory that is one tree itself (a release laid
+/// out as before per-architecture releases: test feeds only, `publish`
+/// refuses one in `feed publish`).
+fn trees_of(dir: &Path) -> Result<Option<Vec<(String, PathBuf)>>> {
+    let mut trees = Vec::new();
+    let mut other = Vec::new();
+    for e in fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if tuf::arch::ARCHITECTURES.contains(&name.as_str()) && e.path().is_dir() {
+            trees.push((name, e.path()));
+        } else {
+            other.push(name);
+        }
+    }
+    trees.sort();
+    other.sort();
+    match (trees.is_empty(), other.is_empty()) {
+        (true, _) => Ok(None),
+        (false, true) => Ok(Some(trees)),
+        (false, false) => Err(format!(
+            "{}: {} beside the machines' trees ({}): a release directory holds one tree per \
+             machine and nothing else",
+            dir.display(),
+            other.join(", "),
+            trees.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
 
 /// The release `files_dir`'s signed manifest says it is (None: the tree
 /// has none, as the feed tests' trees). The manifest must verify with the
@@ -703,37 +826,45 @@ pub fn latest_root(feed: &Path) -> Result<Option<Vec<u8>>> {
 /// under `out`, each a directory xtask serve-page serves at
 /// `http://10.0.2.100/<name>/`, all made at `now` with the test feed keys
 /// (but `keys`) and the release key (`trust::release_key`), offering
-/// release 4 (floor 3) to an image of release 3 (floor 3). `kernel` is the
-/// release's kernel. `out/update-root.json` is the root the image ships
-/// (their first root: the same keys for all but `keys`).
+/// release 4 (floor 3) to an image of release 3 (floor 3). Each release
+/// carries every machine's tree (`tuf::arch`), `kernels` (machine, its
+/// kernel: the image's own build for the image's machine) with each its
+/// manifest. `out/update-root.json` is the root the image ships (their
+/// first root: the same keys for all but `keys`).
 ///
 /// - `good`: the sound release.
 /// - `expired`: published three days ago: its timestamp has expired.
 /// - `keys`: signed with other feed keys, which the shipped root does
 ///   not list.
-/// - `tampered`: `good` with a byte of its kernel's blob changed.
+/// - `tampered`: `good` with a byte of each kernel's blob changed.
 /// - `ahead`: releases 2, 3 and 4: targets 3. `behind`: release 4 alone,
 ///   then refreshed three times: targets 1 under timestamp and snapshot
 ///   4, which a store that has taken `ahead` refuses as a rollback of
 ///   targets.
-/// - `otherkey`: release 4 whose manifest is signed with another key.
-/// - `floor`: targets release 4 over a manifest of release 2 (floor 2),
+/// - `otherkey`: release 4 whose manifests are signed with another key.
+/// - `floor`: targets release 4 over manifests of release 2 (floor 2),
 ///   signed with the release key: below the running release's floor.
-pub fn update_feeds(out: &Path, kernel: &Path, now: i64) -> Result {
+pub fn update_feeds(out: &Path, kernels: &[(&str, &Path)], now: i64) -> Result {
     let _ = fs::remove_dir_all(out);
     let k = keys_from(None)?;
+    // A release directory: each machine's tree of its kernel and manifest.
     let tree = |name: &str, release: u64, floor: u64, key: &KeyPair| -> Result<PathBuf> {
         let dir = out.join("trees").join(name);
-        fs::create_dir_all(dir.join("boot")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        fs::copy(kernel, dir.join("boot/kernel"))
-            .map_err(|e| format!("copying {}: {e}", kernel.display()))?;
-        trust::release_manifest(&dir, release, floor, key)?;
+        for (arch, kernel) in kernels {
+            let t = dir.join(arch);
+            fs::create_dir_all(t.join("boot")).map_err(|e| format!("{}: {e}", t.display()))?;
+            fs::copy(kernel, t.join("boot/kernel"))
+                .map_err(|e| format!("copying {}: {e}", kernel.display()))?;
+            trust::release_manifest(&t, release, floor, key)?;
+        }
         Ok(dir)
     };
     let (release_key, _) = trust::release_key()?;
     let good = tree("good", 4, 3, &release_key)?;
     let feed = |name: &str| out.join("feeds").join(name);
     let unchecked = Manifest::Unchecked;
+    // As `feed publish` takes a release: every machine's tree, its
+    // manifests verified with the release key, numbered alike.
     publish(&k, &good, &feed("good"), Some(4), Some(3), now, Manifest::Checked)?;
     publish(&k, &good, &feed("expired"), Some(4), Some(3), now - 3 * DAY, unchecked)?;
     let other = Keys {
@@ -747,11 +878,14 @@ pub fn update_feeds(out: &Path, kernel: &Path, now: i64) -> Result {
     };
     publish(&other, &good, &feed("keys"), Some(4), Some(3), now, unchecked)?;
     publish(&k, &good, &feed("tampered"), Some(4), Some(3), now, unchecked)?;
-    let blob = feed("tampered").join(Target::of(&read(&good.join("boot/kernel"))?).blob_path());
-    let mut bytes = read(&blob)?;
-    let at = bytes.len() / 2;
-    bytes[at] ^= 1;
-    write(&blob, &bytes)?;
+    for (arch, _) in kernels {
+        let kernel = read(&good.join(arch).join("boot/kernel"))?;
+        let blob = feed("tampered").join(Target::of(&kernel).blob_path());
+        let mut bytes = read(&blob)?;
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        write(&blob, &bytes)?;
+    }
     for (n, f) in [(2, 2), (3, 3), (4, 3)] {
         publish(&k, &good, &feed("ahead"), Some(n), Some(f), now, unchecked)?;
     }
@@ -769,13 +903,16 @@ pub fn update_feeds(out: &Path, kernel: &Path, now: i64) -> Result {
     Ok(())
 }
 
-/// Publishes the release tree `files` into the test feed `feed` (made
-/// with the test feed keys, whatever `GALA_FEED_KEYS` holds), as `feed
-/// publish` does: numbered by its signed manifest, which must verify with
-/// the release key (`signed_release`). For the scenarios whose image is a
+/// Publishes the release directory `files` (a tree per machine) into the
+/// test feed `feed` (made with the test feed keys, whatever
+/// `GALA_FEED_KEYS` holds), as `feed publish` does: numbered by its signed
+/// manifests, which must verify with the release key and agree
+/// (`signed_release`); with `every_machine` false a machine's tree may be
+/// missing (a release lacking it). For the scenarios whose image is a
 /// feed's release (`update_release_image`).
-pub fn publish_test_release(files: &Path, feed: &Path, now: i64) -> Result {
-    publish(&keys_from(None)?, files, feed, None, None, now, Manifest::Checked)
+pub fn publish_test_release(files: &Path, feed: &Path, now: i64, every_machine: bool) -> Result {
+    let manifest = if every_machine { Manifest::Checked } else { Manifest::CheckedLacking };
+    publish(&keys_from(None)?, files, feed, None, None, now, manifest)
 }
 
 fn refresh(k: &Keys, feed: &Path, now: i64) -> Result {
@@ -792,8 +929,11 @@ fn refresh(k: &Keys, feed: &Path, now: i64) -> Result {
         let v = t.version + 1;
         let files: Vec<(&str, Target)> =
             t.files.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
-        let bytes =
-            tuf::sign(&tuf::targets(v, now + TARGETS_DAYS * DAY, t.release, &files), &[&k.targets]);
+        let arches: Vec<&str> = t.architectures.iter().map(String::as_str).collect();
+        let bytes = tuf::sign(
+            &tuf::targets_of(v, now + TARGETS_DAYS * DAY, t.release, &arches, &files),
+            &[&k.targets],
+        );
         write(&feed.join(format!("{v}.targets.json")), &bytes)?;
         report(&format!(
             "targets {v}: release {} signed again (targets {} expires {}, within \
@@ -987,7 +1127,7 @@ fn check(sources: &[Source], root: Option<&Path>, now: i64) -> Result<String> {
     };
     let mut log = String::new();
     let outcome =
-        tuf::update::update(&mut remote, &mut MemStore::default(), &shipped, now, &mut |e| {
+        tuf::update::update(&mut remote, &mut MemStore::default(), &shipped, now, None, &mut |e| {
             log += &format!("  {e}\n");
         })
         .map_err(|e| {
@@ -1002,7 +1142,60 @@ fn check(sources: &[Source], root: Option<&Path>, now: i64) -> Result<String> {
         outcome.release.number, outcome.release.floor, outcome.files, outcome.bytes,
     );
     report(&summary);
-    Ok(format!("{summary}\n{log}"))
+    let machines = machines(&outcome)
+        .map_err(|e| format!("{name}: release {}: {e}", outcome.release.number))?;
+    for line in &machines {
+        report(line);
+    }
+    Ok(format!("{summary}\n{}{log}", machines.iter().map(|l| format!("{l}\n")).collect::<String>()))
+}
+
+/// What each machine takes of the release `outcome` checked (every file
+/// of it): a line per architecture (`tuf::arch::ARCHITECTURES`), each its
+/// files as its updater selects them, or why it has none. The layout is
+/// checked first (`tuf::arch::check`: every file under a listed
+/// machine's directory, x86-64's again at their own paths for the
+/// updaters from before), and every machine the release lists must have
+/// the two files its updater stages (`boot/gala.manifest`,
+/// `boot/kernel`). A release from before per-architecture releases is
+/// x86-64's alone, as those updaters read it.
+fn machines(outcome: &tuf::update::Outcome) -> Result<Vec<String>> {
+    let t = tuf::Targets {
+        version: outcome.versions[3],
+        expires: 0,
+        release: outcome.release,
+        architectures: outcome.architectures.clone(),
+        files: outcome.targets.clone(),
+    };
+    tuf::arch::check(&t)?;
+    let mut lines = Vec::new();
+    for arch in tuf::arch::ARCHITECTURES {
+        match tuf::arch::files(&t, arch) {
+            Ok(f) => {
+                if !t.architectures.is_empty() {
+                    for needed in [MANIFEST, "boot/kernel"] {
+                        if !f.files.contains_key(needed) {
+                            return Err(format!(
+                                "{arch}'s tree has no {needed}: its updater could not stage it"
+                            ));
+                        }
+                    }
+                }
+                let at = if f.prefix.is_empty() {
+                    String::from("at their paths in the tree")
+                } else {
+                    format!("under {}", f.prefix)
+                };
+                lines.push(format!(
+                    "{arch}: {} files, {} bytes, {at}: what its updater takes",
+                    f.files.len(),
+                    f.bytes()
+                ));
+            }
+            Err(e) => lines.push(format!("{arch}: none: {e}")),
+        }
+    }
+    Ok(lines)
 }
 
 // ---- pull and push ----
@@ -1322,35 +1515,134 @@ mod tests {
         parse_keys(&keys_text(tag)).unwrap()
     }
 
+    /// Writes a release directory under `files`: each machine's tree of a
+    /// kernel (`<tag> <arch>`), a library both share and a manifest of
+    /// release `n` (floor `floor`) signed with `key`.
+    fn release_dir(files: &Path, arches: &[&str], tag: &str, n: u64, floor: u64, key: &KeyPair) {
+        let _ = fs::remove_dir_all(files);
+        for arch in arches {
+            let t = files.join(arch);
+            fs::create_dir_all(t.join("boot")).unwrap();
+            fs::write(t.join("boot/kernel"), format!("{tag} {arch}")).unwrap();
+            fs::write(t.join("boot/lib.dll"), b"a library both have").unwrap();
+            trust::release_manifest(&t, n, floor, key).unwrap();
+        }
+    }
+
     #[test]
-    fn a_tree_is_numbered_by_its_signed_manifest() {
+    fn a_release_is_numbered_by_its_signed_manifests() {
         let k = test_keys(1);
         let d = scratch("signed");
         let (files, feed) = (d.join("files"), d.join("feed"));
-        fs::write(files.join("boot/kernel"), b"kernel 7").unwrap();
+        let both = ["x86_64", "aarch64"];
         let (key, _) = trust::release_key().unwrap();
-        trust::release_manifest(&files, 7, 5, &key).unwrap();
+        release_dir(&files, &both, "kernel 7", 7, 5, &key);
         publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap();
         let r = latest_release(&feed).unwrap().unwrap();
         assert_eq!((r.number, r.floor), (7, 5));
         assert_eq!(r.key, Some(crate::manifest::key_id(&key.pk)));
-        // Flags that disagree with the manifest are refused.
-        fs::write(files.join("boot/kernel"), b"kernel 8").unwrap();
-        trust::release_manifest(&files, 8, 5, &key).unwrap();
+        // Flags that disagree with the manifests are refused.
+        release_dir(&files, &both, "kernel 8", 8, 5, &key);
         let e = publish(&k, &files, &feed, Some(9), None, NOW, Manifest::Checked).unwrap_err();
         assert!(e.contains("--release 9, but the tree's manifest says 8"), "{e}");
         // A manifest signed with another key: refused, whatever it says.
         let other = trust::named_key("feed-test-other-signing").unwrap();
-        trust::release_manifest(&files, 8, 5, &other).unwrap();
+        trust::release_manifest(&files.join("aarch64"), 8, 5, &other).unwrap();
         let e = publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap_err();
         assert!(e.contains("refused with the release key"), "{e}");
+        // Two machines' trees of two releases: refused.
+        trust::release_manifest(&files.join("aarch64"), 9, 5, &key).unwrap();
+        let e = publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap_err();
+        assert!(
+            e.contains("x86_64's tree is release 8") && e.contains("aarch64's is release 9"),
+            "{e}"
+        );
         // A release that does not follow is refused.
-        trust::release_manifest(&files, 7, 5, &key).unwrap();
+        release_dir(&files, &both, "kernel 7", 7, 5, &key);
         let e = publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap_err();
         assert!(e.contains("does not follow release 7"), "{e}");
-        trust::release_manifest(&files, 8, 5, &key).unwrap();
+        // A release without a machine's tree, or one tree laid out as
+        // before, or anything beside the trees: refused by `feed publish`.
+        release_dir(&files, &["x86_64"], "kernel 8", 8, 5, &key);
+        let e = publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap_err();
+        assert!(e.contains("no aarch64 tree: every release carries every machine's"), "{e}");
+        let e = publish(&k, &files.join("x86_64"), &feed, None, None, NOW, Manifest::Checked)
+            .unwrap_err();
+        assert!(e.contains("one tree, but a release is one tree per machine"), "{e}");
+        release_dir(&files, &both, "kernel 8", 8, 5, &key);
+        fs::create_dir_all(files.join("x86_64.updater")).unwrap();
+        let e = publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap_err();
+        assert!(e.contains("x86_64.updater beside the machines' trees"), "{e}");
+        fs::remove_dir_all(files.join("x86_64.updater")).unwrap();
         publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap();
         assert_eq!(latest_release(&feed).unwrap().unwrap().number, 8);
+    }
+
+    /// Both machines' trees in one release: each under its directory,
+    /// x86-64's at their own paths too; the check reports each machine's
+    /// files; an updater from before (every file, `boot/kernel` at its
+    /// path) takes x86-64's; refresh keeps the machines.
+    #[test]
+    fn one_release_carries_both_machines() {
+        let k = test_keys(1);
+        let d = scratch("both");
+        let (files, feed) = (d.join("files"), d.join("feed"));
+        let (key, _) = trust::release_key().unwrap();
+        release_dir(&files, &["x86_64", "aarch64"], "kernel 3", 3, 3, &key);
+        publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap();
+        let c = current(&feed).unwrap().unwrap();
+        let t = c.targets.as_ref().unwrap();
+        assert_eq!(t.architectures, ["aarch64", "x86_64"]);
+        assert_eq!(t.files.len(), 9);
+        let r = check(&[Source::Dir(feed.clone())], None, NOW).unwrap();
+        assert!(r.contains("release 3 (floor 3), 9 files"), "{r}");
+        assert!(r.contains("\nx86_64: 3 files, "), "{r}");
+        assert!(r.contains("bytes, under x86_64/: what its updater takes"), "{r}");
+        assert!(r.contains("\naarch64: 3 files, "), "{r}");
+        // The blob of the library both have is one.
+        assert_eq!(fs::read_dir(feed.join("blobs/sha256")).unwrap().count(), 5);
+        // What an updater from before takes (every file; the kernel at
+        // its path in the tree): x86-64's.
+        let sources = [Source::Dir(feed.clone())];
+        let root = read(&feed.join("1.root.json")).unwrap();
+        let mut remote = Layered { sources: &sources, errors: Vec::new() };
+        let o = tuf::update::update(
+            &mut remote,
+            &mut MemStore::default(),
+            &root,
+            NOW,
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(o.targets["boot/kernel"], Target::of(b"kernel 3 x86_64"));
+        assert_eq!(o.targets["boot/gala.manifest"], o.targets["x86_64/boot/gala.manifest"]);
+        // Each machine's updater takes its own kernel.
+        for arch in ["x86_64", "aarch64"] {
+            let mut remote = Layered { sources: &sources, errors: Vec::new() };
+            let o = tuf::update::update(
+                &mut remote,
+                &mut MemStore::default(),
+                &root,
+                NOW,
+                Some(arch),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(o.targets["boot/kernel"], Target::of(format!("kernel 3 {arch}").as_bytes()));
+            assert_eq!(o.files, 3);
+        }
+        // Targets signed again by refresh list the same machines.
+        refresh(&k, &feed, NOW + 20 * DAY).unwrap();
+        let c = current(&feed).unwrap().unwrap();
+        assert_eq!(c.targets.as_ref().unwrap().version, 2);
+        assert_eq!(c.targets.as_ref().unwrap().architectures, ["aarch64", "x86_64"]);
+        // A release lacking aarch64 (a test feed's): checked, aarch64 has
+        // none.
+        release_dir(&files, &["x86_64"], "kernel 4", 4, 4, &key);
+        publish(&k, &files, &feed, None, None, NOW + 20 * DAY, Manifest::CheckedLacking).unwrap();
+        let r = check(&[Source::Dir(feed.clone())], None, NOW + 20 * DAY).unwrap();
+        assert!(r.contains("aarch64: none: release 4 has no files for aarch64"), "{r}");
     }
 
     #[test]
@@ -1371,16 +1663,17 @@ mod tests {
     #[test]
     fn the_update_scenarios_feeds_are_refused_as_they_say() {
         let d = scratch("update-feeds");
-        let kernel = d.join("kernel");
-        fs::write(&kernel, b"a kernel for the update scenarios").unwrap();
+        let (x64, arm) = (d.join("kernel"), d.join("kernel-aarch64"));
+        fs::write(&x64, b"a kernel for the update scenarios").unwrap();
+        fs::write(&arm, b"aarch64's kernel for the update scenarios").unwrap();
         let now = NOW;
-        update_feeds(&d.join("out"), &kernel, now).unwrap();
+        update_feeds(&d.join("out"), &[("x86_64", &x64), ("aarch64", &arm)], now).unwrap();
         let root = read(&d.join("out/update-root.json")).unwrap();
         let mut store = MemStore::default();
         let take = |store: &mut MemStore, name: &str| {
             let sources = [Source::Dir(d.join("out/feeds").join(name))];
             let mut remote = Layered { sources: &sources, errors: Vec::new() };
-            tuf::update::update(&mut remote, store, &root, now, &mut |_| {})
+            tuf::update::update(&mut remote, store, &root, now, Some("x86_64"), &mut |_| {})
                 .map(|o| (o.release, o.versions))
                 .map_err(|e| e.to_string())
         };
@@ -1392,7 +1685,7 @@ mod tests {
         let e = take(&mut MemStore::default(), "keys").unwrap_err();
         assert!(e.contains("timestamp: 0 valid signatures of the 1"), "{e}");
         let e = take(&mut MemStore::default(), "tampered").unwrap_err();
-        assert!(e.contains(": refused: boot/kernel: SHA-256 "), "{e}");
+        assert!(e.contains(": refused: x86_64/boot/kernel: SHA-256 "), "{e}");
         assert_eq!(take(&mut store, "ahead").unwrap().1, [1, 3, 3, 3]);
         let e = take(&mut store, "behind").unwrap_err();
         assert!(e.contains("targets: version 1 below the trusted 3: a rollback"), "{e}");
@@ -1400,7 +1693,8 @@ mod tests {
         for name in ["otherkey", "floor"] {
             assert_eq!(take(&mut MemStore::default(), name).unwrap().0.number, 4);
         }
-        let m = |name: &str| read(&d.join("out/trees").join(name).join("boot/gala.manifest"));
+        let m =
+            |name: &str| read(&d.join("out/trees").join(name).join("x86_64/boot/gala.manifest"));
         let (key, _) = trust::release_key().unwrap();
         assert!(crate::manifest::verify(&m("otherkey").unwrap(), &key.pk).is_err());
         let floor = m("floor").unwrap();
@@ -1670,6 +1964,21 @@ mod tests {
         for f in ["1.root.json", "2.root.json", "3.targets.json", "4.snapshot.json"] {
             assert!(bucket.join(f).exists(), "{f}");
         }
+        // The first release of both machines over releases of one tree
+        // (the live feed's move): x86-64's kernel is the same file, one
+        // blob; aarch64's two are new.
+        let both = d.join("both");
+        for arch in ["x86_64", "aarch64"] {
+            fs::create_dir_all(both.join(arch).join("boot")).unwrap();
+            let kernel: &[u8] = if arch == "x86_64" { b"kernel 2" } else { b"kernel 2 arm" };
+            fs::write(both.join(arch).join("boot/kernel"), kernel).unwrap();
+            fs::write(both.join(arch).join("boot/ntdll.dll"), format!("ntdll {arch}")).unwrap();
+            fs::write(both.join(arch).join(MANIFEST), format!("manifest {arch}")).unwrap();
+        }
+        let r = step(t, &|w| publish(&k, &both, w, None, None, t, Manifest::Unchecked));
+        assert!(r.contains("targets 4: release 3 (floor 1), 9 files"), "{r}");
+        assert!(r.contains("\naarch64: 3 files") && r.contains("\nx86_64: 3 files"), "{r}");
+        assert_eq!(fs::read_dir(bucket.join("blobs/sha256")).unwrap().count(), 8);
 
         // A run that pulled from somewhere else (an empty feed) must not
         // overwrite the bucket's root 1.

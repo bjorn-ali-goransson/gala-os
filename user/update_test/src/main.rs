@@ -8,7 +8,8 @@
 //! the rollback floor).
 //!
 //! The image runs release 3 with floor 3 (trust::SCENARIO_SIGNING); the
-//! feeds offer release 4. Modes (the argument), each its own scenario
+//! feeds offer release 4, every release carrying both machines' trees
+//! (x86-64's and aarch64's, each under its directory). Modes (the argument), each its own scenario
 //! (`update_refused_<mode>`), each with its own store
 //! (`C:\update\<mode>`):
 //!
@@ -48,9 +49,17 @@
 //! release later (release 3, floor 3, `release-tree --feed` again).
 //!
 //! - `image`: `gala system update check` with nothing given (the root and
-//!   feed the image ships, the default store) finds release 2 current;
-//!   `apply` from `next` fetches release 3 and the kernel stages it (no
-//!   `handover=`: it stays staged).
+//!   feed the image ships, the default store) finds release 2 current,
+//!   fetching this machine's files alone (`<arch>/`, none of the other
+//!   machine's); `apply` from `no-<arch>` (release 3 without this
+//!   machine's tree) is refused, nothing staged; `apply` from `next`
+//!   fetches release 3 and the kernel stages it (no `handover=`: it stays
+//!   staged).
+//!
+//! Both release image modes run on x86-64 and, as the aarch64 twins
+//! `arm_update_release_image` and `arm_update_release_image_handover`, on
+//! aarch64 (this program's ARM64 build): each machine takes its own
+//! files of the same releases.
 //! - `image_after` (run after `gala system update apply` from `next`
 //!   handed the machine over to release 3 and committed it): release 3
 //!   runs, by the update, in kernel generation 1; the boot files are
@@ -138,6 +147,9 @@ const INVALID_HANDLE: Handle = -1isize as Handle;
 /// The feeds' host (xtask serve-page, forwarded by QEMU).
 const FEEDS: &str = "http://10.0.2.100/";
 const ROOT: &str = "C:\\Windows\\System32\\gala\\update-root.json";
+/// This machine's directory in a release, and the other machine's.
+const ARCH: &[u8] = if cfg!(target_arch = "aarch64") { b"aarch64" } else { b"x86_64" };
+const OTHER: &[u8] = if cfg!(target_arch = "aarch64") { b"x86_64" } else { b"aarch64" };
 
 fn out(text: &[u8]) {
     let mut written = 0;
@@ -407,7 +419,7 @@ fn run(case: &[u8]) -> Result<(), u32> {
     let (feed, refusal, files_kept): (&[u8], &[u8], u32) = match case {
         b"expired" => (b"expired", b"timestamp: expired at", 0),
         b"keys" => (b"keys", b"timestamp: 0 valid signatures of the 1 its keys must give", 0),
-        b"tampered" => (b"tampered", b": refused: boot/kernel: SHA-256 ", 1),
+        b"tampered" => (b"tampered", b": refused: x86_64/boot/kernel: SHA-256 ", 1),
         b"rollback" => {
             let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
             let url = concat(&mut a, &[FEEDS.as_bytes(), b"ahead/"]);
@@ -523,9 +535,36 @@ fn image(c: &mut Checks, before: &[u64; 11]) -> Result<(), u32> {
         o.has(b"release 2 runs; the feed's latest is release 2 (floor 2): nothing newer"),
         b"release 2 is the feed's latest: current",
     )?;
+    let mut b1 = [0u8; 128];
+    c.ok(
+        o.has(concat(&mut b1, &[b"for ", ARCH, b"'s files"])),
+        b"it checks for this machine's files",
+    )?;
+    c.ok(
+        o.has(concat(&mut b1, &[b"are this machine's, under ", ARCH, b"/"])),
+        b"it takes this machine's files of the release",
+    )?;
+    c.ok(o.has(concat(&mut b1, &[ARCH, b"/boot/kernel: "])), b"this machine's kernel is fetched")?;
+    c.ok(!o.has(concat(&mut b1, &[OTHER, b"/"])), b"none of the other machine's files is")?;
     let s = status();
     c.ok(s[4] == 0 && s[0] == 2, b"a check stages nothing")?;
     say(&[b"image: release 2 runs and is current (the root and feed it ships)"]);
+    // Release 3 without this machine's tree: refused (in a store of its
+    // own: its metadata, which checked out, is kept there).
+    let (mut a, mut b2) = ([0u8; 128], [0u8; 128]);
+    let url = concat(&mut a, &[FEEDS.as_bytes(), b"no-", ARCH, b"/"]);
+    let (code, o) = gala(&[b"apply", b"--feed", url, b"--store", b"C:\\update\\lacking"]);
+    c.ok(code == 4, b"gala exits 4: refused")?;
+    c.ok(
+        o.has(concat(&mut b2, &[b"gala: update refused: release 3 has no files for ", ARCH])),
+        b"it says the release has nothing for this machine",
+    )?;
+    c.ok(o.has(concat(&mut b1, &[b"it carries ", OTHER, b"'s"])), b"and what it carries")?;
+    c.ok(o.has(b"nothing is staged"), b"it says nothing is staged")?;
+    let s = status();
+    c.ok(s[4] == 0 && s[0] == 2 && s[6] == before[6], b"nothing is staged or changed")?;
+    c.ok(files_in(b"C:\\update\\lacking\\blobs") == 0, b"none of its files is fetched")?;
+    say(&[b"image: a release lacking this machine is refused, nothing staged"]);
     let mut a = [0u8; 128];
     let url = concat(&mut a, &[FEEDS.as_bytes(), b"next/"]);
     let (code, o) = gala(&[b"apply", b"--feed", url]);

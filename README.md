@@ -375,10 +375,11 @@ swapping DLLs and the kernel into a snapshot (at your own risk)",
 
 Ready-made images of main's latest green build (the desktop demo; only
 the latest is kept), with their SHA-256 and the commit they came from.
-The x86_64 ones are the update feed's latest release, made with each
-release from the tree the feed publishes: gala installed from them updates
-from `https://updates.gala-os.com` (`gala system update`). The aarch64 one
-is rebuilt nightly and is no feed release yet.
+All of them are the update feed's latest release, made with each release
+from the trees the feed publishes (one release carries both machines'
+trees under one number): gala installed from them updates from
+`https://updates.gala-os.com` (`gala system update`), each machine taking
+its own architecture's files.
 
 - x86_64 (BIOS and UEFI; also for a USB stick):
   https://updates.gala-os.com/images/latest/gala-x86_64.iso

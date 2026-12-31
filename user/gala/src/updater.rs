@@ -6,8 +6,9 @@
 //!
 //! - check: the feed's metadata checked from the trusted root (the
 //!   store's, else the one the image ships) and a newer release's files
-//!   fetched, each checked before it is kept. Nothing is given to the
-//!   kernel.
+//!   fetched, each checked before it is kept: this machine's alone (the
+//!   native machine's tree, `tuf::arch`: `x86_64/` or `aarch64/`), and a
+//!   release with none for it refused. Nothing is given to the kernel.
 //! - apply (an administrator only): check, then the newer release's
 //!   manifest and kernel given to the kernel (UPDATE_STAGE: it checks the
 //!   manifest with the release key built into it, the rollback floor, and
@@ -39,6 +40,9 @@ use super::{Args, EXIT_FAILED, EXIT_NEEDS_ADMIN, EXIT_NOT_SUPPORTED, out, write_
 unsafe extern "system" {
     fn GetSystemTimeAsFileTime(time: *mut u64);
     fn Sleep(ms: u32);
+    fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn IsWow64Process2(process: *mut core::ffi::c_void, machine: *mut u16, native: *mut u16)
+    -> i32;
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -148,6 +152,20 @@ fn now() -> i64 {
     (t / 10_000_000) as i64 - 11_644_473_600
 }
 
+/// The machine whose release this is (`gala::update::arch_of_machine`):
+/// the native machine, which is the kernel's, whatever this build of
+/// gala.exe is (an x64 build on ARM64 updates ARM64's kernel).
+fn machine() -> Result<&'static str, String> {
+    let (mut process, mut native) = (0u16, 0u16);
+    // SAFETY: the pseudo-handle of this process and our outputs.
+    let ok = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) };
+    if ok == 0 {
+        return Err("IsWow64Process2 failed: the native machine is not known".into());
+    }
+    up::arch_of_machine(native)
+        .ok_or_else(|| format!("the native machine {native:#06x} is one gala has no releases for"))
+}
+
 /// C: through galapkg's host (kernel32).
 struct Disk(super::pkg::Win32);
 
@@ -215,17 +233,28 @@ struct Run {
     store: String,
     root: Vec<u8>,
     feed: Feed,
+    /// This machine's directory in a release (`tuf::arch`).
+    arch: &'static str,
 }
 
 impl Run {
     /// The feed checked into the store; what it found.
     fn check(&mut self) -> Result<up::tuf::update::Outcome, u32> {
-        step(&format!("checking {} (store {})", self.feed.base, self.store));
+        step(&format!(
+            "checking {} (store {}) for {}'s files",
+            self.feed.base, self.store, self.arch
+        ));
         let mut lines = Vec::new();
-        let r =
-            up::check(&mut self.disk, &self.store, &mut self.feed, &self.root, now(), &mut |e| {
-                lines.push(format!("{e}"))
-            });
+        let arch = self.arch;
+        let r = up::check(
+            &mut self.disk,
+            &self.store,
+            &mut self.feed,
+            &self.root,
+            now(),
+            arch,
+            &mut |e| lines.push(format!("{e}")),
+        );
         for l in &lines {
             step(l);
         }
@@ -267,7 +296,11 @@ pub fn run(a: &Args, p: &gala::commands::Parsed) -> u32 {
         return failed(&format!("no trusted root at {root_path}"));
     };
     let store = text("store").unwrap_or(up::STORE.into());
-    let mut run = Run { disk, store, root, feed: Feed { base, last: String::new() } };
+    let arch = match machine() {
+        Ok(a) => a,
+        Err(e) => return failed(&e),
+    };
+    let mut run = Run { disk, store, root, feed: Feed { base, last: String::new() }, arch };
     let outcome = match run.check() {
         Ok(o) => o,
         Err(code) => return code,
@@ -456,6 +489,10 @@ fn show(k: &Status, disk: &mut Disk, store: &str) -> u32 {
         ));
     } else {
         out("disk: none keeps a rollback floor\r\n");
+    }
+    match machine() {
+        Ok(a) => out(&format!("machine: {a} (its files of a release are under {a}/)\r\n")),
+        Err(e) => out(&format!("machine: {e}\r\n")),
     }
     let handover = if k.flags & HANDOVER_OFFERED != 0 { "taken" } else { "not taken (R9)" };
     out(&format!("kernel generation {}; handover requests {handover}\r\n", k.generation));

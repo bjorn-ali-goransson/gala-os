@@ -302,7 +302,7 @@ has a section under "Open items".
 | R5 | Deterministic simulation in gala-um | done | `cargo xtask sim-test`; one refinement open |
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
-| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); the x86_64 downloads are the feed's latest release; a periodic run and Secure Boot next |
+| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
 | R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
@@ -9108,20 +9108,39 @@ and an update's floor raised only after the updater's self-check
    (TUF's refusals), `_otherkey`, `_floor` (the kernel's), each refused
    with nothing staged or changed; `update_staged` (no handover on that
    boot: it stays staged); `update_handover` (taken, carried, checked,
-   committed). Done, the downloadable images are the feed's latest
-   release: release.yml's publish makes `gala-x86_64.iso` and
-   `gala-report.iso` from the very tree it publishes (`cargo xtask iso
-   --release-tree`, ARCHITECTURE "The update feed"): the tree's kernel
-   and system files byte for byte (xtask checks the sealed configs
-   against each other), the release's number signed with the release
-   key, the feed's root and `https://updates.gala-os.com` shipped, and
-   the tree itself as `C:\gala\release.tar`, so a machine installed
-   from the stick runs that release and finds itself current on the
-   feed from its first boot. Scenarios `update_release_image` (an image
-   made so from a local feed's release finds itself current with the
-   root and URL it ships, then stages the next release once the feed
-   has it) and `update_release_image_handover` (hands over to that
-   whole release tree and commits it). Next:
+   committed). Done, one release for both machines (the owner: one
+   release number, so the same gala on both, one signing step, one
+   rollback floor): release.yml builds x86_64's and aarch64's trees
+   from the same commit against the same pulled feed and `feed publish`
+   publishes them as one release, each tree's manifest verified with
+   the release key and all of the same number, floor and key; the
+   targets list each machine's files under its directory (`x86_64/`,
+   `aarch64/`) and the machines in `custom.architectures`, and
+   x86_64's files again at their own paths for the updaters from before
+   (`tuf::arch`, ARCHITECTURE "The update feed"); the updater takes its
+   own machine's files (the native machine, IsWow64Process2), logs
+   which, and refuses a release with none for it (`release N has no
+   files for aarch64: it carries x86_64's`), nothing staged; `feed
+   check` reports and checks each machine's files. Done, the
+   downloadable images are the feed's latest release: release.yml's
+   publish makes `gala-x86_64.iso` and `gala-report.iso` from x86_64's
+   tree and `gala-aarch64.iso` from aarch64's, the very trees it
+   publishes (`cargo xtask iso --release-tree`): the tree's kernel and
+   system files byte for byte (xtask checks the sealed configs against
+   each other), the release's number signed with the release key, the
+   feed's root and `https://updates.gala-os.com` shipped, and the tree
+   itself as `C:\gala\release.tar`, so a machine installed from the
+   stick runs that release and finds itself current on the feed from
+   its first boot; images.yml builds the page bundle alone. Scenarios
+   `update_release_image` and its aarch64 twin
+   `arm_update_release_image` (an image made so from a local feed of
+   two-machine releases finds itself current with the root and URL it
+   ships, fetching its own machine's files alone, refuses a release
+   lacking its machine, then stages the next release once the feed has
+   it), `update_release_image_handover` and
+   `arm_update_release_image_handover` (hands over to that whole release
+   tree of its machine and commits it); the `update_*` scenarios' feeds
+   carry both machines' trees too. Next:
    - Run it by itself: a service that runs `gala system update apply`
      as SYSTEM every 6 hours (and at boot), once R9 carries a running
      desktop across a handover (R9 "Next" 2) and real machines take
@@ -9131,10 +9150,15 @@ and an update's floor raised only after the updater's self-check
      user-mode half (R9 "Next" 7), and until then a cold boot runs the
      installed release again (which is why a commit keeps the floor at
      or below the boot files' release).
-   - aarch64's releases on the feed (the owner: a feed of its own, or
-     both machines' trees in one release): the feed publishes x86-64's
-     only, so `gala-aarch64.iso` (images.yml) is still release 1 of its
-     build's own key and ships no updater configuration.
+   - The x86_64 files listed a second time at their own paths (beside
+     `x86_64/`) are for the updaters from before per-architecture
+     releases, which take `boot/kernel` and fetch every file listed
+     (aarch64's too: about 26 MB the first time, its changed files at
+     each release after). An update swaps the
+     kernel alone, so those machines keep that gala.exe until the
+     user-mode half (R9 "Next" 7) brings them a new one; once it has,
+     a release can stop listing them (a change of `tuf::arch::listing`
+     and `check`).
    - The running release counted as held: a machine installed from
      the image downloads its own release's files (about 26 MB) into the
      store on its first `check`, because the client fetches every file
@@ -10693,11 +10717,10 @@ volume instead).
       `installer_modules`), so `gala setup` has a release to copy;
       aarch64's is `release-tree --arch aarch64` (the aarch64 kernel,
       the DLLs' ARM64 builds, `EFI/BOOT/BOOTAA64.EFI`, `net=dhcp
-      display=virtio`). The downloadable x86_64 images carry the update
-      feed's latest release, the tree release.yml published (`iso
-      --release-tree`, R8), so an installed gala updates from the feed.
-      Open: the update feed publishes x64's release only (`release.yml`),
-      so an installed aarch64 gala has no feed to update from.
+      display=virtio`). The downloadable images, x86_64's and
+      aarch64's, carry the update feed's latest release, the tree of
+      their machine release.yml published (`iso --release-tree`, R8), so
+      an installed gala updates from the feed.
    b. Done: a way to start it from the desktop. The start menu's
       "Install gala" tile (on an image with the release) asks UAC, then
       opens the graphical installer elevated (pick a disk, type ERASE;
@@ -10857,7 +10880,7 @@ ledger and the whole log; no serial numbers or MAC addresses), in
 stages, so a boot that stops leaves what it gathered; scenarios
 `hwreport_uefi` and `hwreport_bios` boot it as a USB stick behind xHCI
 and read the report back. It is a download of its own, `gala-report.iso`,
-built nightly by `images.yml` beside the other images (WORKFLOW
+made by release.yml with every release beside the other images (WORKFLOW
 "Downloadable images") and offered on the website with its steps; the
 downloadable system images carry no report partition and never write
 to their stick. Not yet run on a physical machine. The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
