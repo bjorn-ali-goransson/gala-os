@@ -74,6 +74,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
 micro/                  gala micro: a kernel of its own for a microcontroller (docs/GALA_MICRO.md) [unsafe allowed in src/board]
+galavm/                 gala's own virtual machine program (KVM, Windows Hypervisor Platform)
 kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
 kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
 kernel/x64thumb/        x86-64 to Thumb-2 translation for gala micro ("gala micro's translator")
@@ -514,8 +515,9 @@ faults, its exit).
 
 ROADMAP HV. `galavm/` is a host program that boots gala's kernel in a
 virtual machine of its own: on KVM on Linux and on Windows Hypervisor
-Platform on Windows (`galavm.exe`; `gala.exe` later). It is the bootloader and the machine at
-once:
+Platform (WHP) on Windows (`galavm.exe`; `gala.exe` later). It is the
+bootloader and the machine at once (its options are listed at the top of
+`main.rs`):
 
 - **The image**: an image tree as `make_iso` stages it: a scenario's
   (`Output::ScenarioTree`, its ISO's files, test programs included) or a
@@ -525,7 +527,15 @@ once:
   `module_string`); with `hash_mismatch_panic: yes` every file's
   BLAKE2B (`blake2b.rs`, RFC 7693) must match the `#<digest>` after its
   path, or galavm refuses to boot, as Limine refuses: the chain of
-  trust (R8) starts at galavm as it does at Limine.
+  trust (R8) starts at galavm as it does at Limine. `--append <options>`
+  adds options at the end of the `cmdline`.
+- **Loading** (`boot::load`, `config::Source`): the files' sizes say
+  where each module goes in guest RAM, on pages of its own. So
+  `read_modules` reads them straight to their places, several at a time,
+  with at most a thread for each of the host's processors, the largest
+  file first. A file is read 256 KiB at a time (`PIECE`) and each piece
+  digested while it is in the processor's cache, because the digests are
+  what takes the time.
 - **The handoff** (`boot.rs`): the Limine protocol's x86-64 entry state
   at base revision 6, built into guest RAM. The kernel's PT_LOAD
   segments at their virtual addresses from a 2 MiB-aligned physical
@@ -535,71 +545,288 @@ once:
   0xffff_8000_0000_0000 over all physical memory to the top of RAM (at
   least 4 GiB, so the hole's devices are in it), 2 MiB pages, not
   executable; Limine's GDT (64-bit code 0x28, data 0x30); a 64 KiB stack
-  whose return address is 0; interrupts off. galavm finds the base
-  revision tag and each request by their magic numbers (8-byte aligned,
-  as the protocol says) and answers bootloader info, firmware type
-  (BIOS), command line, HHDM, memory map, executable address and file,
-  modules, date at boot, MP (the BSP alone), RSDP and, on a machine
-  with a screen, the framebuffer (without one it goes unanswered), and
-  SMBIOS (`smbios.rs`: BIOS, system, the memory array and its one device
-  of all the memory, at 0xf0000, reserved but mapped); the EFI system
-  table and memory map (it is no UEFI firmware) go unanswered (named in
-  galavm's log). Every pointer in a
-  response is an HHDM address.
+  for each processor, whose return address is 0; interrupts off. galavm
+  finds the base revision tag and each request by their magic numbers
+  (8-byte aligned, as the protocol says) and answers bootloader info,
+  firmware type (BIOS), command line, HHDM, memory map, executable
+  address and file, modules, date at boot, MP (every processor of
+  `--cpus`), RSDP and, on a machine with a screen, the framebuffer
+  (without one it goes unanswered), and SMBIOS (`smbios.rs`: BIOS,
+  system, the memory array and its one device of all the memory, at
+  0xf0000, reserved but mapped); the EFI system table and memory map (it
+  is no UEFI firmware) go unanswered (galavm's log has their ids). Every
+  pointer in a response is an HHDM address.
 - **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
   starts its APs from is there), the legacy area reserved, galavm's
-  pages (tables, GDT, stack, responses) bootloader-reclaimable, the ACPI
-  tables ACPI-reclaimable, the kernel's image executable-and-modules,
-  its file and the modules bootloader-reclaimable (as Limine has files
-  whose hashes it checks: the kernel keeps what it uses and takes the
-  rest back), the rest usable; RAM over 3 GiB continues at
-  4 GiB (`memory.rs`).
+  pages (tables, GDT, stacks, responses) bootloader-reclaimable, the
+  ACPI tables ACPI-reclaimable, the kernel's image
+  executable-and-modules, its file and the modules
+  bootloader-reclaimable (as Limine has files whose hashes it checks: the
+  kernel keeps what it uses and takes the rest back), the rest usable; RAM (`--memory <MiB>`, 2048
+  if not given) over 3 GiB continues at 4 GiB (`memory.rs`). The hole
+  between has the devices: the screen at 3 GiB, the PCI devices'
+  registers from 0xe000_0000, the local APICs at 0xfee0_0000. Invariant:
+  once the machine runs, nothing in galavm borrows guest RAM, because
+  the guest's processors write it meanwhile: `Ram` copies it out and in,
+  and an aligned word (a page table's entry, `goto_address`) is one
+  atomic load (`read_u64`).
 - **ACPI** (`acpi.rs`): an RSDP (revision 2), an XSDT, a MADT with one
   local APIC per processor and a FADT whose PM timer is port 0x608, 32
   bits. No DSDT: the kernel loads no AML there (`acpi: no DSDT or SSDT:
-  no AML`; "ACPI in the kernel"). Host tests parse them with the
-  kernel's own `boot::acpi`.
-- **The ports** (`devices.rs`): COM1 (the kernel's log, to galavm's
-  standard output; the line status always ready), QEMU's isa-debug-exit
-  (0xf4: galavm exits with `(code << 1) | 1`, as QEMU, so a scenario is
-  judged the same way on both), the debug console (0xe9, the event
-  stream, to a file with `--events`), the boot phase port (0x403,
-  OBSERVABILITY "Early boot", to a file with `--phases`), the PM timer (the host's
-  monotonic clock at 3.579545 MHz), the CMOS clock (UTC, BCD), PCI
-  configuration (no devices). Every other port reads all ones, as an
-  empty bus does (on a machine without a screen the i8042 too, which
-  then reads as absent), and its first access
-  is logged (`galavm: port 0x..: a read of N byte(s) to a port galavm
-  does not model`), and so is any MMIO access outside RAM.
-- **The backends**: `kvm.rs` (rust-vmm's `kvm-ioctls`) makes the VM, its
-  in-kernel interrupt controller (each processor's local APIC: the
-  kernel's timer and IPIs; HLT stays in KVM), the RAM slots and the
-  BSP in the entry state, then runs it: port I/O to `devices`, a triple
-  fault, a failed entry or an exit it does not handle ends galavm with
-  the processor's registers on its log. gala's drivers poll, so no
-  I/O APIC or PIC is modelled. `whp.rs` (Windows, ROADMAP HV step 2)
-  does the same on the Windows Hypervisor Platform: `WinHvPlatform.dll`
-  is loaded from System32 at run time (an import would keep galavm.exe
-  from starting where the feature is off; this way it names the
-  feature), the partition gets one processor and x2APIC emulation, RAM
-  is mapped read/write/execute and the BSP set to the entry state
-  through `WHvSetVirtualProcessorRegisters` (segment attributes from
-  `whpbits.rs`). WHP leaves the port instruction to the program:
-  `portio.rs` performs it (IN/OUT on RAX, INS/OUTS through the guest's
-  page tables, REP on RCX, DF backwards, an exit port stopping a
-  string where it is) and galavm moves RIP past it by the exit's
-  instruction length. Invariant: only the registers the instruction
-  writes are written back (`portio::written`), and a string
-  instruction's RCX, RSI and RDI are read from the processor: the exit
-  reports them as 0 for a plain IN or OUT. A HLT exit with interrupts on runs the processor
-  again (the hypervisor's APIC wakes it); with them off, or an access
-  outside RAM (no MMIO emulation yet), a triple fault or an exit it
-  does not handle, galavm ends with the registers.
+  no AML`; "ACPI in the kernel"). No MCFG either: PCI configuration goes
+  through the ports. Host tests parse them with the kernel's own
+  `boot::acpi`.
+- **The ports** (`devices.rs`): COM1 (0x3f8, the kernel's log, to
+  galavm's standard output), QEMU's isa-debug-exit (0xf4: galavm exits
+  with `(code << 1) | 1`, as QEMU, so a scenario is judged the same way
+  on both), the debug console (0xe9, the event stream, to a file with
+  `--events`), the boot phase port (0x403, OBSERVABILITY "Early boot",
+  to a file with `--phases`), the PM timer (the host's monotonic clock
+  at 3.579545 MHz), the CMOS clock (UTC, BCD), POST codes (0x80,
+  ignored), the i8042 on a machine with a screen ("Input" below; its
+  reset command ends the machine with status 0) and PCI configuration
+  (0xcf8, 0xcfc; all ones on a machine without a PCI device). Every
+  other port reads all ones, as an empty bus does (without a screen the
+  i8042 too, which then reads as absent), and its first read and its
+  first write are logged (`galavm: port 0x..: a read of N byte(s) to a
+  port galavm does not model`).
+  - **The UART** at COM1 is a 16750 (Texas Instruments' TL16C750 data
+    sheet) that only sends: its transmitter is always empty, and nothing
+    comes in. A driver that turns on the 64-byte FIFO, with the divisor
+    latch open, gets it; to any other it is a 16550. The kernel's does
+    (`arch::x86_64::serial`): up to 64 bytes of its log go out in one
+    `rep outsb`, which is one exit, and it reads the line status once
+    for every 64.
+  - **Standard output** (`output.rs`): the kernel's log and galavm's own
+    `galavm:` lines go into one row, which a thread writes out: the
+    guest's processor stands still while its port access is served, and
+    a console window is slow to write to. Once 1 MiB waits (`LIMIT`),
+    whoever adds to the row waits too. galavm empties the row before it
+    exits; one that is killed loses what was in it.
+- **The backends**: each maps the RAM, the devices' registers and the
+  screen into the guest, makes the processors and serves what they leave
+  the guest for. A triple fault, a failed entry or an exit it does not
+  handle ends the machine, with the processor's registers in galavm's
+  log.
+  - **KVM** (`kvm.rs`, rust-vmm's `kvm-ioctls`): KVM's in-kernel
+    interrupt controller has the local APICs (the kernel's timer and
+    IPIs), and HLT stays in KVM. A port access or a write to a device
+    comes out as an address and bytes. CPUID is what KVM supports; leaf
+    1 says how many processors there are and which this is, leaves 0xB
+    and 0x1F that each is a core with one thread, all in one package. An
+    access where there is neither RAM nor a device reads all ones or is
+    ignored, and is logged each time.
+  - **WHP** (`whp.rs`, ROADMAP HV step 2): `WinHvPlatform.dll` is loaded
+    from System32 at run time (an import would keep galavm.exe from
+    starting where the feature is off; this way it names the feature, as
+    `galavm --probe` does). The hypervisor emulates the local APICs, in
+    x2APIC mode. A HLT exit with interrupts on runs the processor again
+    (the hypervisor's APIC wakes it). With them off (a panic's halt) the
+    processor rests 10 ms before it is run again, and when every
+    processor that has started is halted like that, the machine ends
+    (`halted with interrupts off`). An access where there is neither RAM
+    nor a device ends it as well. Invariant: a register's value lies on
+    16 bytes (`Aligned`), as Microsoft's header has it and windows-sys's
+    declaration does not: the DLL copies it with aligned moves.
+  - **Port instructions on WHP** (`portio.rs`): WHP leaves the
+    instruction to the program. `portio::emulate` performs it (IN/OUT on
+    RAX, INS/OUTS through the guest's page tables, REP on RCX, DF
+    backwards, an exit port stopping a string where it is; a `rep outsb`
+    to the serial port, the debug console or the phase port a page at a
+    time) and galavm moves RIP past it by the exit's instruction length.
+    Invariant: only the registers the instruction writes are written
+    back (`portio::written`), and a string instruction's RCX, RSI and
+    RDI are read from the processor: the exit reports them as 0 for a
+    plain IN or OUT.
+  - **CPUID on WHP** (`whpbits::cpuid`): Windows does not tell a guest
+    that there is a hypervisor, which one, or the rates of its clocks.
+    So three leaves exit to galavm (`CPUID_LEAVES`): 1, with the bit
+    that there is one; 0x40000000, with the name `galavmgalavm`, by
+    which the kernel knows that the boot phase port is there
+    (`arch::bootphase`); and 0x40000010, with the rates of the TSC and
+    the APIC timer in kHz, as VMware and QEMU on KVM give them, which
+    the kernel then need only check (`clockcal::confirms`).
+  - **Memory ahead of the guest on WHP** (`Filler`): a page that the
+    guest is the first to touch costs an exit to Windows, which finds,
+    clears and maps it. So a thread gives the partition all of its RAM
+    (`WHvAdviseGpaRange`, 64 MiB at a time) while the guest already
+    boots, and the host has given up the whole of `--memory` soon after
+    the start. If Windows refuses a step, the rest comes page by page.
+    The end of a run says how much was given and in what time; the pages
+    that the guest touched first are among its nested page faults ("What
+    a run says"). On KVM every page comes when it is touched.
+- **Processors** (`processors.rs`; `--cpus <n>`, at most 64, the
+  kernel's `MAX_CPUS`): each runs on a host thread of its own, and its
+  number is its APIC id.
+  - **How many**: without the option half of the host's, so that the
+    host stays usable and a processor that holds one of the kernel's
+    locks keeps running; 8 at most, since more make even a browser's
+    start slower.
+  - **Starting**: the first enters the kernel at once. The others are
+    parked as Limine parks them: each one's thread looks at the
+    `goto_address` of its structure in the MP response, with waits of 10
+    ms at most, until the kernel has written where to go. Only then does
+    it enter the guest, there, on a stack of its own and with RDI at the
+    structure. Invariants: all are made before the first runs, since an
+    IPI to one that is not there is lost; and each enters runnable, not
+    waiting for the startup IPI that a PC's begin with
+    (`KVM_MP_STATE_RUNNABLE`, `WHvRegisterInternalActivityState`).
+  - **The ports** are one processor's at a time (`Shared::ports`, a
+    lock): those that log or send events at the same time wait for each
+    other.
+  - **The end** (`Shared::end`): the first to end the machine says how
+    it ended, and with several processors a failure names its own. The
+    others are made to leave the guest (KVM: a signal to the thread;
+    WHP: `WHvCancelRunVirtualProcessor`), every millisecond until their
+    threads have returned, since that does nothing to one just about to
+    enter.
+- **The PCI bus** (`pci.rs`): a machine with a disk or a network card
+  has bus 0, reached through configuration mechanism #1: the host bridge
+  is its device 0, then come the disks in the order of the options, the
+  card last. A device has one 32-bit memory BAR, placed as a PC's
+  firmware would, which stays there (a guest that moves it is logged),
+  and no interrupt, neither a pin nor MSI; the MADT names no I/O APIC.
+  gala's drivers poll.
+- **A device's registers** (`mmio.rs`): host memory mapped read-only
+  into the guest (`KVM_MEM_READONLY`, `WHvMapGpaRangeFlagRead`), so a
+  driver that polls reads them without an exit. A write comes out, and
+  the device then changes what is read. KVM hands over the bytes
+  written. WHP gives the address and the instruction's bytes (or none:
+  they are then read at RIP through the guest's page tables), and
+  `mmio::store` decodes a MOV of a register or an immediate (88, 89, C6,
+  C7 and their prefixes), which is what a volatile write is compiled to.
+  Any other instruction that writes there ends the machine.
+- **Virtio devices** (`virtio.rs`): the modern PCI interface alone
+  (virtio 1.2), which the kernel's `arch::virtio` drives: the registers
+  a driver starts a device with, and split queues of up to 256 entries.
+  What the device is, a disk or a network card, is its `Backend`. A
+  thread of the device's serves its queues, so the processor that asked
+  goes on at once; after the last request the thread looks for another
+  for 50 us (`LINGER`) before it sleeps. Meanwhile the used ring says
+  that no notification is needed, but gala's drivers do not read that:
+  each of their notifications is an exit. A driver that accepts features
+  that were not offered, or not VIRTIO_F_VERSION_1, is refused and
+  logged. Invariant: once `Backend::stop` has returned (the driver reset
+  the device, or the machine ended), nothing of the device touches guest
+  memory.
+- **Disks** (`disk.rs`; `--disk <file>`, once for each): virtio-blk, the
+  sectors a file of the host's byte for byte, so whatever reads a raw
+  image reads it. A file that is not there is made, of 64 GiB or
+  `--disk-size <GiB>`, and takes only the room that is written; one that
+  is there keeps its size. One machine at a time has a disk that it can
+  write (the file is opened unshared on Windows, locked on Linux); where
+  galavm may not write the file, the disk is read-only. A write is
+  answered once the host's file system has it, a flush once it is on the
+  host's disk (`File::sync_data`): what was answered survives the end of
+  the guest and of galavm, and what was flushed also a crash of the
+  host. The file's failures are I/O errors to the guest, and the
+  first 8 are logged. `--append persist` keeps C: on it ("Disk").
+- **The network** (`net/`; `--net internet|lan`): a virtio-net card on a
+  network of its own, and the router that joins that to the host's
+  (`net/nat.rs`). The router is a part of galavm: it needs no driver and
+  no rights on the host, whose own sockets carry what the guest sends.
+  Card and router are one thread, woken by those that wait at the
+  sockets. The router stays when the card is reset (a driver that starts
+  it again, a kernel handover), and the connections with it.
+  - **Addresses**: those of QEMU's user network, 10.0.2.0/24: the router
+    at .2, DNS at .3, the guest at .15, which the kernel takes by
+    itself, or from DHCP with `net=dhcp`. DHCP has that one address to
+    give, for a day, and refuses a request for another.
+    `--net-network <a.b.c.0>` is another /24, which the kernel learns of
+    only by DHCP. ARP is answered for the router, DNS and the addresses
+    of `--net-map`, a ping for the first two.
+  - **What the guest reaches**: with `internet` public addresses alone
+    (`public`, after RFC 6890's list of special-purpose ones), because
+    whoever uses the guest's desktop need not be who the host belongs
+    to. A host that has a public address itself is reachable at it.
+    With `lan` also the networks around the host, and the host's own
+    services (its 127.0.0.1) at the router's address. Loopback,
+    multicast and broadcast addresses and the rest of the guest's own
+    network lead nowhere. `--net-map <address>:<port>=<address>:<port>`
+    makes an address and port of the guest's network (the first) stand
+    for one that the host can reach (the second), whatever the reach.
+  - **TCP**: the guest's connection ends at galavm, where `smoltcp`
+    answers for every address, and goes on as one of the host's, which
+    is made first: the guest's SYN waits (`Side::Connecting`) until the
+    host is connected, and only then is it answered. A connection that
+    the host cannot make is refused, as is one that the reach does not
+    allow; one that nobody answers within 21 s (`CONNECT`) stays
+    unanswered. Each way has buffers of 256 KiB (`TO_HOST`, `TO_GUEST`);
+    when they are full, the side that is ahead waits. Each side ends on
+    its own, a connection that breaks is reset, and a guest that
+    acknowledges nothing for 120 s is taken to be gone.
+  - **UDP**: a port of the guest's has one socket of the host's, whoever
+    it writes to, and only those it wrote to can answer. The socket goes
+    when nothing came or went for 120 s. Datagrams to multicast
+    addresses and to any that ends in .255 (taken for a broadcast) go
+    nowhere, without a line in the log. An answer is dropped if it is
+    over 1472 bytes, more than a frame holds, or if over 1024 frames
+    wait for the guest.
+  - **DNS**: queries to .3 go to the host's own servers with either
+    reach: resolv.conf's on Linux, on Windows those of the adapters that
+    are up, the lowest metric first (`net/servers.rs`), looked up again
+    when 5 s old. A query that comes again from the same port goes to
+    the next server. An answer is waited for 10 s (`DNS_IDLE`).
+  - **From outside**: `--net-forward <address>:<port>=<port>` sends the
+    connections and datagrams that come to an address of the host's to a
+    port of the guest's, which sees them come from the router. Port 0
+    takes one that is free, which the log names. An address that cannot
+    be listened at is logged, and the machine runs without it.
+  - **Observability**: `galavm: net:` lines: the host's DNS servers,
+    what the guest may not reach and the connections that failed, with
+    the reason (the first 20 of each), and the counts at the end.
+  - **Limits**: no IPv6 for the guest; of IP only TCP, UDP and pings of
+    the router and DNS; fragments are not put together.
+- **Events and samples**: `--events <file>` keeps the kernel's event
+  stream (port 0xe9; the kernel's `events=` option says of what),
+  unbuffered, so the file has the guest's last word when galavm is
+  killed. With it, `--samples <n>` adds a profiler's samples
+  (`samples.rs`): n times a second every processor is made to leave the
+  guest, and where it was becomes a `sample` event as the kernel's own
+  are (OBSERVABILITY "Event stream"), with up to 16 return addresses in
+  the kernel, for `cargo xtask profile`. That sees code that runs with
+  interrupts off, also on a machine of one processor, where the kernel's
+  sampler has no other to send it an NMI, and the guest does none of the
+  writing. galavm's lines go between two of the guest's, on the guest's
+  clock, whose zero the first event tells (`events.rs`). Invariant: this
+  relies on the kernel's frame pointers and on where the per-processor
+  block has the running thread (`samples::CLIENT`; the kernel asserts
+  that `arch::percpu`'s `CLIENT_OFFSET` is the same).
+- **What a run says** (`galavm:` lines): first where the kernel is, how
+  many modules there are, how long loading took and which requests were
+  answered, then the id of each that was not. At the end, what the
+  machine did:
+  - On WHP a line for each processor that ran and did not fail: `galavm:
+    WHP: processor N: ran X ms, Y ms of it the hypervisor's: <count>
+    <kind> in <time> us, ...; E exits served here in F ms, H of them
+    halts`. The kinds (port I/O, CPUID, halts, page invalidations,
+    nested page faults, ...) are Windows' own count of what it
+    intercepted (`WHvGetVirtualProcessorCounters`), the longest first;
+    the exits served are those that came to galavm. Then, if the
+    memory's thread is done, how much it gave, in what time, and why not
+    all if Windows refused. On KVM there are no such lines.
+  - A line for each disk that the guest used: reads, writes and flushes
+    with their time, failures, how often its thread was woken. One for
+    the network card: frames, connections, datagram ports, bytes, what
+    was not let through or dropped. Both also come when the driver
+    resets the device.
+  - After a failure `galavm: error: <reason>`, on standard error too,
+    and exit status 2.
 - **Tests**: host tests (a synthetic kernel's requests answered, the
   memory map, the page tables walked in software, gala's real kernel's
-  request block when it has been built, the ports, BLAKE2B's vectors);
+  request block when it has been built, the ports, BLAKE2B's vectors,
+  how processors park, fail and end, the stores `mmio` decodes, a
+  driver's side of PCI and the virtio queues, a disk's file, the router
+  against a guest's network stack that loses frames);
   `cargo xtask galavm-test <scenarios>` boots scenarios on KVM and
-  judges them as boot-test does (CI's Linux job).
+  judges them as boot-test does (CI's Linux job runs some). Each has the
+  processors, the memory, the disks and the network that it has under
+  QEMU: a disk scenario its earlier boots and the look at its disks
+  afterwards, a network scenario the client that connects to it and the
+  pages that the host serves. `galavm-test --list` names the scenarios
+  it takes, and why not the others (`not_yet`). `whp.rs` has no
+  automated test: CI's Windows job builds and lints it, but its runner
+  has no hypervisor.
 - **The screen** (`screen.rs`; `--screen <width>x<height>`): 32-bit
   pixels in host memory of their own, mapped at 3 GiB, the start of the
   device hole (framebuffer in the memory map; the direct map covers it),
@@ -616,7 +843,9 @@ once:
 - **The window** (`window.rs`, Windows, `--window`): a thread that
   paints the rectangles that changed, at most 60 times a second; closing
   it ends the machine (status 0) and logs how many looks it took in how
-  many seconds, how many found changes, and the pixels painted.
+  many seconds, how many found changes, and the pixels painted. The
+  program ends there: what the machine did ("What a run says") is not
+  printed, and a disk's request under way is cut off.
   Invariant (`screen::Pace`, the window's and RDP's): a wait between
   looks is `thread::sleep`, 4 ms, or the rest of a picture's 1/60 s. A
   wait with a timeout and a window's timer end on Windows' 15.6 ms clock
@@ -636,9 +865,9 @@ once:
   `mouse_move` and `mouse_button` are QEMU's commands of those names;
   each is answered once the guest has read it, so nothing is paced by
   time.
-- **Input** (`input.rs`; a machine with a screen has it): the i8042
-  gala polls, with a keyboard (scan code set 1) and a wheel mouse
-  behind it. The window and the monitor put events in one queue, in
+- **Input** (`input.rs`; a machine with a screen has it): the i8042 gala
+  polls, with a keyboard (scan code set 1) and a wheel mouse behind it.
+  The window, the monitor and RDP clients put events in one queue, in
   order; they become bytes as the guest reads, so no 16-byte buffer
   overflows. The window's mouse is not captured: a PS/2 mouse says only
   how far it moved, so when the host's pointer comes over the picture
@@ -737,11 +966,16 @@ once:
     phones' networks); IPv4 and IPv6 of the computer itself, no port
     opened on the router (UPnP); no clipboard, sound or files; a broken
     connection needs a new invitation.
-- **Limits**: no Pause key; Windows
-  keeps Alt+Tab, Ctrl+Alt+Del and opens its own Start menu on the
-  Windows key; a scenario
-  without a screen check that boots through UEFI under QEMU boots here
-  with `noscreen`; the kernel and modules must fit below 3 GiB.
+- **Limits**: INIT and a startup IPI do not start a processor that never
+  ran (its thread has not entered the hypervisor), so the kernel cannot
+  start one by itself here ("APs the bootloader missed"); a kernel
+  without an MP request has one processor, though the MADT lists all of
+  `--cpus`; on KVM a machine whose processors are all halted with
+  interrupts off does not end; no firmware, so nothing boots from a
+  disk; no Pause key; Windows keeps Alt+Tab, Ctrl+Alt+Del and opens its
+  own Start menu on the Windows key; a scenario without a screen check
+  that boots through UEFI under QEMU boots here with `noscreen`; the
+  kernel and modules must fit below 3 GiB.
 
 ## The web platform
 
@@ -29448,14 +29682,13 @@ registers lavapipe.
   switch ports); the other card stays on the host's amdgpu, which is
   where Linux's reference results come from. The BAR is resized before
   binding (`resource0_resize` in sysfs: 15 for 32 GiB).
-- **QEMU, not galavm**: galavm's KVM backend has no PCI devices at all
-  (`galavm/src/devices.rs`: configuration reads answer all ones), no
-  VFIO, no MSI routing and no UEFI to run the card's option ROM
-  (`galavm/src/kvm.rs` is memory, processors and port I/O). VFIO could
-  be added to it later (the container, group and device fds, BARs as
-  memory slots, interrupts through irqfd); nothing needs it now. QEMU:
-  q35, OVMF, `-accel kvm -cpu host`, the card on its own PCIe root port
-  (`-device pcie-root-port,id=rp1 -device
+- **QEMU, not galavm**: galavm's PCI bus takes only galavm's own virtio
+  devices (`galavm/src/pci.rs`), and it has no VFIO, no MSI routing and
+  no UEFI to run the card's option ROM. VFIO could be added to it later
+  (the container, group and device fds, BARs as memory slots, interrupts
+  through irqfd); nothing needs it now. QEMU: q35, OVMF, `-accel kvm
+  -cpu host`, the card on its own PCIe root port (`-device
+  pcie-root-port,id=rp1 -device
   vfio-pci,host=<gpu>,bus=rp1,multifunction=on -device
   vfio-pci,host=<audio>,bus=rp1,addr=00.1`), OVMF given a 64-bit MMIO
   window large enough for the 32 GiB BAR (`-fw_cfg

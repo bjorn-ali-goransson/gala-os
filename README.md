@@ -766,6 +766,7 @@ flowchart LR
 | `galavm/` | gala's own virtual machine program (KVM, Windows Hypervisor Platform): the screen in a window, over RDP, or shared with a browser |
 | `tools/share_test/` | the shared screen tried with real browsers |
 | `um/` | gala-um, the NT layer as a Linux process |
+| `galavm/` | galavm, gala's own virtual machine program (KVM on Linux, Windows Hypervisor Platform on Windows) |
 | `xtask/` | the build and test driver (`cargo xtask ...`) and the scenarios |
 | `docker/` | the Docker image for running the tests anywhere |
 | `fonts/`, `vendor/` | the fonts the screen uses; vendored, patched crates (`smoltcp`, `getrandom`) |
