@@ -262,3 +262,36 @@ index 2066f62..7f62bab 100644
  			d.mu.Lock()
  			d.firmwareUp = true
  			d.mu.Unlock()
+diff --git a/internal/devices/cyw43439/cyw43439_test.go b/internal/devices/cyw43439/cyw43439_test.go
+index b845117..fa76a4a 100644
+--- a/internal/devices/cyw43439/cyw43439_test.go
++++ b/internal/devices/cyw43439/cyw43439_test.go
+@@ -184,12 +184,14 @@ func TestBackplaneChipAndFirmware(t *testing.T) {
+ 		b.write32(d, 1, w.addr, w.val, true)
+ 	}
+ 	words := b.transfer(d, cmdWord(false, 1, 0, 2), nil, 2)
+-	if got := uint16(words[1]); got != 0x3439 {
++	if got := uint16(words[1]); got != 43439 {
+ 		t.Fatalf("chip id = %#x", got)
+ 	}
+ 
+ 	// Release the WLAN core so the driver sees "firmware running". The driver
+ 	// reaches these via the backplane window, so drive bpWrite directly.
++	// gala: the firmware runs only with its settings (their length: 4 words).
++	binary.LittleEndian.PutUint32(d.ram[len(d.ram)-4:], 0xfffb0004)
+ 	d.bpWrite(wlanCoreBase+coreIOCtrl, []byte{coreSICFClock})
+ 	d.bpWrite(wlanCoreBase+coreResetCtrl, []byte{0})
+ 	if !d.FirmwareUp() {
+@@ -263,6 +265,12 @@ func TestBTSharedBusReset(t *testing.T) {
+ 	if got := binary.LittleEndian.Uint32(d.bpRead(btRAMBaseReg, 4)); got != btSharedBase {
+ 		t.Fatalf("WLAN_RAM_BASE = %#x", got)
+ 	}
++	// gala: ready once it has power and its patches, not before.
++	if got := binary.LittleEndian.Uint32(d.bpRead(btCtrlReg, 4)); got != 0 {
++		t.Fatalf("BT_CTRL = %#x before the firmware", got)
++	}
++	d.bpWrite(btPower, []byte{3, 0, 0, 0})
++	d.bpWrite(btFwBase, []byte{1, 2, 3, 4})
+ 	if got := binary.LittleEndian.Uint32(d.bpRead(btCtrlReg, 4)); got&(1<<24) == 0 || got&(1<<8) == 0 {
+ 		t.Fatalf("BT_CTRL = %#x, want FW_RDY|BT_AWAKE", got)
+ 	}

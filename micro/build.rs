@@ -108,7 +108,7 @@ fn radio() {
         }
     }
     nvram.push('\0');
-    while nvram.len() % 4 != 0 {
+    while !nvram.len().is_multiple_of(4) {
         nvram.push('\0');
     }
     let mut out = String::new();

@@ -12,8 +12,8 @@
 //! While no transfer runs, the data wire is the chip's word that it has
 //! something. `receive` looks at it, which costs one read of a register,
 //! and asks the chip itself only then, or ten times a second in case the
-//! wire's word was missed. Nothing here takes an interrupt, a DMA channel
-//! or a buffer; the firmware is read from the flash as it is sent.
+//! wire's word was missed. A PIO moves the bits and the processor waits for
+//! it: no DMA channel, no interrupt handler, no buffer; the firmware is read from the flash as it is sent.
 //!
 //! The order of the steps, the registers and the rings are those of
 //! embassy's `cyw43` (THIRD_PARTY.md).
@@ -37,11 +37,9 @@ const CLOCK: usize = 29;
 
 const SIO: usize = 0xd000_0000;
 const IN: usize = SIO + 0x04;
-const OUT: usize = SIO + 0x10;
 const OUT_SET: usize = SIO + 0x18;
 const OUT_CLEAR: usize = SIO + 0x20;
 const ENABLE_SET: usize = SIO + 0x38;
-const ENABLE_CLEAR: usize = SIO + 0x40;
 
 /// The pins as the chip wants them to find when its power comes: the data
 /// wire low, which chooses this protocol, and not selected.
@@ -59,60 +57,112 @@ fn pins() {
     }
 }
 
-/// One transfer, from the command on. The chip takes a bit at the clock's
-/// rise, and has its own there before the next one.
-struct Transfer {
-    /// The other pins' levels, with this one's low.
-    rest: u32,
+// The bits are PIO 1's to move, by its state machine 0: by the processor
+// they took 2.5 times as long.
+
+const PIO: usize = 0x5030_0000;
+const PIO_RESET: u32 = 1 << 12;
+const PIO_ENABLE: usize = PIO;
+const PIO_FIFOS: usize = PIO + 0x04;
+const PIO_SEND: usize = PIO + 0x10;
+const PIO_RECEIVE: usize = PIO + 0x20;
+/// Inputs the processor's two flip-flops do not delay.
+const PIO_DIRECT: usize = PIO + 0x38;
+const PIO_PROGRAM: usize = PIO + 0x48;
+const PIO_DIVIDER: usize = PIO + 0xc8;
+const PIO_WRAP: usize = PIO + 0xcc;
+const PIO_SHIFT: usize = PIO + 0xd0;
+/// Takes an instruction to run at once.
+const PIO_NOW: usize = PIO + 0xd8;
+const PIO_PINS: usize = PIO + 0xdc;
+
+/// Of `PIO_FIFOS`: nothing received; no room to send.
+const EMPTY: u32 = 1 << 8;
+const FULL: u32 = 1 << 16;
+
+/// X + 1 bits out, then Y + 1 bits in. Bit 12 is the clock's level during
+/// the instruction. The chip takes a bit at the clock's rise, and this side
+/// takes the chip's there too, before it has changed.
+const PROGRAM: [u32; 6] = [
+    0x6001, // send: out pins, 1    clock low
+    0x1040, //       jmp x-- send   high
+    0xe080, //       set pindirs, 0 low
+    0xa042, //       nop            low
+    0x5001, // get:  in pins, 1     high
+    0x0084, //       jmp y-- get    low
+];
+const PULL: u32 = 0x80a0;
+const TO_X: u32 = 0x6020;
+const TO_Y: u32 = 0x6040;
+const DRIVE: u32 = 0xe081;
+const JUMP: u32 = 0x0000;
+
+/// The PIO's cycle in clk_sys's; a bit takes two. 25 MHz, half of what the
+/// chip allows: the wire has no more room than that on every board.
+const DIVIDER: u32 = 3;
+
+/// Hands the clock and the data wire to the PIO.
+fn wire() -> Result<(), Trouble> {
+    if !super::restart(PIO_RESET) {
+        return Err(Trouble { what: "the PIO's reset, done", read: 0, want: PIO_RESET });
+    }
+    for (n, instruction) in PROGRAM.iter().enumerate() {
+        write(PIO_PROGRAM + 4 * n, *instruction);
+    }
+    write(PIO_DIVIDER, DIVIDER << 16);
+    write(PIO_WRAP, (PROGRAM.len() as u32 - 1) << 12);
+    // Words of 32 bits, the highest first, to and from the FIFOs unasked.
+    write(PIO_SHIFT, 1 << 16 | 1 << 17);
+    write(PIO_DIRECT, 1 << DATA);
+    // One pin each to set, to send, to receive, and beside: first the clock
+    // alone, to make it an output.
+    write(PIO_PINS, (CLOCK as u32) << 5 | 1 << 26);
+    write(PIO_NOW, DRIVE);
+    let (data, clock) = (DATA as u32, CLOCK as u32);
+    let bases = data | data << 5 | clock << 10 | data << 15;
+    write(PIO_PINS, bases | 1 << 20 | 1 << 26 | 1 << 29);
+    for pin in [DATA, CLOCK] {
+        write(IO_BANK0 + 8 * pin + 4, 7); // function 7: PIO 1
+    }
+    Ok(())
 }
 
+/// One transfer: a command, words, and the chip's status. The caller sends
+/// and receives as many words as it said.
+struct Transfer;
+
 impl Transfer {
-    fn new(command: u32) -> Self {
+    fn new(command: u32, send: usize, receive: usize) -> Self {
+        write(PIO_ENABLE, 0);
         write(OUT_CLEAR, 1 << SELECT);
-        write(ENABLE_SET, 1 << DATA);
-        let rest = read(OUT) & !(1 << DATA | 1 << CLOCK);
-        let transfer = Transfer { rest };
+        for (words, to) in [(send, TO_X), (receive, TO_Y)] {
+            write(PIO_SEND, 32 * (words as u32 + 1) - 1);
+            write(PIO_NOW, PULL);
+            write(PIO_NOW, to);
+        }
+        write(PIO_NOW, DRIVE);
+        write(PIO_NOW, JUMP);
+        write(PIO_ENABLE, 1);
+        let transfer = Transfer;
         transfer.send(command);
         transfer
     }
 
     #[inline(always)]
-    fn send(&self, mut word: u32) {
-        for _ in 0..32 {
-            let low = self.rest | word >> 31 << DATA;
-            write(OUT, low);
-            word <<= 1;
-            write(OUT, low | 1 << CLOCK);
-        }
-    }
-
-    /// The chip has the wire from now on.
-    fn turn(&self) {
-        write(OUT, self.rest);
-        write(ENABLE_CLEAR, 1 << DATA);
+    fn send(&self, word: u32) {
+        while read(PIO_FIFOS) & FULL != 0 {}
+        write(PIO_SEND, word);
     }
 
     #[inline(always)]
     fn receive(&self) -> u32 {
-        let mut word = 0;
-        for _ in 0..32 {
-            write(OUT, self.rest);
-            // A read sees the level of two cycles ago (the input's
-            // synchronizer), and until `CONTROL` says otherwise the chip
-            // changes it at this edge: the reads before give it 25 ns.
-            for _ in 0..4 {
-                read(IN);
-            }
-            word = word << 1 | read(IN) >> DATA & 1;
-            write(OUT, self.rest | 1 << CLOCK);
-        }
-        word
+        while read(PIO_FIFOS) & EMPTY != 0 {}
+        read(PIO_RECEIVE)
     }
 
     /// Ends it: the chip's status.
     fn end(self) -> u32 {
         let status = self.receive();
-        write(OUT, self.rest);
         write(OUT_SET, 1 << SELECT);
         status
     }
@@ -199,16 +249,15 @@ impl Chip {
     }
 
     fn put(&mut self, part: u32, address: u32, bytes: usize, value: u32) {
-        let transfer = Transfer::new(Self::command(true, part, address, bytes));
+        let transfer = Transfer::new(Self::command(true, part, address, bytes), 1, 0);
         transfer.send(value);
-        transfer.turn();
         transfer.end();
     }
 
     fn get(&mut self, part: u32, address: u32, bytes: usize) -> u32 {
-        let transfer = Transfer::new(Self::command(false, part, address, bytes));
-        transfer.turn();
-        for _ in 0..if part == BACKPLANE { DELAY } else { 0 } {
+        let ahead = if part == BACKPLANE { DELAY } else { 0 };
+        let transfer = Transfer::new(Self::command(false, part, address, bytes), 0, ahead + 1);
+        for _ in 0..ahead {
             transfer.receive();
         }
         let value = transfer.receive();
@@ -219,15 +268,13 @@ impl Chip {
     /// Before the chip knows words of 32 bits it takes their halves the
     /// other way round.
     fn put_early(&mut self, address: u32, value: u32) {
-        let transfer = Transfer::new(Self::command(true, BUS, address, 4).rotate_left(16));
+        let transfer = Transfer::new(Self::command(true, BUS, address, 4).rotate_left(16), 1, 0);
         transfer.send(value.rotate_left(16));
-        transfer.turn();
         transfer.end();
     }
 
     fn get_early(&mut self, address: u32) -> u32 {
-        let transfer = Transfer::new(Self::command(false, BUS, address, 4).rotate_left(16));
-        transfer.turn();
+        let transfer = Transfer::new(Self::command(false, BUS, address, 4).rotate_left(16), 0, 1);
         let value = transfer.receive();
         transfer.end();
         value.rotate_left(16)
@@ -273,13 +320,12 @@ impl Chip {
             let (part, rest) = bytes.split_at(bytes.len().min(MOST).min(room));
             let len = part.len().next_multiple_of(4);
             let at = self.window(address, len);
-            let transfer = Transfer::new(Self::command(true, BACKPLANE, at, len));
+            let transfer = Transfer::new(Self::command(true, BACKPLANE, at, len), len / 4, 0);
             for word in part.chunks(4) {
                 let mut four = [0; 4];
                 four[..word.len()].copy_from_slice(word);
                 transfer.send(u32::from_le_bytes(four));
             }
-            transfer.turn();
             transfer.end();
             address += part.len() as u32;
             bytes = rest;
@@ -294,8 +340,7 @@ impl Chip {
             let (part, rest) = bytes.split_at_mut(len);
             let at = self.window(address, len.next_multiple_of(4));
             let command = Self::command(false, BACKPLANE, at, len.next_multiple_of(4));
-            let transfer = Transfer::new(command);
-            transfer.turn();
+            let transfer = Transfer::new(command, 0, DELAY + len.div_ceil(4));
             for _ in 0..DELAY {
                 transfer.receive();
             }
@@ -362,7 +407,7 @@ impl Chip {
         write(OUT_SET, 1 << POWER);
         wait(250);
         // From now on the data wire is the chip's while nothing is sent.
-        write(ENABLE_CLEAR, 1 << DATA);
+        wire()?;
         until("its test register", 500, (!0, TEST), || self.get_early(BUS_TEST))?;
         self.put_early(BUS_SCRATCH, SCRATCH);
         until("what was written to it", 0, (!0, SCRATCH), || self.get_early(BUS_SCRATCH))?;
@@ -408,7 +453,7 @@ impl Chip {
     /// Compares four places of what was written, 16 bytes each.
     fn check(&mut self, what: &'static str, address: u32, bytes: &[u8]) -> Result<(), Trouble> {
         let last = bytes.len().saturating_sub(16) & !3;
-        for at in [0, last / 3 & !3, last * 2 / 3 & !3, last] {
+        for at in [0, (last / 3) & !3, (last * 2 / 3) & !3, last] {
             for (n, want) in bytes[at..].chunks_exact(4).take(4).enumerate() {
                 let want = u32::from_le_bytes([want[0], want[1], want[2], want[3]]);
                 let at = address + (at + 4 * n) as u32;
@@ -581,7 +626,7 @@ impl Radio {
         let ready = (FIRMWARE_READY, FIRMWARE_READY);
         until("its Bluetooth firmware's readiness", 300, ready, || chip.read32(BT_CONTROL))?;
         let shared = chip.read32(SHARED_BASE);
-        if shared == 0 || shared % 4 != 0 {
+        if shared == 0 || !shared.is_multiple_of(4) {
             return Err(Trouble { what: "the rings' place", read: shared, want: 4 });
         }
         for end in [TO_CHIP_WRITTEN, TO_CHIP_READ, FROM_CHIP_WRITTEN, FROM_CHIP_READ] {
