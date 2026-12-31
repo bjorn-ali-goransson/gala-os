@@ -686,7 +686,7 @@ bootloader and the machine at once (its options are listed at the top of
   card last. A device has one 32-bit memory BAR, placed as a PC's
   firmware would, which stays there (a guest that moves it is logged),
   and no interrupt, neither a pin nor MSI; the MADT names no I/O APIC.
-  gala's drivers poll.
+  Without either the kernel's drivers poll ("MsiError").
 - **A device's registers** (`mmio.rs`): host memory mapped read-only
   into the guest (`KVM_MEM_READONLY`, `WHvMapGpaRangeFlagRead`), so a
   driver that polls reads them without an exit. A write comes out, and

@@ -31,6 +31,7 @@ leaves behind".)
 | Facility | Where | How to read it |
 |---|---|---|
 | Serial log | `log` macros, `kernel/src/console.rs` | `target/<profile>/test-<scenario>.serial.log`; `target/failed/<scenario>.log` |
+| Counters at the end of a run | `kernel/src/nt/stats.rs`, `contention` in `kernel/src/sync.rs`, `kernel/src/callcosts.rs` | `nt:` and `stats:` lines of the serial log ("Serial log") |
 | Event stream (JSON lines) | `kernel/src/events.rs` | `events=` / `XTASK_EVENTS`; `<iso>.events.jsonl`; `cargo xtask events` |
 | OpenTelemetry export | `xtask/src/otel.rs` | `cargo xtask otel`, `XTASK_OTEL=1` |
 | Missing-features ledger | `kernel/src/nt/ledger.rs` | `ledger:` lines; `cargo xtask report`; `ledger_except=<text>[,<text>...]` for the gaps to leave out of the table, each dump saying how many records every text kept out (`?except` lines) |
@@ -56,9 +57,10 @@ leaves behind".)
 | Crash record across reboots | `kernel/src/crash.rs` | `crash:` lines on the next boot |
 | Hot swap marks (not a real run) | `kernel/src/hotswap.rs`, `xtask/src/hotswap.rs` | `hotswap:` lines (a kernel swap's `hotswap: kernel: ...`: its identity, the window, each patched function, the stack check and how long the CPUs were stopped), `"ev":"hotswap"`, the `hotswap` ledger entry, crash reports, state dumps, triage; `XTASK_HOTSWAP_WHY=1` for why xtask counts a function as changed |
 | Clock checks | `kernel/src/time.rs`, `kernel/src/clockcal.rs`, `xtask/src/clockcheck.rs` | `tsc:`, `clock:`, `xtask: clock:` lines |
-| Early boot (QEMU side, phases) | `xtask/src/telemetry.rs`, `arch::bootphase` | `.qemu.log`, `.bios.log`, `.phases.log`, `xtask:` lines |
+| Early boot (QEMU side, phases) | `xtask/src/telemetry.rs`, `arch::bootphase` | `.qemu.log`, `.bios.log`, `.phases.log` (galavm's `--phases <file>`), `xtask:` lines |
+| galavm (gala's own virtual machine program) | `galavm/src/output.rs` | `galavm:` lines among the kernel's log on its standard output ("galavm's lines"); `target/galavm/<scenario>.log`, `.events.jsonl` and `.phases.log` of `cargo xtask galavm-test` |
 | Screen | kernel screen console; Test presenter frames (`presenter=test`, GalaSession) | `cargo xtask screenshot`; `test-<scenario>.screen<n>.png`; ARCHITECTURE "Presenters (B3a)" |
-| Benchmarks | `user/bench` | `cargo xtask bench` (docs/PERF.md) |
+| Benchmarks | `user/bench`, `user/iobench` | `bench:` lines; `cargo xtask bench` (docs/PERF.md, WORKFLOW "Benchmarks") |
 | gala in WebAssembly | `kernel/src/web`, `wasm/js` | `web:` lines (the platform), `web: page:` lines (the page), `web: thread stacks:` (threads' stacks made, freed after their threads ended, held, at most at once, waiting for their Worker; `kept for good` with a warn line when one could not be listed), `web: thread N (name) trapped:` and `web: thread N trapped on Worker W:` (its stack, storage and the memory as its Worker sees it against the heap's); `web: processors:` (how gala's processors were shared, holders `moved to a free processor for a thread that could take no other`, and `T timed wakes, past their deadline by mean M us, longest L us (under 0.1 ms ...)`: how late program threads' timed waits and sleeps woke), `statedump: web: processor K:`, `web: processor K: thread N ... has passed no scheduling point` and `web: thread N ... waits holding K spin locks` (ARCHITECTURE "Processors"); `web: network: the loopback stack is up ...` (the loopback-only TCP stack at boot; `net:` counters in the end-of-run report, `statedump: net:` in the dump; GALA_WEB "Sockets"); `http: <origin> is this machine (a loopback host): its requests go to gala's own sockets` (a WinHTTP/WinINet connection to a loopback host, once per connection) and `web: page: http: <origin> is reached at <addr> (the page's own name for it)` (node-run's `httpHosts`); `web: bridge:` (the bridge to the visitor's browser: `up (...)` at boot, `127.0.0.1:80 is served` / `nothing listens on 127.0.0.1:80 any more`, a line per request with status, body bytes and time or a warn line with why, `request N refused (<why>): "<request>"`) and `web: page: bridge:` (the page's line per request, `not carried (<why>; failure N)`), `web: page: gala's web server is up: <url>`; `start: <name> (pid N, as the boot user)` (`start=`); GALA_WEB "The bridge"; `web: the page offers packages: <names>` (boot) and the kernel's `web: package <name>: asked for by the start menu (session S, its tile "<tile>"): request N to the page` (or `not asked for: <why>`, warn, ledger `web` / `page package not asked for`), `the page is fetching it`, `the page checked it against its manifest and hands it over`, `the page did not install it: <why> (request N, failure F; ...)` (error, ledger `web` / `page package not installed`; also `the page did not take it`, `the page did not answer`), `installed for the start menu's "<tile>" (request N); it starts now`; `web: page: package <name>:` (a package the start menu asked for: `asked for by gala (request N)`, `fetching N bytes from <url>`, `N bytes in T ms, SHA-256 ok`, `refused: its SHA-256 is <hex>, the manifest says <hex>` or a size that is not the manifest's, `failed: <why>`, `installed T ms after the request`, `installed already, this visit`) and the kernel's `web: package <name>:` (`N bytes from the page: F files, L hard links`, `K of F files added`, each one not added with its status, `installed (...)` or `not installed: <why>` with a ledger row `web` / `a package not installed`) and `web: package:` (a handover refused: its size, no memory, a page that never wrote it); GALA_WEB "Packages"; `web: workers:` (the Worker mode and why, at boot; what each processor's Worker ran, its resumes `for a parked thread's watch` and the parked threads `claimed for their watch by their processor's holder`, at `run=`'s end and in the state dump), `statedump: web: thread N (name):` (its processor and its stack's Worker), `web: thread N blocks processor K's Worker in Atomics.wait` and `web: thread N could not suspend its stack` (ARCHITECTURE "Workers as CPUs"); `x64wasm: <process> (pid N): ...` (the translator: what ran translated, modules compiled on the thread and their time, compiled off it in a compile Worker with the thread's waits for their arrival, those dropped while compiling (never installed) and the instructions interpreted meanwhile, exits, drops), `x64wasm: ... x64wasm_blocks=on: N of the M blocks translated ran`, `x64wasm: module N refused by this Worker: ...` and `x64wasm: the compile Worker failed ...` (ARCHITECTURE "The translator to WebAssembly"); wasm-test's `target/wasm/<scenario>.log` and `target/failed/`; the page's state-dump button; a Linux program's run (`lxrun=`) as the kernel's and gala-um's (`run: begin`, `run: <path> is pid N`, `lx: pid N stdout:`, `run: end`), `run: cannot start <path>: <why>` when it cannot start, `trace:` lines with the `trace` flag, and `web: end of run: the page's (Linux) program <name> ended with status ...` (or `did not start`, `still runs`) in the end-of-run report; docs/GALA_WEB.md "Observability" |
 
 Fault injection, deterministic simulation and record/replay are test
@@ -187,13 +189,64 @@ Lines that tools and agents rely on:
   alternative bases R relocated, S faults given the preferred base's
   page` (`section::PageStats`: the cache's layouts' pages and, since boot,
   pages built at a first touch or again, and dropped under memory
-  pressure; H the pages the trimmer must pass by now, at most eight a
-  thread: `section::FaultHolds`; A close to B while D grows is the
-  trimmer dropping what faults build; R the frames a second base of an
-  image cost, S what it did not, ARCHITECTURE "Sections"; also
-  `statedump: image pages:` and `persist: image pages:`) and `nt:` (`nt::stats`: system calls, waits,
-  user faults resolved, processes created, with their time; always on;
-  docs/PERF.md) at the end of a run.
+  pressure; H the pages the trimmer must pass by, those of threads' last
+  faults, at most eight a thread, and none until it has taken its first
+  page, as none can go before (`section::FaultHolds`); A close to B while
+  D grows is the trimmer dropping what faults build; R the frames a
+  second base of an image cost, S what it did not, ARCHITECTURE
+  "Sections"; also `statedump: image pages:` and `persist: image pages:`)
+  at the end of a run.
+- `nt:` at the end of a run (`nt::stats`; always on, two clock reads an
+  event): where the NT layer's time went, in two lines. First the sums:
+  `nt: N system calls in T ms (and N waits, T ms), N user faults in T ms,
+  N processes created in T ms`. A wait is a call of a service that mostly
+  sleeps (`is_wait`: NtWait..., NtDelayExecution, NtRemoveIoCompletion
+  and NtRemoveIoCompletionEx). Then where to look first: `nt: services by
+  time: <service> N in T ms, ...; faults: N <kind> in T ms, ...; N pages
+  mapped with a section's before a fault of their own`:
+  - the 14 services that took longest, waits left out (`unknown
+    services`: numbers no service has);
+  - the faults by what they came to: `zeroed` (private memory's first
+    touch), `of sections` (a page of an image, a file or shared memory
+    mapped), `copied at a write`, `there already` (another processor's
+    fault mapped the page first, or its access was brought up to date),
+    `read back` (from the page file), `guards` (a stack grew, or the
+    program was told) and `refused` (the program got an access
+    violation);
+  - the pages mapped around a fault. A fault on a section's page also
+    maps those of the same 64 KiB unit (`UserSpace::FAULT_AROUND`; in
+    WebAssembly its own page alone) that are in memory already and in the
+    same state in the process's VAD (`section::resident`). They count
+    whether the program touches them later or not: the faults they saved
+    are at most as many.
+- `stats: call path: N calls; mean ns by part: caller T lookup T before T
+  service T (N) wait T (N) after T count T return T; here, in ns: ...`,
+  with `callcosts` on the kernel command line only
+  (`kernel/src/callcosts.rs`): what a system call costs outside its
+  service. The parts in the order a call passes them: finding the calling
+  thread and its process; finding the service; what is recorded before it
+  runs (the clock, the flight recorder, the registers a dump or a
+  handover reads); the service, or `wait` for one that mostly sleeps,
+  each with its calls; what is recorded after it and what the call left
+  to do (special APCs, writing back); the counters, the ledger's and the
+  event stream's checks; the way back to user mode. After `here` stands
+  what the kernel's own primitives cost on this machine (`reading the
+  counter`, `reading the clock`, `a free lock`, `the current thread's
+  id`), so that a part can be read as so many locks or clock reads. The
+  marks' own cost is in no part. Without `callcosts` a call pays one load
+  for it.
+- `stats: locks waited for: N waits, T us: <lock> N in T us (longest T
+  us); ...` (`sync::contention`, always on): every wait for a lock another
+  processor held, and the eight locks waited for longest. Locks count by
+  class: the name `IrqMutex::named` gave them, else the type they guard
+  (`Option<Scheduler>`). A processor waits with interrupts off. In
+  WebAssembly waits are counted and not timed.
+- `stats: ticks: N in T us; passes of an idle processor: N in T us`
+  (`time::tick_costs`, `sched::idle_costs`; not in WebAssembly): the timer
+  interrupts of all processors and their time, up to the look at whether
+  another thread's turn has come; and how often a processor went idle and
+  what it did first (dead threads reaped, a thread to run looked for),
+  which a thread that becomes ready meanwhile waits for.
 - `pagefile:` lines (ARCHITECTURE "The page file"): `pagefile: created
   \pagefile.sys of N MiB (up to M MiB) ...; commit limit L MiB` at
   mount (or `pagefile: none ...` with too little room), `pagefile: grown
@@ -1009,20 +1062,22 @@ there.
 
 #### What the stream costs
 
-Through port 0xe9 it was its bytes, and nothing else: about 12 us for
-each one that left the guest. So on x86-64 the stream now leaves by DMA
+Through port 0xe9 it is its bytes, and nothing else: about 12 us for
+each one that leaves the guest. So on x86-64 the stream leaves by DMA
 through a virtio console when the machine has one, which every boot
 scenario's machine does (ARCHITECTURE "The event stream's transport"):
 a line is copied into a buffer the device reads, and costs one notify.
 On galavm a line is one 32-bit write to the port, its address.
 The measurements below are the port's, which is what a machine without
-the device still pays. `user/import_cost_test` makes calls through one traced import
-(5 000; the table was measured with 20 000 on a laptop under KVM),
-and four runs of it differ only in what is written, so the difference
-between their in-kernel seconds is the stream itself (scenarios
-`import_cost_test`, the program with nothing armed, and `import_cost`,
-the calls recorded and their arguments quoted; the two in between are
-the same program with `XTASK_CMDLINE=`):
+the device still pays. (galavm's machines have none; on Windows a line
+is one exit there, and the samples galavm takes itself, `--samples`,
+cost the guest no writing.) `user/import_cost_test` makes calls through
+one traced import (5 000; the table was measured with 20 000 on a laptop
+under KVM), and four runs of it differ only in what is written, so the
+difference between their in-kernel seconds is the stream itself
+(scenarios `import_cost_test`, the program with nothing armed, and
+`import_cost`, the calls recorded and their arguments quoted; the two in
+between are the same program with `XTASK_CMDLINE=`):
 
 | what the run writes | in the kernel | an event |
 |---|---|---|
@@ -1081,7 +1136,7 @@ fails the scenario that lost them and names how many.
 | `thread` | create (start address: the Win32 start routine, TEB, `teb32`: a WOW64 thread's 32-bit TEB, else 0), name (`thread name`: SetThreadDescription's, as NtSetInformationThread ThreadNameInformation sets it), exit (status) |
 | `process` | start (command line, `"session"`, `"personality":"nt"`, `"machine"`: `"x86"` for a 32-bit process running through WOW64, `"x64"` otherwise, `"ppid"` and `"ptid"`: the parent process and the thread that created it, 0 for processes the kernel starts; `"elevated"`: its primary token is elevated (TokenElevation; the log line ends in `, elevated token`), `"package"`: the package SID of the app container it runs in, else empty; scenario `events_process`), exit (with the process's pool and handle peaks: `paged_peak`, `nonpaged_peak` in bytes, `handles_peak`); `session` (a session made after boot: id, its BaseNamedObjects); `quota exceeded` (pid, `kind`: `paged pool`, `nonpaged pool` or `handle limit`, `usage`, `want`, `limit`, `count`: the process's refusals so far; every refusal, unlike the log line); `process terminate` (TerminateProcess of another process: `by`, pid, status; with the log line `process: pid B (x.exe) terminates pid P (y.exe) with status S`, so who ended a process is in the log); `job` (what happens in a job object, one event per message a completion port would get, whether one listens or not: `job` its number, `message` (`new process`, `exit process`, `active process limit`, ...), `pid`; and `interface limit` with `limit`, each time a job's limits keep a program from another's window or from the clipboard, which the log says once per job; ARCHITECTURE "Job objects"); `mitigation` (what a program gave up: `pid`, `policy` its number, `name`, and either `flags` with `by`, `start` for one it starts with and `itself` for one it set; or `refused`, what the policy kept it from, with `tid`, every time; ARCHITECTURE "Mitigation policies"); `signal denied` (a Linux kill, tgkill, tkill or pidfd_send_signal refused by kill(2)'s permission rule: `by`, `pid`, `signal`, `service`; with the warning `security: pid B (x) may not signal linux process P (kill, signal S): another user's (EPERM; N refusals so far)`); `access denied` (an open of a process, thread or token refused by its descriptor, or by an identification-level token: `by`, `type` process, thread or token, `id`, `desired`, `status`; the first 64 refusals of a boot and every hundredth after are also warnings, `security: pid B (x.exe) denied process access 0x... to process P (y.exe): 0xc0000022 (N refusals so far)`, so a task manager polling what it may not open does not fill the log; ARCHITECTURE "Access checks"); the task manager's (`nt::tasks`, ARCHITECTURE "The task manager"): `tasks query` (each GalaTasks list: `by`, `nt`, `linux` and `hung` counts; the first query of each caller also a `tasks: pid P (x.exe) lists the processes: ...` line, every 10th a `tasks: pid P (x.exe) listed the processes C times: the last G every X ms on average (longest L ms); its threads ran Y ms per listing meanwhile (CPU time), a listing itself took Z ms` line (a refresh that overruns its timer against a slow query; scenario `wasm_taskmgr`), and each process's first "Not responding" a `tasks: pid P (x.exe) is not responding: ...` line), `tasks threads` (each GalaTasks op 4 list of the threads with their scheduling statistics, which the Statistics view and `gala stats` read: `by`, `threads`, `waiting` (blocked right now), `late` (threads made while the list was being read, left out of it and logged: `tasks: pid P (x.exe) lists the threads: left out N made while listing`); the first query of each caller also a `tasks: pid P (x.exe) lists the threads: N threads, K waiting, 47 buckets` line, and with it the ledger rows for the statistics the kernel does not count yet (`tasks`/`system call latency percentiles`, `page faults per second`, `growing working set, commit and handles (leak suspects)`, `kernel lock contention and wait`, `the objects a wait names`); scenario `taskstats`), `tasks end` (End task of a Linux process or distribution: `by`, `what`, pid, `detail` (the signal, or the distribution and how many processes ended), status; always a `tasks: pid P (x.exe) ends ...` line), and `lx signal` for the signal itself; scenario `taskmgr`), `restart` (a process restarts the machine through GalaDesktopAction's ACTION_RESTART: its `pid`; an unattended install's `reboot = yes`, ARCHITECTURE "Installing gala onto a disk"; always a `power: pid P restarts the machine (C: written back)` line after C: is written back, and a `power:` warning for a caller that is not elevated or a platform that cannot restart; scenario `install_unattended`; also NtShutdownSystem's ShutdownReboot, with `"action":1`), `shutdown` (NtShutdownSystem turns the machine off, ExitWindowsEx's: `pid`, `action` 0 or 2; the power button's: `"by":"power button"`, scenario `acpi_power_button`; always a `power: pid P (x.exe) asks to turn off the machine (C: written back)` line, then ACPI's steps, `acpi: entering S5 ...`, `acpi: S5: PM1a_CNT port 0x604 <- 0x2001 (SLP_TYP 0, SLP_EN)`, the last line a machine that turned off leaves; a caller without SeShutdownPrivilege enabled is a `power: ... without SeShutdownPrivilege enabled: refused` warning and no event; scenarios `shutdown_test`, `shutdown_poweroff`, `shutdown_reboot`) |
 | `fault` | every user-mode CPU exception, before it is resolved or delivered (`fault`: pid, vector, rip, cr2, error), and the ones handed to the program's own dispatcher once the frame is on its stack (`exception`: pid, tid, `status`, `name` as the crash report names it, `ip`, `address` for an access violation). The second is the only record of an exception a program catches itself, which is what a program that gives up over one of its own leaves behind (scenario `seh_test`). Every demand-paged page fault is one of these, so from boot the category spends a run's budget before the program in question starts: arm it at the second the question is about (`events=fault events_match=WINWORD events_from=46`, which showed that Word takes no exception at all before its box, the budget untouched); and each IO_PAGE_FAULT an IOMMU logs (`iommu_fault`: device, domain, address, flags) |
-| `sample` | the sampling profiler: every `sample_hz=` (default 100) each busy CPU is sampled: in the kernel by an NMI that the next CPU's timer tick sends it (round robin), so samples land inside code that runs with interrupts off (every `IrqMutex` section) too, and in user mode by its own tick (exact there, as user mode runs with interrupts on; an NMI landing in user mode records nothing, so user samples never depend on the neighbor's vCPU getting host time, and both kinds come at the same rate); the NMI records the interrupted thread (`by`), `mode` (`user`/`kernel`) and `rip` (in an x64 process's translated code the x64 rip of the block, not the code cache's address, so the sample finds its module) into a per-CPU ring of 8 that the CPU's own tick writes out (the `events:` line at exit counts the samples asked of another CPU, those not asked because that CPU had not yet taken the last NMI sent to it (at most one is in flight per CPU: ARCHITECTURE "Profiler NMIs"), written in user mode and in the kernel, lost to a full ring, interrupts off for over 8 sample periods, and those that landed while the tick was writing samples, which are not kept, and the last sample before a loss carries `lost` with their number: `cargo xtask profile` lists those stretches by call path; scenario `events_sample` with `sampleprobe` checks that samples land inside a half second with interrupts off); a kernel sample also its `stack` (the return addresses of the interrupted code's frames, innermost first, at most 24: frame pointers, the chain ending at the first user-mode frame pointer). `cargo xtask profile <events.jsonl \| scenario> [--pid N] [--tid N] [--from S --to S] [--top N] [--symbols DIR] [--release]` attributes them to processes (Chromium's `--type` and utility sub-type shown), threads (each with where it starts, `starts at module+offset`, from its `thread create` event's Win32 start address), modules (the `image` events; record `image,thread,process` with it) and functions: kernel addresses from the kernel ELF of the architecture the scenario ran on (the aarch64 kernel's for an `arm_` twin or an aarch64 scenario, named from the stream's file; the report's first line says which ELF), a module's from `DIR/<module>` and its symbols (llvm-symbolizer at its preferred base; `target/prebuilt/chromium-syms` for Chromium), else 256-byte blocks; from the kernel stacks, each kernel function's share including what it calls and the heaviest call paths (`leaf <- caller <- ...`), which name who calls a hot function. With one CPU the tick samples itself, and a tick held back while interrupts are off is taken where they come back on: there a lock guard's drop (`IrqGuard`, `SpaceGuard`) as a leaf stands for the whole section the lock was held. Scenario `events_sample` |
+| `sample` | the sampling profiler: every `sample_hz=` (default 100) each busy CPU is sampled: in the kernel by an NMI that the next CPU's timer tick sends it (round robin), so samples land inside code that runs with interrupts off (every `IrqMutex` section) too, and in user mode by its own tick (exact there, as user mode runs with interrupts on; an NMI landing in user mode records nothing, so user samples never depend on the neighbor's vCPU getting host time, and both kinds come at the same rate); the NMI records the interrupted thread (`by`), `mode` (`user`/`kernel`) and `rip` (in an x64 process's translated code the x64 rip of the block, not the code cache's address, so the sample finds its module) into a per-CPU ring of 8 that the CPU's own tick writes out (the `events:` line at exit counts the samples asked of another CPU, those not asked because that CPU had not yet taken the last NMI sent to it (at most one is in flight per CPU: ARCHITECTURE "Profiler NMIs"), written in user mode and in the kernel, lost to a full ring, interrupts off for over 8 sample periods, and those that landed while the tick was writing samples, which are not kept, and the last sample before a loss carries `lost` with their number: `cargo xtask profile` lists those stretches by call path; scenario `events_sample` with `sampleprobe` checks that samples land inside a half second with interrupts off); a kernel sample also its `stack` (the return addresses of the interrupted code's frames, innermost first, at most 24: frame pointers, the chain ending at the first user-mode frame pointer). `cargo xtask profile <events.jsonl \| scenario> [--pid N] [--tid N] [--from S --to S] [--top N] [--symbols DIR] [--release]` attributes them to processes (Chromium's `--type` and utility sub-type shown), threads (each with where it starts, `starts at module+offset`, from its `thread create` event's Win32 start address), modules (the `image` events; record `image,thread,process` with it) and functions: kernel addresses from the kernel ELF of the architecture the scenario ran on (the aarch64 kernel's for an `arm_` twin or an aarch64 scenario, named from the stream's file; the report's first line says which ELF), a module's from `DIR/<module>` and its symbols (llvm-symbolizer at its preferred base; `target/prebuilt/chromium-syms` for Chromium), else 256-byte blocks; from the kernel stacks, each kernel function's share including what it calls and the heaviest call paths (`leaf <- caller <- ...`), which name who calls a hot function. With one CPU the tick samples itself, and a tick held back while interrupts are off is taken where they come back on: there a lock guard's drop (`IrqGuard`, `SpaceGuard`) as a leaf stands for the whole section the lock was held. Scenario `events_sample`. galavm takes samples from outside the machine (`--samples <n>`, `galavm/src/samples.rs`): n times a second it stops every processor wherever it is, with interrupts off, alone in its machine or idle too, and writes a `sample` event for each into its `--events` file, between the guest's lines and on the guest's clock: `cpu` the processor, `by` the thread on it (0: one of the kernel's own, an idle processor's among them), `mode`, `rip`, and for a sample in the kernel a `stack` of at most 16 return addresses. `cargo xtask profile` reads both kinds and counts them alike, so take one of them in a run; an idle processor's time is in the kernel's share, under `sched::idle_loop` (WORKFLOW "galavm") |
 | `ipc` | pipes: `pipe create` (pipe number, name, message type, instance), `pipe connect`, `pipe write` (`end`, `to`, `off`: the offset of its first byte in the stream to that end, `bytes`, `queued`), `pipe read` (`end`, `off`, `bytes`, `left`; `by` may be the writer completing a waiting read), `pipe disconnect` (`unread`: bytes discarded), `pipe close`; I/O completion ports: `iocp post` (port number, key, ctx, status, bytes, depth) and `iocp dequeue` (the same with `queued_t` and `queued_by`: when and by which thread the packet was queued); Linux memfds: `lx memfd` (pid, fd, name, flags, node) and `lx memfd seal` (pid, fd, seals asked for, errno or 0). Linux AF_UNIX sockets: `lx unix` (pid, fd, op: socketpair, bind, listen, connect, accept with `new_fd` and `peer_pid`, close of a named socket; the name, a path or `@` and an abstract name; errno or 0: a refused bind, listen or connect is here) and `lx unix rights` (pid, fd, what: sent, received, dropped; count). The window station's clipboard: `clipboard` (pid, tid, session, station; op `open`, `open denied` with the holder, `empty` with the previous owner, `set` and `get` with format, kind and size, `get`'s `source` for a synthesized format and `from_pid`, `close` with `changed` and the listeners told, `listener`; ARCHITECTURE "The clipboard"; scenario `clipboard_test`). Scenario `events_ipc` |
 | `mock` | live mocking's changes (clock control, record/replay) |
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); peers TCP gave up on (ARCHITECTURE "TCP: `net::tcp`", give-up times): `tcp connect timed out` (a connection attempt nobody answered in 21 s), `tcp handshake given up` (a listener's half-open connection, 21 s), `tcp connection timed out` (sent data unacknowledged by a silent peer for 100 s), `tcp orphan reset` (a closed connection still finishing after 120 s; no `socket`: its owner closed it); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed`; the card's DHCP lease (`dhcp lease`: address, prefix, server, gateway, seconds), its renewal (`dhcp renewed`: address, prefix, server, seconds; no address change) and its loss (`dhcp lost`, with `why` `card gone` when its adapter was unplugged); a USB adapter unplugged (`card gone`: its usb `id`, `mac`, the interface `index`), one adopted (`card adopted`: `id`, `port`, `mac`, `index`) and one left without a card, every slot taken (`card refused`: `id`, `port`, `why`); the DHCP and link events carry the card's interface `index`; a lease carried across a kernel handover taken over (`dhcp carried`: address, prefix, server, seconds, `left` and `renewal` in seconds) or not (`dhcp not kept`: address, prefix, `why`); the card's link going down and coming back (`link down`, `link up`); wlanapi's sessions (`wlan`, its `what` `open` with the `interfaces`, `query` with the `opcode` and the `size` or failing `status`, `scan` with the `bsses`, the sessions `told` and those whose queue was `full`, `register` with the `sources` and `previous` ones, `notify` with the `source` and `code`, `close`; each with its `session` and `pid`) |
@@ -1089,7 +1144,7 @@ fails the scenario that lost them and names how many.
 | `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); NTLM network logons (secur32's server side, GalaLogonNetwork) with `how` `ntlm`; `impersonation` (a thread given a token at identification level because its process may not impersonate it: pid, token id, `how` SetThreadToken or ImpersonateNamedPipeClient, level; with the log line `security: pid P (x.exe) impersonates token T at identification level (...)`; ARCHITECTURE "Access tokens"); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console denied` (a process refused hosting a console or starting a program in it by its id: id, pid, what; with the warning `security: pid P (x) may not host console N: ...`); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`); a process moved between consoles (ROADMAP CA, nt::conattach): `console attach` (id, pid, name, host, by: `gala` for `gala console attach` or `AttachConsole`, for: the process named, handles: standard handles swapped), `console detach` (id, pid, name, why: `gala console detach` or `its window closed`, handles put back), `console free` (FreeConsole: the session it left, 0 for the serial line), `console alloc` (AllocConsole: the new session, 0 without a screen). Without the category: `console:` lines for each (`... attached to console M ... K standard handle(s) swapped`, `... detached from console M ...`, `... frees its console`, `... allocates console M`, `console: session M closes: no process is in it any more`) and the state dump's `statedump: consoles:` (each session: origin, host, pending output, member processes) and `statedump: console attachments:` (each attached process's swapped handles and what each was) |
 | `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
-| `clock` | `clock_cal` (how the TSC was calibrated), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
+| `clock` | `clock_cal` (how the TSC was calibrated; `confirmed`: one short sample agreed with the rates CPUID states: "Clock checks"), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
 | `file` | `access denied` (an open or creation of a file, directory or registry key refused by its descriptor, or by its parent's for a creation: `by`, `type` file, directory or key, `what` open or create, `name` (the full path: `C:\...`, `\REGISTRY\...`), `desired` (for a creation, the right needed on the parent: FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY or KEY_CREATE_SUB_KEY), the token's `user`, `integrity`, `package` (an app container's SID, else empty) and `elevation_type` (1 default, 2 full, 3 filtered), `status`; the first 64 refusals of a boot and every hundredth after are also warnings, `security: pid B (x.exe) may not create file C:\Windows\System32\x.tmp: access 0x00000002 of its directory denied to token S-1-5-21-...-1001 at Medium, filtered (not elevated): 0xc0000022 (N file and key refusals so far)`, so a program that writes the machine's state unelevated says what it was refused and as whom; scenarios `acl_test`, ARCHITECTURE "Access checks"), `writeback` (a sync of C:'s pending changes: `cause` lazy, flush buffers, write-through, throttle, flush key, program end, shutdown, handover, old layout; `pages` written, `records` appended, `dirty` pages queued at its start, `ms`; ARCHITECTURE "A disk-backed C:"), `writeback throttle` (a call that found more than the dirty limit queued and wrote back itself: `dirty`, `limit`; scenarios `writeback_crash`, `writeback_lazy`); `open`: each NtCreateFile/NtOpenFile with the name as given, its root directory handle, the handle made and the status (the opens no ledger line names); `package`: each path served from a
 Click-to-Run package's VFS tree instead of the machine's own (nt::pkgview,
 ARCHITECTURE "A package's VFS view"): the `pid`, the path `asked` for and
@@ -4549,9 +4604,20 @@ the calibration window) makes guest time run fast: sleeps end early and
 the watchdog reports CPUs "stuck". Design: ARCHITECTURE "Interrupts and
 time". What it leaves behind:
 
-- `tsc: ... from HPET ..., 5 samples (n paused, n outliers), spread x%`,
-  the phase `tsc_mhz` and a `clock_cal` event: how the TSC was
-  calibrated (bracketed samples against the HPET / PM timer, median).
+- `tsc: <rate> from <source> (<reference's rate>; measured <rate>),
+  <how>; <what CPUID says>; APIC timer N kHz`, the phase `tsc_mhz` and a
+  `clock_cal` event: how the TSC was calibrated. The source is `CPUID`
+  where the rate it states is used, else the reference (`HPET`, `ACPI PM
+  timer`, `PIT`). How: `N samples of M (n paused, n outliers), spread x%`
+  (bracketed samples against the reference, their median); `one short
+  sample, which agrees with CPUID`, where CPUID states the TSC's and the
+  APIC timer's rates (leaf 0x15, or the hypervisor's 0x40000010 of KVM,
+  VMware and galavm) and a sample of 2 ms agrees with both: then they are
+  used as stated (`"confirmed":true` in the event, with `samples` 1 and
+  `used` 0); or `carried over by the kernel handover, not measured`. A
+  warning that says `UNRELIABLE: too few good samples of M, the best one
+  used` is a calibration to doubt (`"reliable":false`). `calstall` and the
+  recalibration of a wrong clock always measure in full.
 - A kernel thread checks the cycle counter (the TSC; aarch64's generic
   counter) against the RTC (the CMOS RTC; the PL031) after boot and
   recalibrates when they disagree: `clock: RTC check: agrees` or `clock:
@@ -4638,13 +4704,17 @@ always on and cheap:
   in the serial log's telemetry.
 - **Boot phase markers** (`arch::bootphase`): one line per step on
   debug-console port 0x403 (the event stream has 0xe9), lock-free and
-  allocation-free, written only under QEMU (CPUID's hypervisor leaf; on
-  a PC that port may be the chipset's): `phase <name> cpu <APIC id> tsc
-  <TSC>` for entry, boot_info, xsave, gdt_idt, memory_map, frames,
-  paging, apic, tsc_mhz, sched, smp_start, `ap_online <index>` (from
-  each AP), smp_done, pci, acpi, drivers, manifest, boot_volume, program (each `run=` program),
-  boot_ok. The last line is how far the boot got, even when the machine
-  reset before the serial log said anything.
+  allocation-free, written only where something takes them: under QEMU
+  (TCG or KVM) and in galavm on Linux and on Windows, whose `--phases
+  <file>` keeps them. The kernel knows by the hypervisor's name in CPUID
+  (`bootphase::WITH_PORT`; on a PC that port may be the chipset's).
+  `phase <name> cpu <APIC id> tsc <TSC>` for entry, boot_info, xsave,
+  gdt_idt, memory_map, frames, paging, apic, tsc_mhz, sched, smp_start,
+  `ap_online <index>` (from each AP), smp_done, pci, acpi, drivers, manifest,
+  boot_volume, program (each `run=` program), boot_ok. The last line is
+  how far the boot got, even when the machine reset before the serial log
+  said anything. The difference of two lines' `tsc`, divided by the
+  number of the `tsc_mhz` line, is the time between them in microseconds.
 - **Faults**: every CPU exception in kernel mode first writes `fault
   <vector> rip <addr> error <code> cpu <id> tsc <n>` to the phase port,
   then panics as usual; a double fault runs on its own IST stack
@@ -4691,6 +4761,74 @@ always on and cheap:
 - **SMP detail** in the boot log: Limine's MP response (count, BSP, each
   APIC id), the MADT's enabled CPUs and which of them the bootloader did
   not start, how long start-up took, CPUs the kernel started itself.
+
+### galavm's lines
+
+galavm (ARCHITECTURE "galavm", WORKFLOW "galavm") says what it did in
+lines of its own, each beginning with `galavm:`, on its standard output
+among those of the kernel's log and in the order things happened
+(`galavm/src/output.rs`). Why it failed (`galavm: error: ...`, exit
+status 2) stands on standard error too.
+
+- **The start**: `galavm: <tree>: kernel at 0x... (physical 0x...), N
+  modules; loaded in N ms; answered <requests>` when the tree has been
+  read, its digests checked and all of it put into the machine's memory;
+  `galavm: a request galavm does not answer: 0x... 0x...` for each other
+  request the kernel makes of its bootloader (their magic numbers); and
+  `galavm: WHP: N processors, N MiB, entering the kernel at 0x...`
+  (`KVM:` on Linux) right before the kernel's first line.
+- **The processors** (on Windows), a line each when the machine ends:
+  `galavm: WHP: processor N: ran T ms, T ms of it the hypervisor's: N
+  <kind> in T us, ...; N exits served here in T ms, N of them halts`. The
+  hypervisor's part is by what the guest did to need it, costliest first
+  (`page invalidations`, `control registers`, `port I/O`, `halts`,
+  `CPUID`, `MSRs`, `pending interrupts`, `emulated instructions`, `nested
+  page faults`, ...: `WHvGetVirtualProcessorCounters`); the exits served
+  here are the times the guest left for galavm, with the time that took.
+  The guest's clock runs on through both, so the kernel's `nt:` and
+  `stats:` lines count them as the kernel's own time, and only these
+  lines tell the two apart.
+- **Memory** (on Windows), when the machine ends: `galavm: WHP: gave the
+  guest N MiB in T`. The machine gets all of its memory in the background
+  from its start (`whp::Filler`), as a page the guest touches first makes
+  it leave for Windows. `(the rest comes page by page, when the guest
+  first touches it: <error>)` after it: Windows gave no more, and the run
+  was slower for it. No such line: the machine ended first.
+- **Disks**: at the start `galavm: disk: <file>: N MiB`, with `, new` for
+  a file galavm made and `, read-only: this program may not write the
+  file`. When the driver resets the device or the machine ends: `galavm:
+  disk: <file>: reads N (N MiB) in T ms, writes N (N MiB) in T ms,
+  flushes N in T ms, N failed; woken N times`, the times being the host
+  file's and `woken` how often the disk's thread had gone to sleep before
+  a request came. A request the file failed is `galavm: disk: <file>: at
+  byte N: <error>` (the first eight; the guest gets an I/O error).
+- **The network**: `galavm: net: <address> is the machine's port N` for
+  each `--net-forward` (with the port that was free, where 0 was asked
+  for) or `cannot listen at <address>: <error>`; `this computer's DNS
+  servers: ...` when the guest first asks one and when they change; `no
+  connection to <address>: <error>`; `the guest may not connect to
+  <address>` and `the guest may not send to <address>` for what `--net`
+  keeps from it (twenty of either sort at most). When the card stops:
+  `galavm: net: N frames from the machine, N to it; N connections out (N
+  failed), N in, datagrams from N ports; N KiB sent, N KiB received; N
+  not let through, N datagrams dropped; slept N times`.
+- **What the guest wanted and galavm does not have**: `galavm: port
+  0x...: a read of N byte(s) to a port galavm does not model (all ones)`
+  or `a write ... (ignored)`, once for each port and direction; on KVM
+  `galavm: MMIO read of N byte(s) at 0x...: nothing there (all ones)` (on
+  Windows such an access ends the machine, with the address and the
+  processor's registers in the error); `galavm: input: ...` for a command
+  of the keyboard controller, the keyboard or the mouse (the first
+  sixteen); `galavm: virtio N: refused the driver's features ...`;
+  `galavm: pci: the guest moves a BAR ...`.
+- **The end**: `galavm: the guest restarts the machine: it ends here`, or
+  `galavm: window closed, the machine ends: N s, N looks at the screen, N
+  with changes, N pixels painted; input: N key events, N mouse events, N
+  dropped`. Closing the window ends the program at once: the processors',
+  the memory's, the disks' and the network's last lines are then missing,
+  and only a machine that ends by itself has them.
+- **Remote Desktop clients**: `galavm: rdp:` lines (ARCHITECTURE
+  "galavm").
 
 ### Screen
 
@@ -4746,7 +4884,9 @@ browser") leaves `galavm: share:` lines in the same log. What they answer:
 `user/bench` (one program, unchanged on Windows) prints `bench: <name>
 ns_per_op <n>`; `cargo xtask bench [bench-windows.txt]` writes
 `target/report/bench.json` and a table next to Windows' numbers
-(ROADMAP P1). Method and numbers: docs/PERF.md.
+(ROADMAP P1). `user/iobench` prints the same lines for files and the
+network, ending in `iobench: done` (or `iobench: <what> failed: <error>`,
+exit status 1; WORKFLOW "Benchmarks"). Method and numbers: docs/PERF.md.
 
 ## Open gaps
 
@@ -4834,11 +4974,10 @@ against the same run instead of a one-off script over the serial log:
      (SystemProcessorPerformanceInformation, SystemProcessInformation)
      and ThreadTimes report too, so real Task Manager and Process
      Explorer show it inside gala. Still needed: the time of interrupts.
-
+   - **Hot paths**: flame graphs of the samples (Pyroscope; kernel
      samples carry whole stacks, user-mode ones their leaf until they
-     are unwound), filterable by
-     process, thread and mode, and a "from the trace" jump (each sample
-     links its thread's span).
+     are unwound), filterable by process, thread and mode, and a "from
+     the trace" jump (each sample links its thread's span).
    - **Impact table**: per system call, wait object, function and IPC
      channel: count, total time (impact), p50/p95/max, and a sparkline
      of when it happened, sorted by impact (derived metrics).
@@ -5044,13 +5183,13 @@ stream costs"; user-mode stacks on samples) is OT2's.
   side comes from a user-mode tracer (an NtTrace-like tool, or ETW
   system-call events) run by `user/bin/run-all.ps1`; those results are
   black-box behaviour, so this stays clean-room.
-- **Sampling profiler, next steps**: a short stack per sample (unwind
-  data or frame pointers) and folded stacks for a flame graph; samples
-  into a per-CPU ring instead of the debug console (each sample costs
-  its bytes' crossing, about 12 us each: "What the stream costs").
-- **Counters**: per-service call counts and TSC time (the `nt:` line
-  has totals), spin iterations on each `IrqMutex` (contention), context
-  switches and IPIs per CPU; printed at exit and queryable at run time.
+- **Sampling profiler, next steps**: a stack for a sample in user mode
+  too (unwind data or frame pointers) and folded stacks for a flame
+  graph; samples kept in a per-CPU ring for the whole run instead of
+  written as they come (each costs its bytes' crossing: "What the stream
+  costs").
+- **Counters**: context switches and IPIs per CPU, and every counter of
+  the closing `nt:` and `stats:` lines queryable while the system runs.
 - **Without kernel changes**: QEMU TCG plugins (`-plugin`) count
   executed instructions or basic blocks per address range (coverage and
   a timing-independent profile; needs a QEMU built with plugins,
