@@ -122,8 +122,8 @@ unsafe impl Sync for Vectors {}
 
 const FAULT: Vector = Vector { code: fault_entry };
 
-/// The vector table (Armv8-M ARM, B3.30). No board enables an interrupt of
-/// its own; one that comes all the same is reported as a fault.
+/// The vector table (Armv8-M ARM, B3.30). The one interrupt a board has
+/// is the RP2350's USB port's; any other is reported as a fault.
 #[unsafe(link_section = ".vectors")]
 #[used]
 static VECTORS: Vectors = Vectors {
@@ -145,7 +145,15 @@ static VECTORS: Vectors = Vectors {
         FAULT, // PendSV
         Vector { code: systick::handler },
     ],
-    interrupts: [FAULT; 64],
+    interrupts: {
+        #[allow(unused_mut)]
+        let mut interrupts = [FAULT; 64];
+        #[cfg(feature = "rp2350")]
+        {
+            interrupts[chip::INTERRUPT.0] = Vector { code: chip::INTERRUPT.1 };
+        }
+        interrupts
+    },
 };
 
 /// The first code to run: memory as Rust expects it, the stack painted,
@@ -279,7 +287,7 @@ extern "C" fn main() -> ! {
     let data = at(&raw const __bss_end) - at(&raw const __data_start);
     let programs: usize = PROGRAMS.iter().map(|p| p.file.len()).sum();
     log!(
-        "gala micro: {} programs ({programs} bytes) in {flash} bytes of flash; {BOARD_PAGES} pages for the program, {} bytes of other data, {} of stack",
+        "gala micro: {} programs ({programs} bytes) in {flash} bytes of flash; {BOARD_PAGES} pages for the program, {} bytes of other data and of code in RAM, {} of stack",
         PROGRAMS.len(),
         data - BOARD_PAGES * PAGE,
         stack_use().1
@@ -308,11 +316,14 @@ extern "C" fn main() -> ! {
 }
 
 // Either personality's tables are on the stack while it runs, and not the
-// other's: hence functions of their own.
+// other's: hence functions of their own. Both have the script for a
+// platform, keys or none: a second type would be a second copy of the
+// interpreter, in flash and (micro/rp2350/hot.ld) in RAM.
 
 #[inline(never)]
 fn run_windows(pool: &mut [Page], board: &mut impl Platform, program: &'static Program) -> u32 {
-    let mut kernel = Kernel::new(pool, board);
+    let mut typist = Script::new(board, &[]);
+    let mut kernel = Kernel::new(pool, &mut typist);
     if let Some(file) = NTDLL {
         kernel.ntdll(file);
     }
@@ -344,6 +355,8 @@ fn run_linux(pool: &mut [Page], board: &mut impl Platform, program: &'static Pro
 fn trip() {
     // Opaque, so that the rest of such a build is the ordinary one.
     match core::hint::black_box(option_env!("GALA_MICRO_FAULT")) {
+        #[cfg(feature = "rp2350")]
+        Some("echo") => chip::echo(),
         Some("panic") => panic!("on purpose"),
         Some("stack") => {
             #[allow(unconditional_recursion)]

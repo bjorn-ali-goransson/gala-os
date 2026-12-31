@@ -11,13 +11,13 @@
 //! on a processor of 125 MHz that never waits for its flash. The times in
 //! the report are such times, the same in every run on any host.
 
-use crate::{Result, cargo, objcopy, root, target_dir};
+use crate::{Result, cargo, micro_rp2350, objcopy, root, target_dir};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
-const TARGET: &str = "thumbv8m.main-none-eabi";
+pub const TARGET: &str = "thumbv8m.main-none-eabi";
 const QEMU: &str = "qemu-system-arm";
 /// The ntdll of the programs that need one.
 const NTDLL: &str = "user/bin/testntdll.dll";
@@ -36,7 +36,7 @@ const BUSYBOX_RUNS: [(&str, &str); 4] = [
 ];
 
 /// The runs `programs` make: each one's name in the log, and its line.
-fn runs(programs: &[String]) -> Vec<(String, String)> {
+pub fn runs(programs: &[String]) -> Vec<(String, String)> {
     let mut runs = Vec::new();
     for name in programs {
         if name == BUSYBOX {
@@ -62,6 +62,9 @@ const FAULTS: [(&str, &str); 3] = [
 ];
 
 pub fn cli(args: &[String]) -> Result {
+    if args.iter().any(|a| a == "--rp2350") {
+        return micro_rp2350::cli(args);
+    }
     let mut level = None;
     let mut programs = Vec::new();
     for arg in args {
@@ -76,21 +79,9 @@ pub fn cli(args: &[String]) -> Result {
         }
     }
     let all = programs.is_empty();
+    let mut programs = self::programs(programs)?;
     if all {
-        programs = listed("programs.txt")?;
         programs.extend(listed("ntdll_programs.txt")?);
-    }
-    for name in &programs {
-        let (file, how) = if name == BUSYBOX {
-            let file = std::env::var_os("GALA_MICRO_BUSYBOX").map(PathBuf::from);
-            let built = || root().join("target/micro/busybox");
-            (file.unwrap_or_else(built), ": micro/busybox.sh builds it")
-        } else {
-            (root().join(format!("user/bin/{name}.exe")), "")
-        };
-        if !file.is_file() {
-            return Err(format!("micro-test: there is no {file:?}{how}"));
-        }
     }
     needs()?;
 
@@ -139,6 +130,27 @@ fn passed(run: &Run, programs: &[String]) -> Result {
     }
     report(&run.log, &sizes, programs);
     Ok(())
+}
+
+/// The programs asked for, which must exist, or else all of
+/// programs.txt.
+pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
+    if programs.is_empty() {
+        programs = listed("programs.txt")?;
+    }
+    for name in &programs {
+        let (file, how) = if name == BUSYBOX {
+            let file = std::env::var_os("GALA_MICRO_BUSYBOX").map(PathBuf::from);
+            let built = || root().join("target/micro/busybox");
+            (file.unwrap_or_else(built), ": micro/busybox.sh builds it")
+        } else {
+            (root().join(format!("user/bin/{name}.exe")), "")
+        };
+        if !file.is_file() {
+            return Err(format!("micro-test: there is no {file:?}{how}"));
+        }
+    }
+    Ok(programs)
 }
 
 /// Failures the command must notice, and the kernel explain.
@@ -270,16 +282,16 @@ impl Run {
 }
 
 /// The kernel's last line on a program.
-struct End<'a> {
-    status: &'a str,
+pub struct End<'a> {
+    pub status: &'a str,
     /// Instructions, system calls, milliseconds, pages.
-    numbers: [u64; 4],
+    pub numbers: [u64; 4],
 }
 
 /// The log without the status bar (`gala_micro::bar`: from DECSC to DECRC)
 /// and the terminal's control sequences: what the programs and the kernel
 /// said. The file keeps them.
-fn plain(log: &str) -> String {
+pub fn plain(log: &str) -> String {
     let mut out = String::with_capacity(log.len());
     let mut parts = log.split('\x1b');
     out.push_str(parts.next().unwrap_or(""));
@@ -307,7 +319,7 @@ fn plain(log: &str) -> String {
     out
 }
 
-fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
+pub fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
     let start = format!("micro: {name}: exit ");
     // Not always a line of its own: vi leaves the cursor where it was.
     let line = log.get(log.find(&start)? + start.len()..)?.lines().next()?;
@@ -318,14 +330,14 @@ fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
 }
 
 /// The most the kernel's stack held, and its size.
-fn stack(log: &str) -> Option<(u64, u64)> {
+pub fn stack(log: &str) -> Option<(u64, u64)> {
     let line = log.lines().rfind(|l| l.contains(": stack: "))?;
     let mut words = line.split(": stack: ").nth(1)?.split(' ');
     Some((words.next()?.parse().ok()?, words.nth(1)?.parse().ok()?))
 }
 
 /// Whether every program printed its ok line and exited 0, or what did not.
-fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
+pub fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
     let mut rest = log;
     for (name, line) in &runs(programs) {
         // What the log says of this program: up to the kernel's last line
@@ -333,7 +345,7 @@ fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
         let Some(at) = rest.find(&format!("micro: {name}: exit ")) else {
             return Err(match status {
                 None => format!("{name} did not end: stopped after {} s", LIMIT.as_secs()),
-                Some(s) => format!("the kernel ended in {name} (QEMU's status {s})"),
+                Some(s) => format!("the kernel ended in {name} (the emulator's status {s})"),
             });
         };
         let end = end(&rest[at..], name).ok_or(format!("{name}: its last line is cut short"))?;
@@ -358,16 +370,16 @@ fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
     }
     match status {
         Some(0) => Ok(()),
-        None => Err(format!("QEMU did not end: stopped after {} s", LIMIT.as_secs())),
-        Some(s) => Err(format!("every program passed, but QEMU ended with status {s}")),
+        None => Err(format!("the emulator did not end: stopped after {} s", LIMIT.as_secs())),
+        Some(s) => Err(format!("every program passed, but the emulator ended with status {s}")),
     }
 }
 
 /// What the image takes, by its symbols.
 #[derive(Default)]
-struct Sizes {
+pub struct Sizes {
     /// (address, size, name).
-    symbols: Vec<(u64, u64, String)>,
+    pub symbols: Vec<(u64, u64, String)>,
     kernel: u64,
     interpreter: u64,
     library: u64,
@@ -377,7 +389,7 @@ struct Sizes {
 }
 
 impl Sizes {
-    fn read(elf: &Path) -> Result<Sizes> {
+    pub fn read(elf: &Path) -> Result<Sizes> {
         let tool = |name: &str, args: &[&str]| {
             let path = objcopy().with_file_name(name);
             let out = Command::new(&path).args(args).arg(elf).output();
@@ -424,7 +436,7 @@ impl Sizes {
 }
 
 /// The function of each code address in a fault's report.
-fn symbolize(log: &str, symbols: &[(u64, u64, String)]) -> Vec<String> {
+pub fn symbolize(log: &str, symbols: &[(u64, u64, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for word in
         log.lines().filter(|l| l.starts_with("micro:   pc=")).flat_map(str::split_whitespace)

@@ -235,8 +235,27 @@ licensed GPL-2.0 only (the DRM core's) was read.
 | llama.cpp's and ggml's C headers for Windows (the b8681 tarball above) | `include/llama.h` and `ggml/include/*.h` of `b8681.tar.gz` (PREBUILT "llama-source") | github.com/ggml-org/llama.cpp | MIT | `user/llama_win_test/build.sh` compiles `user/bin/llama_win_test.exe` (`user/lx/llama_test/main.c` for Windows) against them (unpacked into a temporary directory, not kept); no code of theirs is in the binary beyond constants, structure layouts and the names of the functions it looks up with GetProcAddress. mingw-w64's winpthreads (`libwinpthread.a`, MIT and BSD-style: its `COPYING`) is linked in statically for `clock_gettime`. |
 | stories260K (a TinyStories language model), ggml-org's GGUF conversion | `tinyllamas/stories260K.gguf` at commit `499bc8821c6b12b4e53c5bffcb21ec206f212d81` of huggingface.co/ggml-org/models-moved (SHA-256 `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`, Hugging Face's LFS object id for the file, and what the download measured) | huggingface.co/ggml-org/models-moved, a conversion of Andrej Karpathy's model (huggingface.co/karpathy/tinyllamas, `stories260K/`: 260K parameters with its own 512-token tokenizer) | MIT (the karpathy/tinyllamas repository's licence; ggml-org's repository states none of its own for the converted file) | Not in the repository: xtask fetches it on first use into `target/prebuilt/stories260k/` (`PREBUILT` in xtask, checksum checked) and ships it unmodified as `/lx/stories260K.gguf` in `lx_llama_vulkan`; `cargo xtask lx-expect` gives the same file to `llama_test` on the host. Weights and vocabulary only: 292,800 f32 parameters, 1.2 MB. |
 | shared-mime-info (`update-mime-database`) | Ubuntu 26.04 package `shared-mime-info` 2.4-5 | GPL-2.0+ | xtask runs it on the assembled Linux root "gtk3" to make the MIME database's `mime.cache` from the package's XML (what the package's installation does); the generated cache is shipped, the tool is not. |
+| rp2350sim (akhenakh) | commit `1587281e62e7fea244b7b2e253374d15c1f619c4` (Go module `v0.9.1-0.20261223213924-1587281e62e7`, `h1:ZRlEIFNOx0aDAfUzgH9cHQSgXk+vCPVugDsfSsLTHDo=` in Go's checksum database), with the Go modules its `go.sum` pins | github.com/akhenakh/rp2350sim | Apache-2.0 (its modules: Apache-2.0, BSD-style and MIT) | The RP2350 emulator of `cargo xtask micro-test --rp2350`, which builds it with `go install` into `target/prebuilt`; run as a separate program, unmodified, nothing of it ends up in gala. |
 
 ## Written from third-party specifications (no code copied)
+
+- gala micro's RP2350 board (`micro/src/board/rp2350.rs` and
+  `rp2350/`, `micro/rp2350.ld`) and its image check and UF2 writer
+  (`xtask/src/micro_rp2350.rs`): Raspberry Pi's pico-sdk (BSD-3-Clause;
+  register addresses, fields and reset numbers from its
+  `hardware_regs` headers, which are generated from the RP2350's own
+  descriptions, the order of the steps from `runtime_init_clocks`,
+  `xosc_init`, `pll_init`, `tick_start`, `uart_init` and
+  `gpio_set_function`, and for the USB controller from pico-examples'
+  `dev_lowlevel`, BSD-3-Clause too; the formats from `boot/picobin.h` and
+  `boot/uf2.h`) and the published source of the RP2350's boot ROM
+  (github.com/raspberrypi/pico-bootrom-rp2350, BSD-3-Clause; what it
+  checks of a boot block and a UF2 block, the state it leaves). The
+  sequence and the values are theirs; no code copied. The USB console
+  (`micro/src/cdc.rs`) is written from USB 2.0 (chapter 9) and the USB
+  Class Definitions for Communications Devices 1.2 with its PSTN
+  subclass; its USB vendor and product number, 1209:0001, is the one
+  pid.codes sets aside for tests, not for boards that are sold.
 
 - gala's RDP server (`user/rdpsrv`, ARCHITECTURE "The RDP server") and
   the kernel's NTLMv2 check (`kernel/src/nt/accounts.rs`,

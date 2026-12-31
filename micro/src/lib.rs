@@ -15,11 +15,13 @@
 //! - `tty`: the console as a terminal; `script`: keys typed by the clock;
 //!   `demo`: which ones.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
+//! - `cdc`: the console as a serial port on a USB cable.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod bar;
+pub mod cdc;
 pub mod demo;
 pub mod elf;
 pub mod kernel;
@@ -31,8 +33,10 @@ pub mod store;
 pub mod tty;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
-/// refuses a build where they, or the stack that is left, do not fit).
-pub const BOARD_PAGES: usize = 123;
+/// refuses a build where they, or the stack that is left, do not fit). The
+/// RP2350 gives 10 of them for the interpreter's inner loop, which its
+/// flash is too slow for (micro/rp2350/hot.ld).
+pub const BOARD_PAGES: usize = if cfg!(feature = "rp2350") { 113 } else { 123 };
 
 /// The terminal a program sees; the row below is the status bar's (`bar`).
 pub const COLUMNS: usize = 80;
