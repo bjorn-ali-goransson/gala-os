@@ -9073,6 +9073,12 @@ and an update's floor raised only after the updater's self-check
      both machines' trees in one release): the feed publishes x86-64's
      only, so `gala-aarch64.iso` (images.yml) is still release 1 of its
      build's own key and ships no updater configuration.
+   - The running release counted as held: a machine installed from
+     the image downloads its own release's files (about 26 MB) into the
+     store on its first `check`, because the client fetches every file
+     of the latest release that the store lacks, even when that release
+     is the one running; files whose hashes match the running release's
+     manifest should be taken from the boot volume instead.
    - Root keys offline and a key rotation (`feed` can only renew root
      with the same keys today).
    - A staged rollout field in targets (a share of machines by
