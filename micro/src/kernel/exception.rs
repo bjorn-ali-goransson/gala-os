@@ -92,7 +92,12 @@ impl<P: Platform> Kernel<'_, P> {
     /// program.
     pub(super) fn raise(&mut self, i: usize, status: u32, info: &[u64], addr: Option<u64>) {
         let dispatcher = self.ntdll.as_ref().map(|n| n.exceptions);
-        if !dispatcher.is_some_and(|d| self.push_exception(i, d, status, info)) {
+        let at = self.threads[i].as_ref().and_then(|t| frame_below(t.cpu.gpr[RSP], FRAME));
+        let pushed = dispatcher.zip(at).is_some_and(|(to, at)| {
+            self.push_floats(i, at, RECORD_AT - context::SIZE)
+                && self.push_exception(i, to, at, (status, info))
+        });
+        if !pushed {
             if self.space.out_of_memory {
                 return;
             }
@@ -103,10 +108,16 @@ impl<P: Platform> Kernel<'_, P> {
         }
     }
 
-    fn push_exception(&mut self, i: usize, to: u64, status: u32, info: &[u64]) -> bool {
+    #[inline(never)]
+    fn push_exception(
+        &mut self,
+        i: usize,
+        to: u64,
+        at: u64,
+        (status, info): (u32, &[u64]),
+    ) -> bool {
         let Some(t) = &self.threads[i] else { return false };
         let (rip, head) = (t.cpu.rip, context::full(&t.cpu));
-        let Some(at) = frame_below(t.cpu.gpr[RSP], FRAME) else { return false };
         let mut record = [0u8; 0x98];
         record[..4].copy_from_slice(&status.to_le_bytes());
         record[0x10..0x18].copy_from_slice(&rip.to_le_bytes());
@@ -114,7 +125,7 @@ impl<P: Platform> Kernel<'_, P> {
         for (to, v) in record[0x20..].chunks_exact_mut(8).zip(info) {
             to.copy_from_slice(&v.to_le_bytes());
         }
-        self.push_context(i, at, &head, RECORD_AT - context::SIZE)
+        self.push(i, at, &head)
             && self.push(i, at + RECORD_AT as u64, &record)
             && self.push(i, at + MACHINE_AT as u64, &context::machine_frame(&head))
             && self.enter(i, to, at)
@@ -150,9 +161,16 @@ impl<P: Platform> Kernel<'_, P> {
     // --- What gala's ntdll reports ------------------------------------------
 
     /// GalaRecordMissing(name, length, what, detail)
+    #[inline(never)]
     pub(super) fn record_missing(&mut self, a: [u64; 4]) -> Call<()> {
         let mut name = [0u8; 64];
         let name = self.reported_name(a[0], a[1], &mut name)?;
+        // gala micro's kernel32 told the program that there is no RAM.
+        if a[2] as u32 == 0x100 {
+            log!(self, "{}: {name}: no RAM for {} bytes: the program is told", self.name, a[3]);
+            self.say_memory();
+            return Ok(());
+        }
         // 9 and up: waits, lookups and handled exceptions, which are none.
         let kind = if matches!(a[2] as u32, 1..=8 | 11) { "gap" } else { "ntdll" };
         self.gaps = self.gaps.saturating_add(u32::from(kind == "gap"));
@@ -163,6 +181,7 @@ impl<P: Platform> Kernel<'_, P> {
     /// GalaStartupModule(name, length, status, imported): what ntdll's
     /// startup loaded for the process, as Windows' loads kernel32 into every
     /// one, or failed to, which ends the process.
+    #[inline(never)]
     pub(super) fn startup_module(&mut self, a: [u64; 4]) -> Call<()> {
         let mut dll = [0u8; 64];
         let dll = self.reported_name(a[0], a[1], &mut dll)?;

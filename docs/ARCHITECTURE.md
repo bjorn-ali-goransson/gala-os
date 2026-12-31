@@ -3002,7 +3002,7 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   operands (`context::lazy`).
 - **Memory**: a call of a thunk (4.4 KB, generated when a program starts)
   with a halfword or two that name the operand. It compares the address
-  with the page at hand in one of 32 slots for reads or 32 for writes; the
+  with the page at hand in one of 64 slots for reads or 32 for writes; the
   platform fills a slot (`Host::reach`) with pages the access is allowed
   for. An access across a page's end, to a page that is never at hand (the
   clock's, a file's last, code that may be written) or that faults leaves
@@ -3010,11 +3010,25 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   interpreter's. A guest address never becomes a host address without this.
   The slot is the low bits of the page's number, so two pages a program
   uses by turns can want the same one. With the feature `partners` (which
-  gala micro's `graphics` turns on; 160 bytes) the page that has to go moves
-  to a second place, where a miss looks before it leaves generated code.
+  gala micro's `graphics` turns on) the page that has to go moves
+  to a second place, where a miss looks before it leaves generated code,
+  and there are 64 slots for reads instead of 32 (672 bytes for both).
   Without it such a pair costs some 600 cycles an access and more than
   doubles the time of a move in Mines: many `for a page to read` in the
   log's `translated` line are the sign.
+- **Arithmetic of numbers** is functions called through a table in the
+  `Context` (`x64emu`'s `single`, `double` and `vector`, in integers). A
+  platform may put its processor's own there (`Processor::prepare`,
+  `Jit::set_double`): the RP2350's coprocessor adds, subtracts,
+  multiplies, divides and takes roots of doubles
+  (`micro/src/board/rp2350/dcp.rs`). It has no flags and no denormals, so
+  `x64emu::double::by` asks it only for a program whose MXCSR says that a
+  result was inexact already, with normal numbers in and out; the rest is
+  the function's as before. Each program's start has it work out a few
+  numbers next to Rust, and an operation that differs stays Rust's, which
+  a `double coprocessor` line in the log says. NaNs, infinities and
+  divisions by zero have a short way of their own (`x64emu::fp::special`)
+  once their flag is raised.
 - **Between blocks**: an exit whose target is not known leaves to Rust,
   which makes the block and patches the exit to a branch; RET and indirect
   jumps look in a table of 256. Each branch back counts the instructions
@@ -3028,10 +3042,11 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   (`micro/rp2350/hot.ld`) and the interpreter, but for its decoder, from the
   flash.
 - **Limits**: parity conditions, ADC and SBB with live flags or memory,
-  rotations with live flags, BT and its kin, 64-bit division, REP and all
-  SSE but moves, logic, scalar single precision and, with the feature
-  `doubles`, double precision and some packed forms are the interpreter's,
-  one instruction at a time. The branch ring (`Cpu::branches`) does not see
+  rotations with live flags, INC of two bytes in memory, BT and its kin,
+  signed division by -1 and of what CDQ did not make, 64-bit division, REP
+  and all SSE but moves, logic, scalar single precision and, with the
+  feature `doubles`, double precision and some packed forms are the
+  interpreter's, one instruction at a time. The branch ring (`Cpu::branches`) does not see
   generated code's branches.
 
 ## Boot

@@ -1,7 +1,7 @@
 //! Mutants, semaphores and timers' other services.
 
 use super::status::*;
-use super::{Body, Call, EVENT_MODIFY, EVENT_QUERY, Kernel, Platform};
+use super::{Body, Call, EVENT_MODIFY, EVENT_QUERY, Kernel, Moment, Platform};
 use core::mem::discriminant;
 
 /// The object a wait takes when it ends, for thread `i`: whether it was a
@@ -25,7 +25,7 @@ pub(super) fn take(body: &mut Body, i: usize) -> bool {
 
 impl<P: Platform> Kernel<'_, P> {
     pub(super) fn has_handle(&self, object: u8) -> bool {
-        self.handles.iter().flatten().any(|h| h.object == object)
+        self.handles.iter().flatten().any(|h| h.object() == object)
     }
 
     pub(super) fn is_timer(&self, object: u8) -> bool {
@@ -36,7 +36,7 @@ impl<P: Platform> Kernel<'_, P> {
 
     /// NtReleaseMutant(mutant, previous count)
     pub(super) fn release_mutant(&mut self, i: usize, handle: u64, previous: u64) -> Call<()> {
-        let object = self.handle(handle)?.object;
+        let object = self.handle(handle)?.object();
         let Body::Mutant { owner, count, .. } = &mut self.objects[usize::from(object)].body else {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         };
@@ -67,6 +67,7 @@ impl<P: Platform> Kernel<'_, P> {
     // --- Semaphores -------------------------------------------------------------
 
     /// NtCreateSemaphore(out, access, attributes, initial, maximum)
+    #[inline(never)]
     pub(super) fn create_semaphore(&mut self, a: [u64; 4], maximum: i32) -> Call<()> {
         let count = a[3] as i32;
         if maximum <= 0 || !(0..=maximum).contains(&count) {
@@ -93,6 +94,7 @@ impl<P: Platform> Kernel<'_, P> {
     // --- Timers -------------------------------------------------------------------
 
     /// NtSetTimer(timer, due, routine, context, resume, period, previous)
+    #[inline(never)]
     pub(super) fn set_timer(&mut self, i: usize, a: [u64; 4], rsp: u64) -> Call<()> {
         let [handle, due, routine, context] = a;
         let resume = self.arg(rsp, 4)? as u8 != 0;
@@ -105,7 +107,7 @@ impl<P: Platform> Kernel<'_, P> {
         }
         let period = u64::try_from(period).map_err(|_| STATUS_INVALID_PARAMETER_6)?;
         let due = self.get_u64(due)? as i64;
-        let due = Some(self.time_of(due));
+        let due = Some(self.time_of(due).into());
         self.put_if(previous, &[u8::from(signaled)])?;
         self.apcs.forget_timer(object);
         if routine != 0 {
@@ -115,7 +117,7 @@ impl<P: Platform> Kernel<'_, P> {
             self.gap("a timer that wakes the board");
         }
         self.objects[usize::from(object)].body =
-            Body::Timer { auto, signaled: false, due, period: period * 10_000 };
+            Body::Timer { auto, signaled: false, due, period: (period * 10_000).into() };
         self.expire();
         Ok(())
     }
@@ -127,7 +129,7 @@ impl<P: Platform> Kernel<'_, P> {
         };
         self.apcs.forget_timer(object);
         self.objects[usize::from(object)].body =
-            Body::Timer { auto, signaled, due: None, period: 0 };
+            Body::Timer { auto, signaled, due: None, period: Moment::default() };
         self.put_if(state, &[u8::from(signaled)])
     }
 
@@ -135,6 +137,7 @@ impl<P: Platform> Kernel<'_, P> {
 
     /// NtQueryMutant, NtQuerySemaphore, NtQueryTimer(object, class, out,
     /// length, returned): class 0, the basic information, of `like`'s type.
+    #[inline(never)]
     pub(super) fn query_sync(
         &mut self,
         i: usize,
@@ -163,7 +166,7 @@ impl<P: Platform> Kernel<'_, P> {
                 8
             }
             Body::Timer { signaled, due, .. } => {
-                let left = due.map_or(0, |d| d.saturating_sub(self.space.now));
+                let left = due.map_or(0, |d| u64::from(d).saturating_sub(self.space.now));
                 b[..8].copy_from_slice(&left.to_le_bytes());
                 b[8] = u8::from(signaled);
                 16

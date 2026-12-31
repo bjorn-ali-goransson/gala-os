@@ -38,7 +38,9 @@ use crate::context::{
     access, lazy, saved,
 };
 #[cfg(feature = "doubles")]
-use crate::context::{COMPARE_D, DOUBLE, FROM_INT_D, FROM_INT_DM, TO_INT_D, VECTOR};
+use crate::context::{
+    COMPARE_D, DOUBLE, FROM_INT_D, FROM_INT_DM, FROM_INT_M, TO_INT_D, VECTOR, VECTOR_M,
+};
 use crate::t32::{Alu, Asm, Cond, LR, Mem, Op2, Reg, Shift, modified};
 use core::mem::offset_of;
 use x64emu::Cpu;
@@ -276,6 +278,7 @@ fn leaves(d: &Fields) -> bool {
     #[cfg(feature = "doubles")]
     if matches!(d.kind, DoubleXX | DoubleXM | DoubleXR | DoubleXI | DoubleRX)
         || matches!(d.kind, Vector | MovLM | MovHM | MovMH)
+        || matches!(d.kind, LogicXM | ShuffleM | VectorM | SingleXI)
     {
         return true;
     }
@@ -354,7 +357,7 @@ fn native(d: &Fields, need: bool) -> bool {
         ShiftRI4 | ShiftRI8 if d.op() < 4 => !need,
         ShiftRC4 if d.op() < 4 => !need,
         ShiftRC8 => d.op() >= 4,
-        MulDivR4 => d.op() < 7,
+        MulDivR4 => true,
         MulDivR8 => d.op() == 4,
         // Parity is worked out by the interpreter.
         Jcc | SetR | SetM | CmovR4 | CmovR8 | CmovM4 | CmovM8 => d.op() >> 1 != 5,
@@ -1774,6 +1777,23 @@ impl<'a> T<'a> {
                 self.set(RAX, [Some(q), None]);
                 self.set(RDX, [Some(r), None]);
             }
+            MulDivR4 if op == 7 => {
+                // Of what fits in 32 bits (CDQ comes before nearly all),
+                // but not by -1, which may not fit then.
+                let by = self.half(half(rm, 0));
+                let a = self.half(half(RAX, 0));
+                let h = self.half(half(RDX, 0));
+                let (q, r) = (self.alloc(), self.alloc());
+                self.a.cmp(h, Op2::S(a, Shift::Asr, 31));
+                self.odd_if(Cond::Ne);
+                self.a.alu(Alu::Add, false, LR, by, Op2::I(1));
+                self.a.cmp(LR, Op2::I(1));
+                self.odd_if(Cond::Ls);
+                self.a.sdiv(q, a, by);
+                self.a.mls(r, q, by, a);
+                self.set(RAX, [Some(q), None]);
+                self.set(RDX, [Some(r), None]);
+            }
             MulDivR4 => {
                 let b = self.half(half(rm, 0));
                 let a = self.half(half(RAX, 0));
@@ -1896,16 +1916,7 @@ impl<'a> T<'a> {
                     for at in [0, 8] {
                         self.a.pair(true, a[0], a[1], CPU, xmm(reg) + at);
                         self.a.pair(true, b[0], b[1], CPU, xmm(rm) + at);
-                        for i in 0..2 {
-                            // ANDN: not the destination, and the source.
-                            let (op, x, y) = match op {
-                                0 => (Alu::And, a[i], b[i]),
-                                1 => (Alu::Bic, b[i], a[i]),
-                                2 => (Alu::Orr, a[i], b[i]),
-                                _ => (Alu::Eor, a[i], b[i]),
-                            };
-                            self.a.alu(op, false, a[i], x, Op2::R(y));
-                        }
+                        self.logic(op, a, b);
                         self.a.pair(false, a[0], a[1], CPU, xmm(reg) + at);
                     }
                 }
@@ -1982,6 +1993,42 @@ impl<'a> T<'a> {
             #[cfg(feature = "doubles")]
             Vector => self.call(VECTOR, &[(reg | rm << 4) as u16, d.value as u16]),
             #[cfg(feature = "doubles")]
+            LogicXM => {
+                let b = self.load16(d);
+                let a = [self.alloc(), self.alloc()];
+                for at in [0, 8] {
+                    if at != 0 {
+                        self.a.pair(true, b[0], b[1], 2, at);
+                    }
+                    self.a.pair(true, a[0], a[1], CPU, xmm(reg) + at);
+                    self.logic(op, a, b);
+                    self.a.pair(false, a[0], a[1], CPU, xmm(reg) + at);
+                }
+            }
+            #[cfg(feature = "doubles")]
+            ShuffleM => {
+                self.load16(d);
+                self.lock &= !3;
+                self.shuffle(d.code(), reg, (2, 0));
+            }
+            #[cfg(feature = "doubles")]
+            VectorM => {
+                self.load16(d);
+                self.call(VECTOR_M, &[reg as u16, d.code() as u16]);
+            }
+            #[cfg(feature = "doubles")]
+            SingleXI => {
+                self.load(d, 2 + op as u8, false);
+                self.call(FROM_INT_M + op as Thunk, &[reg as u16]);
+            }
+            #[cfg(feature = "doubles")]
+            MovXX8 => {
+                let (l, h, z) = (self.alloc(), self.alloc(), self.zero());
+                self.a.pair(true, l, h, CPU, xmm(rm));
+                self.a.pair(false, l, h, CPU, xmm(reg));
+                self.a.pair(false, z, z, CPU, xmm(reg) + 8);
+            }
+            #[cfg(feature = "doubles")]
             MovLM | MovHM => {
                 let v = self.load(d, 3, false);
                 self.a.pair(false, v[0], v[1], CPU, xmm(reg) + if d.kind == MovHM { 8 } else { 0 });
@@ -2000,26 +2047,55 @@ impl<'a> T<'a> {
                 self.set(rm, [Some(r), Some(h)]);
             }
             #[cfg(feature = "doubles")]
-            Shuffle => {
-                // The words that change, all read before one is written.
-                let from = |n: usize| (d.value >> (3 * n)) as usize & 7;
-                let mut held = [NONE; 4];
-                for n in 0..4 {
-                    if from(n) != n {
-                        held[n] = self.alloc();
-                        let of = [reg, rm][from(n) >> 2];
-                        self.a.mem(Mem::Ldr, held[n], CPU, xmm(of) + from(n) as u32 % 4 * 4);
-                    }
-                }
-                for (n, r) in held.into_iter().enumerate().filter(|h| h.1 != NONE) {
-                    self.a.mem(Mem::Str, r, CPU, xmm(reg) + n as u32 * 4);
-                }
-            }
+            Shuffle => self.shuffle(d.value as u32, reg, (CPU, xmm(rm))),
             // `native` says no.
             Slow | Movs | Stos | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => return self.odd(d),
         }
         self.done += 1;
         true
+    }
+
+    /// `LogicXX` of 8 bytes, to `a`.
+    fn logic(&mut self, op: u32, a: [Reg; 2], b: [Reg; 2]) {
+        for i in 0..2 {
+            // ANDN: not the destination, and the source.
+            let (op, x, y) = match op {
+                0 => (Alu::And, a[i], b[i]),
+                1 => (Alu::Bic, b[i], a[i]),
+                2 => (Alu::Orr, a[i], b[i]),
+                _ => (Alu::Eor, a[i], b[i]),
+            };
+            self.a.alu(op, false, a[i], x, Op2::R(y));
+        }
+    }
+
+    /// `x64emu`'s `Shuffle` with its second operand at a register's place
+    /// and more.
+    #[cfg(feature = "doubles")]
+    fn shuffle(&mut self, code: u32, reg: usize, second: (Reg, u32)) {
+        // The words that change, all read before one is written.
+        let from = |n: usize| (code >> (3 * n)) as usize & 7;
+        let mut held = [NONE; 4];
+        for n in 0..4 {
+            if from(n) != n {
+                held[n] = self.alloc();
+                let (base, at) = [(CPU, xmm(reg)), second][from(n) >> 2];
+                self.a.mem(Mem::Ldr, held[n], base, at + from(n) as u32 % 4 * 4);
+            }
+        }
+        for (n, r) in held.into_iter().enumerate().filter(|h| h.1 != NONE) {
+            self.a.mem(Mem::Str, r, CPU, xmm(reg) + n as u32 * 4);
+        }
+    }
+
+    /// The first half of 16 aligned bytes to r0 and r1; r2 leads to them.
+    #[cfg(feature = "doubles")]
+    fn load16(&mut self, d: &Fields) -> [Reg; 2] {
+        let v = self.load(d, 3, false);
+        self.touch(2);
+        self.a.tst(2, Op2::I(15));
+        self.odd_if(Cond::Ne);
+        v
     }
 
     /// The interpreter's after all. (Only for what `needs` takes for a way

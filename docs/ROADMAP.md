@@ -8149,9 +8149,12 @@ Next, in this order:
    keyboard, so what is missing is a second connection beside the
    keyboard's, or a keyboard with a pointer in it, and the reading of its
    reports (`micro/src/ble/report.rs`). The arrow is there already.
-4. **Mines' larger boards.** 30x16 with 99 mines needs more than the 104
-   pages: about 95 for the game itself, which makes a board that can be
-   solved without guessing, before the first tile. 16x16 fits.
+4. **Mines' largest board** (30x16) starts in 12.9 s in the emulator.
+   What would shorten it, by the profile: packed and compared doubles
+   without a call to Rust each (`x64emu::vector`, `double::<COMPARE>`,
+   1.6 s of it), code that is not thrown away and made again (673
+   pages of it in a start: more instructions to a page), and SBB with live
+   flags and INC of two bytes in memory as generated code (some 0.3 s).
 5. **Speed**: GALA_MICRO "Speed" has the times. Left are Edit's start and
    the first use of anything new, which is translation, and the
    instructions the interpreter still does (ARCHITECTURE "gala micro's

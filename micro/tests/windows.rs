@@ -15,6 +15,8 @@ use gala_micro::jit::{Code, Jit, Translator};
 use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
 use gala_micro::linux;
 use gala_micro::mem::{CodeCache, PAGE, Page};
+use gala_micro::picture::Picture;
+use gala_micro::pointer::follow;
 use gala_micro::store::Store;
 use gala_micro::title::Watch;
 use gala_micro::vt::{Screen, Vt};
@@ -44,6 +46,10 @@ struct Board {
     texts: Vec<String>,
     shots: Vec<Vec<u16>>,
     stopped: bool,
+    /// What a person does while the program works, one thing a look, and
+    /// where the pointer was at each.
+    ahead: VecDeque<&'static str>,
+    pointer: Vec<Option<(usize, usize)>>,
 }
 
 impl Board {
@@ -60,6 +66,8 @@ impl Board {
             texts: Vec::new(),
             shots: Vec::new(),
             stopped: false,
+            ahead: VecDeque::new(),
+            pointer: Vec::new(),
         }
     }
 }
@@ -108,6 +116,16 @@ impl Platform for Board {
         self.waited = 0;
         buf[..key.len()].copy_from_slice(key.as_bytes());
         key.len()
+    }
+    fn read_ahead(&mut self, buf: &mut [u8]) -> usize {
+        if self.waited == 0 {
+            let p = Picture::of(self.screen).unwrap();
+            let tip = (0..480).find_map(|y| Some((p.pointer(y)?.0, y)));
+            self.pointer.push(tip);
+        }
+        let Some(done) = self.ahead.pop_front() else { return 0 };
+        buf[..done.len()].copy_from_slice(done.as_bytes());
+        done.len()
     }
     fn stopped(&mut self) -> bool {
         self.stopped
@@ -294,7 +312,9 @@ fn mines_with_too_little_ram() {
     for pages in [20, 34, 38, 41, 44, 47, 60] {
         let (outcome, board) = mines(pages, &["q"]);
         let kind = if outcome.status != 0 {
-            assert!(board.log.contains("out of memory") || board.log.contains("not started"));
+            // Told that there is none by its heap, it ends itself.
+            let why = ["no RAM for ", "out of memory", "not started"];
+            assert!(why.iter().any(|w| board.log.contains(w)), "{pages}: {}", board.log);
             0
         } else if board.log.contains("no RAM for a part of the picture") {
             assert!(!board.log.contains(", 0 refused"), "{}", board.log);
@@ -306,6 +326,83 @@ fn mines_with_too_little_ram() {
         kinds[kind] += 1;
     }
     assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}");
+}
+
+/// The pointer moves while the program works and does not look (Mines makes
+/// its board), and a click among the movements is the program's later.
+#[test]
+fn the_pointer_moves_at_once() {
+    let mut board = Board::new(&["q"]);
+    let moves = (0..40).map(|n| &*format!("\x1b[<35;{};{}M", 11 + 8 * n, 101 + n).leak());
+    let click = "\x1b[<0;320;240M\x1b[<0;320;240m";
+    board.ahead = moves.chain([click, "\x1b[<35;701;999M"]).collect();
+    let outcome = run_on(&mut board, PAGES, "mines.exe", MINES, demo::MINES.args[0]);
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", board.log);
+    assert!(board.pointer.starts_with(&[None, Some((10, 100)), Some((18, 101))]));
+    assert!(board.pointer.contains(&Some((319, 239))), "{:?}", board.pointer);
+    // Not beyond the monitor's last pixel.
+    assert_eq!(board.pointer.last(), Some(&Some((639, 479))));
+    // The click opened a square: this is not the board untouched.
+    let (_, untouched) = mines(PAGES, &["q"]);
+    assert!(board.shots[0] != untouched.shots[0]);
+}
+
+/// Of movements that wait the last one stays; whatever is between two
+/// movements keeps them apart.
+#[test]
+fn movements_become_one() {
+    let check = |typed: &str, left: &str, place: Option<(u16, u16)>| {
+        let mut bytes = typed.as_bytes().to_vec();
+        let mut len = bytes.len();
+        assert_eq!(follow(&mut bytes, &mut len), place, "{typed:?}");
+        assert_eq!(std::str::from_utf8(&bytes[..len]), Ok(left));
+        // Byte by byte it is the same in the end.
+        let (mut slow, mut len) = ([0; 200], 0);
+        for b in typed.bytes() {
+            slow[len] = b;
+            len += 1;
+            follow(&mut slow, &mut len);
+        }
+        assert_eq!(std::str::from_utf8(&slow[..len]), Ok(left));
+    };
+    let m = |n: u32| format!("\x1b[<35;{n};7M");
+    let (a, b, c) = (m(1), m(20), m(300));
+    check("", "", None);
+    check("abc\x1b[A\x1b", "abc\x1b[A\x1b", None);
+    check(&a, &a, Some((1, 7)));
+    check(&format!("{a}{b}{c}"), &c, Some((300, 7)));
+    check(&format!("x{a}{b}\r{a}{c}"), &format!("x{b}\r{c}"), Some((300, 7)));
+    // A button between them, one held from the second on, half a report.
+    let (down, held) = ("\x1b[<0;20;7M", "\x1b[<32;21;7M");
+    check(&format!("{a}{down}{b}"), &format!("{a}{down}{b}"), Some((20, 7)));
+    check(&format!("{a}{b}{held}{held}"), &format!("{b}{held}"), Some((21, 7)));
+    check(&format!("{a}{b}\x1b[<35;4"), &format!("{b}\x1b[<35;4"), Some((20, 7)));
+    // The wheel turns as often as it turned.
+    let wheel = "\x1b[<65;9;9M";
+    check(&format!("{wheel}{wheel}"), &format!("{wheel}{wheel}"), Some((9, 9)));
+}
+
+/// The largest of the game's own boards, 30 by 16 with 99 mines, on the
+/// board's RAM: with pages to spare, as the game made from the menu and as
+/// the one the program starts with, and with nothing of its picture missing.
+#[test]
+fn the_largest_board() {
+    let click = |b: u32, x: u32, y: u32| format!("\x1b[<{b};{x};{y}M\x1b[<{b};{x};{y}m");
+    let clicks = [click(0, 320, 210), click(2, 284, 107), click(0, 303, 107)];
+    let clicks = clicks.map(|c| &*c.leak());
+    let menu = ["\x1b[21~", "t", "\x1b[B\x1b[B\x1b[B\x1b[B", "\r", clicks[0]];
+    for (game, keys) in [("30x16n99#gala", &clicks[..]), (demo::MINES.args[0], &menu)] {
+        let mut board = Board::new(keys);
+        let outcome = run_on(&mut board, PAGES, "mines.exe", MINES, game);
+        assert_eq!(outcome.gaps, 0, "{}", board.log);
+        assert!(board.log.contains(", 0 refused"), "{}", board.log);
+        assert!(!board.log.contains("no RAM for"), "{}", board.log);
+        println!("{game}: {} of {PAGES} pages", outcome.pages);
+        assert!(outcome.pages + 6 <= PAGES, "{} pages", outcome.pages);
+        // Each click shows something, and the first opens squares: a blue 1.
+        assert!(board.shots.windows(2).all(|w| w[0] != w[1]));
+        assert!(board.shots.last().unwrap().iter().filter(|&&c| c == 0x00f).count() > 100);
+    }
 }
 
 /// Tiles take the page frames that translated code is in before anything

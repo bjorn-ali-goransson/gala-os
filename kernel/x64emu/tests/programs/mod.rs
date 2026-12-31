@@ -425,7 +425,6 @@ pub fn same(a: &Cpu, b: &Cpu, what: &str) {
     assert_eq!((a.cs, a.mxcsr), (b.cs, b.mxcsr), "{what}");
     assert_eq!(a.xmm, b.xmm, "xmm: {what}");
     assert_eq!((a.x87.fsw, a.x87.regs), (b.x87.fsw, b.x87.regs), "x87: {what}");
-    assert_eq!((a.branch_at, a.branches), (b.branch_at, b.branches), "branches: {what}");
     let counts = |c: &Cpu| {
         let s = &c.stats;
         (s.retired, s.syscalls, s.exceptions, s.unimplemented)

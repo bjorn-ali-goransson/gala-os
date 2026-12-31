@@ -84,6 +84,10 @@ pub(super) struct Attributes {
     pub name: Text,
 }
 
+impl Attributes {
+    pub const NONE: Attributes = Attributes { root: 0, flags: 0, name: Text::EMPTY };
+}
+
 #[derive(Clone, Copy)]
 struct Name {
     /// `u8::MAX`: the row is free.
@@ -165,19 +169,18 @@ fn walk(mut at: u8, path: &[u16]) -> Call<Place<'_>> {
 }
 
 impl<P: Platform> Kernel<'_, P> {
-    pub(super) fn attributes(&mut self, at: u64) -> Call<Attributes> {
+    /// Reads the OBJECT_ATTRIBUTES at `at` to `out`, in the caller's frame:
+    /// a result would be there twice.
+    pub(super) fn attributes(&mut self, at: u64, out: &mut Attributes) -> Call<()> {
         let b: [u8; 48] = self.get(at)?;
         if u32_at(&b, 0) != Some(48) {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let mut out = Attributes {
-            root: u64_at(&b, 8).unwrap_or(0),
-            flags: u32_at(&b, 24).unwrap_or(0),
-            name: Text::EMPTY,
-        };
+        out.root = u64_at(&b, 8).unwrap_or(0);
+        out.flags = u32_at(&b, 24).unwrap_or(0);
         let name = u64_at(&b, 16).unwrap_or(0);
         if name == 0 {
-            return Ok(out);
+            return Ok(());
         }
         let b: [u8; 16] = self.get(name)?;
         let (len, room) = (u16_at(&b, 0).unwrap_or(0), u16_at(&b, 2).unwrap_or(0));
@@ -185,8 +188,7 @@ impl<P: Platform> Kernel<'_, P> {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let text = u64_at(&b, 8).unwrap_or(0);
-        self.read_text(text, len.into(), &mut out.name)?;
-        Ok(out)
+        self.read_text(text, len.into(), &mut out.name)
     }
 
     /// Reads `len` bytes of UTF-16.
@@ -269,7 +271,8 @@ impl<P: Platform> Kernel<'_, P> {
         if attributes == 0 {
             return Ok(None);
         }
-        let a = self.attributes(attributes)?;
+        let mut a = Attributes::NONE;
+        self.attributes(attributes, &mut a)?;
         if a.name.units().is_empty() {
             return Ok(None);
         }
@@ -303,7 +306,8 @@ impl<P: Platform> Kernel<'_, P> {
     /// NtOpenEvent, NtOpenSection, NtOpenMutant and the like (out, access,
     /// attributes): an object of `body`'s type.
     pub(super) fn open(&mut self, out: u64, access: u32, at: u64, body: Body) -> Call<()> {
-        let a = self.attributes(at)?;
+        let mut a = Attributes::NONE;
+        self.attributes(at, &mut a)?;
         let access = granted(access, Self::rights(&body));
         let object = match self.place(&a)? {
             Place::Directory(d) => {
@@ -327,6 +331,7 @@ impl<P: Platform> Kernel<'_, P> {
     }
 
     /// NtQueryObject(handle, class, out, length, returned).
+    #[inline(never)]
     pub(super) fn query_object(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let returned = self.arg(rsp, 4)?;
         let [handle, class, out, room] = a;
@@ -335,25 +340,25 @@ impl<P: Platform> Kernel<'_, P> {
         match class {
             // OBJECT_BASIC_INFORMATION: no attributes, quotas or times.
             0 => {
-                let handles = self.handles.iter().flatten().filter(|o| o.object == h.object);
+                let handles = self.handles.iter().flatten().filter(|o| o.object() == h.object());
                 let handles = handles.count() as u32;
-                let pointers = u32::from(self.objects[usize::from(h.object)].refs);
+                let pointers = u32::from(self.objects[usize::from(h.object())].refs);
                 let mut b = [0u8; 56];
-                b[4..8].copy_from_slice(&h.access.to_le_bytes());
+                b[4..8].copy_from_slice(&h.access().to_le_bytes());
                 b[8..12].copy_from_slice(&handles.to_le_bytes());
                 b[12..16].copy_from_slice(&pointers.to_le_bytes());
                 self.answer(out, room as u32, returned, &b)
             }
             1 => {
                 let mut text = Text::EMPTY;
-                match self.objects[usize::from(h.object)].body {
+                match self.objects[usize::from(h.object())].body {
                     Body::File(open) => self.files.path_of(open, true, &mut text)?,
                     Body::Directory(d) => {
                         text.push_ascii(b"\\")?;
                         text.push_ascii(DIRECTORIES[usize::from(d)].1.as_bytes())?;
                     }
                     _ => {
-                        if let Some(n) = self.names.0.iter().find(|n| n.object == h.object) {
+                        if let Some(n) = self.names.0.iter().find(|n| n.object == h.object()) {
                             let directory = DIRECTORIES[usize::from(n.directory)].1;
                             if !directory.is_empty() {
                                 text.push_ascii(b"\\")?;

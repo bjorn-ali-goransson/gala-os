@@ -47,7 +47,7 @@ fn run_with(pages: usize, args: &str, files: &[(&str, &[u8])], steps: &[Step]) -
         Err(e) if e.is::<Waiting>() => None,
         Err(e) => resume_unwind(e),
     };
-    let times: Vec<u64> = script.times().collect();
+    let times: Vec<u64> = script.times().map(|t| t.0).collect();
     println!("{times:?} {outcome:?}, {} cycles in generated code", processor.cycles);
     let report = term.log.lines().filter(|l| l.contains("translated"));
     report.for_each(|l| println!("{l}"));

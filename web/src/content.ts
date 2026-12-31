@@ -1046,7 +1046,7 @@ export const micro: {
     },
     {
       title: "No frame buffer",
-      body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.",
+      body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 24 KB.",
     },
   ],
   needs: [
@@ -1058,8 +1058,8 @@ export const micro: {
     "No real board has run it yet.",
     "It runs one program at a time, with one window at most; there is no desktop.",
     "Edit takes about a tenth of a second to show what is typed, in the emulator.",
-    "A move in Mines takes between a tenth and half a second, in the emulator.",
-    "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.",
+    "A move in Mines takes up to a third of a second, in the emulator, and up to two seconds on its largest board.",
+    "Mines takes 4 seconds to start, and 13 with its largest board, 30 by 16, in the emulator.",
     "The board has no mouse yet: a Bluetooth keyboard or the script plays.",
     "The keyboard has to be paired again after the power was off.",
     "There is no image to download yet.",

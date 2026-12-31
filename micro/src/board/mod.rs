@@ -269,6 +269,10 @@ impl Processor for Thumb {
     fn place(&self, bytes: &[u8]) -> Option<u32> {
         Some(bytes.as_ptr() as u32)
     }
+    #[cfg(all(feature = "rp2350", feature = "graphics"))]
+    fn prepare(&self, jit: &mut Jit) {
+        rp2350::dcp::install(jit);
+    }
     fn enter(&mut self, jit: &mut Jit, pool: &mut [Page], cpu: &mut Cpu) {
         jit.ctx.set_cpu(core::ptr::from_mut(cpu) as u32);
         let entry = jit.entry();
@@ -349,6 +353,10 @@ impl Platform for Board {
             return keyboard.read(buf);
         }
         n
+    }
+    #[cfg(feature = "graphics")]
+    fn read_ahead(&mut self, buf: &mut [u8]) -> usize {
+        self.read(buf)
     }
     #[cfg(feature = "bluetooth")]
     fn notice(&mut self, seen: &mut u32, text: &mut [u8]) -> Option<usize> {

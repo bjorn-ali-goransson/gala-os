@@ -61,6 +61,8 @@ pub fn insert<T: Kind>(value: T) -> Handle {
     // SAFETY: a block of T's size, 16-aligned.
     unsafe { at.write(value) };
     table()[n] = Slot { kind: T::KIND, at: at.cast() };
+    let g = user32::g();
+    g.places = g.places.max(n + 1);
     FIRST + 4 * n
 }
 
@@ -80,7 +82,7 @@ pub fn delete<T: Kind>(h: Handle) -> bool {
 
 /// The handles of a kind, the oldest place first.
 pub fn all<T: Kind>() -> impl DoubleEndedIterator<Item = Handle> {
-    (0..OBJECTS).filter(|&n| table()[n].kind == T::KIND).map(|n| FIRST + 4 * n)
+    (0..user32::g().places).filter(|&n| table()[n].kind == T::KIND).map(|n| FIRST + 4 * n)
 }
 
 /// A copy of a caller's string on the heap, as UTF-16 with its length

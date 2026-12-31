@@ -18,6 +18,11 @@ pub trait Processor {
     fn places(&self, pool: &[Page], jit: &Jit) -> [u32; 2];
     /// Where it finds these bytes of a program's file, if it does.
     fn place(&self, bytes: &[u8]) -> Option<u32>;
+    /// After `Jit::reset`: what this processor does better than Rust
+    /// (`Jit::set_double`).
+    fn prepare(&self, jit: &mut Jit) {
+        let _ = jit;
+    }
     /// `x64thumb::Host::enter`.
     fn enter(&mut self, jit: &mut Jit, pool: &mut [Page], cpu: &mut Cpu);
 }

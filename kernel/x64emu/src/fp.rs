@@ -331,6 +331,66 @@ pub mod double {
     }
 }
 
+/// What `double::run` and `single::run` (`short`) do not have among numbers,
+/// as they are rounded: an operation (their codes) with a NaN or an infinity, or by
+/// zero. Programs that reckon with them do so in every round. None: a
+/// denormal, or a flag to raise that is not raised and masked already.
+#[cfg(feature = "doubles")]
+#[inline(never)]
+pub fn special(op: u32, a: u64, b: u64, short: bool, mxcsr: u32) -> Option<u64> {
+    use crate::flags::{CF, PF, ZF};
+    use crate::single::{ADD, COMPARE, DIV, MAX, MIN, MUL, SUB};
+    let (sign, infinity, quiet) =
+        if short { (1 << 31, 0xff << 23, 1 << 22) } else { (double::SIGN, 0x7ff << 52, 1 << 51) };
+    let size = |v: u64| v & (sign - 1);
+    let nan = |v: u64| size(v) > infinity;
+    let signals = |v: u64| nan(v) && v & quiet == 0;
+    let either = (a ^ b) & sign;
+    let (r, flags) = if nan(a) || nan(b) {
+        match op {
+            COMPARE => (u64::from((ZF | PF | CF) as u32), IE),
+            MIN | MAX => (b, IE),
+            ADD | SUB | MUL | DIV => {
+                let flags = if signals(a) || signals(b) { IE } else { 0 };
+                (if nan(a) { a } else { b } | quiet, flags)
+            }
+            _ => return None,
+        }
+    } else {
+        let denormal = |v: u64| size(v) != 0 && size(v) & infinity == 0;
+        if denormal(a) || denormal(b) {
+            return None;
+        }
+        let invalid = (sign | infinity | quiet, IE);
+        match (op, size(a) == infinity, size(b) == infinity) {
+            (ADD | SUB, x, y) if x || y => {
+                let b = if op == SUB { b ^ sign } else { b };
+                if x && y && a != b { invalid } else { (if x { a } else { b }, 0) }
+            }
+            (MUL, x, y) if x || y => {
+                if size(a) == 0 || size(b) == 0 {
+                    invalid
+                } else {
+                    (either | infinity, 0)
+                }
+            }
+            (DIV, true, true) => invalid,
+            (DIV, true, _) => (either | infinity, 0),
+            (DIV, _, true) => (either, 0),
+            (DIV, ..) if size(b) == 0 => {
+                if size(a) == 0 {
+                    invalid
+                } else {
+                    (either | infinity, ZE)
+                }
+            }
+            _ => return None,
+        }
+    };
+    let nearest = mxcsr & 3 << 13 == 0;
+    (nearest && flags & !(mxcsr & mxcsr >> MASK_SHIFT) == 0).then_some(r)
+}
+
 /// The MXCSR an instruction runs under, and the flags it raised.
 pub struct Env {
     pub mxcsr: u32,
@@ -533,6 +593,7 @@ impl Env {
         self.round(f, s, e, u128::from(m), false)
     }
 
+    #[inline(never)]
     pub fn mul(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         if let Some(r) = self.usual(f, || single::mul(a as u32, b as u32), || double::mul(a, b)) {
             return r;
@@ -560,6 +621,7 @@ impl Env {
         self.round(f, sign, ea + eb, u128::from(ma) * u128::from(mb), false)
     }
 
+    #[inline(never)]
     pub fn div(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         if let Some(r) = self.usual(f, || single::div(a as u32, b as u32), || double::div(a, b)) {
             return r;
@@ -604,6 +666,7 @@ impl Env {
         self.round(f, sign, exp, q, r != 0)
     }
 
+    #[inline(never)]
     pub fn sqrt(&mut self, f: Fmt, a: u64) -> u64 {
         // DE only for the root of a positive denormal (not for an invalid
         // negative one).

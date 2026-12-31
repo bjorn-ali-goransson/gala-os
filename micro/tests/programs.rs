@@ -206,6 +206,9 @@ fn too_little_memory_ends_the_program() {
     let (outcome, out) = run_with("vm_test.exe", 8);
     assert_eq!(outcome.status, 0xc000_012d, "{out}");
     assert!(out.contains("out of memory"), "{out}");
+    // Who had it: all eight pages.
+    let held = out.lines().filter_map(|l| l.split_once(" pages: ")?.0.rsplit(' ').next());
+    assert_eq!(held.filter_map(|n| n.parse::<usize>().ok()).sum::<usize>(), 8, "{out}");
 }
 
 /// Damaged programs are refused or end; the kernel goes on.

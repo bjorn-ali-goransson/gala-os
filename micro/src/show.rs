@@ -149,8 +149,9 @@ fn script<'a, P: Platform>(
     keys: &'static [Step<'static>],
     patience: Option<u32>,
 ) -> Script<'a, P> {
-    let script = Script::new(board, keys);
-    if let Some(ms) = patience { script.hands_over(ms) } else { script }
+    let mut script = Script::new(board, keys);
+    script.patience = patience.map(|ms| u64::from(ms) * 10_000);
+    script
 }
 
 /// How long the program worked for each of the script's keys, and what the
@@ -165,8 +166,12 @@ fn say_end<P: Platform>(
     if !keys.is_empty() {
         let keys = keys.iter().map(|k| k.1);
         for (n, keys) in core::iter::once(&b"(start)"[..]).chain(keys).enumerate() {
-            let Some(ms) = script.times().nth(n) else { break };
-            say!(script, "{name}: worked {ms} ms for {}", keys.escape_ascii());
+            let Some((ms, first)) = script.times().nth(n) else { break };
+            say!(
+                script,
+                "{name}: worked {ms} ms, {first} of them before it waited again, for {}",
+                keys.escape_ascii()
+            );
         }
     }
     let (person, given_up) = script.end();

@@ -7,9 +7,16 @@
 
 mod programs;
 
-use programs::*;
+use programs::{same as same_state, *};
 use x64emu::cpu::{PF, RAX, RBX, RCX, RDI, RSI, RSP};
 use x64emu::{Cpu, Exit, run, run_local};
+
+/// The branches noted, too, where the build keeps them.
+fn same(a: &Cpu, b: &Cpu, what: &str) {
+    same_state(a, b, what);
+    #[cfg(feature = "trail")]
+    assert_eq!((a.branch_at, a.branches), (b.branch_at, b.branches), "branches: {what}");
+}
 
 /// Random programs, each run in random slices both ways.
 fn random_programs<const N: usize>(seed: u64, programs: u64, absent: u64) {
