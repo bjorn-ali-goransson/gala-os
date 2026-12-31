@@ -9211,14 +9211,19 @@ and an update's floor raised only after the updater's self-check
    exchanged for its new copy in one sector write, the floor raised to
    the installed release, the old loaders and releases removed (the one
    this boot reads stays until the next cold boot). Where no handover
-   can be taken (`handover=0`, or a live desktop: R9 "Next" 2) apply
+   can be taken (`handover=0`, or what the desktop holds that a handover
+   cannot carry yet, such as the clipboard's contents: R9 "Next" 2) apply
    stages and says the release waits for a live handover, why, and that
    nothing is switched (`gala system update status`, the hardware
    report's `release:` line, the log). Scenarios `update_installed`
    (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
    `update_waits` (staged, waits, cold boot runs release 3),
-   `update_waits_desktop` (a boot that takes handovers with a live
-   desktop: staged, waits), `update_badfile` (a file not the manifest's:
+   `update_waits_desktop` (a boot that takes handovers, its live
+   desktop's clipboard holding text: staged, waits), `update_desktop`
+   (an installed machine with its desktop on the screen and no test
+   options takes release 4 by itself: the boot thread takes the
+   updater's request, the new kernel switches the loader and raises the
+   floor), `update_badfile` (a file not the manifest's:
    refused, nothing switched), `update_cut_1` to `_8` (a power cut at
    each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`

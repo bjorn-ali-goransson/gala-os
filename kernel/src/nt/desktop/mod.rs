@@ -4674,6 +4674,33 @@ impl<O> CarriedShell<O> {
 
 /// Why a desktop cannot be carried now: something under way that the
 /// next kernel would not know how to finish (`Shell::carry`).
+/// What a kernel handover would refuse now on the desktops, asked before
+/// one is (the updater's status, `update_calls::wait_reason`): a busy
+/// console window (`conhost::carry_refusal`), a desktop's state
+/// (`carry_refusal`), a session's clipboard holding anything. None when
+/// nothing is; the handover checks again with everything stopped (what
+/// programs hold, such as open registry keys, only it can tell).
+pub fn handover_refusal() -> Option<&'static str> {
+    if let Some(why) = super::conhost::carry_refusal() {
+        return Some(why);
+    }
+    // Without the memory to list them the handover finds out itself.
+    let desks = super::session::desks().ok()?;
+    for desk in desks.iter() {
+        let d = desk.shell.d.lock();
+        if d.s.live
+            && let Some(why) = carry_refusal(&d)
+        {
+            return Some(why);
+        }
+        drop(d);
+        if super::winsta::interactive_clipboard_in_use(desk.session) {
+            return Some("the clipboard's contents (not carried yet)");
+        }
+    }
+    None
+}
+
 pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.buttons != 0 || d.drag.is_some() || d.resize.is_some() {
         return Some("a mouse button held down on the desktop");

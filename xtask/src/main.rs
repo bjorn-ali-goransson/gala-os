@@ -16815,22 +16815,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // A machine as the downloadable images boot (no `qemu_exit`, no
-        // `handover=`, its desktop on UEFI's framebuffer) takes a release
-        // by itself: `gala system update apply` (a `start=` program,
-        // elevated) stages release 4; the boot thread, its work done,
-        // waits for the updater's request and hands over; gala.exe,
-        // carried, checks and commits release 4. The desktop, empty, is
-        // drawn again by the next kernel (a desktop with windows is
-        // carried: handover_desk_screen). The screen check reads the
-        // taskbar after the commit; xtask stops the machine then. (The
-        // UEFI image's own release is 1.)
+        // A machine as the downloadable images boot, installed (its disk,
+        // release 3, booted by UEFI from the disk's EFI system partition;
+        // no `qemu_exit`, no `handover=`, its desktop on the screen),
+        // takes a whole release by itself: `gala system update apply` (a
+        // `start=` program, elevated) writes release 4 beside release 3;
+        // the boot thread, its work done, waits for the updater's request
+        // and hands over with the desktop live (carried, or, empty, drawn
+        // again); the new kernel checks release 4's directory, switches
+        // the loader to it and raises the floor (gala.exe's commit). The
+        // screen check reads the taskbar after the commit; xtask stops
+        // the machine then.
         name: "update_desktop",
-        cmdline: "as=admin start=gala.exe \
-                  start_args=system%20update%20apply%20--feed%20http://10.0.2.100/good/",
+        cmdline: "persist as=admin start=gala.exe \
+                  start_args=system%20update%20apply%20--feed%20http://10.0.2.100/full/",
         exit_status: XTASK_STOPS,
         expect: &[
-            "manifest: release 1 verified",
+            "manifest: release 3 verified",
             "handover: requests are taken from the updater only",
             "boot: the boot thread's work is done; it waits for the updater's handover requests",
             "update: release 4 staged by pid ",
@@ -16838,7 +16839,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "handover: generation 1 (from generation 0)",
             "manifest: release 4 verified (handed over to by an update",
             "handover: resumed process gala.exe",
-            "update: release 4 checked by pid ",
+            "update: the loader is switched to release 4",
+            "release 4 is installed",
             "xtask: screen ok",
         ],
     },
@@ -16957,9 +16959,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // ROADMAP R8 and R9 "Next" 2: on an installed disk whose boot takes
-        // handover requests, a desktop made live (windc_test's windows)
-        // keeps the release waiting: a handover cannot carry a desktop
-        // yet. The whole release is staged on the disk; nothing switched.
+        // handover requests, a desktop made live (windc_test's windows) is
+        // carried; what keeps the release waiting is what the desktop
+        // holds that a handover cannot carry yet: here the clipboard's
+        // contents (update_test puts text there first). The whole release
+        // is staged on the disk; nothing switched.
         name: "update_waits_desktop",
         cmdline: "qemu_exit persist handover=1 as=admin run=windc_test.exe,update_test.exe \
                   args=,waits_desktop",
@@ -16969,9 +16973,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "windc_test: ok",
             "update: release 4 staged by pid ",
             "update: release 4 is staged on the boot volume (/gala/4, its ",
-            "files written and checked) and waits for a live handover: a desktop runs, and a \
-             handover cannot carry the desktop across yet (ROADMAP R9 \"Next\" 2); nothing is \
-             switched: a cold boot runs release 3, the installed one",
+            "files written and checked) and waits for a live handover: the desktop holds what a \
+             handover cannot carry yet: the clipboard's contents (not carried yet) (ROADMAP R9 \
+             \"Next\" 2); nothing is switched: a cold boot runs release 3, the installed one",
             "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
             "update_test: ok",
         ],
@@ -30097,7 +30101,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         // for and its commit (update_desktop): the taskbar drawn again.
         "update_desktop",
         ScreenCheck {
-            marker: "update: release 4 checked by pid ",
+            marker: "update: the loader is switched to release 4",
             steps: &[ScreenStep {
                 after: "",
                 input: &[],
@@ -33433,6 +33437,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // An installed machine with its desktop takes a release by itself.
+        name: "update_desktop",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // An installed disk offered a release with a file not its own.
         name: "update_badfile",
         size: UPDATE_DISK_SIZE,
@@ -34541,6 +34555,7 @@ const DISK_BOOT_SCENARIOS: &[&str] = &[
     "install_free_space_esp",
     "update_installed",
     "update_waits",
+    "update_desktop",
     "update_waits_desktop",
     "update_badfile",
     "update_cut_1",
@@ -34957,6 +34972,7 @@ const UPDATE_DISK_SIZE: usize = 512 << 20;
 const INSTALLED_UPDATE_SCENARIOS: &[&str] = &[
     "update_installed",
     "update_waits",
+    "update_desktop",
     "update_waits_desktop",
     "update_badfile",
     "update_cut_1",

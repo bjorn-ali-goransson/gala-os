@@ -77,12 +77,14 @@
 //!   boots it): release 4 runs whole from its directory: not by an
 //!   update, its boot files release 4's, the loader's release, its own
 //!   file on C: (`C:\gala\release4.txt`, which release 3 has not).
-//! - `waits` (no `handover=`): the whole release is written beside
+//! - `waits` (`handover=0`): the whole release is written beside
 //!   release 3 and waits for a live handover (`gala` exits 3, saying
 //!   why); nothing is switched: the loader boots release 3.
 //! - `waits_desktop` (`handover=1`, after windc_test made the console
-//!   session's desktop live): the same, the reason a desktop that a
-//!   handover cannot carry yet (ROADMAP R9 "Next" 2).
+//!   session's desktop live): text put on the clipboard first, the same,
+//!   the reason what the desktop holds that a handover cannot carry yet
+//!   (the clipboard's contents, ROADMAP R9 "Next" 2; a live desktop
+//!   alone is carried: scenario update_desktop).
 //! - `badfile`: a DLL of the release changed after it was signed: the
 //!   kernel refuses it, the release is dropped (`gala` exits 4), its
 //!   directory removed, nothing switched.
@@ -156,6 +158,51 @@ unsafe extern "system" {
     fn GetFileAttributesW(name: *const u16) -> u32;
     fn FindNextFileW(h: Handle, data: *mut u32) -> Bool;
     fn FindClose(h: Handle) -> Bool;
+    fn LoadLibraryA(name: *const u8) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+    fn GlobalLock(mem: Handle) -> *mut c_void;
+    fn GlobalUnlock(mem: Handle) -> Bool;
+}
+
+/// Text on the clipboard (CF_UNICODETEXT "gala"), through user32 loaded
+/// here (the other cases do not need it). Whether it is there.
+fn fill_clipboard() -> bool {
+    type Open = unsafe extern "system" fn(usize) -> Bool;
+    type Plain = unsafe extern "system" fn() -> Bool;
+    type Set = unsafe extern "system" fn(u32, Handle) -> Handle;
+    // SAFETY: NUL-terminated names; each function's type is user32's.
+    unsafe {
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            return false;
+        }
+        let f = |name: &core::ffi::CStr| GetProcAddress(user32, name.as_ptr().cast());
+        let (open, empty, set, close) = (
+            f(c"OpenClipboard"),
+            f(c"EmptyClipboard"),
+            f(c"SetClipboardData"),
+            f(c"CloseClipboard"),
+        );
+        if [open, empty, set, close].iter().any(|p| p.is_null()) {
+            return false;
+        }
+        let open: Open = core::mem::transmute(open);
+        let empty: Plain = core::mem::transmute(empty);
+        let set: Set = core::mem::transmute(set);
+        let close: Plain = core::mem::transmute(close);
+        let text = GlobalAlloc(2, 16); // GMEM_MOVEABLE
+        if text.is_null() || open(0) == 0 {
+            return false;
+        }
+        let p = GlobalLock(text).cast::<u16>();
+        for (i, &ch) in b"gala\0".iter().enumerate() {
+            *p.add(i) = u16::from(ch);
+        }
+        GlobalUnlock(text);
+        let ok = empty() != 0 && set(13, text) == text; // CF_UNICODETEXT
+        close() != 0 && ok
+    }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -527,12 +574,15 @@ fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
             Ok(())
         })(),
         b"waits" | b"waits_desktop" => (|| {
-            // Why it waits: no `handover=`, or (`waits_desktop`, a boot
-            // that takes handovers) a desktop that a program's window
-            // made live, which a handover cannot carry yet.
+            // Why it waits: `handover=0`, or (`waits_desktop`, a boot that
+            // takes handovers) the clipboard's contents on the desktop,
+            // which a handover cannot carry yet.
             let desktop = case == b"waits_desktop";
+            if desktop {
+                c.ok(fill_clipboard(), b"text is on the clipboard")?;
+            }
             let (why, reason): (&[u8], u64) = if desktop {
-                (b"waits for a live handover: the desktop cannot be carried across a handover yet", 2)
+                (b"waits for a live handover: the desktop holds what a handover cannot carry yet", 2)
             } else {
                 (b"waits for a live handover: this boot takes no handover requests", 1)
             };

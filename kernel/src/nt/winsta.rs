@@ -618,6 +618,17 @@ pub struct Named {
 }
 
 /// `o`'s names, if it is a window station or desktop.
+/// Whether session `session`'s interactive station (WinSta0) holds a
+/// clipboard a kernel handover would lose (`Clipboard::in_use`; the
+/// handover refuses it, `handover::carry::check_object`).
+pub fn interactive_clipboard_in_use(session: u32) -> bool {
+    let name = w(INTERACTIVE);
+    station_by_name(session, &name[..INTERACTIVE.len()])
+        .ok()
+        .and_then(|o| station_of(&o).map(|s| s.clipboard.in_use()))
+        .unwrap_or(false)
+}
+
 pub fn named(o: &ObjectRef) -> Result<Option<Named>, NtStatus> {
     if let Some(s) = station_of(o) {
         return Ok(Some(Named { session: s.session, station: owned(&s.name)?, desktop: None }));

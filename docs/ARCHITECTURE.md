@@ -32532,7 +32532,7 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 (user/update_test, against feeds xtask makes with the `feed publish`
 machinery and serves from the host: `feed::update_feeds`,
 `feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
-`update_installed`, `update_waits`, `update_waits_desktop`,
+`update_installed`, `update_waits`, `update_waits_desktop`, `update_desktop`,
 `update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
@@ -32608,18 +32608,24 @@ x86_64's).
   boot, or a disk whose boot files are not in release directories,
   UPDATE_INSTALL is STATUS_NOT_SUPPORTED and only the kernel is taken.
 - **Waiting for a live handover**: the switch to a new release is made
-  only by a live handover, never at a cold boot. A boot that cannot
-  take one (`wait_reason`: no `handover=`, or a desktop is live, which
-  a handover cannot carry yet, R9 "Next" 2: once a program's window
-  has made one live, `nt::desktop::any_live`, for the rest of the
-  boot, `update_waits_desktop`) leaves the
+  only by a live handover, never at a cold boot. A live desktop is
+  carried ("Desktops across a handover", `update_desktop`). A boot that
+  cannot take one (`wait_reason`: `handover=0`, or the desktops hold
+  what a handover cannot carry yet, `nt::desktop::handover_refusal`: a
+  clipboard holding anything, a mouse button held, UAC's prompt up, a
+  console window being opened, ... R9 "Next" 2; `update_waits_desktop`,
+  the clipboard) leaves the
   release staged and its files on the disk, and nothing is switched: a
   cold boot runs the installed release, which a later `apply` with a
   handover replaces (the files already written are kept). Said in
   `apply`'s output and the log (`update: release 4 is staged on the
   boot volume (/gala/4, its 26 files written and checked) and waits for
   a live handover: <why>; nothing is switched: a cold boot runs release
-  3, the installed one`, exit 3), and in `status`.
+  3, the installed one`, exit 3), and in `status` (code 2, "the desktop
+  holds what a handover cannot carry yet": the log names what). What
+  only the stopped programs tell (an open registry key) is found by the
+  handover itself, which refuses with the reason; the release stays
+  staged and the updater, seeing no new generation, says it waits.
 - **Self-check and commit**: the updater checks that the kernel that
   runs is the staged release, come by the update, and that the feed
   still checks out and names it (fetched again from the new kernel,
@@ -32720,8 +32726,9 @@ x86_64's).
   removes the older releases.
 - **Limits**: nothing runs it periodically yet (the plan: a service
   running `gala system update apply` as SYSTEM every 6 hours, once the
-  handover carries a running desktop); a machine with a desktop waits
-  until a handover carries the desktop (R9 "Next" 2); C:'s boot files
+  handover carries what a running desktop's programs hold, registry
+  keys); a machine whose desktop holds what is not carried yet (the
+  clipboard's contents, an open registry key) waits (R9 "Next" 2); C:'s boot files
   of the running boot are not swapped live (the next cold boot takes
   the new release's); one release staged per boot; the staged kernel
   and manifest stay in memory until the handover; a disk installed

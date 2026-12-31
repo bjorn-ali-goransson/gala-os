@@ -41,8 +41,9 @@
 //!   nothing staged; STATUS_INVALID_DEVICE_STATE on an installed disk
 //!   whose release directory is not whole yet; STATUS_NOT_SUPPORTED where
 //!   this boot cannot take a live handover (`wait_reason`: `handover=0`,
-//!   or a desktop runs, which a handover cannot carry yet, R9 "Next" 2):
-//!   the release waits, staged, and nothing is switched. An elevated
+//!   or the desktops hold what a handover cannot carry yet, such as a
+//!   clipboard holding anything, R9 "Next" 2): the release waits,
+//!   staged, and nothing is switched. An elevated
 //!   caller only. It is the only way to ask for a handover outside test
 //!   boots (GalaRequestHandover answers only `handover=<n>`'s), and it
 //!   goes only to the staged release's kernel (`handover::next_image`);
@@ -90,7 +91,9 @@ pub const STATUS_LEN_INSTALLED: u64 = 128;
 /// Why this boot cannot take a live handover (`wait_reason`).
 pub const WAIT_NONE: u64 = 0;
 pub const WAIT_NO_HANDOVER: u64 = 1;
-pub const WAIT_DESKTOP: u64 = 2;
+/// The desktops hold what a handover cannot carry yet (a clipboard
+/// holding anything, a mouse button held, ...: `desktop::handover_refusal`).
+pub const WAIT_NOT_CARRIED: u64 = 2;
 /// The status's flags.
 const SIGNED: u64 = 1;
 const BY_UPDATE: u64 = 2;
@@ -325,8 +328,8 @@ fn apply(pid: u64) -> NtStatus {
         emit(pid, "apply", "not installed", s.release);
         return NtStatus::INVALID_DEVICE_STATE;
     }
-    let why = wait_reason();
-    if why != WAIT_NONE {
+    let why = wait();
+    if why.0 != WAIT_NONE {
         match on_disk {
             Some(n) => crate::warn!(
                 "update: release {} is staged on the boot volume (/gala/{}, its {total} files \
@@ -334,13 +337,13 @@ fn apply(pid: u64) -> NtStatus {
                  a cold boot runs release {n}, the installed one",
                 s.release,
                 s.release,
-                WaitText(why)
+                why
             ),
             None => crate::warn!(
                 "update: release {} stays staged (its kernel): it waits for a live handover: {}; \
                  a cold boot runs the release that is installed",
                 s.release,
-                WaitText(why)
+                why
             ),
         }
         emit(pid, "apply", "waits for a live handover", s.release);
@@ -526,37 +529,40 @@ impl core::fmt::Display for Count {
 
 /// Why this boot cannot take a live handover (WAIT_NONE: it can).
 pub fn wait_reason() -> u64 {
+    wait().0
+}
+
+/// `wait_reason` with what the desktops hold that cannot be carried.
+fn wait() -> WaitText {
     if !super::handover_offered() {
-        WAIT_NO_HANDOVER
-    } else if crate::nt::desktop::any_live() {
-        WAIT_DESKTOP
+        WaitText(WAIT_NO_HANDOVER, None)
+    } else if let Some(why) = crate::nt::desktop::handover_refusal() {
+        WaitText(WAIT_NOT_CARRIED, Some(why))
     } else {
-        WAIT_NONE
+        WaitText(WAIT_NONE, None)
     }
 }
 
-pub struct WaitText(u64);
+pub struct WaitText(u64, Option<&'static str>);
 
 /// Why a release staged on the boot volume waits for a live handover
 /// (the hardware report's `release:` line); None when this boot could
 /// take one.
 pub fn waiting() -> Option<WaitText> {
-    match wait_reason() {
-        WAIT_NONE => None,
-        w => Some(WaitText(w)),
-    }
+    Some(wait()).filter(|w| w.0 != WAIT_NONE)
 }
 
 impl core::fmt::Display for WaitText {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self.0 {
-            WAIT_NO_HANDOVER => "this boot takes no handover requests (`handover=0`)",
-            WAIT_DESKTOP => {
-                "a desktop runs, and a handover cannot carry the desktop across yet (ROADMAP R9 \
-                 \"Next\" 2)"
-            }
-            _ => "none",
-        })
+        match self.0 {
+            WAIT_NO_HANDOVER => f.write_str("this boot takes no handover requests (`handover=0`)"),
+            WAIT_NOT_CARRIED => write!(
+                f,
+                "the desktop holds what a handover cannot carry yet: {} (ROADMAP R9 \"Next\" 2)",
+                self.1.unwrap_or("not known")
+            ),
+            _ => f.write_str("none"),
+        }
     }
 }
 

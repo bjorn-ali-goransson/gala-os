@@ -1057,7 +1057,7 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   between runs is safe, each image makes its own again. The
   installed-disk scenarios (`INSTALLED_UPDATE_SCENARIOS`:
   `update_installed`, `update_waits`, `update_waits_desktop`,
-  `update_badfile`, `update_cut_<n>`) boot an installed disk (the image `as_installed`,
+  `update_desktop`, `update_badfile`, `update_cut_<n>`) boot an installed disk (the image `as_installed`,
   release 3 in `/gala/3/`) and share one feed directory,
   `target/update/installed` (`feed::installed_feeds`: `full/`, a whole
   release 4 made once a run as x86_64's release tree alone, in
