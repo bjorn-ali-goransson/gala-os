@@ -49,7 +49,7 @@ static ZEROS: Page = [0; PAGE];
 /// `BOARD_PAGES` makes room for them. Few: what runs often is generated
 /// code (`jit`), and the translator finds here what the interpreter has
 /// just decoded.
-pub const CACHED: usize = 128;
+pub const CACHED: usize = if cfg!(feature = "graphics") { 64 } else { 128 };
 /// The decoded instructions (`jit::Code`).
 pub type CodeCache = x64emu::Cache<CACHED>;
 

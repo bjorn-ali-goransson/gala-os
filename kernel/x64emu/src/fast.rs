@@ -491,6 +491,7 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
     let (mut reg, mut rm, mut op, mut value) = (u32::from(i.reg()), u32::from(i.rm()), 0u32, 0i32);
     let mut lockable = false;
     // `Fields::code`, of what has one and memory.
+    #[cfg_attr(not(feature = "doubles"), allow(unused_mut))]
     let mut code: Option<i32> = None;
     match i.map {
         Map::Primary => match i.op {
