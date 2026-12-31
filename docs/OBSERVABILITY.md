@@ -4558,6 +4558,21 @@ cmdline...]` saves PNGs at chosen times in `target/screenshots/`
 (WORKFLOW "Screenshots"). A picture of a moment nobody can name in
 advance is the kernel's to ask for instead ("Hooks").
 
+A visitor from a browser (`galavm --share`, ARCHITECTURE "Sharing with a
+browser") leaves `galavm: share:` lines in the same log. What they answer:
+
+- it never connects: `<address> is <address> outside, says <server>`, one
+  a server that answered (none: no way out, or STUN is blocked), whether
+  this side's network `shows everybody another address`, `the reply is
+  in: the visitor may be at ...`, and after 45 s the reason, naming the
+  side whose network is in the way or whether anything arrived at all;
+- it connects but does not open: which code was typed, and wrong ones;
+- it is slow or ends: the last line has the reason, the pictures and
+  their KiB, and `the line: <Mbit/s>, <ms>` as measured from what the page
+  said it had drawn.
+
+`share?` on the monitor says where a visit is now.
+
 ### Benchmarks
 
 `user/bench` (one program, unchanged on Windows) prints `bench: <name>

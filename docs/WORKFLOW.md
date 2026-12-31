@@ -7974,6 +7974,9 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   Chrome or Firefox it is given. After a change to `web/public/connect` or
   `galavm/src/p2p` run it with both browsers, once with 200 seconds before
   the reply is pasted: that is what routers and browsers forget in.
+  `visit.mjs` beside it runs on Windows too, over the public STUN servers,
+  and takes a speed and a delay for the line: use it to see what a change
+  does to a slow one.
 - **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its
   file, and cargo's "Access is denied" leaves the old program there; build
   with another `--target-dir`.

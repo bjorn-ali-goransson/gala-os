@@ -10764,8 +10764,9 @@ runners have KVM) and WHP on Windows.
    window size, the clipboard. Sessions of their own are RS's B3b,
    inside gala. A visitor from a browser without a server (`--share`,
    ARCHITECTURE "galavm", "Sharing with a browser"). Open there: a
-   dialog in the window instead of the terminal, JPEG for photographs on
-   slow lines, coming back after a broken connection, the clipboard.
+   dialog in the window instead of the terminal; the first picture of a
+   photograph on a slow line (lossless: 4 s at 4 Mbit/s, 15 s at 1, and
+   nothing shows before: JPEG, or in bands); the page in Arabic; coming back after a broken connection, the clipboard.
 4. A disk (virtio-blk on a file) and the network (virtio-net, the host's
    network through a user-mode stack); the installed disk boots.
 5. More than one processor (the MADT lists them, the kernel starts

@@ -318,6 +318,10 @@ export const ar: Record<string, string> = {
     "الخدمات في الجلسة 0 والمستخدمون في جلساتهم الخاصة، كما في Windows: لكل جلسة سطح مكتبها ومحطات نوافذها وكائناتها المسمّاة، وتسجيلات الدخول عبر SSH، وتبديل الشاشة بين الجلسات.",
   "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.":
     "خادم RDP الخاص بـ gala: لكل مستخدم جلسته الخاصة عبر «سطح المكتب البعيد»، مع المصادقة على مستوى الشبكة، وسطح المكتب ولوحة المفاتيح والفأرة، وإعادة الاتصال تجد الجلسة كما تُركت. يتصل FreeRDP اليوم، ويُجاب على تسجيل الدخول عبر Negotiate (SPNEGO) الذي يستخدمه mstsc وWindows App؛ وتجربتهما على Windows حقيقي هي الخطوة التالية، ثم مدير جلسات وجلسات تنتقل عبر التسليم.",
+  "Sharing with a browser":
+    "المشاركة مع متصفّح",
+  "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told.":
+    "برنامج الآلة الافتراضية الخاص بـ gala يتيح لشخص واحد الدخول من صفحة ويب: ترسل إليه رابطًا، فيعيد إليك نصًّا، ثم يكتب كلٌّ منكما الأرقام الستة التي يقرؤها الآخر. بعد ذلك يتصل الحاسوبان مباشرةً عبر WebRTC، بلا خادم ولا وسيط بينهما؛ وإن لم تسمح شبكتاهما بذلك أُخبر الطرفان.",
   "In progress now":
     "قيد العمل الآن",
   "The two large efforts under way. Filled dots are done, a ringed dot is being worked on, and hollow dots come later.":
