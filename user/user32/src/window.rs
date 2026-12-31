@@ -2056,15 +2056,17 @@ pub(crate) fn invalidate(hwnd: Hwnd, erase: bool) {
     if window(hwnd).is_none() {
         return;
     }
-    // Children paint over their parent's area: they are invalid with it.
+    // Children paint over their parent's area: they are invalid with it,
+    // but for those whose picture is their own (`system_paints`).
     let mut all = [0usize; 64];
     let n = crate::tree::subtree(hwnd, &mut all);
     with(|s| {
         for &h in &all[..n] {
             if let Some(i) = index_of(h) {
                 let w = &mut s.windows[i];
-                w.invalid |= w.used;
-                w.erase |= w.used && (erase || h != hwnd) && system_paints(w);
+                let paints = system_paints(w);
+                w.invalid |= w.used && (h == hwnd || paints);
+                w.erase |= w.used && (erase || h != hwnd) && paints;
             }
         }
     });
@@ -4619,6 +4621,11 @@ pub extern "system" fn SetForegroundWindow(hwnd: Hwnd) -> i32 {
         return 0;
     }
     set_foreground(hwnd);
+    let desktop = window(crate::tree::GetAncestor(hwnd, 2)).map_or(0, |w| w.desktop);
+    if desktop != 0 {
+        // SAFETY: our desktop window.
+        unsafe { GalaWindowShow(desktop, 3) };
+    }
     BringWindowToTop(hwnd)
 }
 

@@ -641,7 +641,9 @@ struct InputFate<'a>(&'a crate::nt::winstate::InputNote);
 impl core::fmt::Display for InputFate<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let b = self.0;
-        if b.dropped {
+        if b.window == 0 {
+            f.write_str("lost: no window is active")
+        } else if b.dropped {
             f.write_str("dropped (queue full)")
         } else if b.taken == 0 {
             f.write_str("not taken by its program")

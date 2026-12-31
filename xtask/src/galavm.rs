@@ -237,6 +237,12 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
             std::thread::sleep(Duration::from_millis(500));
         }
         let late = !stop && !served && t0.elapsed() > timeout;
+        // A screen that never came to what the check wants: what the guest
+        // was doing says why (whether an input reached a window).
+        if matches!(checked, Some(Err(_))) {
+            let note = state_dump(&mut monitor, &mut child, &said);
+            dumped = format!("\nxtask: the screen check failed; {note}\n");
+        }
         if late {
             let note = state_dump(&mut monitor, &mut child, &said);
             dumped = format!("\nxtask: timed out after {}s; {note}\n", timeout.as_secs());
@@ -277,7 +283,7 @@ fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
     Ok((status, serial, t0.elapsed().as_secs_f64()))
 }
 
-/// Asks a machine whose time has passed for the kernel's state dump (an
+/// Asks a machine whose time has passed, or whose screen is wrong, for the kernel's state dump (an
 /// NMI to every processor) and waits for it, as long as it prints
 /// (`STATEDUMP_WAIT`, `STATEDUMP_CAP`: boot-test's rule): what came of it.
 fn state_dump(

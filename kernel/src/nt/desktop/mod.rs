@@ -1103,6 +1103,13 @@ impl Desktop {
         Ok(r)
     }
 
+    /// Makes a shown window the foreground one (`State::foreground`).
+    pub fn foreground(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
+        let r = self.s.foreground(id, owner)?;
+        self.refresh();
+        Ok(r)
+    }
+
     /// Shows a window minimized: on the taskbar only.
     pub fn show_minimized(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
         let r = self.s.show_minimized(id, owner)?;

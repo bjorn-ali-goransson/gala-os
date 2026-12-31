@@ -399,7 +399,11 @@ pub fn show_child(hwnd: Hwnd, show: bool) -> i32 {
     });
     crate::foreign::sync(hwnd);
     if was != show {
-        crate::window::invalidate(if show { hwnd } else { parent }, true);
+        if show {
+            crate::window::invalidate_moved(hwnd);
+        } else {
+            crate::window::invalidate(parent, true);
+        }
         use crate::winevent::{
             CHILDID_SELF, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, OBJID_WINDOW, raise,
         };

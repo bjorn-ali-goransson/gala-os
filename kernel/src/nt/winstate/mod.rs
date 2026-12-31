@@ -765,6 +765,21 @@ impl<X: Default> State<X> {
         Ok(bounds)
     }
 
+    /// The program makes a shown window the foreground one (GalaWindowShow
+    /// 3: SetForegroundWindow): on top and active, a popup too, which
+    /// showing alone does not activate. A hidden or minimized one stays
+    /// as it is.
+    pub fn foreground(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
+        let shadow = self.shadow;
+        let win = self.find(id, owner)?;
+        let (shown, bounds) = (win.shown(), win.bounds(shadow));
+        if shown {
+            self.raise(id);
+            self.activate(Some(id));
+        }
+        Ok(bounds)
+    }
+
     /// Shows a window minimized (GalaWindowShow 2: the program's
     /// SC_MINIMIZE or ShowWindow SW_MINIMIZE): on the taskbar only.
     pub fn show_minimized(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
@@ -1210,9 +1225,10 @@ impl<X: Default> State<X> {
     /// A key went down or up: to the active window as WM_KEYDOWN/WM_KEYUP
     /// (with Alt held, `alt`: WM_SYSKEYDOWN/WM_SYSKEYUP), lParam as Windows
     /// packs it (repeat 1, scan code, extended bit, context and transition
-    /// bits). Nothing without an active window.
+    /// bits). Without an active window it goes nowhere, and is noted so
+    /// (window 0).
     pub fn key_to_active(&mut self, vk: u8, scan: u8, extended: bool, down: bool, alt: bool) {
-        let Some(id) = self.active else { return };
+        let id = self.active.unwrap_or(0);
         let mut lparam = 1u64 | u64::from(scan) << 16 | u64::from(extended) << 24;
         if alt {
             lparam |= 1 << 29;
@@ -1247,7 +1263,9 @@ impl<X: Default> State<X> {
                 r#""vk":{vk},"down":{down},"message":{message},"window":{id},"owner":{owner}"#
             ),
         );
-        self.send(id, message, u64::from(vk), lparam);
+        if id != 0 {
+            self.send(id, message, u64::from(vk), lparam);
+        }
     }
 
     /// Where a mouse button went (`events=window`, as `key` for keys): the
