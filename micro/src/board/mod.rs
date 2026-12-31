@@ -34,8 +34,11 @@ use gala_micro::BOARD_PAGES;
 use gala_micro::bar::Bar;
 use gala_micro::kernel::{Kernel, Platform};
 use gala_micro::mem::{PAGE, Page};
+use gala_micro::script::Script;
+use gala_micro::store::Store;
+use gala_micro::{demo, linux};
 
-/// A Windows program in flash.
+/// A program in flash: Windows', or BusyBox.
 struct Program {
     name: &'static str,
     file: &'static [u8],
@@ -290,19 +293,50 @@ extern "C" fn main() -> ! {
     let mut bar = Bar::new(&mut board, 520);
     for (n, program) in PROGRAMS.iter().enumerate() {
         RUNNING.store(n as u32 + 1, Relaxed);
-        let mut kernel = Kernel::new(pool, &mut bar);
-        if let Some(file) = NTDLL {
-            kernel.ntdll(file);
-        }
-        let outcome = kernel.run(program.name, program.file);
+        failed += if program.file.starts_with(b"\x7fELF") {
+            run_linux(pool, &mut bar, program)
+        } else {
+            u32::from(run_windows(pool, &mut bar, program) != 0)
+        };
         bar.settle();
-        failed += u32::from(outcome.status != 0);
         let (used, size) = stack_use();
         log!("{}: stack: {used} of {size} bytes used at most so far", program.name);
     }
     RUNNING.store(0, Relaxed);
     log!("{} programs ran, {failed} failed", PROGRAMS.len());
     chip::exit(failed == 0)
+}
+
+// Either personality's tables are on the stack while it runs, and not the
+// other's: hence functions of their own.
+
+#[inline(never)]
+fn run_windows(pool: &mut [Page], board: &mut impl Platform, program: &'static Program) -> u32 {
+    let mut kernel = Kernel::new(pool, board);
+    if let Some(file) = NTDLL {
+        kernel.ntdll(file);
+    }
+    kernel.run(program.name, program.file).status
+}
+
+/// BusyBox's part of the demonstration: how many of its runs failed.
+#[inline(never)]
+fn run_linux(pool: &mut [Page], board: &mut impl Platform, program: &'static Program) -> u32 {
+    let mut files = Store::<1024>::new();
+    let mut failed = 0;
+    for (path, contents) in demo::FILES {
+        if files.add(path, contents).is_err() {
+            log!("no room for the file {path}");
+            failed += 1;
+        }
+    }
+    for run in demo::LINUX {
+        let mut typist = Script::new(board, run.keys).pace(demo::PACE);
+        let name = run.args.first().unwrap_or(&program.name);
+        let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
+        failed += u32::from(linux::run(pool, &mut typist, &mut files, &start).status != 0);
+    }
+    failed
 }
 
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:

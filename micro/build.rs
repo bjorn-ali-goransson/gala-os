@@ -20,21 +20,30 @@ fn main() {
     println!("cargo:rerun-if-changed=sections.ld");
 
     // The programs of `programs.txt`, or those GALA_MICRO_PROGRAMS names
-    // (separated by commas): `user/bin/<name>.exe`.
+    // (separated by commas): `user/bin/<name>.exe`,
+    // or for `busybox` target/micro/busybox (busybox.sh).
     println!("cargo:rerun-if-changed=programs.txt");
     println!("cargo:rerun-if-env-changed=GALA_MICRO_PROGRAMS");
     let list = env::var("GALA_MICRO_PROGRAMS")
         .unwrap_or_else(|_| fs::read_to_string("programs.txt").expect("micro/programs.txt"));
     let (mut table, mut count) = (String::new(), 0);
     for name in list.split([',', '\n']).map(str::trim).filter(|n| !n.is_empty()) {
-        let file = format!("{here}/../user/bin/{name}.exe");
+        println!("cargo:rerun-if-env-changed=GALA_MICRO_BUSYBOX");
+        let (file, name) = match name {
+            "busybox" => (
+                env::var("GALA_MICRO_BUSYBOX")
+                    .unwrap_or_else(|_| format!("{here}/../target/micro/busybox")),
+                name.to_string(),
+            ),
+            _ => (format!("{here}/../user/bin/{name}.exe"), format!("{name}.exe")),
+        };
         assert!(Path::new(&file).is_file(), "gala micro's program {name}: there is no {file}");
         println!("cargo:rerun-if-changed={file}");
         table += &format!(
             "{{
                 #[unsafe(link_section = \".programs\")]
                 static FILE: [u8; include_bytes!({file:?}).len()] = *include_bytes!({file:?});
-                Program {{ name: \"{name}.exe\", file: &FILE }}
+                Program {{ name: \"{name}\", file: &FILE }}
             }},\n"
         );
         count += 1;

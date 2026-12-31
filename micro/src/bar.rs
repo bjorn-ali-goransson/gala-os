@@ -326,6 +326,14 @@ impl<P: Platform> Platform for Bar<'_, P> {
         }
     }
 
+    fn read(&mut self, buf: &mut [u8]) -> usize {
+        self.board.read(buf)
+    }
+
+    fn awaited(&mut self) {
+        self.board.awaited();
+    }
+
     fn memory(&mut self, name: &str, used: usize, total: usize) {
         let mut short = [b' '; 16];
         for (to, from) in short.iter_mut().zip(name.bytes().filter(u8::is_ascii_graphic)) {

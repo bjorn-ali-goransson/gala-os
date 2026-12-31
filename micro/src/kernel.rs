@@ -32,8 +32,10 @@ mod ntdll;
 mod section;
 mod sync;
 
+use crate::linux::{self, Program};
 use crate::mem::{self, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Space};
 use crate::pe::{Image, u16_at, u32_at, u64_at};
+use crate::store::Store;
 use core::fmt::{self, Write};
 use x64emu::cpu::{RAX, RCX, RDX, RSP};
 use x64emu::{Bus, Cpu, Exit, MemFault};
@@ -140,7 +142,17 @@ pub trait Platform {
     /// The console.
     fn write(&mut self, bytes: &[u8]);
     /// Nothing to run until then (None: ever). It may return early.
+    ///
+    /// While a program waits for input (`awaited`) it must also return
+    /// when some has come.
     fn idle(&mut self, until: Option<u64>);
+    /// What was typed on the console since the last call, as much as fits:
+    /// how many bytes. It never waits.
+    fn read(&mut self, _buf: &mut [u8]) -> usize {
+        0
+    }
+    /// A program starts to wait for the console's input.
+    fn awaited(&mut self) {}
     /// The program holds `used` of its `total` pages of RAM. Said often,
     /// changed or not: it must be cheap.
     fn memory(&mut self, _program: &str, _used: usize, _total: usize) {}
@@ -276,9 +288,9 @@ struct Thread {
 }
 
 /// The interpreter's memory: the program's space and the clock.
-struct Memory<'k, 'a, P> {
-    space: &'k mut Space<'a>,
-    platform: &'k mut P,
+pub(crate) struct Memory<'k, 'a, P> {
+    pub space: &'k mut Space<'a>,
+    pub platform: &'k mut P,
 }
 
 impl<P: Platform> Bus for Memory<'_, '_, P> {
@@ -415,6 +427,11 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// program's. (By reference: it is too big to move about a board's
     /// stack.)
     pub fn run(&mut self, name: &'a str, file: &'a [u8]) -> Outcome {
+        if file.starts_with(b"\x7fELF") {
+            // By itself, without files: `linux::run` has more to offer.
+            let program = Program { limit: self.limit, ..Program::new(name, file) };
+            return linux::run_in(&mut self.space, self.platform, &mut Store::<0>::new(), &program);
+        }
         self.name = name;
         let start = self.platform.now();
         let status = match self.start(file) {
@@ -1202,7 +1219,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             // NtUnmapViewOfSection(process, address)
             0x2a => {
                 self.own_process(a0)?;
-                self.space.unmap(a1).into()
+                self.space.unmap_view(a1).into()
             }
             0x33 => {
                 let (share, options) = (more(self, 4)? as u32, more(self, 5)? as u32);

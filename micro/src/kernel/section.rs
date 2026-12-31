@@ -162,7 +162,7 @@ impl<P: Platform> Kernel<'_, P> {
             .put(base_at, &view.base.to_le_bytes())
             .and_then(|()| self.put(size_at, &view.size.to_le_bytes()));
         if let Err(e) = written {
-            self.space.unmap(view.base)?;
+            self.space.unmap_view(view.base)?;
             return Err(e);
         }
         if view.status == STATUS_SUCCESS { Ok(()) } else { Err(view.status) }

@@ -23,6 +23,33 @@ const QEMU: &str = "qemu-system-arm";
 const NTDLL: &str = "user/bin/testntdll.dll";
 /// A boot that hangs ends here. All the programs take 20 s on a free host.
 const LIMIT: Duration = Duration::from_secs(300);
+/// Not a Windows program but BusyBox, run as micro/src/demo.rs says: each
+/// run, and a line it must have shown.
+const BUSYBOX: &str = "busybox";
+const BUSYBOX_RUNS: [(&str, &str); 4] = [
+    ("uname", "Linux gala"),
+    ("ls", "-rw-r--r--    1        33 hello.txt"),
+    // Its screen is micro/tests/linux.rs's to check: this is its last
+    // message, and what `cat` finds in the file its work.
+    ("vi", ""),
+    ("cat", "Hello from vi on a microcontroller!"),
+];
+
+/// The runs `programs` make: each one's name in the log, and its line.
+fn runs(programs: &[String]) -> Vec<(String, String)> {
+    let mut runs = Vec::new();
+    for name in programs {
+        if name == BUSYBOX {
+            runs.extend(BUSYBOX_RUNS.map(|(n, line)| (n.to_string(), line.to_string())));
+        } else if name == "hello" {
+            runs.push(("hello.exe".into(), "Hello from user mode!".into()));
+        } else {
+            runs.push((format!("{name}.exe"), format!("{name}: ok")));
+        }
+    }
+    runs
+}
+
 /// What must be left of the kernel's stack.
 const STACK_SPARE: u64 = 2048;
 
@@ -54,9 +81,15 @@ pub fn cli(args: &[String]) -> Result {
         programs.extend(listed("ntdll_programs.txt")?);
     }
     for name in &programs {
-        let file = root().join(format!("user/bin/{name}.exe"));
+        let (file, how) = if name == BUSYBOX {
+            let file = std::env::var_os("GALA_MICRO_BUSYBOX").map(PathBuf::from);
+            let built = || root().join("target/micro/busybox");
+            (file.unwrap_or_else(built), ": micro/busybox.sh builds it")
+        } else {
+            (root().join(format!("user/bin/{name}.exe")), "")
+        };
         if !file.is_file() {
-            return Err(format!("micro-test: there is no {file:?}"));
+            return Err(format!("micro-test: there is no {file:?}{how}"));
         }
     }
     needs()?;
@@ -275,8 +308,10 @@ fn plain(log: &str) -> String {
 }
 
 fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
-    let start = format!("micro: {name}.exe: exit ");
-    let (status, rest) = log.lines().find_map(|l| l.strip_prefix(&start))?.split_once("; ")?;
+    let start = format!("micro: {name}: exit ");
+    // Not always a line of its own: vi leaves the cursor where it was.
+    let line = log.get(log.find(&start)? + start.len()..)?.lines().next()?;
+    let (status, rest) = line.split_once("; ")?;
     let mut parts = rest.split(", ").map(|p| p.split(' ').next().and_then(|n| n.parse().ok()));
     let mut next = || parts.next().flatten();
     Some(End { status, numbers: [next()?, next()?, next()?, next()?] })
@@ -284,7 +319,7 @@ fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
 
 /// The most the kernel's stack held, and its size.
 fn stack(log: &str) -> Option<(u64, u64)> {
-    let line = log.lines().rfind(|l| l.contains(".exe: stack: "))?;
+    let line = log.lines().rfind(|l| l.contains(": stack: "))?;
     let mut words = line.split(": stack: ").nth(1)?.split(' ');
     Some((words.next()?.parse().ok()?, words.nth(1)?.parse().ok()?))
 }
@@ -292,28 +327,26 @@ fn stack(log: &str) -> Option<(u64, u64)> {
 /// Whether every program printed its ok line and exited 0, or what did not.
 fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
     let mut rest = log;
-    for name in programs {
+    for (name, line) in &runs(programs) {
         // What the log says of this program: up to the kernel's last line
         // on it.
-        let Some(at) = rest.find(&format!("micro: {name}.exe: exit ")) else {
+        let Some(at) = rest.find(&format!("micro: {name}: exit ")) else {
             return Err(match status {
-                None => format!("{name}.exe did not end: stopped after {} s", LIMIT.as_secs()),
-                Some(s) => format!("the kernel ended in {name}.exe (QEMU's status {s})"),
+                None => format!("{name} did not end: stopped after {} s", LIMIT.as_secs()),
+                Some(s) => format!("the kernel ended in {name} (QEMU's status {s})"),
             });
         };
-        let end =
-            end(&rest[at..], name).ok_or(format!("{name}.exe: its last line is cut short"))?;
+        let end = end(&rest[at..], name).ok_or(format!("{name}: its last line is cut short"))?;
         if end.status != "0x0" {
-            return Err(format!("{name}.exe: exit {}", end.status));
+            return Err(format!("{name}: exit {}", end.status));
         }
-        let ok = if name == "hello" { "Hello from user mode!" } else { &format!("{name}: ok") };
-        // shootdown_test's goes on with a number, threadchurn_test's with a
-        // comma and one.
-        let says_ok = |l: &str| {
-            l.strip_prefix(ok).is_some_and(|l| matches!(l.get(..1), None | Some(" " | ",")))
+        // Some go on after it: shootdown_test's with a number,
+        // threadchurn_test's with a comma and one.
+        let shown = |l: &str| {
+            l.strip_prefix(line).is_some_and(|l| matches!(l.get(..1), None | Some(" " | ",")))
         };
-        if !rest[..at].lines().any(says_ok) {
-            return Err(format!("{name}.exe exited 0 but did not print `{ok}`"));
+        if !line.is_empty() && !rest[..at].lines().any(shown) {
+            return Err(format!("{name} exited 0 but did not print `{line}`"));
         }
         rest = &rest[at..];
     }
@@ -408,7 +441,7 @@ fn symbolize(log: &str, symbols: &[(u64, u64, String)]) -> Vec<String> {
 
 fn report(log: &str, s: &Sizes, programs: &[String]) {
     println!("{:<16}{:>13}{:>9}{:>10}{:>7}", "program", "instructions", "calls", "ms", "pages");
-    for name in programs {
+    for (name, _) in &runs(programs) {
         if let Some(End { numbers: [instructions, calls, ms, pages], .. }) = end(log, name) {
             println!("{name:<16}{instructions:>13}{calls:>9}{ms:>10}{pages:>7}");
         }
@@ -458,7 +491,7 @@ micro: 2 programs ran, 0 failed\r
     fn a_pass_needs_every_line_and_status() {
         let programs = ["hello".to_string(), "vm_test".to_string()];
         assert_eq!(check(PASS, Some(0), &programs), Ok(()));
-        assert_eq!(end(PASS, "vm_test").unwrap().numbers, [43475, 33, 333, 19]);
+        assert_eq!(end(PASS, "vm_test.exe").unwrap().numbers, [43475, 33, 333, 19]);
         assert_eq!(stack(PASS), Some((200, 9000)));
 
         fails(PASS, Some(1), "status 1");

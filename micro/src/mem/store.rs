@@ -149,7 +149,7 @@ impl<'a> Space<'a> {
                 let is = move |s: &&Seg| match s.kind {
                     Kind::Data { store, .. } => !image && store == n,
                     Kind::Image { store } => image && store == n,
-                    Kind::Private => false,
+                    Kind::Private | Kind::Elf => false,
                 };
                 self.segs().iter().filter(is).filter(|s| s.start == s.alloc).count()
             };
@@ -487,7 +487,7 @@ impl<'a> Space<'a> {
                 continue;
             }
             if let Err(e) = self.room_for(2) {
-                self.unmap(u64::from(start) << 12)?;
+                self.unmap_view(u64::from(start) << 12)?;
                 return Err(e);
             }
             self.set(start + from, start + end, section_protect(s.flags));
@@ -502,7 +502,7 @@ impl<'a> Space<'a> {
     }
 
     /// NtUnmapViewOfSection: the view at `addr`.
-    pub fn unmap(&mut self, addr: u64) -> Result<(), u32> {
+    pub fn unmap_view(&mut self, addr: u64) -> Result<(), u32> {
         let seg = vpn(addr).and_then(|page| self.seg(page)).copied();
         let seg = seg.filter(|s| s.kind != Kind::Private).ok_or(STATUS_NOT_MAPPED_VIEW)?;
         while let Some(i) = self.segs().iter().position(|s| s.alloc == seg.alloc) {
@@ -514,7 +514,7 @@ impl<'a> Space<'a> {
         match seg.kind {
             Kind::Data { store, .. } => self.let_go(store, Use::Data(0)),
             Kind::Image { store } => self.let_go(store, Use::Image),
-            Kind::Private => {}
+            Kind::Private | Kind::Elf => {}
         }
         Ok(())
     }
@@ -522,7 +522,7 @@ impl<'a> Space<'a> {
     /// The store that is mapped at `addr`.
     pub fn mapped(&self, addr: u64) -> Option<u8> {
         match self.seg(vpn(addr)?)?.kind {
-            Kind::Private => None,
+            Kind::Private | Kind::Elf => None,
             Kind::Data { store, .. } | Kind::Image { store } => Some(store),
         }
     }
@@ -539,7 +539,7 @@ impl<'a> Space<'a> {
                 })
             }
             Kind::Image { store } => self.image_source(store, seg.alloc, page),
-            Kind::Private => None,
+            Kind::Private | Kind::Elf => None,
         }
     }
 

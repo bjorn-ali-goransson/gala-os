@@ -18,6 +18,7 @@ rp2350 = []
 
 [dependencies]
 x64emu = { path = "../kernel/x64emu" }
+lx_abi = { path = "../kernel/lx_abi" }
 
 [lib]
 bench = false

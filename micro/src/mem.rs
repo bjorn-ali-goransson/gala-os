@@ -15,6 +15,7 @@
 use crate::pe::Image;
 use x64emu::MemFault;
 
+pub mod linux;
 mod store;
 use store::{MAX_STORES, Store};
 pub use store::{Use, View, view_allowed};
@@ -63,6 +64,8 @@ enum Kind {
     Image {
         store: u8,
     },
+    /// A Linux program's file (`linux`).
+    Elf,
 }
 
 /// Pages in a row with the same state.
@@ -125,7 +128,7 @@ pub struct Region {
 }
 
 pub struct Space<'a> {
-    pub frames: &'a mut [Page],
+    pub(crate) frames: &'a mut [Page],
     owner: [u32; MAX_FRAMES],
     /// Frames of image pages no write has reached: a bit each (`store`).
     clean: u128,
@@ -135,6 +138,7 @@ pub struct Space<'a> {
     segs: [Seg; MAX_SEGS],
     count: usize,
     tlb: [Option<Mapping<'a>>; TLB],
+    elf: Option<crate::elf::Image<'a>>,
     /// The time KUSER_SHARED_DATA shows (100 ns since the start).
     pub now: u64,
     pub out_of_memory: bool,
@@ -184,6 +188,7 @@ impl<'a> Space<'a> {
             segs: [NONE; MAX_SEGS],
             count: 0,
             tlb: [None; TLB],
+            elf: None,
             now: 0,
             out_of_memory: false,
         }
@@ -537,7 +542,7 @@ impl<'a> Space<'a> {
             state: if s.protect == 0 { MEM_RESERVE } else { MEM_COMMIT },
             protect: self.shown_protect(s, page).into(),
             kind: match s.kind {
-                Kind::Private => 0x2_0000,
+                Kind::Private | Kind::Elf => 0x2_0000,
                 Kind::Data { .. } => 0x4_0000,
                 Kind::Image { .. } => 0x100_0000,
             },
@@ -576,11 +581,12 @@ impl<'a> Space<'a> {
         let seg = *self.seg(page).filter(|s| s.protect != 0)?;
         let (source, own) = if let Some(i) = self.owner.iter().position(|&o| o == page) {
             (Source::Frame(i as u8), self.clean >> i & 1 == 0)
-        } else if page == KUSER {
+        } else if page == KUSER && seg.alloc == KUSER {
             (Source::Kuser, false)
         } else {
             match seg.kind {
                 Kind::Private => (Source::File(&[]), false),
+                Kind::Elf => (Source::File(self.elf.as_ref().map_or(&[], |i| i.page(page))), false),
                 _ => self.view_source(&seg, page)?,
             }
         };
