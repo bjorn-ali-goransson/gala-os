@@ -4,6 +4,10 @@
 set -eu
 cd "$(dirname "$0")/../.."
 target=x86_64-pc-windows-msvc
+out=${CARGO_TARGET_DIR:-target}/$target/release
 cargo build --release --target $target -p micro_kernel32 -p micro_crt_test "$@"
-cp target/$target/release/micro_kernel32.dll micro/dlls/kernel32.dll
-cp target/$target/release/micro_crt_test.exe micro/dlls/micro_crt_test.exe
+cp "$out"/micro_kernel32.dll micro/dlls/kernel32.dll
+cp "$out"/micro_crt_test.exe micro/dlls/micro_crt_test.exe
+# The same DLL with windows, for an image with graphics.
+cargo build --release --target $target -p micro_kernel32 --features graphics "$@"
+cp "$out"/micro_kernel32.dll micro/dlls/windows.dll

@@ -19,9 +19,17 @@ pub struct Dll<'a> {
 
 /// The one gala micro comes with (user/micro_kernel32), and all it stands
 /// for.
+#[cfg(not(feature = "graphics"))]
 pub const KERNEL32: Dll<'static> =
-    Dll { names: &NAMES, file: include_bytes!("../../dlls/kernel32.dll") };
-const NAMES: [&str; 14] = [
+    Dll { names: NAMES.split_at(CONSOLE).0, file: include_bytes!("../../dlls/kernel32.dll") };
+/// The same with windows.
+#[cfg(feature = "graphics")]
+pub const KERNEL32: Dll<'static> =
+    Dll { names: &NAMES, file: include_bytes!("../../dlls/windows.dll") };
+/// How many of `NAMES` a DLL without windows answers to.
+#[cfg(not(feature = "graphics"))]
+const CONSOLE: usize = 14;
+const NAMES: [&str; 19] = [
     "kernel32.dll",
     "ntdll.dll",
     "api-ms-win-core-synch-l1-2-0.dll",
@@ -36,7 +44,15 @@ const NAMES: [&str; 14] = [
     "api-ms-win-crt-string-l1-1-0.dll",
     "api-ms-win-crt-time-l1-1-0.dll",
     "api-ms-win-crt-utility-l1-1-0.dll",
+    "vcruntime140.dll",
+    "user32.dll",
+    "gdi32.dll",
+    "comdlg32.dll",
+    "comctl32.dll",
 ];
+/// comctl32.dll's functions that programs import by number: its import
+/// library has no names for them.
+const COMCTL32: [(u64, &[u8]); 1] = [(17, b"InitCommonControls")];
 
 const MAX_DLLS: u32 = 32;
 const MAX_IMPORTS: u32 = 1024;
@@ -151,16 +167,28 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let (start, whole, old) = self.space.protect(at, size, 4).map_err(|_| DAMAGED)?;
         for n in 0..count {
             let entry = thunk(self, names, n)?;
-            // Bit 63: by ordinal, which the DLL has none of.
+            // Bit 63: by ordinal.
             let name = match u32::try_from(entry) {
                 Ok(rva) => Some(self.read_name(base + u64::from(rva) + 2)?),
                 Err(_) => None,
             };
-            let export = name.as_ref().and_then(|name| image.export(&name.bytes[..name.len]));
+            let number = entry & 0xffff;
+            let known = COMCTL32.iter().find(|(n, _)| *n == number);
+            let known = known.filter(|_| from.text().eq_ignore_ascii_case("comctl32.dll"));
+            let export = match &name {
+                Some(name) => image.export(&name.bytes[..name.len]),
+                None => known.and_then(|(_, name)| image.export(name)),
+            };
             let Some(export) = export.filter(|&at| at < image.size) else {
                 missing += 1;
-                let what = name.as_ref().map_or("an ordinal", Name::text);
-                log!(self, "gap: no {}!{what}", from.text());
+                match &name {
+                    Some(name) => {
+                        log!(self, "gap: no {}!{}", from.text(), name.text());
+                    }
+                    None => {
+                        log!(self, "gap: no {}!#{number}", from.text());
+                    }
+                }
                 continue;
             };
             let value = image.base + u64::from(export);

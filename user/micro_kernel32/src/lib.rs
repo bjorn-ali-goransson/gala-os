@@ -17,18 +17,36 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_snake_case)]
 
+#[cfg(feature = "graphics")]
+mod ansi;
 mod compiler;
 mod console;
 mod crt;
 mod file;
+#[cfg(feature = "graphics")]
+mod gdi32;
 mod heap;
+#[cfg(feature = "graphics")]
+mod input;
+#[cfg(feature = "graphics")]
+mod menu;
 mod misc;
 mod nt;
+#[cfg(feature = "graphics")]
+mod object;
 mod path;
 mod startup;
+#[cfg(feature = "graphics")]
+mod stdio;
+#[cfg(feature = "graphics")]
+mod string;
 mod ucrt;
+#[cfg(feature = "graphics")]
+mod user32;
 
 use core::cell::UnsafeCell;
+#[cfg(feature = "graphics")]
+use object::{all, delete, insert, object};
 
 pub type Handle = usize;
 pub type Bool = i32;
@@ -51,6 +69,11 @@ pub struct State {
     pub console: console::Console,
     pub crt: ucrt::Crt,
     pub startup: startup::Startup,
+    /// Null until the program has something to do with windows.
+    #[cfg(feature = "graphics")]
+    pub gui: *mut user32::Gui,
+    #[cfg(feature = "graphics")]
+    pub files: [*mut stdio::File; 3],
 }
 
 pub struct Shared(UnsafeCell<State>);
@@ -65,6 +88,10 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
     console: console::Console::new(),
     crt: ucrt::Crt::new(),
     startup: startup::Startup::new(),
+    #[cfg(feature = "graphics")]
+    gui: core::ptr::null_mut(),
+    #[cfg(feature = "graphics")]
+    files: [core::ptr::null_mut(); 3],
 }));
 
 pub fn state() -> *mut State {

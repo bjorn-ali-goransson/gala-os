@@ -293,6 +293,11 @@ licensed GPL-2.0 only (the DRM core's) was read.
   `f74bbf03d508791629f3b0ba37926851a7c5cd78f4fc069e7a270447d82c48dd`),
   BSD-2-Clause, Copyright (c) 2018-2026 Frederic Cambus; the licence is
   in `micro/font/LICENSE`, and the notice in the file's own header.
+  For text in windows, the 95 ASCII glyphs of its 6x12, 12x24, 16x32 and
+  32x64 sizes (`micro/font/spleen-*.bdf`), from Spleen 2.1.0 as Ubuntu's
+  source package has it (`fonts-spleen_2.1.0.orig.tar.gz`, SHA-256
+  `8b47c56f1a6eb858fbcf9e34530557404b02fbb3455e38e64fb84473fd0c372f`),
+  under the same licence, Copyright (c) 2018-2024 Frederic Cambus.
 
 - gala's RDP server (`user/rdpsrv`, ARCHITECTURE "The RDP server") and
   the kernel's NTLMv2 check (`kernel/src/nt/accounts.rs`,

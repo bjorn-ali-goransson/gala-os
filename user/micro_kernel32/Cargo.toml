@@ -12,6 +12,11 @@ crate-type = ["cdylib"]
 test = false
 bench = false
 
+# user32, gdi32 and what else a program with a window calls, and the C
+# runtime's text and files: the DLL of an image with graphics.
+[features]
+graphics = []
+
 [dependencies]
 # pow and powf (the C runtime's), as user/msvcrt has them.
 libm = { version = "0.2.16", default-features = false }

@@ -1,7 +1,11 @@
 //! gala micro. On a board (`board`): the programs in its flash, one after
 //! another. On a host: `gala-micro <pages> <program.exe>...` runs each
 //! program with that many pages of RAM, next to the ntdll.dll that
-//! `GALA_MICRO_NTDLL` names, if it is set.
+//! `GALA_MICRO_NTDLL` names, if it is set. With graphics, the monitor's
+//! picture is in the PNG file `GALA_MICRO_PNG` names whenever the program
+//! waits, and `GALA_MICRO_KEYS` are typed one by one, as a terminal sends
+//! them (`\\e` is ESC, `\\r` Enter); the program ends once it waits after
+//! the last.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![cfg_attr(not(target_os = "none"), allow(clippy::disallowed_methods, clippy::disallowed_macros))]
@@ -10,28 +14,92 @@
 mod board;
 
 #[cfg(not(target_os = "none"))]
+#[path = "../tests/common/shot.rs"]
+mod shot;
+
+#[cfg(not(target_os = "none"))]
 fn main() {
     host::main();
 }
 
 #[cfg(not(target_os = "none"))]
 mod host {
+    use crate::shot;
     use gala_micro::kernel::{KERNEL32, Kernel, Platform};
+    use gala_micro::mem::Page;
+    use gala_micro::{gfx::TilePage, vt::Screen};
     use std::io::Write;
+    use std::sync::atomic::AtomicU32;
     use std::time::{Duration, Instant};
 
-    struct Host(Instant);
+    struct Host {
+        start: Instant,
+        screen: &'static Screen,
+        tiles: shot::Tiles,
+        png: Option<String>,
+        keys: Vec<Vec<u8>>,
+        /// How long the program waited since the last key, and the end.
+        waited: u32,
+        over: bool,
+    }
+
+    /// Keys as they are typed: a character, or a whole escape sequence.
+    fn keys(text: &str) -> Vec<Vec<u8>> {
+        let text = text.replace("\\e", "\x1b").replace("\\r", "\r");
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut open = false;
+        for b in text.bytes() {
+            match keys.last_mut().filter(|_| open) {
+                Some(key) => {
+                    key.push(b);
+                    open =
+                        key.len() == 2 && b == b'[' || key.len() > 2 && !(0x40..0x7f).contains(&b);
+                }
+                None => {
+                    keys.push(vec![b]);
+                    open = b == 0x1b;
+                }
+            }
+        }
+        keys.reverse();
+        keys
+    }
 
     impl Platform for Host {
         fn now(&mut self) -> u64 {
-            (self.0.elapsed().as_nanos() / 100) as u64
+            (self.start.elapsed().as_nanos() / 100) as u64
         }
         fn write(&mut self, bytes: &[u8]) {
             let _ = std::io::stdout().write_all(bytes);
         }
         fn idle(&mut self, until: Option<u64>) {
             let wait = until.unwrap_or(u64::MAX).saturating_sub(self.now());
-            std::thread::sleep(Duration::from_nanos(wait.min(10_000_000) * 100));
+            std::thread::sleep(Duration::from_nanos(wait.min(100_000) * 100));
+            self.waited += 1;
+            let Some(path) = &self.png else { return };
+            if self.waited == 20 && self.screen.has_picture() {
+                shot::png(&shot::shot(self.screen, &self.tiles.0), path);
+                self.over = self.keys.is_empty();
+            }
+        }
+        fn read(&mut self, buf: &mut [u8]) -> usize {
+            if self.waited < 20 {
+                return 0;
+            }
+            let Some(key) = self.keys.pop() else { return 0 };
+            self.waited = 0;
+            buf[..key.len()].copy_from_slice(&key);
+            key.len()
+        }
+        fn stopped(&mut self) -> bool {
+            self.over
+        }
+        fn screen(&mut self) -> Option<&'static Screen> {
+            cfg!(feature = "graphics").then_some(self.screen)
+        }
+        fn tiles<'a>(&mut self, _: &'a mut Page) -> Option<&'a TilePage> {
+            let page: &'static [AtomicU32; 1024] = self.tiles.page();
+            Some(page)
         }
     }
 
@@ -46,7 +114,15 @@ mod host {
         for path in args {
             let file = std::fs::read(&path).expect("the program's file");
             let name = path.rsplit('/').next().unwrap_or(&path);
-            let mut host = Host(Instant::now());
+            let mut host = Host {
+                start: Instant::now(),
+                screen: Box::leak(Box::new(Screen::new())),
+                tiles: Default::default(),
+                png: std::env::var("GALA_MICRO_PNG").ok(),
+                keys: keys(&std::env::var("GALA_MICRO_KEYS").unwrap_or_default()),
+                waited: 0,
+                over: false,
+            };
             let mut kernel = Kernel::new(&mut pool, &mut host).limit(300_000_000);
             kernel.cache(&mut cache);
             kernel.dll(KERNEL32);

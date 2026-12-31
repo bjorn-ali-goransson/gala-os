@@ -343,6 +343,7 @@ pub const NT_SET_IO_COMPLETION: u32 = 0x01b0;
 // Thread suspension and context: gala's own numbers, UNVERIFIED.
 pub const NT_GET_CONTEXT_THREAD: u32 = 0x00f2;
 pub const NT_GET_CURRENT_PROCESSOR_NUMBER: u32 = 0x00f8;
+// (0x7e00 is gala micro's GalaMicroGui, micro/src/kernel/gui.rs: not here.)
 /// gala's own service (not Windows'): gala's user-mode DLLs report
 /// unsupported functions and missing exports to the ledger.
 pub const GALA_RECORD_MISSING: u32 = 0x7f00;

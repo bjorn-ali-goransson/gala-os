@@ -225,6 +225,11 @@ fn is_this(name: &[u16]) -> bool {
     if base.len() > set.len() && base.iter().map(|&c| upper(c)).zip(set).all(|(a, b)| a == b) {
         return true;
     }
+    if cfg!(feature = "graphics")
+        && ["USER32", "GDI32", "COMCTL32", "COMDLG32", "VCRUNTIME140"].iter().any(|n| ascii(n))
+    {
+        return true;
+    }
     ascii("KERNEL32") || ascii("KERNELBASE") || ascii("NTDLL")
 }
 

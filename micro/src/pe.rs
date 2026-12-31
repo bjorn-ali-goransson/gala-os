@@ -178,9 +178,14 @@ impl<'a> Image<'a> {
         None
     }
 
-    /// `N` bytes of the file's at `rva`, on one page.
+    /// `N` bytes of the file's at `rva`. (Linkers do not align the export
+    /// tables: a number may lie on two pages.)
     fn at<const N: usize>(&self, rva: u32) -> Option<[u8; N]> {
-        let offset = rva as usize % 0x1000;
-        self.page(rva & !0xfff).get(offset..offset + N)?.try_into().ok()
+        let mut out = [0; N];
+        for (n, b) in (0..).zip(&mut out) {
+            let at = rva.checked_add(n)?;
+            *b = *self.page(at & !0xfff).get(at as usize % 0x1000)?;
+        }
+        Some(out)
     }
 }

@@ -47,6 +47,17 @@ services! {
     0x7f00 gm_missing fn record_missing(name: *const u8, length: usize, what: u32, detail: u64);
 }
 
+#[cfg(feature = "graphics")]
+pub use windows::gui;
+#[cfg(feature = "graphics")]
+mod windows {
+    use super::global_asm;
+    services! {
+        // gala micro's own: drawing (GalaMicroGui, micro/src/kernel/gui.rs).
+        0x7e00 gm_gui fn gui(what: u32, block: *mut [i32; 18], data: *const u8, count: u32);
+    }
+}
+
 pub const PROCESS: usize = usize::MAX;
 pub const THREAD: usize = usize::MAX - 1;
 
