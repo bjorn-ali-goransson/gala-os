@@ -289,7 +289,8 @@ not set up.
 One PC: an i9-8950HK (6 cores, 12 threads) with Windows 11. "WHP" is a
 release build of `galavm.exe` on Windows Hypervisor Platform; "KVM" is
 `cargo xtask galavm-test --release` in WSL2 on the same PC (galavm
-itself a debug build), where KVM runs inside Hyper-V, so that an exit
+itself a release build only for the network's numbers; for the others a
+debug one, whose own code is optimized but not its libraries'), where KVM runs inside Hyper-V, so that an exit
 costs 10-20 us. The kernel is a release build, and C: is in memory where
 no disk is named. A time is the least of several runs unless it says
 median.
@@ -468,25 +469,37 @@ Windows' own has been taken.
 | `file_write_4k_flush` | 1.8 | 2.3 |
 | `file_mapped_page` | 0.29 | 0.32 |
 | `directory_list_1000` | 520 | not taken |
-| `tcp_connect_close` | 6,836 | 2,018 |
-| `tcp_round_trip` | 582 | 321 |
-| `tcp_receive_64k` | 7,992 | 1,987 (33 MB/s) |
-| `tcp_send_64k` | 3,697 | 3,842 (17 MB/s) |
-| `tcp_receive_64k_of_8` | 3,336 | 1,763 (37 MB/s) |
-| `tcp_send_64k_of_8` | 3,955 | 3,672 (18 MB/s) |
+| `tcp_connect_close` | 1,559 | 1,641 |
+| `tcp_round_trip` | 267 | 474 |
+| `tcp_receive_64k` | 653 (100 MB/s) | 807 (81 MB/s) |
+| `tcp_send_64k` | 316 (207 MB/s) | 365 (180 MB/s) |
+| `tcp_receive_64k_of_8` | 1,022 (64 MB/s) | 204 (321 MB/s) |
+| `tcp_send_64k_of_8` | 356 (184 MB/s) | 348 (188 MB/s) |
 
 - **Files**: C: is in memory, so a flush has nothing to write to. A
   64 KiB write costs KVM eight times as much because each of its 16
   pages is one the guest touches first, 10 us each; on WHP they are
   given ahead. A listing of 1000 files goes on in the directory's order
   from where it was; sorted again for every name, it takes 260 ms.
-- **The network** is bounded by the kernel, not by galavm: the cards
-  raise no interrupt, so the `net` thread looks at them every
-  millisecond (`poll_delay_ms`, `kernel/src/net/tcp.rs`), and a
-  connection has 64 KiB of buffer each way (`BUFFER`). 33 MB/s is 64 KiB
-  every 2 ms. Eight connections at once carry hardly more, so something
-  they share holds them too, which is not measured: the card's queues
-  have 32 frames (`SLOTS`, `kernel/src/net/virtio_net.rs`).
+- **The network.** The peer is a program that stays (the KVM column's
+  too), so opening a connection is what is measured, not a process.
+  What it costs is being told: an exit for each notification, a wake for
+  each look. Three rules keep that down, and WHP shows what each run
+  without them costs (receive 2,039, send 4,341, eight connections 1,796
+  and 4,329 us; the processors ran 18 s for what now takes 2.5 s): the
+  card interrupts and is not polled each millisecond; a device that says
+  it is looking is not told of new buffers (1,500 notifications and
+  229,000 spared in a run); a socket call that changed nothing does not
+  wake the `net` thread (`conn_told`, `kernel/src/net/tcp.rs`), which
+  otherwise reports the socket, has the waiting receive tried again and
+  is woken by that, for as long as a program waits. A round trip pays
+  for the last one on KVM, 30 us or so: the processor is asleep when the
+  byte comes, no longer looking for it.
+- **Not explained**: on KVM eight connections receive less than one, and
+  a quarter less than with the 1 ms poll (836 us); on WHP they receive
+  nine times as much as with it. KVM here is a hypervisor inside another,
+  where the 40,000 interrupts of a run cost most.
+- A connection has 64 KiB of buffer each way (`BUFFER`; ROADMAP N4).
 
 The disk on WHP (`--disk`, a sparse file on the PC's own; counted by
 galavm, "galavm: disk:"):

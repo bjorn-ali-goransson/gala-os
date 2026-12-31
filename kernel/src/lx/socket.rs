@@ -535,11 +535,8 @@ pub fn recv_bytes(
         };
         match got {
             Ok(n) => {
-                if n > 0 {
-                    tcp::kick();
-                    if flags & MSG_PEEK == 0 {
-                        sock.taken.fetch_add(n as u64, Ordering::Relaxed);
-                    }
+                if n > 0 && flags & MSG_PEEK == 0 {
+                    sock.taken.fetch_add(n as u64, Ordering::Relaxed);
                 }
                 let more = n > 0 && flags & MSG_WAITALL != 0 && flags & MSG_PEEK == 0;
                 done += n;
@@ -603,7 +600,6 @@ pub fn send(
                 Ok(k) => {
                     at += k;
                     done += k;
-                    tcp::kick();
                 }
                 Err(NetError::WouldBlock) if nonblock => return partial(done, EAGAIN),
                 Err(NetError::WouldBlock) => {

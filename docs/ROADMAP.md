@@ -616,7 +616,7 @@ in brackets):
    thread, handle, socket or mapping (the profiler's earlier find:
    `nt::thread::current` scanned every thread on each system call).
 2. Polling where an event would do (the `net` thread's 1 ms poll while a
-   card exists; virtio devices without interrupts: ARCHITECTURE
+   USB adapter is there; virtio devices without interrupts: ARCHITECTURE
    "Known limits").
 3. Fixed sizes that cap throughput or waste memory (TCP buffers: item
    N4; virtqueue slot counts).
