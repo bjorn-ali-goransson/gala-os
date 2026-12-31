@@ -33,7 +33,7 @@ use crate::{
 fn not_yet(name: &str) -> Option<&'static str> {
     if let Some(s) = crate::scenarios().iter().find(|s| s.name == name) {
         // What only a firmware, Limine or boot-test itself could say.
-        const SAID: [(&str, &str); 7] = [
+        const SAID: [(&str, &str); 8] = [
             ("firmware: UEFI", "checks UEFI's firmware (galavm has none)"),
             ("efi: ", "checks UEFI's firmware (galavm has none)"),
             ("bootloader's trampoline", "checks Limine's start of the processors"),
@@ -42,6 +42,7 @@ fn not_yet(name: &str) -> Option<&'static str> {
                 "checks Limine's start of the processors",
             ),
             ("xtask: clock: ", "boot-test compares the clock"),
+            ("xtask: the state dump's", "boot-test takes the windows' pictures from the dump"),
             ("xtask: recording ", "boot-test records the run"),
             ("through the virtio console", "needs a device galavm does not have"),
         ];
@@ -448,7 +449,7 @@ fn check_screen(
     let wait_for = |line: &str| -> Result {
         while !String::from_utf8_lossy(&said.lock().unwrap()).contains(line) {
             if Instant::now() > end {
-                return Err(format!("nothing printed {line:?}"));
+                return Err(format!("nothing printed {line:?} by the scenario's time limit"));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -483,6 +484,13 @@ fn check_screen(
                 Err(e) if began.elapsed() > PIXELS_WAIT => return Err(format!("step {n}: {e}")),
                 Err(_) => std::thread::sleep(Duration::from_millis(200)),
             }
+        }
+        // A download the host's page holds until this step has seen it
+        // under way (`Net::new`'s log, `host_page_env`).
+        let name = log.file_stem().unwrap_or_default().to_string_lossy();
+        if crate::HELD_DOWNLOADS.iter().any(|&(held, step)| held == name && step == n) {
+            let release = log.with_extension("serve.release");
+            fs::write(&release, b"").map_err(|e| format!("step {n}: writing {release:?}: {e}"))?;
         }
     }
     let began = Instant::now();
@@ -543,18 +551,23 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
     }
     let names: Vec<&str> = filter.split(',').collect();
     let mut selected: Vec<&Scenario> = Vec::new();
+    // Every one it refuses at once, before anything is built.
+    let mut refused = Vec::new();
     for n in &names {
         let s = crate::scenarios()
             .iter()
             .find(|s| s.name == *n)
             .ok_or_else(|| format!("no scenario {n:?}"))?;
         if let Some(why) = not_yet(n) {
-            return Err(format!("{n}: galavm cannot run it yet: {why}"));
+            refused.push(format!("{n}: galavm cannot run it yet: {why}"));
         }
         if release && needs_debug(s) {
-            return Err(format!("{n}: needs the debug kernel (without --release)"));
+            refused.push(format!("{n}: needs the debug kernel (without --release)"));
         }
         selected.push(s);
+    }
+    if !refused.is_empty() {
+        return Err(refused.join("\nxtask: error: "));
     }
     if !Path::new("/dev/kvm").exists() {
         return Err("galavm-test needs KVM (/dev/kvm): galavm runs its machine on it".into());

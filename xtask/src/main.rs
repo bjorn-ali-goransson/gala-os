@@ -1187,6 +1187,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winsta_test", "ntdll.dll", "Windows/System32"),
     ("winsta_test", "kernel32.dll", "Windows/System32"),
     ("winsta_test", "user32.dll", "Windows/System32"),
+    ("winsta_test", "advapi32.dll", "Windows/System32"),
+    ("winsta_test", "bcryptprimitives.dll", "Windows/System32"),
     // Closing another program's window (user/closewin_test).
     ("closewin_test", "ntdll.dll", "Windows/System32"),
     ("closewin_test", "kernel32.dll", "Windows/System32"),
@@ -6228,10 +6230,9 @@ fn make_iso_unchecked(
     }
     // R9 (d): the other build as a boot module, to hand over to.
     // A twin has its x64 scenario's, built for aarch64.
-    let builds = name.strip_prefix("test-").and_then(|n| {
-        let n = twin_base(n).unwrap_or(n);
-        HANDOVER_BUILD_SCENARIOS.iter().find(|s| s.0 == n).map(|s| s.1)
-    });
+    let n = image_scenario(name);
+    let n = twin_base(n).unwrap_or(n);
+    let builds = HANDOVER_BUILD_SCENARIOS.iter().find(|s| s.0 == n).map(|s| s.1);
     let mut other_kernel = None;
     if let Some(boots_next) = builds {
         let next = build_next_kernel(release, target)?;
@@ -9161,9 +9162,11 @@ fn is_aarch64_scenario(name: &str) -> bool {
 }
 
 /// The scenario an image is for (`test-<scenario>`, `batch-<first
-/// scenario>`, `earlier-<scenario>`), or the image's name.
+/// scenario>`, `earlier-<scenario>`, galavm-test's `galavm-<scenario>`),
+/// or the image's name.
 fn image_scenario(name: &str) -> &str {
     name.strip_prefix("test-")
+        .or_else(|| name.strip_prefix("galavm-"))
         .or_else(|| name.strip_prefix("batch-"))
         .or_else(|| name.strip_prefix("earlier-"))
         .unwrap_or(name)
@@ -11349,7 +11352,6 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "is on WinSta0\\Default (its logon session's)",
             "is on WinSta0\\Default (STARTUPINFO.lpDesktop)",
-            "is on WinSta0\\Default (its parent's, pid",
             "asked for window station \"dummy name\": 0xc0000034",
             "winsta_test: ok",
             "exited with status 0x00000000",
@@ -16188,7 +16190,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 40 section kinds; with programs)",
+             extended state 0xe7, 41 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -16239,14 +16241,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds; with programs)",
+             extended state 0xe7, 40 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds)",
+             extended state 0xe7, 40 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -16686,7 +16688,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "sshd_login",
         cmdline: "qemu_exit as=system wait=all cwd=C:/Program%20Files/OpenSSH run=ssh-keygen.exe,sshd.exe args=-A,-ddd%20-e%20-p%207",
         exit_status: XTASK_STOPS,
-        expect: &["xtask: net client: ssh ok"],
+        // The unprivileged process runs as a virtual account, on its own
+        // logon's window station.
+        expect: &["window station Service-0x0-", "xtask: net client: ssh ok"],
     },
     Scenario {
         // PostgreSQL 17.2 (EnterpriseDB's Windows binaries, PREBUILT):
@@ -31423,7 +31427,7 @@ fn update_feed_dir(name: &str) -> PathBuf {
 /// ships, written whole before it replaces the last one (another
 /// scenario's image may be reading it; its keys are the same).
 fn make_update_feeds(name: &str, kernel: &Path) -> Result {
-    let scenario = name.strip_prefix("test-").unwrap_or(name);
+    let scenario = image_scenario(name);
     let out = update_feed_dir(scenario);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

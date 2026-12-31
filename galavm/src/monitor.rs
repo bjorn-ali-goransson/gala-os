@@ -14,6 +14,9 @@
 //! - `memsave <address> <size> <file>`: that much of the guest's memory at
 //!   a virtual address, as QEMU's: a desktop that no screen shows
 //!   (`presenter=test`) is read there.
+//! - `share`: a new invitation (`p2p`), its link in the answer; `share
+//!   <text>`: the reply or the code of whoever has it; `share?`: where the
+//!   session is.
 //! - `nmi`: an NMI to every processor, as QEMU's; the kernel answers with a
 //!   state dump in its log.
 
@@ -22,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::input::{Input, key_named};
+use crate::p2p::Sharing;
 use crate::processors;
 use crate::screen::{self, Screen, Viewer};
 
@@ -29,11 +33,21 @@ use crate::screen::{self, Screen, Viewer};
 const GUEST: Duration = Duration::from_secs(8);
 
 /// Reads commands until standard input ends, on a thread of its own.
-pub fn start(console: Option<(Arc<Screen>, Arc<Input>)>) -> Result<(), String> {
+pub fn start(
+    console: Option<(Arc<Screen>, Arc<Input>)>,
+    sharing: Option<Arc<Sharing>>,
+) -> Result<(), String> {
     let run = move || {
         let mut viewer = console.as_ref().map(|c| c.0.viewer());
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { return };
+            if let Some(rest) = line.trim().strip_prefix("share") {
+                match share(rest, sharing.as_deref()) {
+                    Ok(said) => eprintln!("ok {said}"),
+                    Err(e) => eprintln!("error: {e}"),
+                }
+                continue;
+            }
             let shown = console.as_ref().zip(viewer.as_mut());
             match command(line.trim(), shown.map(|((s, i), v)| (&**s, &**i, v))) {
                 Ok(said) => eprintln!("ok {said}"),
@@ -46,6 +60,15 @@ pub fn start(console: Option<(Arc<Screen>, Arc<Input>)>) -> Result<(), String> {
         .spawn(run)
         .map(drop)
         .map_err(|e| format!("starting the monitor: {e}"))
+}
+
+fn share(rest: &str, sharing: Option<&Sharing>) -> Result<String, String> {
+    let sharing = sharing.ok_or("the machine has no screen (--screen)")?;
+    match rest {
+        "" => sharing.invite(),
+        "?" => Ok(format!("{:?}", sharing.stage())),
+        text => sharing.hear(text).map(|()| "heard".into()),
+    }
 }
 
 /// Waits for the guest; false: it did not in `GUEST`.

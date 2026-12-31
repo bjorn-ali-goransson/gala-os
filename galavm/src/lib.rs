@@ -32,6 +32,7 @@ pub mod mmio;
 pub mod monitor;
 pub mod net;
 pub mod output;
+pub mod p2p;
 pub mod pci;
 pub mod portio;
 pub mod processors;

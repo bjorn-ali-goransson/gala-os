@@ -684,7 +684,53 @@ once:
     scrolls); 32-bit colour only; no clipboard, sound, drives or
     printers; keys as scan codes (no Unicode input, so phones' on-screen
     keyboards may not type).
-- **Limits**: one processor; no disk or network; no Pause key; Windows
+- **Sharing with a browser** (`p2p/`; `--share`): one other person sees
+  the machine's screen and works it from a web page, over a direct
+  WebRTC connection. No server takes part and there is no relay.
+  - **Introduction**: galavm makes an invitation, a link to
+    gala-os.com/connect/ whose text is behind the `#` (browsers send that
+    part to nobody); the page (`web/public/connect/index.html`, one file,
+    no script of anyone else's, no analytics) answers with a text to send
+    back. Each (`block.rs`: base64url, a checksum) holds its side's DTLS
+    fingerprint, ICE credentials and addresses, about 100 characters;
+    everything else of the two SDPs is fixed. The addresses from outside
+    are asked of STUN servers (`stun.rs`), two, so that a network that
+    shows everybody another port is noticed and said at once.
+  - **Two-way verification**: both show a code of six digits, read out by
+    one person and typed by the other. The codes are made of both
+    fingerprints and of a random number from each side; galavm's was
+    promised (its digest sent) before it knew the visitor's. So whoever
+    exchanged the texts on their way has one guess in a million and
+    nothing to compute. Three wrong codes end the session. Until both
+    codes are typed no picture leaves and no input is taken.
+  - **The connection**: the page offers, galavm answers (DTLS server,
+    controlled side); two negotiated data channels, one for messages and
+    one for pictures. A person takes minutes to paste a text, and routers
+    forget in 30 s: galavm keeps asking STUN from its sockets, and the
+    page starts its checks anew every 8 s until connected (browsers give
+    up long before). After the reply it takes well under a second, or
+    after 45 s both ends say that there is no direct way, and which side's
+    network is the strict one.
+  - **Pictures** are what changed as PNGs (`picture.rs`), looked for again
+    only when the line has room: `flow.rs` measures the line's speed and
+    its trip from the page's word on what it has drawn, and keeps two
+    trips' worth on its way, so a slow line drops pictures and never
+    falls behind.
+  - **Observability**: `galavm: share:` lines: the addresses found, the
+    reply, each stage, which way the sides reached each other, codes
+    wrong or right, why it ended, and the pictures' number, size and time.
+    `share?` on the monitor says the stage.
+  - **Tests**: `p2p/tests.rs`, a visitor over real sockets (codes, a
+    changed certificate, wrong codes, the picture compared, input as the
+    guest reads it); `tools/share_test`, the page in Chrome and Firefox
+    behind home routers of several kinds, the reply pasted at once or
+    minutes later.
+  - **Limits**: one visitor at a time; two networks that both hide behind
+    ports nobody can foretell have no direct way (many companies' and
+    phones' networks); IPv4 and IPv6 of the computer itself, no port
+    opened on the router (UPnP); no clipboard, sound or files; a broken
+    connection needs a new invitation.
+- **Limits**: no Pause key; Windows
   keeps Alt+Tab, Ctrl+Alt+Del and opens its own Start menu on the
   Windows key; a scenario
   without a screen check that boots through UEFI under QEMU boots here
@@ -5908,7 +5954,13 @@ access, as Windows does. Handle values are `(slot + 1) * 4`.
   duplicated into a writable one (`browser_api_test` 35).
   WSADuplicateSocketW duplicates the socket's handle into the
   target process and leaves it in WSAPROTOCOL_INFOW.dwProviderReserved,
-  which that process's WSASocketW(FROM_PROTOCOL_INFO) returns.
+  which that process's WSASocketW(FROM_PROTOCOL_INFO) returns. Child
+  processes inherit that handle, as every socket's but those made with
+  WSA_FLAG_NO_HANDLE_INHERIT and those a listener made so accepts
+  (`winsock_test`; Win32-OpenSSH hands a connection to its session's
+  process as standard input). **Limit**: ws2_32 reads whether a listener
+  was made so when it begins to listen, so SetHandleInformation before
+  listen counts, which Windows ignores.
 
 **Namespace** (`nt::namespace`): a tree of `Directory` objects rooted at
 `\` with `\BaseNamedObjects`, `\KernelObjects`, `\Sessions\0`,
@@ -24075,8 +24127,9 @@ program makes; also through WOW64).
   caller's token and never against its station handle's access. `WinSta0`
   and its `Default` have Windows' DACLs with INTERACTIVE where Windows
   names the logon session's SID, and the low mandatory label that lets a
-  Low program keep its windows on the user's desktop; a station made for
-  a logon is that logon's user's and SYSTEM's. So a program below Medium
+  Low program keep its windows on the user's desktop; a service's logon
+  session's (SYSTEM's too) is its user's, administrators seeing only what
+  is there (`winsta_test service`). So a program below Medium
   opens no desktop a Medium one made until its maker labels it lower.
 - **USEROBJECTFLAGS.dwFlags**: WSF_VISIBLE for every user session's
   WinSta0; not for session 0's (never displayed, session 0 isolation;
@@ -24087,8 +24140,10 @@ program makes; also through WOW64).
   its creator records what it asks for before the process runs
   (GalaCreateProcess): an inherited window station handle's station,
   else STARTUPINFO.lpDesktop (`station\desktop` or a desktop alone),
-  else the creator's own station and desktop names (resolved, or what
-  it was asked for), else nothing; nothing too when the creator is in
+  else, if the creator itself was told where to start, the names of the
+  station and desktop it started on, else nothing (so a service's child
+  under another account is on that logon's own station: Win32-OpenSSH's
+  unprivileged process); nothing too when the creator is in
   another session, whose stations the process's session does not have
   (from the documentation, not measured: a service that starts a program
   in a user's session names `winsta0\default`). The first window station

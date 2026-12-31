@@ -7968,6 +7968,12 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   files. Look at them: a tile that started nothing gives numbers too.
   `GALAVM_CAPTION=300,76` is where to take cmd.exe's window. galavm's
   tests run on Windows but for those that read with the kernel's parsers.
+- **Sharing with a browser is tested with real ones**:
+  `tools/share_test/share_test.py` (its first lines say how to run it; in
+  WSL too) plays both people on a private internet of its own, with a
+  Chrome or Firefox it is given. After a change to `web/public/connect` or
+  `galavm/src/p2p` run it with both browsers, once with 200 seconds before
+  the reply is pasted: that is what routers and browsers forget in.
 - **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its
   file, and cargo's "Access is denied" leaves the old program there; build
   with another `--target-dir`.

@@ -1,7 +1,7 @@
 //! `galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] [--events <file>
 //! [--samples <n>]] [--phases <file>] [--disk <file> [--disk-size <GiB>]]
 //! [--net <reach>] [--append <options>] [--screen <width>x<height>] [--window]
-//! [--monitor]`: boots
+//! [--monitor] [--rdp <address>] [--share]`: boots
 //! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
 //! Platform on Windows; `galavm --probe` (Windows) says whether the
 //! hypervisor can run it. The kernel's serial log and galavm's own
@@ -43,6 +43,14 @@
 //! GALAVM_RDP_PASSWORD holds, else a new one, printed. (It is no argument:
 //! others on the computer can read those.) `--rdp-identity <file>`: where
 //! the TLS key and certificate are kept.
+//!
+//! `--share` lets one other person in from their browser, over a direct
+//! connection between the two computers (`p2p`): it prints a link to send
+//! them; the text their page answers with is pasted here, then each types
+//! the code the other reads out. `share` on standard input makes a new
+//! link once a visit is over. `--share-stun` (given again for more) names
+//! the servers asked how this computer looks from outside, `none` for a
+//! visitor on the same network; two public ones otherwise.
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -54,8 +62,8 @@ use galavm::input::Input;
 use galavm::net::nat::{self, Reach};
 use galavm::output;
 use galavm::processors;
-use galavm::rdp;
 use galavm::screen::{Mode, Screen};
+use galavm::{p2p, rdp};
 
 const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] \
      [--disk <file> [--disk-size <GiB>]]... [--append <kernel options>] \
@@ -65,7 +73,8 @@ const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--cpus 
      [--events <file> [--samples <per second>]] [--phases <file>] \
      [--screen <width>x<height>] [--window] [--monitor] \
      [--rdp <address>:<port> [--rdp-user <name>] [--rdp-password-file <file>] \
-     [--rdp-identity <file>]]";
+     [--rdp-identity <file>]] \
+     [--share [--share-stun <host>:<port>|none]...]";
 const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
 
 /// What the command line asks for besides the tree.
@@ -89,6 +98,8 @@ struct Options {
     rdp_user: Option<String>,
     rdp_password: Option<PathBuf>,
     rdp_identity: Option<PathBuf>,
+    share: bool,
+    share_stun: Vec<String>,
 }
 
 /// The RDP server's settings, for the address `listen`.
@@ -184,6 +195,13 @@ fn main() -> ExitCode {
             "--rdp-user" => o.rdp_user = args.next(),
             "--rdp-password-file" => o.rdp_password = args.next().map(PathBuf::from),
             "--rdp-identity" => o.rdp_identity = args.next().map(PathBuf::from),
+            "--share" => o.share = true,
+            "--share-stun" => match args.next() {
+                Some(server) if server == "none" || server.contains(':') => {
+                    o.share_stun.push(server)
+                }
+                _ => return usage(),
+            },
             #[cfg(windows)]
             "--probe" => return probe(),
             _ => return usage(),
@@ -242,7 +260,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     if let Some(more) = &o.append {
         image.cmdline = format!("{} {more}", image.cmdline);
     }
-    image.screen = o.screen.or((o.window || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
+    image.screen = o.screen.or((o.window || o.share || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
     let screen = match image.screen {
         Some(mode) => {
             let bytes = backend::Mapping::new(mode.bytes() as usize)?;
@@ -307,8 +325,22 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     if let Some(pci) = &pci {
         ports = ports.with_pci(pci.clone());
     }
+    let sharing = console.clone().map(|(screen, input)| {
+        let mut stun = o.share_stun.clone();
+        if stun.is_empty() {
+            stun.extend(p2p::STUN.map(String::from));
+        }
+        stun.retain(|s| s != "none");
+        Arc::new(p2p::Sharing::new(stun, screen, input))
+    });
     if o.monitor {
-        galavm::monitor::start(console.clone())?;
+        galavm::monitor::start(console.clone(), sharing.clone())?;
+    }
+    if let (true, Some(s)) = (o.share, &sharing) {
+        s.invite()?;
+        if !o.monitor {
+            s.listen()?;
+        }
     }
     if let (Some(at), Some((s, input))) = (o.rdp, &console) {
         rdp::start(rdp_options(&o, at)?, s.clone(), input.clone())?;

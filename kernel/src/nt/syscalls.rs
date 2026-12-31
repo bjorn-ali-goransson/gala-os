@@ -8905,17 +8905,16 @@ fn child_desktop(
     if session != call.process.session {
         return Ok((Origin::OtherSession(parent), Vec::new(), None));
     }
+    // A caller that was told nothing itself passes nothing on: a child of
+    // another logon is then on its own logon's station, not the caller's
+    // (Windows Server 2025: SYSTEM's child as LOCAL SERVICE).
+    let (_, spec, inherited) = call.process.ui.request_of()?;
+    if spec.is_empty() && inherited.is_none() {
+        return Ok((Origin::Logon, spec, None));
+    }
     match call.process.ui.startup() {
         Some(Ok((s, d))) => Ok((Origin::Parent(parent), winsta::spec_of(&s, &d)?, None)),
-        _ => {
-            let (_, spec, inherited) = call.process.ui.request_of()?;
-            let origin = if spec.is_empty() && inherited.is_none() {
-                Origin::Logon
-            } else {
-                Origin::Parent(parent)
-            };
-            Ok((origin, spec, inherited))
-        }
+        _ => Ok((Origin::Parent(parent), spec, inherited)),
     }
 }
 

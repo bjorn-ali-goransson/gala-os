@@ -117,6 +117,9 @@ jobs:
         run: |
           test "$(cat web/dist/CNAME)" = gala-os.com
           test -f web/dist/.nojekyll
+          # The page `galavm --share`'s invitations open: alone, and quiet.
+          grep -q 'galavm --share' web/dist/connect/index.html
+          ! grep -q '<script src=' web/dist/connect/index.html
       - name: The page is real markup, not an empty shell
         run: grep -q "ABI boundary" web/dist/index.html
       # The Arabic page is a second prerender into dist/ar/; a build that

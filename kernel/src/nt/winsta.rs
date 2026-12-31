@@ -51,7 +51,7 @@ use super::security::{
     OBJECT_INHERIT_ACE,
 };
 use super::status::NtStatus;
-use super::token::{Sid, TokenData};
+use super::token::Sid;
 use crate::mm::heap::{KArc, TryVec};
 use crate::sync::IrqMutex;
 
@@ -394,23 +394,28 @@ fn interactive_descriptors() -> Result<Descriptors, NtStatus> {
     ))
 }
 
-/// The services' (SYSTEM's logon session's).
-fn system_descriptors() -> Result<Descriptors, NtStatus> {
+/// A service's logon session's: `user`'s, who owns both. Administrators
+/// may see that there is such a station, and list and look at its
+/// desktops. As Windows Server 2025 (build 26100) has them for SYSTEM's,
+/// LOCAL SERVICE's and NETWORK SERVICE's.
+fn service_descriptors(user: &Sid) -> Result<Descriptors, NtStatus> {
+    /// Every right of a desktop but journals and DESKTOP_SWITCHDESKTOP.
+    const DESKTOP: u32 = 0x000f_00cf;
+    /// DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS.
+    const LOOK: u32 = 0x00c1;
     let station = [
-        (GENERIC_ALL, SYSTEM, DESKTOPS),
-        (WINSTA_MAPPING.all, SYSTEM, ITSELF),
-        (GENERIC_ALL, ADMINISTRATORS, DESKTOPS),
-        (WINSTA_MAPPING.all, ADMINISTRATORS, ITSELF),
+        (0x000f_006e, *user, 0),
+        (DESKTOP, *user, OBJECT_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE),
+        (WINSTA_ENUMERATE, ADMINISTRATORS, 0),
+        (LOOK, ADMINISTRATORS, OBJECT_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE),
     ];
-    let desktop = [(DESKTOP_MAPPING.all, SYSTEM, 0), (DESKTOP_MAPPING.all, ADMINISTRATORS, 0)];
-    Ok((security::of_system(&station, None)?, security::of_system(&desktop, None)?))
-}
-
-/// Another logon session's: its user's own, by the default DACL of
-/// `token`.
-fn logon_descriptors(token: &TokenData) -> Result<Descriptors, NtStatus> {
-    let of = |mapping| security::assign(None, None, false, token, mapping, false);
-    Ok((of(&WINSTA_MAPPING)?, of(&DESKTOP_MAPPING)?))
+    let desktop = [(DESKTOP, *user, 0), (LOOK, ADMINISTRATORS, 0)];
+    let of = |aces: &[(u32, Sid, u8)]| -> Result<Descriptor, NtStatus> {
+        let mut d = security::of_system(aces, None)?;
+        (d.owner, d.group) = (Some(*user), Some(*user));
+        Ok(d)
+    };
+    Ok((of(&station)?, of(&desktop)?))
 }
 
 /// A new window station object with no desktop.
@@ -546,7 +551,7 @@ pub fn make_session(session: u32) -> Result<(), NtStatus> {
     make_station(session, &w(INTERACTIVE)[..INTERACTIVE.len()], true, interactive_descriptors()?)?;
     if session == super::session::SERVICES {
         let name = logon_station_name(super::token::SYSTEM_LOGON)?;
-        make_station(session, &name, false, system_descriptors()?)?;
+        make_station(session, &name, false, service_descriptors(&SYSTEM)?)?;
     }
     Ok(())
 }
@@ -596,7 +601,7 @@ pub fn logon_station(session: u32, token: &ObjectRef) -> Result<NamePin, NtStatu
     let ObjectBody::Token(t) = &token.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
     let (luid, descriptors) = {
         let t = t.data.lock();
-        (t.authentication_id, logon_descriptors(&t)?)
+        (t.authentication_id, service_descriptors(&t.user.sid)?)
     };
     let name = logon_station_name(luid)?;
     let (station, made) = make_station(session, &name, false, descriptors)?;

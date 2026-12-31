@@ -17,7 +17,7 @@
 //! wrong password makes the next answer slower for everybody.
 
 mod credssp;
-mod der;
+pub(crate) mod der;
 pub mod identity;
 mod ntlm;
 mod pdu;
