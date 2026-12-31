@@ -1923,7 +1923,10 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
         }
     }
     if desktop != 0 {
-        // SAFETY: our desktop window (2: shown minimized).
+        // SAFETY: our desktop window (2: shown minimized; 3: shown
+        // without activating it, SW_SHOWNOACTIVATE and SW_SHOWNA, so the
+        // desktop's keyboard stays with the active window as user32's
+        // foreground does below).
         unsafe {
             GalaWindowShow(
                 desktop,
@@ -1931,6 +1934,8 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
                     0
                 } else if iconic {
                     2
+                } else if matches!(cmd, 4 | 8) {
+                    3
                 } else {
                     1
                 },

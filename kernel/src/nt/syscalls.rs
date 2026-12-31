@@ -1966,14 +1966,19 @@ fn gala_window_create(call: &mut Call<'_>) -> NtStatus {
 }
 
 /// GalaWindowShow(id, show): 0 hides, 1 shows, 2 shows minimized (on the
-/// taskbar only: user32's SC_MINIMIZE).
+/// taskbar only: user32's SC_MINIMIZE), 3 shows without activating
+/// (ShowWindow's SW_SHOWNOACTIVATE and SW_SHOWNA: the keyboard stays with
+/// the active window).
 fn gala_window_show(call: &mut Call<'_>) -> NtStatus {
     let (id, show) = (arg!(call, 0) as u32, arg!(call, 1) as u8);
     let owner = call.process.id;
     // 2: shown minimized (user32's SC_MINIMIZE).
     tri!(super::desktop::with(&call.process.desk.shell, |d| {
-        let r =
-            if show == 2 { d.show_minimized(id, owner)? } else { d.show(id, owner, show != 0)? };
+        let r = match show {
+            2 => d.show_minimized(id, owner)?,
+            3 => d.show_inactive(id, owner)?,
+            _ => d.show(id, owner, show != 0)?,
+        };
         Ok(((), Some(r)))
     }));
     NtStatus::SUCCESS

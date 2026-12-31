@@ -6817,6 +6817,13 @@ WebAssembly into `target/connect-wasm`, wasm-bindgen's CLI from PREBUILT
   layer (where it is, whether a point is on it) must be a field read,
   not a computation: the banner's rectangle measured its text on every
   call, and the first whole frame of an assistance took minutes.
+- **Pitfall: the keyboard goes to the desktop's active window, not
+  user32's foreground.** A window shown with SW_SHOWNOACTIVATE or
+  SW_SHOWNA reaches the kernel as GalaWindowShow 3, which leaves the
+  active window alone; any other show activates it. remote_session's
+  rdp_test is such a bystander (`start_args=,860%20100`): started beside
+  the console window, it would otherwise take the owner's Y whenever it
+  happened to be shown last.
 - **Pitfall: host tests cannot log.** `crate::info!` writes to the
   serial port, which a host test process does not have (SIGSEGV in
   `port::read_from`): the assistance's host test drives `Desktop`'s

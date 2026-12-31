@@ -17379,7 +17379,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // A remote session from a browser (ROADMAP RS, ARCHITECTURE
         // "Remote sessions from a browser"): remote assistance of the
         // owner's own screen. rdp_test's window is on the console's
-        // desktop (start_as=system,user); `gala remote allow` in a
+        // desktop (start_as=system,user), a bystander that does not take
+        // the foreground (its arguments: the owner's Y must reach the
+        // console window, started at about the same time); `gala remote
+        // allow` in a
         // console window asks the router (xtask's, answering PCP at
         // 10.0.2.2:53510) for UDP port 3390, draws the link's QR code
         // and waits. The host reads the code off the screen, gives its

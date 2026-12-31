@@ -1115,6 +1115,13 @@ impl Desktop {
         Ok(r)
     }
 
+    /// Shows a window without activating it (SW_SHOWNOACTIVATE).
+    pub fn show_inactive(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
+        let r = self.s.show_inactive(id, owner)?;
+        self.refresh();
+        Ok(r)
+    }
+
     /// Shows a window minimized: on the taskbar only.
     pub fn show_minimized(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
         let r = self.s.show_minimized(id, owner)?;
@@ -4728,7 +4735,7 @@ pub fn take_damage(shell: &Shell) -> Result<Damage, NtStatus> {
 /// STATUS_DEVICE_BUSY while someone else is helping already,
 /// STATUS_NO_MEMORY for the frame.
 pub fn start_assist(shell: &Shell, helper: &str) -> Result<(u32, u32), NtStatus> {
-    let began = crate::time::raw_monotonic_ns();
+    let began = crate::nt::platform::monotonic_ns();
     let size = {
         let d = shell.d.lock();
         if !d.s.live || d.presenter.kind() != Kind::Console {
@@ -4762,7 +4769,7 @@ pub fn start_assist(shell: &Shell, helper: &str) -> Result<(u32, u32), NtStatus>
         shell.session,
         size.0,
         size.1,
-        crate::time::raw_monotonic_ns().saturating_sub(began) / 1_000_000
+        crate::nt::platform::monotonic_ns().saturating_sub(began) / 1_000_000
     );
     crate::events::emit(
         crate::events::Category::Window,
