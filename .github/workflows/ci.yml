@@ -164,10 +164,16 @@ jobs:
           key: gala-qemu-11.1.3-gala2-x86_64-aarch64-ubuntu-26.04
       - name: Build the pinned QEMU
         run: cargo xtask qemu
-      # The pinned downloads the host tests and gala-um use (the JDK...),
-      # kept between runs as in the boot jobs (each checksum-checked at use).
-      - name: Cache the pinned prebuilt programs
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      # The pinned downloads the host tests and gala-um use (the JDK, AMD's
+      # firmware...), kept between runs as in the boot jobs (each
+      # checksum-checked at use), and saved after the unit tests even when
+      # a step fails: with `actions/cache` a run that missed the cache and
+      # failed saved nothing, so every later run fetched everything again
+      # and one refused download (git.kernel.org's 403 to a runner) failed
+      # them all.
+      - name: Restore the pinned prebuilt programs
+        id: prebuilt
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             target/prebuilt
@@ -290,6 +296,14 @@ jobs:
           path: user/lx/bin
       - name: Unit tests, gala-um and replay (the boots run in the boot jobs, WebAssembly in the wasm job)
         run: cargo xtask test --no-boot --no-wasm
+      - name: Save the pinned prebuilt programs (also when a step failed)
+        if: ${{ !cancelled() && steps.prebuilt.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            target/prebuilt
+            !target/prebuilt/chromium-syms
+          key: gala-prebuilt-linux-${{ hashFiles('xtask/src/pins/**') }}
       - name: Scenarios on galavm, gala's own virtual machine program (KVM; ROADMAP HV)
         id: galavm
         run: cargo xtask galavm-test hello,kernel32_test,thread_test,exception_test,desktop_at_boot,gui_test

@@ -2921,7 +2921,12 @@ back into main.rs, and `lint`'s test
 `the_download_caches_are_keyed_on_the_pins` fails a key that hashes
 anything else. Whatever a cache holds is still checked at use (each
 release's marker names its checksum and selection), so a restore by
-prefix is never stale. CI fetches amd64
+prefix is never stale. Every prebuilt cache is restored at the start
+and saved after the steps that download (`actions/cache/restore` and
+`save`), even when one of them failed: a cache saved only by a job that
+passed is never refilled after a miss, so each later run fetched
+everything again and one refused download (git.kernel.org answering a
+runner 403 for AMD's firmware) failed them all. CI fetches amd64
 packages (and the prebuilts from Ubuntu's pool) through the mirror the
 runners' apt uses,
 `XTASK_UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu`:
