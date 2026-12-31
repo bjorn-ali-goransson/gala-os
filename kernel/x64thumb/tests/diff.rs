@@ -484,14 +484,81 @@ fn a_loop_stays_in_generated_code() {
     assert!(b.cycles < 90_000 * 20, "{} cycles", b.cycles);
 }
 
+/// CDQ and IDIV: generated code's, but for what may not fit.
+#[test]
+fn signed_divisions() {
+    const MIN: u32 = 1 << 31;
+    for (a, by, fits) in [
+        (100, 7, true),
+        (-100i32 as u32, 7, true),
+        (100, -7i32 as u32, true),
+        (MIN, 3, true),
+        (MIN, MIN, true),
+        (5, MIN, true),
+        (100, -1i32 as u32, false),
+    ] {
+        let mut code = vec![0x31, 0xdb, 0xbe, 200, 0, 0, 0, 0xb9]; // xor ebx, ebx; mov esi, 200
+        code.extend(by.to_le_bytes()); // mov ecx, by
+        code.push(0xb8); // l: mov eax, a
+        code.extend(a.to_le_bytes());
+        code.extend([
+            0x29, 0xf0, // sub eax, esi
+            0x99, // cdq
+            0xf7, 0xf9, // idiv ecx
+            0x01, 0xc3, // add ebx, eax
+            0x01, 0xd3, // add ebx, edx
+            0xff, 0xce, // dec esi
+            0x75, 0xee, // jne l
+            0x89, 0xd8, 0xcc, // mov eax, ebx
+        ]);
+        let (_, b) = runs_the_same(LOW, &code);
+        let odd = b.jit.stats.left.iter().sum::<u32>();
+        assert_eq!(odd < 10, fits, "{a:#x} by {by:#x}: {:?}", b.jit.stats);
+    }
+    // By zero, and what does not fit: the processor's exception.
+    for (a, d, by) in [(1, 0, 0), (MIN, u32::MAX, u32::MAX), (0, 1, 1)] {
+        let mut m = Mem::<0>::new();
+        let mut b = Machine::new(4);
+        m.put(LOW, &[0xf7, 0xf9]);
+        b.short.0.put(LOW, &[0xf7, 0xf9]);
+        let mut cpu = Cpu { rip: LOW, ..Cpu::default() };
+        (cpu.gpr[RAX], cpu.gpr[1], cpu.gpr[2]) = (u64::from(a), u64::from(by), u64::from(d));
+        let mut other = cpu.clone();
+        let end = both(&mut cpu, &mut m, &mut other, &mut b, 10);
+        assert!(matches!(end, Exit::Exception { vector: 0, .. }), "{end:x?}");
+    }
+}
+
+/// Reckoning with a NaN stays in generated code once its flag is raised.
+#[cfg(feature = "doubles")]
+#[test]
+fn doubles_that_are_none() {
+    let code = [
+        0xb9, 0xe8, 3, 0, 0, // mov ecx, 1000
+        0x0f, 0x57, 0xc0, // xorps xmm0, xmm0
+        0xf2, 0x0f, 0x5e, 0xc0, // divsd xmm0, xmm0
+        0xf2, 0x0f, 0x2a, 0xc9, // l: cvtsi2sd xmm1, ecx
+        0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1
+        0x66, 0x0f, 0x2e, 0xc8, // ucomisd xmm1, xmm0
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf0, // jne l
+        0x66, 0x48, 0x0f, 0x7e, 0xc0, // movq rax, xmm0
+        0xcc,
+    ];
+    let (rax, b) = runs_the_same(LOW, &code);
+    assert_eq!(rax, 0xfff8 << 48);
+    let s = &b.jit.stats;
+    assert!(s.left.iter().sum::<u32>() < 60, "{s:?}");
+}
+
 /// Two pages whose slot is the same, read and written by turns: both stay
-/// at hand (`context::PARTNER`), and an access across the end of the one in
+/// at hand (`context::PARTNERS`), and an access across the end of the one in
 /// the partner's place is the interpreter's.
 #[cfg(feature = "partners")]
 #[test]
 fn two_pages_of_one_slot_by_turns() {
     // HIGH's pages have LOW's slots.
-    assert_eq!((HIGH - LOW) >> 12 & 31, 0);
+    assert_eq!((HIGH - LOW) >> 12 & 63, 0);
     let mut code = vec![
         0x31, 0xc0, // xor eax, eax
         0xb9, 0xe8, 3, 0, 0, // mov ecx, 1000

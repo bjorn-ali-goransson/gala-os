@@ -21,11 +21,10 @@ pub const TO_INT: u32 = 8;
 const ROUNDING: u32 = 3 << 13;
 const PRECISION_MASK: u32 = PE << 7;
 
-/// A number as an integer that compares the same. None: denormal,
-/// infinite, or none.
+/// A number, or an infinity, as an integer that compares the same.
 fn ordered(v: u32) -> Option<i32> {
     let size = v & !single::SIGN;
-    let normal = size.wrapping_sub(1 << 23) < 0xfe << 23;
+    let normal = size.wrapping_sub(1 << 23) <= 0xfe << 23;
     let v = if v & single::SIGN != 0 { -(size as i32) } else { size as i32 };
     (normal || size == 0).then_some(v)
 }
@@ -65,6 +64,18 @@ fn to_int(v: u32) -> Option<(u32, bool)> {
 /// One operation under `mxcsr`: its result, and MXCSR after it.
 #[inline]
 pub fn run(op: u32, a: u32, b: u32, mxcsr: u32) -> Option<(u32, u32)> {
+    let usual = usual(op, a, b, mxcsr);
+    #[cfg(feature = "doubles")]
+    let usual = usual.or_else(|| {
+        let r = crate::fp::special(op, a.into(), b.into(), true, mxcsr)?;
+        Some((r as u32, mxcsr))
+    });
+    usual
+}
+
+/// `run` of numbers.
+#[inline(always)]
+fn usual(op: u32, a: u32, b: u32, mxcsr: u32) -> Option<(u32, u32)> {
     if op != TO_INT && mxcsr & ROUNDING != 0 {
         return None;
     }
@@ -95,6 +106,9 @@ mod tests {
     use crate::fp::{Env, S};
     use core::cmp::Ordering;
 
+    const INFINITY: u32 = 0xff << 23;
+    const QUIET: u32 = 1 << 22;
+
     #[test]
     fn as_the_long_way() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -104,8 +118,11 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        const MXCSR: u32 = 0x1f80;
+        // Nothing raised yet, and all that numbers raise.
+        const FRESH: u32 = 0x1f80;
+        const RAISED: u32 = FRESH | 0x3d;
         let mut some = [0; 9];
+        let mut specials = 0;
         for _ in 0..400_000 {
             let r = next();
             // Near each other, equal, whole, or anything.
@@ -117,6 +134,22 @@ mod tests {
                 3 => v[(next() % 2) as usize] &= 1 << 31,
                 _ => {}
             }
+            // Infinities, NaNs of both kinds, zeros: two of three at times.
+            let odd = next();
+            if odd & 7 == 0 {
+                for (v, n) in v.iter_mut().zip([odd >> 8, odd >> 16]) {
+                    let sign = *v >> (u32::BITS - 1) << (u32::BITS - 1);
+                    *v = match n % 6 {
+                        0 | 1 => sign | INFINITY,
+                        2 => sign | INFINITY | QUIET | *v & 0xffff,
+                        3 => sign | INFINITY | 5,
+                        4 => sign,
+                        _ => *v,
+                    };
+                }
+            }
+            #[allow(non_snake_case)]
+            let MXCSR = if next() & 1 == 0 { FRESH } else { RAISED };
             let [a, b] = v;
             for op in ADD..=TO_INT {
                 let mut env = Env::new(MXCSR);
@@ -131,7 +164,8 @@ mod tests {
                     COMPARE => match env.compare(S, x, y, false) {
                         Some(Ordering::Less) => crate::flags::CF,
                         Some(Ordering::Equal) => crate::flags::ZF,
-                        _ => 0,
+                        Some(Ordering::Greater) => 0,
+                        None => crate::flags::ZF | crate::flags::PF | crate::flags::CF,
                     },
                     FROM_INT => env.int_to_float(S, long),
                     _ => env.float_to_int(S, x, 64, true),
@@ -146,16 +180,29 @@ mod tests {
                     assert_eq!(u64::from(r), expected, "{op} of {p:x} and {q:x}");
                     assert_eq!(m, MXCSR | env.flags, "{op} of {p:x} and {q:x}");
                     some[op as usize] += 1;
+                    let odd = v.iter().any(|v| v & INFINITY == INFINITY);
+                    specials += u32::from(odd && op <= COMPARE);
+                } else if cfg!(feature = "doubles")
+                    && op <= COMPARE
+                    && MXCSR == RAISED
+                    && odd & 7 == 0
+                {
+                    // Only denormals, too large and too small are the long
+                    // way's then.
+                    let some = [a, b].iter().all(|v| v & INFINITY != INFINITY);
+                    let small = |v: u32| v & INFINITY == 0 && v << 1 != 0;
+                    assert!(some || small(a) || small(b), "{op} of {a:x} and {b:x}");
                 }
                 // No other way of rounding, and nothing to be raised.
                 if op != TO_INT {
                     assert_eq!(run(op, p, q, MXCSR | 1 << 13), None);
                 }
                 if env.flags & PE != 0 {
-                    assert_eq!(run(op, p, q, 0x0f80), None);
+                    assert_eq!(run(op, p, q, MXCSR & !(PE << 7)), None);
                 }
             }
         }
+        assert!(specials > 100_000 || !cfg!(feature = "doubles"), "{specials}");
         assert!(some.iter().all(|n| *n > 100_000), "{some:?}");
     }
 }

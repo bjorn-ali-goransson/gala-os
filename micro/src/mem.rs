@@ -984,6 +984,8 @@ impl<'a> Space<'a> {
             let [pool, jit] = t.processor.places(self.frames, t.jit);
             if !t.jit.reset(pool, jit) {
                 self.translator = None;
+            } else {
+                t.processor.prepare(t.jit);
             }
         }
     }

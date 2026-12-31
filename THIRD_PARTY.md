@@ -204,6 +204,12 @@ licensed GPL-2.0 only (the DRM core's) was read.
 | `kernel/src/gpu/amd/pm4.rs` | `amdgpu/nvd.h`, `gfx_v12_0.c` (`ring_emit_ib_*`, `ring_emit_fence`, `ring_emit_fence_kiq`, `ring_emit_wreg`), `include/soc24_enum.h` | AMD, MIT | PM4 opcodes and fields, the fence packet's bits, CACHE_FLUSH_AND_INV_TS_EVENT |
 | `kernel/src/gpu/amd/gmc.rs` | `amdgpu/amdgpu_vm.h`, `amdgpu_vm.c` (`amdgpu_vm_bo_update`), `amdgpu_ttm.c` (`amdgpu_ttm_tt_pde_flags`, `_pte_flags`; Jerome Glisse and AMD), `gmc_v12_0.c` (`get_vm_pte`), `include/soc24_enum.h` | AMD and Jerome Glisse, MIT | the PTE bits and gfx12's memory types |
 
+## Copied into gala micro
+
+| Our code | Source | Holder, licence | What was taken |
+|---|---|---|---|
+| `micro/src/board/rp2350/dcp.rs`, in the RP2350's images with graphics | pico-sdk 2.3.1 (commit `079c6f39023649b154152db30f1d781e884879bc`), `src/rp2_common/hardware_dcp/include/hardware/dcp_canned.inc.S` and `dcp_instr.inc.S` | Copyright (c) 2020 Raspberry Pi (Trading) Ltd., BSD-3-Clause; the notice and its terms are in the file | the instruction sequences `dcp_dadd_m`, `dcp_dsub_m`, `dcp_dmul_m`, `dcp_ddiv_m` and `dcp_dsqrt_m`, their macros written out in `asm!` blocks |
+
 ## Host tools used by the build (not linked or shipped)
 
 | Tool | Version | License | Use |
