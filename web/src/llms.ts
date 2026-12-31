@@ -14,6 +14,7 @@ import {
   insideTools,
   linuxPrograms,
   liveCapabilities,
+  micro,
   planned,
   repoTools,
   report,
@@ -97,6 +98,25 @@ export function llmsText(): string {
   out.push("### Linux programs");
   out.push("");
   programs(out, linuxPrograms);
+
+  out.push(`## ${micro.title}`);
+  out.push("");
+  out.push(micro.intro);
+  out.push("");
+  for (const s of micro.shots) out.push(`- **${s.title}**: ${s.caption}`);
+  for (const p of micro.points) out.push(`- **${p.title}**: ${p.body}`);
+  out.push("");
+  for (const s of micro.steps) {
+    const detail = s.detail ? `: ${s.detail}` : "";
+    out.push(`- ${s.label} (${statusLabel[s.status].toLowerCase()})${detail}`);
+  }
+  out.push("");
+  out.push("What it needs:");
+  for (const n of micro.needs) out.push(`- ${n}`);
+  out.push("");
+  out.push("Limits for now:");
+  for (const l of micro.limits) out.push(`- ${l}`);
+  out.push("");
 
   out.push("## Planned");
   out.push("");

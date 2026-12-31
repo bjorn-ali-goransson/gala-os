@@ -1069,6 +1069,15 @@ a {
   font-weight: 600;
 }
 
+#micro .usb-limits {
+  margin-top: 1.5rem;
+}
+
+/* gala micro's two screens: large, its characters are read. */
+.micro-shots {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+}
+
 /* planned */
 
 .planned {

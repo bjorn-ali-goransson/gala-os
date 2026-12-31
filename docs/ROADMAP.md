@@ -8116,8 +8116,8 @@ Next, in this order:
 3. **Speed**: Edit draws a key in more than a second.
 4. **The documents**: `docs/GALA_MICRO.md` with the design and the limits,
    and gala micro's part of ARCHITECTURE, WORKFLOW and OBSERVABILITY.
-5. **The website**: what gala micro is, runs and needs (`content.ts`,
-   `ar.ts`).
+5. **The website's section** (`micro` in `web/src/content.ts`) says what
+   the emulator shows; the keyboard, a real board and the image change it.
 6. **The web version**, once the above is done (the owner): the same
    kernel and the same demonstration in a browser page, with its 520 KB
    and the row that counts them, and the visitor's own keyboard. The

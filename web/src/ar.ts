@@ -1032,6 +1032,68 @@ export const ar: Record<string, string> = {
     "حاسوب محمول حقيقي: gala على العتاد، بانتظار التحديثات",
   "Attaching a running process to a console window":
     "ربط عملية قيد التشغيل بنافذة طرفية",
+  "gala micro":
+    "gala micro",
+  "gala micro: a computer on a $7 chip":
+    "gala micro: حاسوب على شريحة بسبعة دولارات",
+  "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs a Windows program and a Linux program on it, one after the other, on the same file. So far it runs in an emulator of the chip; a real board is next.":
+    "لوحة Raspberry Pi Pico 2 W متحكّم دقيق بنحو سبعة دولارات، فيه 520 كيلوبايت من الذاكرة و4 ميغابايت من ذاكرة الفلاش. يشغّل gala micro عليه برنامج Windows ثم برنامج Linux، واحدًا بعد الآخر، على الملف نفسه. يعمل حتى الآن في محاكٍ للشريحة؛ واللوحة الحقيقية هي الخطوة التالية.",
+  "Microsoft Edit":
+    "Microsoft Edit",
+  "vi":
+    "vi",
+  "Microsoft's own edit.exe for 64-bit Windows, unmodified, here with 132 KB of RAM in use.":
+    "برنامج edit.exe من Microsoft نفسها لنظام Windows بمعمارية 64 بت، دون أي تعديل، ويستخدم هنا 132 كيلوبايت من الذاكرة.",
+  "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.":
+    "برنامج vi من BusyBox لنظام Linux بمعمارية 64 بت، على الملف الذي حفظه Edit للتو، ويستخدم هنا 40 كيلوبايت من الذاكرة.",
+  "PC programs on an Arm chip":
+    "برامج الحاسوب الشخصي على شريحة Arm",
+  "The chip cannot run a PC's code, so gala micro interprets it, one x86-64 instruction at a time, and answers the system calls of both Windows and Linux.":
+    "لا تستطيع الشريحة تنفيذ شيفرة الحاسوب الشخصي، لذلك يفسّرها gala micro تعليمةً تعليمة من x86-64، ويجيب استدعاءات النظام في Windows وLinux معًا.",
+  "Programs stay in flash":
+    "البرامج تبقى في الفلاش",
+  "A program's pages are read where they lie in flash. Only a page the program writes to takes RAM, 4 KB at a time.":
+    "تُقرأ صفحات البرنامج من مكانها في الفلاش. ولا تشغل الذاكرةَ إلا الصفحة التي يكتب فيها البرنامج، 4 كيلوبايت في كل مرة.",
+  "The free RAM is always on screen":
+    "الذاكرة الحرة ظاهرة دائمًا على الشاشة",
+  "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor connected, programs can have 424 KB.":
+    "يعرض السطر الأخير من الشاشة كم بقي حرًا من الـ520 كيلوبايت وكم يستخدم البرنامج أثناء عمله. ومع توصيل شاشة، يتاح للبرامج 424 كيلوبايت.",
+  "Windows and Linux programs":
+    "برامج Windows وLinux",
+  "in an emulator of the chip":
+    "في محاكٍ للشريحة",
+  "A monitor":
+    "شاشة",
+  "80 by 25 characters over HDMI, in the emulator":
+    "80 حرفًا في 25 سطرًا عبر HDMI، في المحاكي",
+  "A Bluetooth keyboard":
+    "لوحة مفاتيح Bluetooth",
+  "until then, a script types the demonstration":
+    "وحتى ذلك الحين، يكتب نصٌّ برمجي العرض التوضيحي",
+  "A real Pico 2 W":
+    "لوحة Pico 2 W حقيقية",
+  "In your browser":
+    "في متصفحك",
+  "the same demonstration, typed by you":
+    "العرض نفسه، وأنت من يكتب",
+  "Where it stands":
+    "أين وصل",
+  "What it needs":
+    "ما يحتاج إليه",
+  "A Raspberry Pi Pico 2 W, powered over USB.":
+    "لوحة Raspberry Pi Pico 2 W، تتغذى عبر USB.",
+  "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.":
+    "وللشاشة، محوّل DVI (مثل DVI Sock من Adafruit للوحة Pico) يُلحم باللوحة، وكابل HDMI.",
+  "For the keyboard to come, one that speaks Bluetooth Low Energy.":
+    "وللوحة المفاتيح القادمة، لوحة تدعم Bluetooth Low Energy.",
+  "No real board has run it yet.":
+    "لم يعمل بعد على لوحة حقيقية.",
+  "It runs one program at a time, in text; there is no desktop.":
+    "يشغّل برنامجًا واحدًا في كل مرة، بالنص؛ ولا سطح مكتب فيه.",
+  "Edit takes more than a second to draw a typed key.":
+    "يحتاج Edit إلى أكثر من ثانية ليرسم حرفًا مكتوبًا.",
+  "There is no image to download yet.":
+    "لا توجد صورة للتنزيل بعد.",
   "gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W":
     "gala micro: برامج Windows وLinux على Raspberry Pi Pico 2 W",
   "A robot on gala: the hotel ombudsman":

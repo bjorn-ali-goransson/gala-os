@@ -993,6 +993,69 @@ export const shots: Shot[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// gala micro (`micro/`, ROADMAP MI). The pictures are the monitor's, as the
+// emulator of the chip decodes them (`cargo xtask micro-demo`); the figures
+// are of the same run. No real board has run it yet, which `limits` says.
+
+export const micro: {
+  title: string;
+  intro: string;
+  shots: Shot[];
+  points: { title: string; body: string }[];
+  steps: Step[];
+  needs: string[];
+  limits: string[];
+} = {
+  title: "gala micro: a computer on a $7 chip",
+  intro:
+    "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs a Windows program and a Linux program on it, one after the other, on the same file. So far it runs in an emulator of the chip; a real board is next.",
+  shots: [
+    {
+      src: "/shots/micro-edit.webp",
+      title: "Microsoft Edit",
+      caption: "Microsoft's own edit.exe for 64-bit Windows, unmodified, here with 132 KB of RAM in use.",
+    },
+    {
+      src: "/shots/micro-vi.webp",
+      title: "vi",
+      caption: "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.",
+    },
+  ],
+  points: [
+    {
+      title: "PC programs on an Arm chip",
+      body: "The chip cannot run a PC's code, so gala micro interprets it, one x86-64 instruction at a time, and answers the system calls of both Windows and Linux.",
+    },
+    {
+      title: "Programs stay in flash",
+      body: "A program's pages are read where they lie in flash. Only a page the program writes to takes RAM, 4 KB at a time.",
+    },
+    {
+      title: "The free RAM is always on screen",
+      body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor connected, programs can have 424 KB.",
+    },
+  ],
+  steps: [
+    { label: "Windows and Linux programs", status: "works", detail: "in an emulator of the chip" },
+    { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
+    { label: "A Bluetooth keyboard", status: "building", detail: "until then, a script types the demonstration" },
+    { label: "A real Pico 2 W", status: "planned" },
+    { label: "In your browser", status: "planned", detail: "the same demonstration, typed by you" },
+  ],
+  needs: [
+    "A Raspberry Pi Pico 2 W, powered over USB.",
+    "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.",
+    "For the keyboard to come, one that speaks Bluetooth Low Energy.",
+  ],
+  limits: [
+    "No real board has run it yet.",
+    "It runs one program at a time, in text; there is no desktop.",
+    "Edit takes more than a second to draw a typed key.",
+    "There is no image to download yet.",
+  ],
+};
+
+// ---------------------------------------------------------------------------
 // Downloads: the nightly images (.github/workflows/images.yml, WORKFLOW
 // "Downloadable images"). Each file has `.sha256` and `.commit` beside it.
 

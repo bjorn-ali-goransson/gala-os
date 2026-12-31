@@ -10,6 +10,7 @@ import {
   insideTools,
   linuxPrograms,
   liveCapabilities,
+  micro,
   planned,
   repoTools,
   report,
@@ -38,6 +39,7 @@ const nav = [
   { id: "components", label: "Components", top: true },
   { id: "now", label: "In progress", top: true },
   { id: "runs", label: "What runs", top: true },
+  { id: "micro", label: "gala micro" },
   { id: "coverage", label: "API coverage", top: true },
   { id: "roadmap", label: "Roadmap", top: true },
   { id: "tooling", label: "Tooling" },
@@ -97,6 +99,61 @@ function CapabilityCard({ c }: { c: Capability }) {
         </p>
       )}
     </li>
+  );
+}
+
+/** gala on a microcontroller: its screens, how it fits, where it stands. */
+function MicroSection() {
+  const lang = useLang();
+  const t = useT();
+  const m = localize(lang, micro);
+  return (
+    <Section id="micro" title={m.title} intro={m.intro}>
+      <div className="shots micro-shots">
+        {m.shots.map((s) => (
+          <figure key={s.src}>
+            <a href={s.src}>
+              <img src={s.src} width={640} height={480} alt={`${s.title}: ${s.caption}`} loading="lazy" />
+            </a>
+            <figcaption>
+              <b>{s.title}.</b> {s.caption}
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+      <div className="explain">
+        {m.points.map((p) => (
+          <div key={p.title}>
+            <h3>{p.title}</h3>
+            <p>{p.body}</p>
+          </div>
+        ))}
+      </div>
+      <div className="twocol">
+        <div>
+          <h3>{t("Where it stands")}</h3>
+          <Progress steps={m.steps} />
+        </div>
+        <div>
+          <div className="usb-needs">
+            <h3>{t("What it needs")}</h3>
+            <ul>
+              {m.needs.map((n) => (
+                <li key={n}>{n}</li>
+              ))}
+            </ul>
+          </div>
+          <div className="usb-limits">
+            <h3>{t("Limits for now")}</h3>
+            <ul>
+              {m.limits.map((l) => (
+                <li key={l}>{l}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </div>
+    </Section>
   );
 }
 
@@ -530,6 +587,8 @@ function Page() {
               ))}
             </ul>
           </Section>
+
+          <MicroSection />
 
           <Section
             id="coverage"

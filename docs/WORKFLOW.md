@@ -3163,7 +3163,9 @@ where the site learns it.
   the project path and the apex domain 404s) and `.nojekyll` (Pages
   otherwise runs the output through Jekyll, which drops files beginning
   with an underscore). The Website workflow asserts both survive a build.
-- Screenshots live in `web/public/shots/` and are listed in `content.ts` (`shots`).
+- Screenshots live in `web/public/shots/` and are listed in `content.ts`
+  (`shots`; gala micro's two are frames of `cargo xtask micro-demo`'s
+  monitor).
 - **The roadmap section is read from `docs/ROADMAP.md`** at build time:
   `vite.config.ts`'s `roadmap` plugin reads the file, parses it with
   `web/src/roadmap-parse.ts` and gives the page the result as the module
