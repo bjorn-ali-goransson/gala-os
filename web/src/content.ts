@@ -339,8 +339,8 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Remote sessions from a browser",
         path: "user/galaremote, user/webrtc, web/connect",
-        status: "building",
-        what: "gala remote allow (or the start menu's \"Allow a remote session\") shows a QR code; the other person opens it in any browser, on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, types the six-digit code gala shows, and once you press Y logs on over RDP in the page. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next.",
+        status: "works",
+        what: "gala remote allow, run by an administrator in a console, shows a QR code; the other person opens it in any browser, on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, types the six-digit code gala shows, and once you press Y logs on over RDP in the page. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next, then a start menu tile.",
       },
     ],
   },
@@ -1367,7 +1367,7 @@ export const connect = {
   lede: "This page connects your browser straight to a gala computer whose owner offered a remote session. Nothing of the session passes through gala-os.com: the link's details stay in this browser (the part after # is never sent to any server), and the connection is encrypted end to end.",
   /** No link: how to get one. */
   noLink:
-    "Open this page from the QR code or link that gala shows. On the gala computer, its owner starts \"Allow a remote session\" from the start menu, or runs gala remote allow in a console.",
+    "Open this page from the QR code or link that gala shows. On the gala computer, its owner runs gala remote allow in a console as an administrator.",
   needs: "A current Chrome, Edge, Firefox or Safari, on a computer or a phone.",
   about: "What is gala?",
   messages: {

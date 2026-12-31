@@ -1,8 +1,8 @@
 # Security model
 
 The design of NT security in gala: tokens, elevation, security
-descriptors, the access check, accounts and logons, sessions, integrity
-levels and UIPI.
+descriptors, the access check, accounts and logons, sessions, remote
+sessions from a browser, integrity levels and UIPI.
 The implementation detail (layouts, the groups each token gets, every
 service's rules) is in ARCHITECTURE: "Access tokens", "Security
 descriptors", "Access checks", "Accounts and logon", "Windows across
@@ -596,6 +596,64 @@ shared. Each session has its own desktop: windows, hooks and the shell
 are per session, and another session's HWND is invalid to a process
 (ROADMAP RS steps B1, B2; ARCHITECTURE "Plan: sessions and remote
 shasha").
+
+## Remote sessions from a browser
+
+`gala remote allow` (galaremote.exe; ROADMAP RS step B6, ARCHITECTURE
+"Remote sessions from a browser") lets someone on another network reach
+this computer's RDP server from a browser, with no server of anyone's in
+between. Its rules:
+
+- **One offer, one session, the owner's yes every time.** An offer is
+  opened by an administrator at the computer (the key below needs one)
+  and ends with the session, at its expiry (`--expires`, 10 minutes by
+  default, 10 s to 1 hour), when the owner presses Esc or Ctrl+C, or
+  after three wrong codes. Nothing is left listening: the UDP port is
+  closed and the router's mapping removed (PCP or NAT-PMP with lifetime
+  0; the mapping's own lifetime is 120 s, renewed while the offer
+  stands, so a crash leaves it at most two minutes). A remote user who
+  pairs is let in only when the owner presses Y at the console within
+  60 s; anything else refuses.
+- **What the QR code reveals.** The link `https://gala-os.com/connect/#<link>`
+  carries the public address and port, the SHA-256 fingerprint of gala's
+  remote certificate and a 128-bit secret made for this offer. All of it
+  is in the URL's fragment, which a browser never sends to gala-os.com:
+  the page is static, carries no analytics tag, sends no referrer and is
+  not indexed (website.yml checks all four). Whoever holds the link can
+  reach the computer's port and start a pairing, nothing more.
+- **The secret keeps strangers out of the handshake.** ICE's
+  credentials (ufrag and password) are derived from the secret (HMAC),
+  so gala answers only checks from a browser that holds the link; a port
+  scanner gets no reply. DTLS 1.2 then runs with both certificates
+  checked: the browser against the link's fingerprint (a man in the
+  middle, or a stale link, fails there: `remote_bad_fingerprint`), gala
+  recording the browser's.
+- **The pairing code proves the person, not the link.** gala shows a
+  six-digit code (uniform, 10^6) on its screen, which the owner reads to
+  the remote user over a channel they trust (a call). The browser and
+  gala run SPAKE2 (Ed25519) on it, its transcript bound to both DTLS
+  fingerprints, then exchange key confirmations: a wrong code reveals
+  nothing an attacker could test offline, each guess costs a live
+  attempt, and three attempts per offer end it (one chance in 333,333
+  for a guesser). A browser that leaves before it is let in can come
+  back while attempts remain (a new tab, the same offer).
+- **The session's logon is RDP's own.** The browser's RDP client runs
+  TLS and CredSSP (NLA) end to end with rdpsrv through gala's bridge,
+  which only copies bytes between the data channel and 127.0.0.1:3389:
+  the remote user logs on with an account of this computer and gets a
+  session of their own, as any RDP client does ("Accounts and logon"
+  above; the owner's console session is not shared).
+- **Keys.** gala's remote certificate (ECDSA P-256, ten years) and its
+  key are kept in `C:\ProgramData\gala\remote` under a DACL of SYSTEM
+  and Administrators only; the same fingerprint across offers lets a
+  user recognise a known computer. Each offer's secret and pairing code
+  live only in memory.
+- **What is not covered yet.** A network that takes no incoming
+  connections (carrier-grade NAT, no port mapping) gets no session:
+  galaremote says so and why and stops; no relay is used (a TURN relay
+  is ROADMAP RS step B6's next). A compromised browser or page sees the
+  session, as with any RDP client. The page's code is what gala-os.com
+  serves: a user who distrusts the site cannot check it in the browser.
 
 ## Integrity levels and UIPI
 

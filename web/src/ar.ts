@@ -1449,8 +1449,8 @@ export const ar: Record<string, string> = {
     "المس الشاشة للنقر فيها، واضغط مطولًا للنقر بالزر الأيمن. وتبقى Shift وCtrl وAlt للمفتاح التالي؛ اضغطها مرتين لتثبيتها.",
   "Remote sessions from a browser":
     "الجلسات البعيدة من المتصفح",
-  "gala remote allow (or the start menu's \"Allow a remote session\") shows a QR code; the other person opens it in any browser, on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, types the six-digit code gala shows, and once you press Y logs on over RDP in the page. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next.":
-    "يعرض الأمر gala remote allow (أو «السماح بجلسة بعيدة» في قائمة ابدأ) رمز QR؛ يفتحه الشخص الآخر في أي متصفح على gala-os.com/connect، فتصل الصفحة إلى gala مباشرة عبر WebRTC بلا خادم بينهما، ويكتب الرمز المكوّن من ستة أرقام الذي يعرضه gala، وحين تضغط Y يسجّل الدخول عبر RDP داخل الصفحة. يُفتح منفذ واحد على الموجّه (PCP أو NAT-PMP) ويُغلق في النهاية. وخلف موجّه لا يحوّل المنافذ، أو خلف ترجمة العناوين لدى مزوّد الخدمة (CGNAT)، يقول gala ذلك صراحة: والخطوة التالية مُرحِّل لهذه الشبكات.",
+  "gala remote allow, run by an administrator in a console, shows a QR code; the other person opens it in any browser, on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, types the six-digit code gala shows, and once you press Y logs on over RDP in the page. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next, then a start menu tile.":
+    "يعرض الأمر gala remote allow، الذي يشغّله مسؤول في نافذة الأوامر، رمز QR؛ يفتحه الشخص الآخر في أي متصفح على gala-os.com/connect، فتصل الصفحة إلى gala مباشرة عبر WebRTC بلا خادم بينهما، ويكتب الرمز المكوّن من ستة أرقام الذي يعرضه gala، وحين تضغط Y يسجّل الدخول عبر RDP داخل الصفحة. يُفتح منفذ واحد على الموجّه (PCP أو NAT-PMP) ويُغلق في النهاية. وخلف موجّه لا يحوّل المنافذ، أو خلف ترجمة العناوين لدى مزوّد الخدمة (CGNAT)، يقول gala ذلك صراحة: والخطوة التالية مُرحِّل لهذه الشبكات، ثم مربّع في قائمة ابدأ.",
   "A relay for remote sessions":
     "مُرحِّل للجلسات البعيدة",
   "remote sessions from a browser on networks that accept no incoming connections (carrier-grade NAT, routers that map no ports), through a TURN relay; and UPnP for the routers that map ports only that way":
@@ -1461,8 +1461,8 @@ export const ar: Record<string, string> = {
     "اتصل بحاسوب يعمل بـgala من هذا المتصفح: يعرض صاحبه رمز QR، وتكتب أنت الرمز الذي يظهر على شاشته، وحين يسمح لك تسجّل الدخول إلى سطح مكتبه. يصل المتصفح إلى gala مباشرة، ولا يرى الجلسةَ أيُّ خادم.",
   "This page connects your browser straight to a gala computer whose owner offered a remote session. Nothing of the session passes through gala-os.com: the link's details stay in this browser (the part after # is never sent to any server), and the connection is encrypted end to end.":
     "تصل هذه الصفحة متصفحك مباشرة بحاسوب يعمل بـgala عرض صاحبه جلسة بعيدة. لا يمرّ شيء من الجلسة عبر gala-os.com: تبقى تفاصيل الرابط في هذا المتصفح (فالجزء الذي بعد # لا يُرسل إلى أي خادم)، والاتصال مشفّر من طرف إلى طرف.",
-  "Open this page from the QR code or link that gala shows. On the gala computer, its owner starts \"Allow a remote session\" from the start menu, or runs gala remote allow in a console.":
-    "افتح هذه الصفحة من رمز QR أو الرابط الذي يعرضه gala. على الحاسوب الذي يعمل بـgala يختار صاحبه «السماح بجلسة بعيدة» من قائمة ابدأ، أو يشغّل gala remote allow في نافذة الأوامر.",
+  "Open this page from the QR code or link that gala shows. On the gala computer, its owner runs gala remote allow in a console as an administrator.":
+    "افتح هذه الصفحة من رمز QR أو الرابط الذي يعرضه gala. على الحاسوب الذي يعمل بـgala يشغّل صاحبه الأمر gala remote allow في نافذة الأوامر بصلاحيات المسؤول.",
   "A current Chrome, Edge, Firefox or Safari, on a computer or a phone.":
     "إصدار حديث من Chrome أو Edge أو Firefox أو Safari، على حاسوب أو هاتف.",
   "This link is damaged ({why}). Scan the QR code again, or ask for a new link.":

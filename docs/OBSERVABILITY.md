@@ -358,6 +358,40 @@ Lines that tools and agents rely on:
   (`secur32.dll!Negotiate(MS-KRB5)`, `(NEGOEX)`), a mechanism list
   without NTLM.
   Keys are counted, never logged; passwords never.
+- Remote sessions from a browser (galaremote.exe, `gala remote allow`;
+  ARCHITECTURE "Remote sessions from a browser"), on its console and the
+  serial log: `remote: allowing a remote session to <name>: UDP port P,
+  open for S s, ...`; `remote: address: this machine is A toward its
+  router R`; `remote: mapping: asking the router R:P for UDP port P
+  (PCP)`, what PCP said (`no answer to PCP; asking with NAT-PMP`, `it
+  speaks NAT-PMP, not PCP`), `remote: mapping: made with PCP|NAT-PMP:
+  E:P -> A:P for N s` and its renewals; when no session is possible,
+  `remote: your network does not accept incoming connections: <why>`
+  (no default gateway, no route to the router with the Winsock call that
+  failed, no answer to PCP nor NAT-PMP, the router's own address in
+  carrier-grade NAT's or a private range); `remote: certificate made|kept`;
+  `remote: offer: E:P certificate <fingerprint>`; `remote: link: <url>`
+  (the QR code's); then per browser `remote: ice: a browser's check from
+  X (its ufrag U) verified` or refused and why, `remote: dtls: ClientHello
+  from X (N suites, DTLS 1.3 offered too), answered with ...`, `remote:
+  dtls: connected with X (the browser's certificate F; extended master
+  secret yes; use_srtp ...)` or `remote: dtls: with X ended: the
+  browser's alert A (fatal): it refused gala's certificate (its link
+  names another one)`, `remote: sctp: association established`,
+  `remote: channel: 'gala' opened|closed`, `remote: pairing: a remote
+  user at X wants to connect; code NNN NNN shown (N attempts left)`, `a
+  wrong code (N attempts left)`, `the code was right; asking the owner
+  (for 60 s)`, `the browser left before it was let in (...); the offer
+  stands`, `remote: owner: allowed|refused`, `remote: session: started`,
+  the RDP connection's end, the SCTP statistics (bytes, retransmissions),
+  `remote: offer over: <why>` (expired, withdrawn, attempts used, the
+  browser or the RDP server ended the session), `remote: mapping:
+  removed (...)` and `remote: UDP port P closed`. xtask adds, for the
+  remote_* scenarios, its router's requests (`xtask: router: PCP MAP UDP
+  port P ...: mapped|removed`), the QR code read off the screen and the
+  page's states and console lines (`xtask: remote: connect-check: state
+  <state>: <text>`, `... page: connect: ...`, a panic in the page's
+  WebAssembly as `connect: gala_connect panicked: <message>; <stack>`).
 - Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
   `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
   entered by pid P (gala.exe, user U): ...; kept for every boot`,

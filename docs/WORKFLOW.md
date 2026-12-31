@@ -3208,11 +3208,18 @@ in progress, what runs on it, the tooling, the principles) is data in
 where the site learns it.
 
 - `cd web && npm install` once, then `npm run dev` for the dev server,
-  `npm run build` to build (client bundle, server bundle, then
+  `npm run build` to build (client bundle, then `build-connect.mjs`
+  compiles the remote session page's WebAssembly (`web/connect-wasm`,
+  with the repository's Rust toolchain and its wasm32 target) and binds
+  it with wasm-bindgen's CLI at the version the crate pins (`WASM_BINDGEN`
+  names the binary, else `wasm-bindgen` on the PATH; `CONNECT_TARGET_DIR`
+  its target directory) into `dist/connect/pkg/`, then the server bundle, then
   `fetch-page.mjs` takes the published page bundle into `dist/try/`, then
   `prerender.mjs` renders the pages into `dist/index.html`,
-  `dist/ar/index.html`, `dist/try/index.html` and `dist/ar/try/index.html`
-  and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
+  `dist/ar/index.html`, `dist/try/index.html`, `dist/ar/try/index.html`,
+  `dist/connect/index.html` and `dist/ar/connect/index.html` (the remote
+  session page: not indexed, no analytics, no referrer, not in the
+  sitemap) and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
   for `tsc --noEmit`, `npm run check-try` for the browser page's check
   (below).
 - **"gala in your browser" (`/try/`, `/ar/try/`; docs/GALA_WEB.md "The
@@ -3593,7 +3600,7 @@ is arranged is easy to break:
 
 - `website.yml` is filtered to `paths: [web/**, ...]`, so a kernel change
   never republishes the site.
-- `ci.yml`'s **push** trigger has `paths-ignore: [web/**, ...]`, so a
+- `ci.yml`'s **push** trigger has `paths: ["**", "!web/**", ...]`, so a
   website-only merge starts no QEMU or Windows runner - and publishes no
   release either, since `release.yml` runs off CI's completion.
 - `ci.yml`'s **pull_request** trigger is deliberately *not* path-filtered.
@@ -3623,6 +3630,15 @@ is arranged is easy to break:
   name that file, so a change to it runs both pipelines (it is system
   code to ci.yml's `changes` job): the pull request that changes the
   checker also runs the website's build and check with it.
+
+- The remote session page (`/connect/`) is the one part of `web/` the
+  system tests: the remote_* scenarios build and drive it. Its files
+  (`web/connect/**`, `web/connect-wasm/**`, `web/src/connect.ts`,
+  `web/src/Connect.tsx`, `web/build-connect.mjs`) are named in ci.yml's
+  push `paths` (as exclusions taken back: paths-ignore cannot) and in
+  the `changes` job's pattern, so a change to them runs both pipelines;
+  `user/remote_link/**`, which its WebAssembly is built from, is in
+  website.yml's filter for the same reason.
 
 Adding a required check, or moving the website out of `web/`, means
 revisiting all three.
@@ -6756,6 +6772,53 @@ xfreerdp3 /v:127.0.0.1:3389 /u:galatest /cert:ignore   # FreeRDP, a window
   and no `presenter=`, the server profile) cannot show a session yet:
   boot it with `presenter=none` (both scenarios do), else rdpsrv refuses
   the connection after the logon with a log line saying so.
+
+### Remote sessions from a browser
+
+`gala remote allow` (galaremote.exe; ARCHITECTURE "Remote sessions from
+a browser") is tested at three depths:
+
+- **`cargo xtask webrtc-echo`**: the WebRTC Direct endpoint
+  (user/webrtc) on a host UDP socket, reached by headless Chromium with
+  the answer the connect page synthesises (`xtask/webrtc/echo-check.mjs`):
+  ICE, DTLS, SCTP and a data channel echoing messages up to 64 KiB. The
+  quickest check of an endpoint change against a real browser.
+- **`cargo xtask remote-page`**: the connect page as the website builds
+  it, in headless Chromium (`xtask/webrtc/connect-check.mjs`), against
+  galaremote's offer on the host: a wrong code refused, the right one,
+  the owner's yes (automatic), the page's first RDP bytes on the bridge.
+- **The remote_* scenarios**: `remote_session` (gala in QEMU, xtask's
+  PCP router on the host at 10.0.2.2:53510, the QR code read off the
+  screen with `rqrr`, the page driven through pairing, `sendkey y`, the
+  logon as galatest and Explorer's desktop), `remote_bad_fingerprint`,
+  `remote_expired`, `remote_cgnat` and `remote_no_mapping`. Each
+  scenario's router has a fixed host port (`webrtc::REMOTE_ROUTERS`), so
+  two runs of one scenario cannot run at once. The browser reaches the
+  guest through QEMU's forward of UDP 3390 (the link's address is
+  rewritten to it); the router's and the page's lines are appended to
+  the log after the run (`test-<scenario>.serial.remote.log` while it
+  runs).
+
+What they need on the host: Node (`XTASK_NODE`, else `node` on the
+PATH) and Playwright with its Chromium where Node finds it (`npm i -g
+playwright` and `NODE_PATH="$(npm root -g)"`; CI's boot jobs install
+`playwright@1.63.0`); the page is built once per xtask run into
+`web/dist` (`npm ci` where `web/node_modules` is missing, the page's
+WebAssembly into `target/connect-wasm`, wasm-bindgen's CLI from PREBUILT
+`wasm-bindgen`), before the boot.
+
+- **Pitfall: the page's files are the system's too.** `web/connect/`,
+  `web/connect-wasm/`, `web/src/connect.ts`, `web/src/Connect.tsx` and
+  `web/build-connect.mjs` start ci.yml (its push `paths` and the
+  `changes` job name them), because the remote_* scenarios drive them;
+  and `user/remote_link/` starts website.yml, because the page's
+  WebAssembly is built from it ("The two pipelines stay apart").
+- **Pitfall: a panic in the page's WebAssembly** shows to JavaScript
+  only as `unreachable`; the module's panic hook writes the message and
+  the stack to the console first (`connect: gala_connect panicked:`),
+  which the scenario's log carries. For function names in that stack,
+  build with `strip = false` in `web/connect-wasm/Cargo.toml` while
+  investigating.
 
 ### Benchmarks
 

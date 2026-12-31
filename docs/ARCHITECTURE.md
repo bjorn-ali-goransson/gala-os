@@ -24735,6 +24735,102 @@ client to the state machine over a socket.
   and no `presenter=`): such a machine takes RDP once booted with
   `presenter=none`.
 
+### Remote sessions from a browser (B6)
+
+A remote user on another network reaches this computer's RDP server
+from any browser, through a QR code, with nothing but gala's computer
+and the browser in the path (ROADMAP RS step B6; the rules in SECURITY
+"Remote sessions from a browser"). The parts:
+
+- **galaremote.exe** (`user/galaremote`; `gala remote allow [--port N]
+  [--router a.b.c.d[:port]] [--expires secs] [--rdp N]` runs it, so the
+  crypto stays out of gala.exe): a console program, run by an
+  administrator. It finds the router (the default gateway, GetAdaptersInfo,
+  or `--router`) and its own address toward it (a UDP socket connected
+  there: getsockname gives the route's local address, as on Windows),
+  then asks for UDP port 3390: PCP MAP (RFC 6887), then NAT-PMP
+  (RFC 6886), each sent at 250 ms, 500 ms, 1 s and 2 s; an address that
+  is already public needs no mapping. The mapping lives 120 s and is
+  renewed at half its life; if the router moves it, the offer is
+  withdrawn. An external address in 100.64.0.0/10 (carrier-grade NAT) or
+  a private range, or no answer at all, ends the offer before it starts
+  with "remote: your network does not accept incoming connections:
+  <why>" (exit 3). Then it draws the link's QR code in the console
+  (`qrcodegen-no-heap`, byte mode, error correction L: the 104-character
+  link is version 5, 37 modules and a quiet zone of 2, drawn two rows per
+  line with the half blocks U+2580, U+2584 and U+2588 in black on bright
+  white; gdi32 draws the block elements U+2580-U+2590 itself as filled
+  rectangles, which the console's bitmap font lacks) and the link as
+  text, and waits.
+- **The link** (`user/remote_link`, no_std): `https://gala-os.com/connect/#`
+  and base64url of version 1, the address (IPv4 or IPv6), the port, the
+  certificate's SHA-256 and a 16-byte secret (56 or 68 bytes). The
+  fragment never leaves the browser.
+- **WebRTC Direct** (`user/webrtc`: `stun`, `dtls`, `sctp`, `direct`,
+  each a no_std crate with host tests against its RFC's vectors), as
+  libp2p specifies it: gala is ICE-lite at the link's address; the page
+  makes an offer and sets as the answer an SDP it synthesises from the
+  link (`remote_link::answer_sdp`), so there is no signalling server.
+  ICE's ufrag and password are derived from the secret (HMAC-SHA-256);
+  checks are verified with MESSAGE-INTEGRITY and FINGERPRINT and
+  answered only when they verify (RFC 8445, 8489; RFC 7983 demultiplexes
+  STUN and DTLS on the one port). DTLS 1.2 server (RFC 6347), suite
+  ECDHE-ECDSA-AES128-GCM-SHA256 with the extended master secret, use_srtp
+  answered as browsers require, the client's certificate required and
+  recorded, no HelloVerifyRequest (ICE has already checked the peer).
+  SCTP over DTLS (RFC 8261, 9260: congestion control, retransmission,
+  RE-CONFIG for closing streams) and DCEP (RFC 8832) for the one data
+  channel, `gala`. One browser at a time; another is answered Busy.
+- **The offer** (`galaremote::offer::Offer`, sans-I/O, tested on the host
+  by `cargo xtask remote-page`): Waiting, Pairing, Asking (60 s),
+  Connecting, Bridged, Over. The pairing (`remote_link::pair`): gala
+  sends HELLO (its name, attempts left); the browser and gala exchange
+  SPAKE2 messages (PAKE_A, PAKE_B) on the six-digit code, with the
+  secret and both DTLS fingerprints in the transcript, then key
+  confirmations (CONFIRM_A, CONFIRM_B) or WRONG with the attempts left;
+  three wrong codes per offer, then DENIED. A right code asks the owner
+  ("Let them log on to this computer? Press Y to allow, N to refuse.");
+  APPROVED or DENIED (owner, attempts, timed out, withdrawn) follow. A
+  browser that leaves before approval resets the endpoint and the offer
+  stands; after approval its leaving ends the offer.
+- **The bridge**: once approved, galaremote connects to rdpsrv on
+  127.0.0.1:3389 (`--rdp`) and copies bytes both ways between the TCP
+  connection and the data channel (16 KiB messages, at most 256 KiB
+  buffered toward the browser). RDP itself is unchanged: rdpsrv sees an
+  ordinary client from the loopback address.
+- **The page** (`web/connect`, `web/src/connect.ts`, its texts in
+  `web/src/content.ts` and `ar.ts`; WebAssembly in `web/connect-wasm`,
+  a workspace of its own, bound with wasm-bindgen's CLI by
+  `web/build-connect.mjs`): RTCPeerConnection with no ICE servers, the
+  pairing form, the logon form, then IronRDP's connector and session
+  crates driven sans-I/O over the channel (TLS by rustls with
+  RustCrypto's provider, CredSSP with NTLM by sspi), the desktop drawn
+  on a canvas, mouse, wheel and keys (scan codes) sent as fast-path
+  input. A PDU is taken only once all of it has arrived (a hint's size
+  is known from the header alone). A panic in the module is written to
+  the console before the abort.
+
+Invariants: nothing listens unless an offer is open; every way an offer
+ends removes the mapping and closes the port; a session needs the link
+(ICE), the right certificate (DTLS), the code (SPAKE2), the owner's Y
+and an account's password (CredSSP), in that order.
+
+Observability: every step is a `remote:` line on galaremote's console
+and the serial log (`remote: mapping:`, `remote: link:`, `remote: ice:`,
+`remote: dtls:` with the browser's certificate and the alert that ended
+a refused handshake, `remote: sctp:`, `remote: channel:`,
+`remote: pairing:` with the attempts left, `remote: owner:`,
+`remote: session:`, `remote: offer over: <why>`, the SCTP statistics,
+`remote: mapping: removed`, `remote: UDP port N closed`); OBSERVABILITY
+"Serial log" lists them. The page's states and console lines
+(`connect: ...`) are what xtask's driver records.
+
+Limits: IPv4 port mapping only (UPnP-IGD and a global IPv6 address
+next); no relay, so carrier-grade NAT and routers that map nothing get
+no session; the remote user gets a session of their own (not the
+owner's console); one browser per offer; no start menu tile yet
+(ROADMAP RS step B6's next).
+
 ### Target design (B3-B5)
 
 ```
