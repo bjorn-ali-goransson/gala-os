@@ -813,7 +813,7 @@ pub fn show() {
     for command in [
         &[1, 0x01, 0x20, 8, 0x1f, 0, 0, 0, 0, 0, 0, 0][..],
         &[1, 0x0b, 0x20, 7, 0, 0x60, 0, 0x60, 0, 0, 0],
-        &[1, 0x0c, 0x20, 2, 1, 1],
+        &[1, 0x0c, 0x20, 2, 1, 0],
     ] {
         let answer = ask(&mut radio, &mut packet, command);
         if !matches!(answer, Some([0, ..])) {

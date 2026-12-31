@@ -33,10 +33,12 @@ const EMULATOR: &str = "github.com/akhenakh/rp2350sim";
 const EMULATOR_COMMIT: &str = "1587281e62e7fea244b7b2e253374d15c1f619c4";
 
 /// What gala adds to it: HSTX's pace, and cores that wait apart.
-/// The monitor's pace; the radio's model as the chip is.
+/// The monitor's pace; the radio's model as the chip is; and a Bluetooth
+/// keyboard that types (`-cyw43439-ble-keys TEXT`).
 const EMULATOR_PATCH: &str = concat!(
     include_str!("../rp2350sim/hstx-pace.patch"),
     include_str!("../rp2350sim/cyw43.patch"),
+    include_str!("../rp2350sim/ble-keyboard.patch"),
 );
 
 const FLASH: u32 = 0x1000_0000;
