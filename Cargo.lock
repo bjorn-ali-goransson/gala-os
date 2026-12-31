@@ -1064,7 +1064,9 @@ version = "0.1.0"
 name = "gala_micro"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "lx_abi",
+ "p256",
  "x64emu",
 ]
 

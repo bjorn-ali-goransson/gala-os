@@ -8109,14 +8109,16 @@ always on the last row; USB serial; a DVI monitor at GP12 to GP19.
 
 Next, in this order:
 
-1. **A Bluetooth keyboard** (Low Energy only): the CYW43439's driver
+1. **A Bluetooth keyboard** (Low Energy only). The CYW43439's driver
    (`micro/src/board/rp2350/cyw43.rs`, feature `bluetooth`) starts the
-   radio and carries HCI packets in the emulator, `micro-demo`'s image has
-   it, and the emulator has a keyboard that types (`-cyw43439-ble-keys`).
-   Still to do: a small central for HID over GATT, its keys to the running
-   program, and a test of all of it. Only a real board can show that the
-   radio's firmware runs as it is loaded, without the regulatory file
-   (CLM), and that 25 MHz suits the wire.
+   radio and carries HCI packets in the emulator, whose patches have a
+   keyboard that types (`-cyw43439-ble-keys`); the central for HID over
+   GATT is `micro/src/ble` (its module text is its design), which
+   `micro/tests/ble.rs` has type into Edit and vi over a radio made for
+   the tests. To do: joining the two, and the bond in flash. Only a real
+   board can show that the radio's firmware runs as it is loaded, without
+   the regulatory file (CLM), and that 25 MHz suits the wire; and no real
+   keyboard has met it.
 2. **A real board.** None has run it: the boot ROM's judgement of the
    image, the true speed, USB with a PC and a monitor's picture are open.
 3. **Speed**: Edit draws a key in more than a second.
