@@ -39,6 +39,23 @@
 //!   by the kernel; this boot takes no handover (no `handover=`), so it
 //!   stays staged (`gala` exits 3) and nothing else changes.
 //!
+//! The image as a feed's release (scenarios `update_release_image` and
+//! `update_release_image_handover`): the image is made as the
+//! downloadable image is (`cargo xtask iso --release-tree`), from the
+//! release tree of a local feed's release 2 (`release-tree --feed`), so
+//! it runs release 2 (floor 2) and ships that feed's root and URL
+//! (`http://10.0.2.100/live/`). The feed `next` is the same feed one
+//! release later (release 3, floor 3, `release-tree --feed` again).
+//!
+//! - `image`: `gala system update check` with nothing given (the root and
+//!   feed the image ships, the default store) finds release 2 current;
+//!   `apply` from `next` fetches release 3 and the kernel stages it (no
+//!   `handover=`: it stays staged).
+//! - `image_after` (run after `gala system update apply` from `next`
+//!   handed the machine over to release 3 and committed it): release 3
+//!   runs, by the update, in kernel generation 1; the boot files are
+//!   release 2's, so the disk's floor is 2 and its highest release 3.
+//!
 //! Prints `update_test: ok` or exits with the number of the failing
 //! check.
 
@@ -371,6 +388,11 @@ fn run(case: &[u8]) -> Result<(), u32> {
     let before = status();
     let mut d = [0u8; 20];
     say(&[b"release ", dec(before[0], &mut d), b" runs"]);
+    match case {
+        b"image" => return image(&mut c, &before),
+        b"image_after" => return image_after(&mut c),
+        _ => {}
+    }
     if case != b"after" {
         c.ok(before[0] == 3 && before[1] == 3, b"release 3 with floor 3 runs")?;
         c.ok(before[4] == 0, b"nothing is staged at the start")?;
@@ -476,6 +498,74 @@ fn after(c: &mut Checks) -> Result<(), u32> {
     c.ok(o.has(b"nothing newer"), b"apply again: nothing newer")?;
     c.ok(!o.has(b"committed"), b"apply again: nothing committed again")?;
     say(&[b"after: release 4 runs and is committed"]);
+    Ok(())
+}
+
+/// The image is the local feed's release 2, made as the downloadable
+/// image is: it runs release 2 (floor 2) from boot files of release 2,
+/// and `gala system update check` with nothing given -- the root and the
+/// feed the image ships, the default store -- finds it the feed's latest.
+/// Then the feed one release later (`next`): `apply` fetches release 3
+/// and the kernel stages it; this boot takes no handover, so it stays
+/// staged and release 2 runs on.
+fn image(c: &mut Checks, before: &[u64; 11]) -> Result<(), u32> {
+    c.ok(before[0] == 2 && before[1] == 2, b"release 2 (floor 2) runs: the feed's release")?;
+    c.ok(before[3] == 2, b"the boot files are release 2's")?;
+    c.ok(before[9] & 1 != 0, b"the image's manifest verified (signed)")?;
+    c.ok(before[4] == 0, b"nothing is staged at the start")?;
+    let (code, o) = gala(&[b"check"]);
+    c.ok(code == 0, b"gala system update check, nothing given")?;
+    c.ok(
+        o.has(b"checking http://10.0.2.100/live/ (store C:\\ProgramData\\gala\\update)"),
+        b"it checks the feed the image ships, into the default store",
+    )?;
+    c.ok(
+        o.has(b"release 2 runs; the feed's latest is release 2 (floor 2): nothing newer"),
+        b"release 2 is the feed's latest: current",
+    )?;
+    let s = status();
+    c.ok(s[4] == 0 && s[0] == 2, b"a check stages nothing")?;
+    say(&[b"image: release 2 runs and is current (the root and feed it ships)"]);
+    let mut a = [0u8; 128];
+    let url = concat(&mut a, &[FEEDS.as_bytes(), b"next/"]);
+    let (code, o) = gala(&[b"apply", b"--feed", url]);
+    c.ok(code == 3, b"gala exits 3: staged, no handover here")?;
+    c.ok(o.has(b"release 3 (floor 3) fetched and checked"), b"release 3 is found")?;
+    c.ok(o.has(b"release 3 staged: the kernel checked"), b"release 3 is staged")?;
+    c.ok(o.has(b"stays staged"), b"it stays staged")?;
+    let s = status();
+    c.ok(s[4] == 3 && s[5] == 3, b"the kernel holds release 3 (floor 3)")?;
+    c.ok(s[0] == 2 && s[6] == before[6], b"release 2 still runs, the floor kept")?;
+    say(&[b"image: the next release, 3, is found and staged"]);
+    Ok(())
+}
+
+/// After `gala system update apply` from `next` took release 3 by a
+/// handover and committed it: release 3 runs, by the update, in kernel
+/// generation 1; the boot files are still the image's release 2, so the
+/// disk's floor is 2 (a cold boot runs release 2 again) and its highest
+/// release seen 3; the updater finds nothing newer and commits nothing
+/// again.
+fn image_after(c: &mut Checks) -> Result<(), u32> {
+    let s = status();
+    c.ok(s[0] == 3 && s[1] == 3, b"release 3 (floor 3) runs")?;
+    c.ok(s[3] == 2, b"the boot files are release 2's")?;
+    c.ok(s[9] & 2 != 0, b"it came by an update")?;
+    c.ok(s[8] == 1, b"in kernel generation 1")?;
+    c.ok(s[4] == 0, b"nothing is staged")?;
+    c.ok(s[7] == 3 && s[6] == 2, b"the disk: highest release 3, floor 2")?;
+    let (code, o) = gala(&[b"status"]);
+    c.ok(code == 0, b"gala system update status")?;
+    c.ok(o.has(b"running: release 3 (floor 3, key "), b"status: release 3 runs")?;
+    c.ok(o.has(b", come by an update; boot files: release 2"), b"status: by an update")?;
+    c.ok(o.has(b"store: release 3 (floor 3) trusted"), b"status: the store's release")?;
+    let mut a = [0u8; 128];
+    let url = concat(&mut a, &[FEEDS.as_bytes(), b"next/"]);
+    let (code, o) = gala(&[b"apply", b"--feed", url]);
+    c.ok(code == 0, b"apply again: nothing to do")?;
+    c.ok(o.has(b"nothing newer"), b"apply again: nothing newer")?;
+    c.ok(!o.has(b"committed"), b"apply again: nothing committed again")?;
+    say(&[b"image_after: release 3 runs and is committed over the image's release 2"]);
     Ok(())
 }
 
