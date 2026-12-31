@@ -15,6 +15,7 @@
 //! - `tty`: the console as a terminal; `script`: keys typed by the clock;
 //!   `demo`: which ones.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
+//! - `ble`: a Bluetooth keyboard, from the radio's packets to typed bytes.
 //! - `cdc`: the console as a serial port on a USB cable.
 //! - `vt`, `dvi`, `font`: the console on a monitor of the board's own: the
 //!   terminal, the picture's lines and its characters.
@@ -23,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bar;
+pub mod ble;
 pub mod cdc;
 pub mod demo;
 pub mod dvi;
@@ -42,9 +44,11 @@ pub mod vt;
 /// the cache of decoded instructions leaves (`mem::CACHED`). The RP2350
 /// gives 11 more for the interpreter's inner loop, which its flash is too
 /// slow for (micro/rp2350/hot.ld), and 4 for a monitor (`vt`, `dvi`): its
-/// text, its font, two lines of its picture and what draws them.
+/// text, its font, two lines of its picture and what draws them. A
+/// Bluetooth keyboard (`ble`) takes one.
 pub const BOARD_PAGES: usize = (if cfg!(feature = "rp2350") { 112 } else { 123 })
     - (if cfg!(feature = "dvi") { 4 } else { 0 })
+    - (if cfg!(feature = "bluetooth") { 1 } else { 0 })
     - size_of::<mem::CodeCache>().div_ceil(mem::PAGE);
 
 /// The terminal a program sees; the row below is the status bar's (`bar`).

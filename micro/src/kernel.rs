@@ -180,6 +180,12 @@ pub trait Platform {
     /// The program holds `used` of its `total` pages of RAM. Said often,
     /// changed or not: it must be cheap.
     fn memory(&mut self, _program: &str, _used: usize, _total: usize) {}
+    /// What the board has to tell the person now, for the status bar, in
+    /// ASCII: its length in `text` (0: nothing any more), or None if it is
+    /// what `seen` stands for. `idle` returns early when it changes.
+    fn notice(&mut self, _seen: &mut u32, _text: &mut [u8]) -> Option<usize> {
+        None
+    }
 }
 
 /// How a program ended.

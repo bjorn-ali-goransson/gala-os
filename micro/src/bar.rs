@@ -15,6 +15,10 @@
 //! of the program's own can reach the last row; the 8-bit controls (C1)
 //! are not followed.
 //!
+//! What the board has to tell the person (`Platform::notice`: six digits
+//! to type, say) takes the place of the gauge and of the program's name,
+//! never the free RAM's.
+//!
 //! What it says is exact: free is the page frames nobody holds, and the
 //! rest of the board's RAM is the kernel's and the program's.
 
@@ -27,6 +31,9 @@ use core::fmt::{self, Write};
 /// takes 10 ms for one.
 const INTERVAL: u64 = 2_500_000;
 const GAUGE: usize = 20;
+/// The longest notice: the row but for its last column and " FREE RAM 100 KB
+/// of 520 KB | ".
+const NOTICE: usize = COLUMNS - 1 - 29;
 
 /// Where the program's output stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +111,10 @@ pub struct Bar<'p, P> {
     /// The program's output removed it.
     gone: bool,
     drawn: u64,
+    /// The board's notice, its length, and which one it is.
+    notice: [u8; NOTICE],
+    notice_len: usize,
+    seen: u32,
     /// The kernel's lines go to the board's log, not through the terminal.
     apart: bool,
 }
@@ -124,6 +135,9 @@ impl<'p, P: Platform> Bar<'p, P> {
             stale: false,
             gone: false,
             drawn: 0,
+            notice: [0; NOTICE],
+            notice_len: 0,
+            seen: 0,
             apart: false,
         };
         bar.board.write(b"\x1b[0m\x1b[2J");
@@ -289,14 +303,23 @@ impl<'p, P: Platform> Bar<'p, P> {
         // last column (some terminals scroll there).
         let mut row = Row { text: [b' '; COLUMNS - 1], len: 0 };
         let name = core::str::from_utf8(&self.name).unwrap_or("").trim_end();
-        let _ = write!(row, " FREE RAM {free} KB of {} KB [", self.ram);
-        for i in 0..GAUGE {
-            let _ = row.write_str(if i < full { "#" } else { "." });
-        }
-        let _ = row.write_str("]");
-        // Between the programs there is none.
-        if !name.is_empty() {
-            let _ = write!(row, " {name} uses {} KB", kib(self.used));
+        let _ = write!(row, " FREE RAM {free} KB of {} KB ", self.ram);
+        let notice = core::str::from_utf8(&self.notice[..self.notice_len]).unwrap_or("");
+        if notice.is_empty() {
+            for i in 0..GAUGE + 2 {
+                let _ = row.write_str(match i {
+                    0 => "[",
+                    i if i > GAUGE => "]",
+                    i if i <= full => "#",
+                    _ => ".",
+                });
+            }
+            // Between the programs there is none.
+            if !name.is_empty() {
+                let _ = write!(row, " {name} uses {} KB", kib(self.used));
+            }
+        } else {
+            let _ = write!(row, "| {notice}");
         }
         let text = core::str::from_utf8(&row.text).unwrap_or("");
         let last = ROWS + 1;
@@ -337,6 +360,10 @@ impl<P: Platform> Platform for Bar<'_, P> {
 
     /// Draws what is not on the screen yet, or sleeps only until it may.
     fn idle(&mut self, until: Option<u64>) {
+        if let Some(len) = self.board.notice(&mut self.seen, &mut self.notice) {
+            self.notice_len = len.min(NOTICE);
+            self.stale = true;
+        }
         let Some(due) = self.due() else { return self.board.idle(until) };
         let now = self.board.now();
         if now >= due {

@@ -11,7 +11,8 @@
 //!
 //! The emulator is a Go program: `go` fetches the pinned commit (the
 //! checksum database of Go's modules vouches for it) and builds it into
-//! target/prebuilt, with xtask/rp2350sim/hstx-pace.patch. RP2350SIM=<path> takes another one.
+//! target/prebuilt, with the patches of xtask/rp2350sim (`EMULATOR_PATCH`).
+//! RP2350SIM=<path> takes another one.
 //!
 //! What a pass does not show, because the emulator leaves it out: the boot
 //! ROM's own code (the emulator starts an image whose boot block is
@@ -19,7 +20,9 @@
 //! flash chip and its bus, the crystal's and the PLLs' start (they are ready
 //! at once) and the clocks made of them (clk_sys counts as 150 MHz whatever
 //! is set), voltages, waits of one core for the other at the same bank of
-//! RAM, and exact cycle counts.
+//! RAM, and exact cycle counts. Of the radio: its processors do not run the
+//! firmware they are given (it is stored, and must have its settings), and
+//! the wire has no delay and no noise.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -33,7 +36,13 @@ const EMULATOR: &str = "github.com/akhenakh/rp2350sim";
 const EMULATOR_COMMIT: &str = "1587281e62e7fea244b7b2e253374d15c1f619c4";
 
 /// What gala adds to it: HSTX's pace, and cores that wait apart.
-const EMULATOR_PATCH: &str = include_str!("../rp2350sim/hstx-pace.patch");
+/// The monitor's pace; the radio's model as the chip is; and a Bluetooth
+/// keyboard that types (`-cyw43439-ble-keys TEXT`).
+const EMULATOR_PATCH: &str = concat!(
+    include_str!("../rp2350sim/hstx-pace.patch"),
+    include_str!("../rp2350sim/cyw43.patch"),
+    include_str!("../rp2350sim/ble-keyboard.patch"),
+);
 
 const FLASH: u32 = 0x1000_0000;
 const FLASH_SIZE: usize = 4 << 20;
@@ -82,6 +91,10 @@ pub fn cli(args: &[String]) -> Result {
 
     let emulator = emulator()?;
     type_a_line(&emulator, &dir)?;
+    radio(&emulator, &dir)?;
+    for program in programs.iter().filter(|p| ["edit", "busybox"].contains(&p.as_str())) {
+        by_keyboard(&emulator, &dir, program)?;
+    }
     let run = run(&emulator, &file, STOPPED, 600, &[])?;
     if let Err(why) = verdict(&run, &programs) {
         let symbols = micro::Sizes::read(&file.with_extension("elf"))?.symbols;
@@ -124,7 +137,8 @@ pub fn demo(args: &[String]) -> Result {
     let dir = target_dir().join("micro");
     fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
     let file = dir.join("gala-micro-demo.uf2");
-    let size = make(&programs, None, if screen { "dvi" } else { "demo" }, &file)?;
+    let size =
+        make(&programs, None, if screen { "dvi,bluetooth" } else { "demo,bluetooth" }, &file)?;
     println!("micro-demo: {}: {size} of {FLASH_SIZE} bytes of flash", file.display());
     if screen {
         check_screen_code(&micro::Sizes::read(&file.with_extension("elf"))?.symbols)?;
@@ -135,20 +149,22 @@ pub fn demo(args: &[String]) -> Result {
     let picture = file.with_extension("png");
     let _ = fs::remove_file(&picture);
     let name = picture.to_str().ok_or("the target directory's name is not UTF-8")?;
-    let more: &[&str] = if screen { &["-dvi-png", name] } else { &[] };
-    let run = run(&emulator()?, &file, DEMO_END, 300, more)?;
+    let picture_to: &[&str] = if screen { &["-dvi-png", name] } else { &[] };
+    // A keyboard pairs while the round goes on, and types nothing: a key
+    // would end the script.
+    let quiet = ["-cyw43439-ble-keys", "{wait 3000s}x"];
+    let more = [WITH_RADIO, &quiet, picture_to].concat();
+    let run = run(&emulator()?, &file, DEMO_END, 300, &more)?;
     let verdict = demo_verdict(&run)
         .and_then(|()| if screen { screen_verdict(&run.log, &picture) } else { Ok(()) });
     if let Err(why) = verdict {
         return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
     }
     micro::print_steps(&run.log);
-    for line in run
-        .log
-        .lines()
-        .filter(|l| [": exit ", ": stack: ", "micro: screen: "].iter().any(|s| l.contains(s)))
-    {
-        println!("  {}", line.trim_start_matches("micro: "));
+    // What is before it in a line is the screen's.
+    let says = [": exit ", ": stack: ", "micro: screen: ", "micro: radio: ", "micro: ble: "];
+    for line in run.log.lines().filter(|l| says.iter().any(|s| l.contains(s))) {
+        println!("  {}", line.rsplit("micro: ").next().unwrap_or(line));
     }
     println!("micro-demo: ok: a round of the demonstration passed on the RP2350's emulator");
     Ok(())
@@ -200,6 +216,11 @@ fn demo_verdict(run: &Run) -> Result {
     for text in DEMO_SHOWS {
         left = left.split_once(&close(text)).ok_or(format!("the screen did not show `{text}`"))?.1;
     }
+    for says in ["micro: radio: started", "micro: ble: ready"] {
+        if !log.iter().any(|l| l.starts_with(says)) {
+            return Err(format!("no Bluetooth keyboard: the log does not say `{says}`"));
+        }
+    }
     for name in ["edit.exe", "vi"] {
         let ends = log.iter().filter(|l| l.starts_with(&format!("micro: {name}: exit "))).count();
         let well = format!("micro: {name}: exit 0x0; ");
@@ -237,6 +258,94 @@ fn type_a_line(emulator: &Path, dir: &Path) -> Result {
         .map_err(|why| format!("{why}; the boot's log: {}{}", run.path.display(), run.report))
 }
 
+/// The emulator's Pico 2 W: with the radio, and no network behind it.
+const WITH_RADIO: &[&str] = &["-cyw43439", "-cyw43439-pins", "pico2w", "-cyw43439-no-net"];
+
+/// The radio starts, resets, tells its address and hears the emulator's
+/// peer. A board without one says so and goes on without.
+fn radio(emulator: &Path, dir: &Path) -> Result {
+    let programs = ["hello".to_string()];
+    let file = dir.join("gala-micro-rp2350-radio.uf2");
+    make(&programs, Some("bluetooth"), "rp2350,bluetooth", &file)?;
+    let shows = |more: &[&str], says: &[&str]| -> Result {
+        let run = run(emulator, &file, STOPPED, 600, more)?;
+        verdict(&run, &programs)
+            .and_then(|()| {
+                let mut lines = run.log.lines();
+                match says.iter().find(|s| !lines.any(|l| l.contains(**s))) {
+                    Some(missing) => Err(format!("the board's radio: no line says `{missing}`")),
+                    None => Ok(()),
+                }
+            })
+            .map_err(|why| {
+                format!("{why}; the boot's log: {}{}", run.path.display(), run.report)
+            })?;
+        for line in run.log.lines().filter(|l| l.starts_with("micro: radio: ")) {
+            println!("  {}", line.trim_start_matches("micro: "));
+        }
+        Ok(())
+    };
+    shows(&[], &["micro: radio: none: its test register: 0x0, not 0xfeedbead"])?;
+    let packets = file.with_extension("pcapng");
+    let packets = packets.to_str().ok_or("the target directory's name is not UTF-8")?;
+    let more = [WITH_RADIO, &["-cyw43439-ble-log", packets]].concat();
+    shows(
+        &more,
+        &[
+            "micro: radio: started",
+            "micro: radio: reset; its address is c0:de:12:34:56:22",
+            "micro: radio: AES: 200 of 200 answers right",
+            "micro: radio: heard c0:de:12:34:56:78",
+            " 0 dropped, 0 torn, 0 late",
+        ],
+    )
+}
+
+/// A line typed on a Bluetooth keyboard, which pairs first, goes through
+/// Edit or vi into the file: the program's next run, or `cat`, shows it.
+/// Nothing else types into the first run.
+fn by_keyboard(emulator: &Path, dir: &Path, program: &str) -> Result {
+    const LINE: &str = "Typed on a Bluetooth keyboard.";
+    let programs = [program.to_string()];
+    let file = dir.join(format!("gala-micro-rp2350-keyboard-{program}.uf2"));
+    make(&programs, Some("keyboard"), "rp2350,bluetooth", &file)?;
+    let (keys, end) = match program {
+        "edit" => (format!("{LINE}{{enter}}{{ctrl+s}}{{ctrl+q}}"), "micro: edit.exe: exit 0x0;"),
+        _ => (format!("o{LINE}{{esc}}:wq{{enter}}"), "micro: vi: exit 0x0;"),
+    };
+    let packets = file.with_extension("pcapng");
+    let packets = packets.to_str().ok_or("the target directory's name is not UTF-8")?;
+    let more = [WITH_RADIO, &["-cyw43439-ble-log", packets, "-cyw43439-ble-keys", &keys]].concat();
+    let run = run(emulator, &file, STOPPED, 600, &more)?;
+    let close = |text: &str| text.replace(' ', "");
+    let checked = || -> Result {
+        let mut rest = run.log.as_str();
+        for text in ["micro: ble: paired: Secure Connections, no passkey", "micro: ble: ready", end]
+        {
+            rest = rest.split_once(text).ok_or(format!("the board does not say `{text}`"))?.1;
+        }
+        let after = run.log.split_once(end).map_or("", |r| r.1);
+        if !close(after).contains(&close(LINE)) {
+            return Err("the line that was typed is not in the file".into());
+        }
+        ended_well(&run)
+    };
+    checked().map_err(|why| {
+        format!(
+            "a Bluetooth keyboard at {program}: {why}; the boot's log: {}{}",
+            run.path.display(),
+            run.report
+        )
+    })?;
+    println!("  {program}: a Bluetooth keyboard typed a line into its file");
+    for line in run.log.lines().filter_map(|l| l.strip_prefix("micro: ")) {
+        if ["ble: ", "radio: ", "gap: ble"].iter().any(|s| line.starts_with(s)) {
+            println!("  {line}");
+        }
+    }
+    Ok(())
+}
+
 /// Builds the image and writes it as a UF2 file: its size.
 fn make(programs: &[String], fault: Option<&str>, features: &str, file: &Path) -> Result<usize> {
     let elf = build(programs, fault, features)?;
@@ -251,8 +360,22 @@ fn make(programs: &[String], fault: Option<&str>, features: &str, file: &Path) -
     Ok(image.len())
 }
 
+/// What an image with the radio holds (micro/build.rs), of
+/// target/prebuilt, and the notice that goes with it.
+const RADIO_FIRMWARE: [&str; 4] = [
+    "cyw43-firmware/43439A0.bin",
+    "cyw43-btfw/43439A0_btfw.bin",
+    "cyw43-nvram/nvram_rp2040.txt",
+    "cyw43-licence/LICENSE-permissive-binary-license-1.0.txt",
+];
+
 fn build(programs: &[String], fault: Option<&str>, features: &str) -> Result<Vec<u8>> {
     let mut cargo = cargo();
+    if features.contains("bluetooth") {
+        for file in RADIO_FIRMWARE {
+            crate::fetch_prebuilt(&format!("target/prebuilt/{file}"))?;
+        }
+    }
     cargo
         .args(["build", "--quiet", "--package=gala_micro", "--bin=gala-micro", "--profile=micro"])
         .args(["--features", features, "--target", TARGET, "--target-dir"])
@@ -558,6 +681,11 @@ fn usb_bytes(report: &str) -> usize {
 
 fn verdict(run: &Run, programs: &[String]) -> Result {
     micro::check(&run.log, Some(if run.ended { 0 } else { 1 }), programs)?;
+    ended_well(run)
+}
+
+/// Every program ended with 0, and all of the console came over USB.
+fn ended_well(run: &Run) -> Result {
     if !run.log.lines().any(|l| l == WELL) {
         return Err(format!("the board's last line is not `{WELL}`"));
     }

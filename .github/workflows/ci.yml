@@ -748,6 +748,10 @@ jobs:
         run: |
           cargo xtask micro-test
           cargo xtask micro-test edit busybox
+      - name: A Bluetooth keyboard and the board's own input in the RP2350's emulator
+        run: cargo xtask micro-test --rp2350 hello edit busybox
+      - name: Clippy with the radio (its firmware is fetched by now)
+        run: cargo clippy -p gala_micro --bin gala-micro --features dvi,bluetooth --target thumbv8m.main-none-eabi -- -D warnings
       - name: The demonstration, a round of it in the RP2350's emulator
         run: cargo xtask micro-demo
       - name: The image and what goes with it
