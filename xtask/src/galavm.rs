@@ -573,6 +573,9 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
         return Err("galavm-test needs KVM (/dev/kvm): galavm runs its machine on it".into());
     }
     crate::build_kernel(release)?;
+    if selected.iter().any(|s| crate::needs_aarch64_kernel(s.name)) {
+        crate::build_kernel_aarch64(release)?;
+    }
     crate::run_cmd(crate::cargo().args(["build", "--package", "galavm"]))?;
     let dir = crate::target_dir().join("galavm");
     fs::create_dir_all(&dir).map_err(|e| format!("creating {dir:?}: {e}"))?;

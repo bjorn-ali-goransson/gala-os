@@ -5962,6 +5962,14 @@ fn build(release: bool, name: &str, cmdline: &str) -> Result<PathBuf> {
     make_iso(release, name, cmdline, &[])
 }
 
+/// Whether scenario `name`'s image takes aarch64's kernel build: its own
+/// machine is aarch64, or it is an update scenario, whose feeds carry both
+/// machines' releases (`make_update_feeds`, `make_release_image_feeds`)
+/// whichever machine it runs on.
+fn needs_aarch64_kernel(name: &str) -> bool {
+    is_aarch64_scenario(name) || UPDATE_SCENARIOS.contains(&scenario_base(name))
+}
+
 /// The aarch64 kernel (`AARCH64_SCENARIOS`'s), built as x86-64's is.
 fn build_kernel_aarch64(release: bool) -> Result {
     let mut cmd = cargo();
@@ -23683,13 +23691,7 @@ fn boot_tests(release: bool, filter: Option<&String>) -> Result {
     if selected.is_empty() {
         return Err("no boot test scenario matches the filter".into());
     }
-    // The update scenarios' feeds carry both machines' releases
-    // (`make_update_feeds`, `make_release_image_feeds`): aarch64's build
-    // too, whichever machine the scenario's is.
-    if selected
-        .iter()
-        .any(|s| is_aarch64_scenario(s.name) || UPDATE_SCENARIOS.contains(&scenario_base(s.name)))
-    {
+    if selected.iter().any(|s| needs_aarch64_kernel(s.name)) {
         build_kernel_aarch64(release)?;
     }
     if snapshot::request().is_some() && selected.len() != 1 {
