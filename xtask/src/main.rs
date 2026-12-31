@@ -1851,6 +1851,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("hostnet", "ws2_32.dll", "Windows/System32"),
     ("hostnet", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("chromium_host", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
+    ("chromium_site", "user/roots/public-roots.pem", "Windows/System32/gala/roots"),
     ("winsock_test", "ntdll.dll", "Windows/System32"),
     ("iobench", "ntdll.dll", "Windows/System32"),
     ("iobench", "kernel32.dll", "Windows/System32"),
@@ -8122,7 +8123,12 @@ const MANUAL: &[&str] = &[
     "office_word",
     "office_excel",
     "office_powerpoint",
+    // BR: a site on the internet in Chromium's window, to look at.
+    "chromium_site",
 ];
+
+/// The page `chromium_site` opens unless XTASK_SITE names another.
+const SITE: &str = "https://example.com/";
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
 fn named_only(name: &str) -> bool {
@@ -17141,6 +17147,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // BR: a site on the internet (XTASK_SITE, else SITE), checked
+        // against the public roots, in Chromium's window. MANUAL and on
+        // galavm only: it needs the host's internet, and nothing ends it
+        // (XTASK_TIMEOUT does, with a state dump), so it judges nothing:
+        // it is to look at, and for its ledger rows.
+        name: "chromium_site",
+        cmdline: "qemu_exit run=chrome.exe args=--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--window-position=0%2C0%20--window-size=1280%2C750%20https://example.com/",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["chrome.exe finished with status 0x00000000"],
+    },
+    Scenario {
         // BR stage 2: Chromium with a window (software rendering) on the
         // desktop: a page with a green background and a magenta box,
         // checked on the screen (SCREEN_SCENARIOS), then closed with
@@ -22059,6 +22076,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("chromium_https", "chromium"),
     ("chromium_host", "chromium"),
     ("chromium_window", "chromium"),
+    ("chromium_site", "chromium"),
     ("chromium_uia", "chromium"),
     ("chromium_uia", "chromium_uia"),
     ("chromium_driver", "chromium"),
@@ -30994,7 +31012,7 @@ const QMP_INPUT_SCENARIOS: &[&str] = &["touch", "usb_tablet"];
 /// is found and set up, nothing connects (`add_card`); `LINK_STEPS` may
 /// take its link down.
 const CARD_SCENARIOS: &[&str] =
-    &["arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
+    &["chromium_site", "arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
 
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {

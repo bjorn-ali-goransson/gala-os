@@ -4545,7 +4545,7 @@ one flat structure, 120 bytes plus the extensions its flags name:
 | 120, 128 | with flag 4: PROC_THREAD_ATTRIBUTE_HANDLE_LIST, count |
 | 136, 144 | with flag 8: lpReserved2 (the C runtime's descriptors), length |
 | 152 | with flag 16: the primary token (CreateProcessAsUserW; "Access tokens") |
-| 160 | with flag 32: the console session (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: the HPCON's first field); flag 64 with it: the child gets new console handles as its standard handles (no STARTF_USESTDHANDLES), without 64 a NULL one at 64..88 is a new console handle; flag 128: DETACHED_PROCESS, no console session |
+| 160 | with flag 32: the console session (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: the HPCON's first field); flag 64 with it: the child gets new console handles as its standard handles (no STARTF_USESTDHANDLES), without 64 a NULL one at 64..88 is a new console handle; flag 128: DETACHED_PROCESS, no console session; flag 16384: the handles at 64..88 are STARTUPINFO's; flag 32768: a console of its own |
 | 168, 176 | with flag 256: STARTUPINFO.lpDesktop (UTF-16, `station\desktop` or `desktop`), length in characters ("Window stations and desktops") |
 | 184, 192 | with flag 512: SetDllDirectory's directory in the caller, length in characters: the child's parameters' DllPath, which its loader searches too (`dllpath_test`) |
 | 200, 208 | with flag 1024: PROC_THREAD_ATTRIBUTE_JOB_LIST, count: jobs the child joins ("Job objects"); flag 2048: CREATE_BREAKAWAY_FROM_JOB |
@@ -4588,11 +4588,18 @@ one flat structure, 120 bytes plus the extensions its flags name:
   STATUS_OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND to the caller) and
   builds the process with `process::spawn` from the given command line,
   current directory, environment and standard handles.
-- **Handles**: the child's table starts with the parent's inheritable
-  handles (OBJ_INHERIT, i.e. bInheritHandle in the SECURITY_ATTRIBUTES)
-  at the same values, and the three standard handles at their values
-  whatever the inherit flag (console handles are shared, as with
-  Windows' console). With flag 4 only the listed handles are inherited
+- **Handles**: with bInheritHandles the child's table starts with the
+  parent's inheritable handles (OBJ_INHERIT, i.e. bInheritHandle in the
+  SECURITY_ATTRIBUTES) at the same values. Its standard handles
+  (`stdhandles_test`): with bInheritHandles the values it is given, each a
+  handle there if it was one to inherit; without, none when STARTUPINFO
+  names them (flag 16384), and copies of the parent's own only for a
+  console program that shares its console. A GUI program gets none: one
+  that kept the pipe of whoever started an installer would keep its reader
+  waiting for as long as it runs. A console program with a console of its
+  own (flag 32768: CREATE_NEW_CONSOLE, CREATE_NO_WINDOW), or started by a
+  GUI program, gets new handles to one; **limit**: they are the caller's
+  console session's, so its output shows there. With flag 4 only the listed handles are inherited
   (Go's os/exec relies on it, since a child holding another pipe's write
   end keeps that pipe from reaching end of file): each may be there once,
   must be one of the parent's and inheritable, and bInheritHandles must
@@ -6721,7 +6728,9 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
     and a copy (STATUS_BUFFER_OVERFLOW if it does not all fit);
     PeekNamedPipe's lpBytesLeftThisMessage is that length less what was
     copied whatever the mode, so a byte pipe's goes below 0 (Windows does
-    the same, its docs say 0).
+    the same, its docs say 0). What the other end left is there after it
+    has gone; then STATUS_PIPE_BROKEN. A server without a client:
+    STATUS_INVALID_PIPE_STATE.
 - **Asynchronous ends** (opened without FILE_SYNCHRONOUS_IO_*): a listen
   or read that would wait pends (STATUS_PENDING) and completes through a
   `notify::Request` (status block, event, the end's signal, its
@@ -18651,6 +18660,15 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   registry (GalaWindowFind): the ASCII letters of a class or a title match
   in either case, every other character exactly; a class atom stands for
   the class's name; finding nothing leaves no error.
+- **Message-only windows** (HWND_MESSAGE as the parent, `Window::message`)
+  get messages and are nothing else: they have no window on the desktop,
+  are never visible whatever their style says, get no broadcast and are in
+  no enumeration. FindWindowEx finds them for HWND_MESSAGE, and FindWindow
+  and FindWindowEx with neither parent nor sibling after the top-level ones
+  (`windows_across_test`, which `message` as its argument runs without a
+  window that shows). Chromium's second start finds the first by one.
+  **Limits**: their parent, a window of class `Message` on Windows, is NULL
+  to GetAncestor; SetParent to HWND_MESSAGE fails.
 - **Properties** (SetProp, `session.rs`) are kept by the process that sets
   them, not with the window: another program does not see them. They go
   with their window.
@@ -27689,21 +27707,20 @@ licence.
 | Direct2D, DirectWrite | `d2d1.dll`, `dwrite.dll` | D2D draws on D3D11 (or WARP); DirectWrite (fonts, shaping, glyphs) is CPU work needed without a GPU (Chromium's text, BR stage 1) |
 | OpenGL | `opengl32.dll`, gdi32's `ChoosePixelFormat`/`SetPixelFormat`/`SwapBuffers` | WGL (`wglCreateContext`, `wglGetProcAddress`); Microsoft's opengl32 loads a vendor ICD; gala ships Mesa's own `opengl32.dll` (gallium WGL) in System32 as the whole implementation ("Software 3D (G2)" below) |
 | Vulkan | `vulkan-1.dll` (Khronos loader, Apache-2.0) | ICDs found through `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` (JSON manifests); presentation through `VK_KHR_win32_surface` |
-| DirectComposition | `dcomp.dll` | Chromium composes overlays with it on a GPU and does without when creating a DComp device fails |
+| DirectComposition | `dcomp.dll` | from Windows 11 22H2 on Chromium shows its windows through it, with a GPU or without; in software ("DirectComposition" below) |
 | GDI | gdi32 | exists: draws into client pixel buffers that shasha composes; stays every program's path |
 
 ### Options
 
 **Software first** (every VM, servers, CI):
 
-- **Chromium needs no system GPU for BR stage 2**: `--disable-gpu`
-  composites in software (Skia raster) and presents through GDI (a DIB
-  blitted to the window); WebGL in software uses what Chromium ships,
-  ANGLE over SwiftShader (`vk_swiftshader.dll`, Apache-2.0,
-  `--use-angle=swiftshader`), also presenting through GDI. Its Windows
-  default is ANGLE on D3D11, so D3D11CreateDevice, CreateDXGIFactory*
-  and DirectComposition creation must fail *cleanly* for it to fall
-  back.
+- **Chromium needs no system GPU**: without an adapter it composites in
+  software (Skia raster) and shows the picture through a software Direct3D
+  11 device's textures, a DXGI swap chain and DirectComposition, which
+  gala has ("DirectComposition"); no switch is needed. WebGL in software
+  uses what Chromium ships, ANGLE over SwiftShader (`vk_swiftshader.dll`,
+  Apache-2.0). Its default is ANGLE on D3D11, whose device creation must
+  fail *cleanly* for it to fall back.
 - **D3D on Vulkan**: DXVK (zlib: `d3d9`, `d3d10core`, `d3d11`, `dxgi`)
   and vkd3d-proton (LGPL-2.1: `d3d12`, `d3d12core`) are PE DLLs that run
   unmodified over any Vulkan ICD, with no gala code in them.
@@ -27757,7 +27774,7 @@ Wine's winevulkan does), in a VM through Venus.
 
 | Stage | Content | Tests | Status |
 |---|---|---|---|
-| G0 (for BR stage 2) | `dxgi.dll`, `d3d11.dll`, `d3d12.dll`, `dcomp.dll`, and for Office's shared code `d3d10_1.dll` (D3D10CreateStateBlock; its D3D10CreateDevice1 is a real device now, "Direct3D 10.1") and `d3d10.dll` (D3D10CreateEffectFromMemory), as gala stubs (`user/gpu_common.rs`): every device entry point fails with DXGI_ERROR_UNSUPPORTED (E_INVALIDARG for a missing output), its outputs set to NULL, the call in the ledger; dxgi's factory exists but lists no adapters (G2: the Vulkan loader needs it); d3d12's ordinals 101/102 pinned as Wine's spec numbers them (chrome.dll imports #101). Chromium's GPU process takes the failure as "no GPU" (its callers check `FAILED`); a Windows machine always has an adapter, so this is gala's contract until G2 | `gpu_stub_test` | done |
+| G0 (for BR stage 2) | `d3d12.dll`, and for Office's shared code `d3d10_1.dll` (D3D10CreateStateBlock; its D3D10CreateDevice1 is a real device now, "Direct3D 10.1") and `d3d10.dll` (D3D10CreateEffectFromMemory), as gala stubs (`user/gpu_common.rs`): every device entry point fails with DXGI_ERROR_UNSUPPORTED (E_INVALIDARG for a missing output), its outputs set to NULL, the call in the ledger; dxgi's factory exists but lists no adapters (G2: the Vulkan loader needs it); d3d12's ordinals 101/102 pinned as Wine's spec numbers them (chrome.dll imports #101). `d3d11.dll`, `dxgi.dll` and `dcomp.dll` fail the same way in what needs an adapter and work in software for the rest ("Direct3D 11 in software"); a Windows machine always has an adapter, so this is gala's contract until G2 | `gpu_stub_test` | done |
 | G0 (Office's Click-to-Run UI) | `d3dcompiler_47.dll` (`user/d3dcompiler`, x64): D3DCreateBlob gives a real ID3DBlob; D3DCompile, D3DCompile2 and D3DCompileFromFile fail with E_NOTIMPL, no code and an error-message blob, recorded with the profile (no HLSL compiler until DXVK brings a device that can use shaders: ROADMAP G2) | `office_api_test` | stopgap |
 | G1 | virtio-gpu 2D | `virtio_gpu`, `virtio_gpu_reset` | built |
 | G2 (software 3D everywhere) | `vulkan-1.dll`, lavapipe as ICD, DXVK (d3d9/10/11, dxgi), vkd3d-proton (d3d12), llvmpipe `opengl32.dll`; all PREBUILT (fetched and checked by xtask, never committed), registered in the registry as on Windows | `vk_test` (instance, device, a triangle read back), `d3d11_test` (device, swap chain on an HWND, a frame in a screen check), `gl_test` (WGL context, glClear, SwapBuffers), then DXVK's and vkd3d-proton's test programs | OpenGL, Vulkan and Direct3D 11 built (`gl_test`, `vk_test`, `d3d11_test`); d3d12 and shaders to come |
@@ -27891,6 +27908,56 @@ The first GPU driver (G1). Code: `kernel/src/arch/virtio.rs`
   on the firmware's framebuffer, which a `virtio-gpu-pci` display no
   longer shows once the driver has started, so the screen is black until
   the desktop draws).
+
+### Direct3D 11 in software
+
+gala's `d3d11.dll` and `dxgi.dll` give a program that draws by itself a way
+to show its pictures; nothing in them draws. Chromium without a GPU is such
+a program. Test: `dcomp_test` (in the values Windows' software device, WARP,
+gives).
+
+- **The device**: D3D11CreateDevice with D3D_DRIVER_TYPE_WARP and no
+  adapter; any other type is DXGI_ERROR_UNSUPPORTED. Its
+  feature level is 9.1, the lowest, because there is no shader and no
+  pipeline: a program that lists its levels without 9.1 gets no device.
+  Textures are made, mapped, updated, copied and cleared.
+- **Swap chains**: IDXGIFactory2::CreateSwapChainForComposition, flip model.
+  Buffer 0 is always the one to draw into; the memory goes round, the
+  textures a program holds stay what they are (`Pixels::exchange`).
+- **What is missing says so**: each method without an implementation leaves
+  `d3d11.dll!ID3D11DeviceContext::<method>` or its like in the ledger, and
+  so do CreateSwapChainForHwnd, IDXGIDevice and IDXGISurface.
+- DXVK's DLLs beside a program are that program's instead ("Software 3D
+  (G2)").
+
+### DirectComposition
+
+`dcomp.dll` shows swap chains in windows. A target is a window and a tree of
+visuals, each at an offset with a swap chain's picture; Commit takes the
+tree as it is, and from then on each picture presented goes into the window.
+The target puts its visuals together in the calling process and hands the
+part that changed to the kernel (GalaWindowCompose, 0x7f68). Surfaces to
+draw into, transforms, clips, effects and animations are not there and leave
+ledger rows. Tests: `dcomp_test`, and `dcomp_screen_test` by the screen's
+pixels.
+
+### Composition layers
+
+What the kernel keeps of it (`nt::winstate::layers`): a layer is a picture,
+premultiplied, over or under what is painted into a window, blended by the
+desktop. It belongs to a window of the registry, often a child in another
+process than the top-level window (Chromium's GPU process), and shows in the
+top-level window that one is in now, at its client area. It lives until its
+window goes, shown or not.
+
+- A top-level window with a layer keeps two pictures: `base`, what its
+  program painted, and `client`, that with the layers over it, which
+  everything that composes or reads the desktop reads. Painting under a
+  layer changes nothing it covers, and a layer that goes gives back what
+  was painted.
+- **Limits**: "over" and "under" are of the whole painted tree of the
+  top-level window, not of one child in it. A painted child of another
+  process's window has no picture of its own (a ledger row says so).
 
 ### Software 3D (G2)
 
@@ -29964,7 +30031,7 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
 | GalaWindowUpdate(\*info) | 0x7f42 | mirrors a change |
 | GalaWindowUnregister(hwnd) | 0x7f43 | removes it |
 | GalaWindowQuery(hwnd, \*info) | 0x7f44 | reads another window's record |
-| GalaWindowChildren(parent, \*hwnds, max, \*count) | 0x7f45 | children (0: every top-level window, highest first) |
+| GalaWindowChildren(parent, \*hwnds, max, \*count) | 0x7f45 | children (0: every top-level window, HWND_MESSAGE: every message-only one; highest first) |
 | GalaWindowPost(hwnd, msg, wParam, lParam) | 0x7f46 | posts to another process's window |
 | GalaWindowPosted(records, max, \*count) | 0x7f47 | takes the process's posted messages (32-byte records) |
 | GalaWindowSend(\*request, \*id) | 0x7f48 | queues a sent message |
@@ -29978,6 +30045,7 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
 | GalaWindowDrag(id) | 0x7f54 | the caller's window follows the pointer while the left button is down (its own caption) |
 | GalaWindowResize(id, edges) | 0x7f55 | the caller's window is resized from those edges by the pointer, placed when the button goes up (its own border) |
 | GalaWindowFind(parent, after, \*class, \*title, \*hwnd) | 0x7f56 | FindWindow's and FindWindowEx's search: the highest matching window below `after` |
+| GalaWindowCompose(hwnd, \*request, \*pixels, stride) | 0x7f68 | a part of the picture DirectComposition keeps over or under a window of the caller's ("Composition layers") |
 | GalaWindowIdle() | 0x7f6b | the calling process is input idle (latched for its life) |
 | GalaWindowWaitIdle(process, ms) | 0x7f6c | waits for that process's latch (WaitForInputIdle) |
 

@@ -68,6 +68,15 @@ fn not_yet(name: &str) -> Option<&'static str> {
     None
 }
 
+/// The scenario's command line, `chromium_site`'s page the one XTASK_SITE
+/// names.
+fn site(s: &crate::Scenario) -> String {
+    match std::env::var("XTASK_SITE") {
+        Ok(page) if s.name == "chromium_site" => s.cmdline.replace(crate::SITE, &page),
+        _ => s.cmdline.to_string(),
+    }
+}
+
 /// A scenario's network: the machine's card and the host's side of it.
 struct Net {
     /// galavm's options for it.
@@ -89,7 +98,9 @@ impl Net {
         if marker.is_none() && !pages && !dhcp && !crate::CARD_SCENARIOS.contains(&name) {
             return Ok(None);
         }
-        let mut args: Vec<String> = vec!["--net".into(), "lan".into()];
+        // Beyond the host only where the scenario is for that.
+        let reach = if name == "chromium_site" { "internet" } else { "lan" };
+        let mut args: Vec<String> = vec!["--net".into(), reach.into()];
         if dhcp {
             args.extend(["--net-network".into(), "10.0.3.0".into()]);
         }
@@ -507,7 +518,7 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
         let tree = crate::make_iso_unchecked(
             release,
             &format!("galavm-{}", s.name),
-            &format!("{}{noscreen}{}", s.cmdline, crate::events_flag()),
+            &format!("{}{noscreen}{}", site(s), crate::events_flag()),
             &crate::extra_modules(s.name),
             &crate::trust::signing_for(s.name),
             crate::Output::ScenarioTree(&tree),

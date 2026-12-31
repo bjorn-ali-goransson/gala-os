@@ -1869,7 +1869,12 @@ AMD's RDNA 4 cards (item AMD).
    with DXVK: vkd3d-shader's HLSL compiler (Wine's d3dcompiler is built
    on it) behind this DLL's exports, PREBUILT.
 3. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
-   composes; then BR stage 5.
+   composes; then BR stage 5. In software they are there for
+   DirectComposition (ARCHITECTURE "Direct3D 11 in software"). Left of
+   that: CreateSwapChainForHwnd, IDXGIDevice and IDXGISurface of a device,
+   and a feature level above 9.1. **Stopgap**: a program that does not
+   list 9.1 gets no device, which is how Chromium's ANGLE falls back to
+   its software path; it goes with a device that has shaders.
 4. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
    until there is spare capacity). Hardware partitioning of a host's GPU
    between guests (SR-IOV, mediated devices) is out of scope; a whole
@@ -2644,24 +2649,24 @@ samples).
    `api-ms-win-appmodel-runtime-l1-1-2.dll` (looked up, absent),
    `NtQueryInformationToken` class 39, `CoGetClassObject` of an
    unregistered class. The goal of the stage: `chrome.exe --headless
-   --no-sandbox --disable-gpu
    --dump-dom file:///C:/gala/page.html` prints the DOM (done; and an
    `https://` page from the guest's nginx); then a page from the host
    network. Needs: Mojo IPC over named pipes, many threads, large
    virtual memory (V8's reservations, the commit charge), DirectWrite or
    Chromium's font fallback, CNG, Winsock, the JIT (add to
    `SINGLE_THREAD_TCG`).
-2. Headful with software rendering (`--disable-gpu`; scenario
-   `chromium_window`: a page's colours checked on the screen, then
+2. Headful, started with no switch that turns anything of it off
+   (scenario `chromium_window`: a page's colours checked on the screen, then
    Alt+F4). Done: the GPU stubs (GPU G0; the GPU process crashed on
    dxgi.dll's delay import), the renderer's font proxy (DirectWrite
    custom collections over the system's fonts: the renderer found no
    font and ended in `FontCache::CrashWithFontInfo`), the GPU process
    drawing into the browser's window (shared window surfaces, GetDC of
    another process's window; CreateDIBSection over a file mapping).
-   Glyph run analysis and outlines (DirectWrite: Skia's text). With
-   `--disable-direct-composition` (a stopgap: "Known issues and
-   stopgaps"). Chromium's own frame (WM_NCCALCSIZE, custom frames);
+   Glyph run analysis and outlines (DirectWrite: Skia's text). Its
+   pictures go through Direct3D 11 textures, a DXGI swap chain and
+   DirectComposition, all in software (ARCHITECTURE "DirectComposition").
+   Chromium's own frame (WM_NCCALCSIZE, custom frames);
    foreign DCs present only what they drew (GetBoundsRect) and keep
    their mapping: whole-window presents per spinner frame starved the
    renderer. Window activation (WM_ACTIVATE gives the focus: Chromium's
@@ -2749,7 +2754,6 @@ samples).
    passes, and `pk_install_chromium` runs the installed browser so, its
    network service in the app container the installer grants the folder.
    Left:
-   - `--no-sandbox` dropped from the other scenarios;
    - the renderer's life without window and drawing calls: the policy is
      kept, the kernel does not hold a program to it yet, and user32 and
      gdi32 do not load then on Windows.
@@ -11205,26 +11209,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   Structural fix: Chrome's start-up under 60 s in the gate (the BR
   profile-hotspots item: the start-up's kernel share, fewer page
   faults); then the capability goes. Item BR.
-
-- **`--no-sandbox` in the Chromium scenarios**: Chromium's renderers
-  normally run in a sandbox (restricted, low-integrity and
-  AppContainer/LowBox tokens, job objects, process mitigation
-  policies, handle inheritance lists, an alternate desktop). It works
-  (`chromium_sandbox`), but the scenarios made before it still have the
-  switch,
-  Chromium's own, which runs every Chromium process on the user's
-  ordinary token (the browser shows its "unsupported command-line flag" bar).
-  Structural fix: drop it from each and run them (BR stage 3).
-
-- **`--disable-direct-composition` in `chromium_window`**: on Windows 11
-  22H2 and later Chromium draws even software frames through a D3D11
-  DXGI swap chain under DirectComposition (`kRemoveRedirectionBitmap`),
-  which gala's GPU stubs refuse (its GPU process then CHECKs for
-  E_ACCESSDENIED, session 0's answer). The switch, Chromium's own, keeps
-  its GDI path (GetDC and BitBlt into the window), which every Windows
-  also has. Structural fix: DXGI swap chains and DirectComposition
-  surfaces that shasha composes (GPU G2 for the device, G4 for
-  presentation); then the switch goes. Item BR stage 2.
 
 - **`--ipc-connection-timeout=120` in `chromium_window`**: a Chromium
   child process ends itself when its browser has not answered its first
