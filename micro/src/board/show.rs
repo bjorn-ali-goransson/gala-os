@@ -72,6 +72,11 @@ pub fn run((pool, cache, jit): Memory<'_>) -> ! {
                 "screen: {} frames in {ms} ms, {late} lines late, begun again {broken} times",
                 frames.wrapping_sub(before_it)
             );
+            #[cfg(feature = "graphics")]
+            log!(
+                "screen: the longest line took {} of its 4571 cycles to draw",
+                chip::screen::longest()
+            );
             if fault != 0 {
                 log!("screen: STOPPED: the second processor has had exception {fault}");
             }

@@ -243,12 +243,26 @@ pub fn draw(screen: &Screen, y: usize, cursor_on: bool, line: &Line) {
     const { assert!(COLUMNS * font::WIDTH == WIDTH) };
 }
 
+/// Four pixels as masks, by their four bits.
+static FOURS: [[AtomicU32; 2]; 16] = {
+    let mut all = [const { [const { AtomicU32::new(0) }; 2] }; 16];
+    const fn two(bits: usize) -> u32 {
+        ((bits as u32 >> 1) * 0xffff) | (bits as u32 & 1) * 0xffff_0000
+    }
+    let mut n = 0;
+    while n < 16 {
+        all[n] = [AtomicU32::new(two(n >> 2)), AtomicU32::new(two(n & 3))];
+        n += 1;
+    }
+    all
+};
+
 /// Draws a row of a program's picture behind the line's head, as `draw`
-/// does the text's and under the same rules. `tile` reads a row of a tile's
-/// pixels, by the tile and the row. There are 59 cycles for each of the 80
-/// tiles.
-#[inline(always)]
-pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tile: impl Fn(u32, usize) -> u32) {
+/// does the text's and under the same rules: a line of 80 glyphs, the
+/// dearest, has to be done in 4571 cycles, 57 for each. `tiles` are the
+/// pages of tiles as they are in memory, the last tile first.
+#[inline(never)]
+pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tiles: &[AtomicU32]) {
     let Some(p) = Picture::of(screen) else { return };
     let row = y / font::HEIGHT * (picture::COLUMNS / 2);
     let y_in = y % font::HEIGHT;
@@ -258,20 +272,28 @@ pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tile: impl Fn(u32, u
     };
     let Some(font) = font::ROWS.get(y_in) else { return };
     let words = line.split_at(HEAD).1.as_chunks::<4>().0.as_chunks::<2>().0;
-    let draw = |entry: u32, words: &[AtomicU32; 4]| {
-        let [a, b, c, d] = words;
+    let first = tiles.len().wrapping_sub(picture::before_end(0)) + y_in;
+    let draw = |entry: usize, [a, b, c, d]: &[AtomicU32; 4]| {
         let two = |n: u32| p.pairs[(n & 0xff) as usize].load(Relaxed);
-        if entry & u32::from(GLYPH) != 0 {
-            let colours = p.colours[(entry >> 8 & 127) as usize].load(Relaxed);
-            paint(colours, font[(entry & 0xff) as usize].load(Relaxed).into(), words);
-        } else if entry & u32::from(SOLID) != 0 {
-            let two = two((entry & 15) * 0x11);
+        if entry & usize::from(GLYPH) != 0 {
+            let at = entry >> 8 & 127;
+            let back = p.colours[2 * at].load(Relaxed);
+            let other = p.colours[2 * at + 1].load(Relaxed);
+            let bits = usize::from(font[entry & 0xff].load(Relaxed));
+            let [left, right] = &FOURS[bits >> 4];
+            a.store(back ^ other & left.load(Relaxed), Relaxed);
+            b.store(back ^ other & right.load(Relaxed), Relaxed);
+            let [left, right] = &FOURS[bits & 15];
+            c.store(back ^ other & left.load(Relaxed), Relaxed);
+            d.store(back ^ other & right.load(Relaxed), Relaxed);
+        } else if entry & usize::from(SOLID) != 0 {
+            let two = two((entry & 15) as u32 * 0x11);
             a.store(two, Relaxed);
             b.store(two, Relaxed);
             c.store(two, Relaxed);
             d.store(two, Relaxed);
         } else {
-            let row = tile(entry, y_in);
+            let row = tiles.get(first.wrapping_sub(16 * entry)).map_or(0, |w| w.load(Relaxed));
             a.store(two(row), Relaxed);
             b.store(two(row >> 8), Relaxed);
             c.store(two(row >> 16), Relaxed);
@@ -279,9 +301,9 @@ pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tile: impl Fn(u32, u
         }
     };
     for (two, [left, right]) in map.iter().zip(words) {
-        let two = two.load(Relaxed);
+        let two = two.load(Relaxed) as usize;
         draw(two & 0xffff, left);
-        draw(two >> 16, right);
+        draw(two >> 16 & 0xffff, right);
     }
     const { assert!(picture::COLUMNS * font::WIDTH == WIDTH) };
     let Some((x, rows)) = p.pointer(y) else { return };

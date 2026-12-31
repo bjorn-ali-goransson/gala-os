@@ -21,8 +21,6 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed, Ordering::SeqCst, fence};
 use gala_micro::dvi::{self, Line, Send};
 #[cfg(feature = "graphics")]
 use gala_micro::mem::PAGE;
-#[cfg(feature = "graphics")]
-use gala_micro::picture::before_end;
 use gala_micro::vt::{REPORT, Screen};
 
 /// The text on the monitor.
@@ -89,6 +87,19 @@ pub fn give(page: usize) -> bool {
     true
 }
 
+/// The longest a line has taken to draw, in cycles of clk_sys: a line lasts
+/// 4571.
+#[cfg(feature = "graphics")]
+static LONGEST: AtomicU32 = AtomicU32::new(0);
+/// The second processor's own SysTick: each has one.
+#[cfg(feature = "graphics")]
+const SYSTICK: usize = 0xe000_e010;
+
+#[cfg(feature = "graphics")]
+pub fn longest() -> u32 {
+    LONGEST.load(Relaxed)
+}
+
 /// The picture is over (`Screen::show_picture`): when this comes back, the
 /// second processor has begun a frame of text, or has ended.
 #[cfg(feature = "graphics")]
@@ -100,20 +111,20 @@ pub fn take_back() {
     TILES[0].store(0, SeqCst);
 }
 
-/// The tiles as they are now, for `dvi::draw_picture`.
+/// The tiles' pages as they are now, for `dvi::draw_picture`.
 #[cfg(feature = "graphics")]
 #[inline(always)]
-fn tiles() -> impl Fn(u32, usize) -> u32 {
+fn tiles() -> &'static [AtomicU32] {
     let [count, end] = &TILES;
-    let count = count.load(Relaxed) * (PAGE / 64) as u32;
-    let end = end.load(Relaxed);
-    move |tile, y| {
-        if tile >= count {
-            return 0;
-        }
-        // Within the pages `give` was given: a read of the RAM.
-        read(end as usize - 4 * before_end(tile as usize) + 4 * (y % 16))
+    let len = count.load(SeqCst) as usize * PAGE;
+    if len == 0 {
+        return &[];
     }
+    let start = end.load(Relaxed) as usize - len;
+    // SAFETY: the pages `give` was given, one after another and aligned;
+    // the kernel's side has them as atomic words too (`Board::tiles`), until
+    // `take_back` has seen that no frame uses them.
+    unsafe { core::slice::from_raw_parts(start as *const AtomicU32, len / 4) }
 }
 
 /// What the frame that begins now shows, said to `take_back` first.
@@ -245,9 +256,15 @@ unsafe extern "C" fn failed() {
 
 /// Sends frame after frame. Nothing here may be in flash: a function it
 /// calls, a table, a constant (`cargo xtask micro-demo` looks at the
-/// place of this and of `dvi::draw`).
+/// place of this and of `dvi`'s).
 #[inline(never)]
 fn scan() -> ! {
+    #[cfg(feature = "graphics")]
+    {
+        write(SYSTICK + 4, 0xff_ffff);
+        write(SYSTICK + 8, 0);
+        write(SYSTICK, 0b101); // on, by the processor's clock, no interrupt
+    }
     loop {
         // From the start of a frame: two lines waiting, then HSTX on.
         // Both channels off first: a stop could else start its successor
@@ -288,6 +305,8 @@ fn scan() -> ! {
             // is made up before the monitor can lose the picture.
             let what = dvi::send(line, shown);
             if !core::mem::take(&mut late) && !matches!(what, Send::Same(_)) {
+                #[cfg(feature = "graphics")]
+                let begun = read(SYSTICK + 8);
                 match what {
                     Send::Text(y) => {
                         let blink = FRAMES.load(Relaxed) & 32 == 0;
@@ -296,6 +315,14 @@ fn scan() -> ! {
                     #[cfg(feature = "graphics")]
                     Send::Picture(y) => dvi::draw_picture(&TEXT, y, &LINES[n], tiles()),
                     _ => {}
+                }
+                #[cfg(feature = "graphics")]
+                {
+                    // It counts down, 24 bits.
+                    let took = begun.wrapping_sub(read(SYSTICK + 8)) & 0xff_ffff;
+                    if took > LONGEST.load(Relaxed) {
+                        LONGEST.store(took, Relaxed);
+                    }
                 }
                 if read(DMA_ENDED) & other != 0 {
                     late = true;

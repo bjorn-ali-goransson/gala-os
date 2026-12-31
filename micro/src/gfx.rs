@@ -224,14 +224,17 @@ impl<'a> Gfx<'a> {
 
     /// The place of a glyph's two colours, if one is left.
     fn pair(&mut self, fg: u8, bg: u8) -> Option<u16> {
-        let colours = self.picture()?.colours;
-        let ink = |n: u8| (n, self.palette[usize::from(n & 15)]);
-        let wanted = picture::two_colours(ink(fg), ink(bg));
-        if let Some(n) = colours[..self.pairs].iter().position(|w| w.load(Relaxed) == wanted) {
+        let p = self.picture()?;
+        let (fg, bg) = (fg & 15, bg & 15);
+        let wanted = u32::from(fg | bg << 4);
+        if let Some(n) = (0..self.pairs).find(|&n| p.numbers(n) == wanted) {
             return Some(n as u16);
         }
-        let free = colours.get(self.pairs)?;
-        free.store(wanted, Relaxed);
+        if self.pairs == COLOURS {
+            return None;
+        }
+        let ink = |n: u8| (n, self.palette[usize::from(n)]);
+        p.set_colours(self.pairs, ink(fg), ink(bg));
         self.pairs += 1;
         const { assert!(COLOURS == 128) };
         Some(self.pairs as u16 - 1)
@@ -314,7 +317,7 @@ impl<'a> Gfx<'a> {
             u32::from(entry & 15) * 0x1111_1111
         } else {
             let pair = usize::from(entry >> 8 & 127);
-            let colours = self.picture().map_or(0, |p| p.colours[pair].load(Relaxed));
+            let colours = self.picture().map_or(0, |p| p.numbers(pair));
             let bits = crate::font::ROWS[y & 15][usize::from(entry & 0xff)].load(Relaxed);
             let (fg, bg) = (colours & 15, colours >> 4 & 15);
             (bg * 0x1111_1111) ^ (((fg ^ bg) * 0x1111_1111) & mask(bits))

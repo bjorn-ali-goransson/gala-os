@@ -4,7 +4,6 @@
 
 use gala_micro::dvi::{self, HEAD, Send};
 use gala_micro::gfx::TilePage;
-use gala_micro::picture::before_end;
 use gala_micro::vt::Screen;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -24,15 +23,15 @@ impl Tiles {
 /// 640 by 480 pixels of 12 bits.
 pub fn shot(screen: &Screen, tiles: &[&TilePage]) -> Vec<u16> {
     let line = dvi::line();
+    // As they are in a board's memory: the first page given is the last.
+    let words = tiles.iter().rev().flat_map(|page| page.iter());
+    let memory: Vec<_> = words.map(|w| AtomicU32::new(w.load(Relaxed))).collect();
     let mut out = Vec::new();
     let first = dvi::LINES - dvi::HEIGHT;
     for y in 0..dvi::HEIGHT {
         let Send::Picture(row) = dvi::send(first + y, true) else { panic!("line {y}") };
         assert_eq!(row, y);
-        dvi::draw_picture(screen, row, &line, |n, y| {
-            let page = tiles[n as usize / 64];
-            page[page.len() - before_end(n as usize % 64) + y].load(Relaxed)
-        });
+        dvi::draw_picture(screen, row, &line, &memory);
         for word in &line[HEAD..] {
             let word = word.load(Relaxed);
             out.extend([word as u16, (word >> 16) as u16]);

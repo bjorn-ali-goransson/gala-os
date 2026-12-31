@@ -25,6 +25,6 @@
 *(.text.*gala_micro3memNt*5Space7read_as .text.*gala_micro3memNt*5Space11first_after .text.*gala_micro3memNt*5Space5reach)
 *(.text.*gala_micro3memNt*5Space13frame_at_hand .text.*gala_micro3elf*5Image4page .text.*gala_micro2pe*5Image4page)
 /* The monitor's: its lines cannot wait for the flash at all. */
-*(.text.*gala_micro3dvi4draw* .text.*rp23506screen4scan*)
+*(.text.*gala_micro3dvi4draw* .text.*gala_micro3dvi12draw_picture* .text.*rp23506screen4scan*)
 *(.text.*compiler_builtins3mem* .text.__aeabi_mem*)
 . = ALIGN(8);

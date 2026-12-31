@@ -530,9 +530,13 @@ fn check_hot_code(symbols: &[(u64, u64, String)]) -> Result {
 /// So does what draws the monitor's lines, which cannot wait for the flash:
 /// micro/rp2350/hot.ld names it.
 fn check_screen_code(symbols: &[(u64, u64, String)]) -> Result {
-    for name in ["gala_micro::dvi::draw", "::screen::scan"] {
+    let picture = "gala_micro::dvi::draw_picture"; // with graphics
+    for name in ["gala_micro::dvi::draw", "::screen::scan", picture] {
         // (Not the linker's way to it from flash, which has a longer name.)
         let at = symbols.iter().find(|s| s.2.ends_with(name) && s.1 > 100).map(|s| s.0);
+        if name == picture && at.is_none() {
+            continue;
+        }
         if !at.is_some_and(|at| RAM.contains(&(at as u32))) {
             return Err(format!("{name} does not run from RAM (micro/rp2350/hot.ld): {at:x?}"));
         }
