@@ -392,6 +392,7 @@ pub extern "C" fn run(still: bool, first: u32) -> ! {
     let (mut files, mut want) = (Drive::new(), first);
     let _ = show::first_files(&mut files);
     let mut before = None;
+    let mut opened = false;
     loop {
         match (want as usize).checked_sub(2).and_then(|n| Some((n, program(n)?))) {
             Some((n, chosen)) => {
@@ -413,6 +414,12 @@ pub extern "C" fn run(still: bool, first: u32) -> ! {
             }
             None => {
                 running(1);
+                // Once, as the board when it is switched on.
+                if !core::mem::replace(&mut opened, true) && !show::opening(&machine, &mut terminal)
+                {
+                    want = take_wanted();
+                    continue;
+                }
                 files = Drive::new();
                 let _ = show::first_files(&mut files);
                 for scene in demo::SCENES {

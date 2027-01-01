@@ -1930,6 +1930,18 @@ button.btn:disabled {
 .micro-start p {
   margin: 0;
 }
+/* The fort, as wide as the screen has room for: 42 characters. */
+.micro-screen {
+  container-type: inline-size;
+}
+.micro-fort {
+  margin: 0;
+  color: #fff;
+  font-family: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+  font-size: clamp(0.4rem, 2.1cqw, 1rem);
+  line-height: 1.25;
+  text-align: start;
+}
 .micro-start progress {
   width: min(20rem, 80%);
   accent-color: var(--accent);
@@ -1980,6 +1992,113 @@ button.btn:disabled {
   text-decoration: underline;
   text-underline-offset: 0.2em;
   cursor: pointer;
+}
+/* Full screen (micro.ts, setFull): the monitor takes what the keyboard and
+   the buttons leave. */
+.micro-full {
+  overflow: hidden;
+}
+.micro-stage.full {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  max-width: none;
+  margin: 0;
+  overflow: auto;
+  background: var(--bg);
+}
+.micro-stage.full .micro-screen {
+  flex: 1 1 0;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 7.5rem;
+  margin: 0;
+  aspect-ratio: auto;
+  container-type: size;
+}
+.micro-stage.full canvas {
+  width: min(100cqw, 100cqh * 4 / 3);
+  height: auto;
+  aspect-ratio: 4 / 3;
+}
+.micro-stage.full canvas:focus-visible {
+  outline: none;
+}
+.micro-stage.full .micro-status {
+  margin: 0.3rem 0.5rem;
+}
+.micro-stage.full .micro-choose {
+  margin-inline: 0;
+}
+.micro-stage.full .micro-help {
+  display: none;
+}
+.micro-stage.full .kb {
+  flex: none;
+  margin-block: 0 0.5rem;
+  margin-inline: auto;
+}
+@media (max-width: 34rem) {
+  .micro-stage.full .kb {
+    margin-inline: 0;
+  }
+}
+/* A phone on its side: the monitor beside the rest. */
+@media (orientation: landscape) and (max-height: 30rem) {
+  .micro-stage.full {
+    display: grid;
+    grid-template: "screen keys" auto "screen choose" auto "screen more" auto "screen status" 1fr / minmax(0, 1fr) 11rem;
+    align-items: start;
+  }
+  .micro-stage.full.with-keys {
+    grid-template-columns: minmax(0, 1fr) minmax(22.75rem, max-content);
+  }
+  .micro-stage.full .micro-screen {
+    grid-area: screen;
+    position: sticky;
+    top: 0;
+    height: 100dvh;
+  }
+  .micro-stage.full .kb {
+    grid-area: keys;
+    width: 100%;
+    margin: 0;
+  }
+  .micro-stage.full .micro-choose {
+    grid-area: choose;
+  }
+  .micro-stage.full .micro-keys {
+    grid-area: more;
+  }
+  .micro-stage.full .micro-status {
+    grid-area: status;
+  }
+  /* Beside the keyboard there is a row for the programs and one for the
+     way out, never more: the column is as wide as their words need in the
+     device's font. What runs, the screen's last row says. */
+  .micro-stage.full.with-keys .micro-keys {
+    white-space: nowrap;
+  }
+  .micro-stage.full.with-keys .micro-choose {
+    flex-wrap: nowrap;
+    gap: 0.25rem;
+    margin-top: 0.25rem;
+  }
+  .micro-stage.full.with-keys .micro-choose .btn {
+    padding-inline: 0.3rem;
+    font-size: 0.8125rem;
+  }
+  .micro-stage.full.with-keys .micro-keys button {
+    padding-inline: 0.35rem;
+    font-size: 0.8125rem;
+  }
+  .micro-stage.full.with-keys .micro-status {
+    position: absolute;
+    clip-path: inset(50%);
+  }
 }
 /* What fingers need, and what they do not. */
 .by-touch {

@@ -6,7 +6,7 @@ use super::{Board, PROGRAMS, RUNNING, chip, stack_use};
 use core::fmt::Write;
 use core::sync::atomic::Ordering::Relaxed;
 use gala_micro::demo;
-use gala_micro::show::{Drive, Failure, Machine, first_files, scene};
+use gala_micro::show::{Drive, Failure, Machine, first_files, opening, scene};
 
 pub fn run(mut machine: Machine<'_>) -> ! {
     let mut round = 0u32;
@@ -19,9 +19,14 @@ pub fn run(mut machine: Machine<'_>) -> ! {
         log!("demo: round {round}");
         #[cfg(feature = "dvi")]
         let (began, [before_it, ..]) = (chip::now(), chip::screen::state());
-        if chip::opened() {
+        let opened = chip::opened();
+        if opened {
             log!("demo: a terminal has opened the USB port");
             chip::forget_opened();
+        }
+        // For whoever has just switched it on, or has just come.
+        if (round == 1 || opened) && !opening(&machine, &mut terminal) {
+            continue;
         }
         let mut files = Drive::new();
         if let Err(path) = first_files(&mut files) {
