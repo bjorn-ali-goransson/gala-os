@@ -341,7 +341,19 @@ fn run() -> Result<(), u32> {
     SLEEPER.store(w.0 as u64, Ordering::SeqCst);
     let (s, a, _) = create_thread(asker, 0, false);
     c.st(s, ok)?;
-    let ended = wait(a, Some(20 * SECOND));
+    // A hang shows as no progress, not as a slow machine: each call
+    // costs milliseconds where x64 code is emulated, so the asker is
+    // waited for as long as its count moves, and the check fails only
+    // once five seconds pass without one more answer.
+    let mut seen = 0;
+    let ended = loop {
+        let ended = wait(a, Some(5 * SECOND));
+        let now = ASKED.load(Ordering::SeqCst);
+        if ended == ok || now == seen {
+            break ended;
+        }
+        seen = now;
+    };
     c.eq(ASKED.load(Ordering::SeqCst), ASKS)?;
     c.st(ended, ok)?;
     SLEEPER_ENDS.store(1, Ordering::SeqCst);
