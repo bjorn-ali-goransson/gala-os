@@ -4677,7 +4677,8 @@ impl<O> CarriedShell<O> {
 /// What a kernel handover would refuse now on the desktops, asked before
 /// one is (the updater's status, `update_calls::wait_reason`): a busy
 /// console window (`conhost::carry_refusal`), a desktop's state
-/// (`carry_refusal`), a session's clipboard holding anything. None when
+/// (`carry_refusal`: remote assistance under way among them), a
+/// session's clipboard holding anything. None when
 /// nothing is; the handover checks again with everything stopped (what
 /// programs hold, such as open registry keys, only it can tell).
 pub fn handover_refusal() -> Option<&'static str> {
@@ -4719,6 +4720,13 @@ pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     }
     if d.wifi.agent.is_some() {
         return Some("the Wi-Fi agent's state on the taskbar (not carried yet)");
+    }
+    // The helper's frame, banner and the RDP server's use of them are not
+    // in the record: carried, the next kernel would end the assistance
+    // without a word (the RDP server finds the frame gone). Ended but not
+    // yet logged counts too: its line would be lost.
+    if d.assist.is_some() || d.assist_ended.is_some() {
+        return Some("a remote assistance session is active (not carried yet)");
     }
     None
 }

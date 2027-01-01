@@ -46,6 +46,12 @@
 //! handover, the rest after it, then `cls` (seen in the window) and
 //! `exit`; its output is in the log (`handover_desk_console`). No keys or clicks for the window then.
 //!
+//! With `assist` (on the machine's screen, as `screen`) remote
+//! assistance of the console's desktop begins first (GalaSession's
+//! SESSION_ASSIST, as the RDP server begins it) and a handover asked for
+//! while it lasts is refused (generation still 0); once it ends the next
+//! one goes ahead (`handover_desk_assist`).
+//!
 //! With `screen` (the desktop on the machine's framebuffer, the Console
 //! presenter) the frame is not read here: xtask's screen check reads the
 //! screen before and during the handover (`handover_desk_screen`). No
@@ -62,7 +68,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use ntrt::{NtStatus, session_frame, session_input, session_query};
+use ntrt::{NtStatus, gala_session, session_frame, session_input, session_query};
 
 type Bool = i32;
 type Handle = *mut c_void;
@@ -245,6 +251,9 @@ const KEY_UP: u32 = 2;
 
 /// The console's session, where the children run.
 const SESSION: u32 = 1;
+/// GalaSession's SESSION_ASSIST: remote assistance of the console's
+/// desktop begins (Argument 1, the helper's name) or ends (0).
+const SESSION_ASSIST: u64 = 6;
 /// The window: 400 x 300 at (100, 100); its client area starts at
 /// (101, 133) (a 1-pixel outline, a 32-pixel caption).
 const CLIENT: (u32, u32) = (101, 133);
@@ -957,7 +966,8 @@ fn run() -> Result<bool, u32> {
     // after the handover; no keys or clicks for the window then (they
     // would go to the prompt), as with `screen`.
     let console = asked("console");
-    let screen = asked("screen") || console;
+    let assist = asked("assist");
+    let screen = asked("screen") || console || assist;
     let mut numbers = handles;
     numbers[5] = usize::from(screen);
     let window = spawn(&c, "win", numbers)?;
@@ -994,6 +1004,9 @@ fn run() -> Result<bool, u32> {
     // SAFETY: a plain call: the desktop routes the key.
     unsafe { Sleep(200) };
 
+    if assist {
+        assisted_handover_refused(&c)?;
+    }
     c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
     let refused = asked("refused");
     if refused {
@@ -1076,6 +1089,31 @@ fn run() -> Result<bool, u32> {
     c.ok(unsafe { SetEvent(quit) } != 0, last_error())?;
     ends_well(&c, window)?;
     Ok(true)
+}
+
+/// `assist`: remote assistance of the console's desktop begins (as the
+/// RDP server begins it for a helper the owner let in), and a handover
+/// asked for then is refused: after it the generation is still 0. The
+/// assistance ends (its connection closed) and the handover asked for
+/// next goes ahead.
+fn assisted_handover_refused(c: &Checks) -> Result<(), u32> {
+    let name = w::<9>("galatest");
+    let st = gala_session(SESSION_ASSIST, SESSION, 1, name.as_ptr() as u64, 16);
+    c.eq(st.into(), STATUS_SUCCESS.into())?;
+    out(b"handover_desk_test: remote assistance begun\r\n");
+    c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
+    // The attempt (the programs stopped, the desktop found not carried,
+    // the programs let go on) is over within this sleep.
+    // SAFETY: a plain call.
+    unsafe { Sleep(5000) };
+    let (st, generation, _) = handover_pause();
+    c.eq(st.into(), STATUS_SUCCESS.into())?;
+    c.eq(generation, 0)?;
+    out(b"handover_desk_test: not handed over (remote assistance)\r\n");
+    let st = gala_session(SESSION_ASSIST, SESSION, 0, 0, 0);
+    c.eq(st.into(), STATUS_SUCCESS.into())?;
+    out(b"handover_desk_test: remote assistance ended\r\n");
+    Ok(())
 }
 
 fn main() -> u32 {

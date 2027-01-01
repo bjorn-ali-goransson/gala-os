@@ -1739,7 +1739,10 @@ already have (mstsc, the Windows App, FreeRDP).
    and the processes' connections (`handover_desk`, ARCHITECTURE
    "Desktops across a handover"); a non-console session's Test or Remote
    frame is attached again; console windows (`handover_desk_console`,
-   "Console windows across a handover"). Next: registry keys (R9
+   "Console windows across a handover"). A handover refuses while
+   remote assistance is under way (`handover_desk_assist`), so the
+   updater waits. Next: carrying remote assistance (the helper's frame
+   and banner remade by the next kernel), registry keys (R9
    "Next" 2), remote clients reconnecting after it (rdpsrv reads the new
    frame; its TCP connection is carried as any program's).
 6. Later: several desktops per session, a secure desktop; H.264 in
@@ -9310,7 +9313,11 @@ handover refuse cleanly with the reason.
    "Refused"), in this order: open registry keys (Task Manager,
    Explorer) -- what keeps a typical desktop from being carried today;
    the clipboard; a Linux program's windows (the
-   Wayland server's connections); the Wi-Fi agent's state; no blank
+   Wayland server's connections); the Wi-Fi agent's state; remote
+   assistance under way (`handover_desk_assist`: the helper's frame and
+   banner; galaremote's UDP socket and rdpsrv's TCP connection already
+   cross a handover, their DTLS and SCTP state is the programs'
+   memory); no blank
    screen on virtio-gpu (the next kernel resets the device). Real
    machines take the updater's handover request (only the updater's:
    `syscalls::take_handover_requests`, `update_desktop`). Also neither

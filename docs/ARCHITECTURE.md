@@ -25007,8 +25007,9 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    handles, pixel memory per desktop); a session's processes and windows
    isolated as in B2; logons audited in the event stream.
 9. **Sessions across a handover** (B5): session, desktop and window
-   state carried (the window registry is not carried today), remote
-   clients reconnect.
+   state carried ("Desktops across a handover"); a handover refuses
+   while remote assistance is under way (`handover_desk_assist`); next,
+   remote clients reconnect and the assistance is carried.
 
 Later: several window stations and desktops per session (CreateDesktop,
 OpenDesktop, SetThreadDesktop, SwitchDesktop, a secure desktop for
@@ -31726,7 +31727,7 @@ older entries).
   finger on a touch screen, UAC's consent prompt up, an install or a
   launch from the start menu under way, the Wi-Fi agent's state, a Linux
   program's windows (the Wayland server's), a window station whose
-  clipboard holds anything;
+  clipboard holds anything, remote assistance under way;
 - jobs; registry keys (a key the program created or changed would need
   the registry's volatile state and, without `persist`, its unsaved
   changes); object directories and symbolic links made by programs (and
@@ -31875,7 +31876,9 @@ key released once) and `handover::carry` (`collect_desktops`,
 build), `handover_desk_upgrade` (to `handover_next`, DESKTOPS 1 read as
 2), `handover_desk_downgrade_refused` (back: refused, the desktop goes
 on), `handover_desk_screen` (on UEFI's framebuffer: the screen read
-before and during the pause), on `user/handover_desk_test`.
+before and during the pause), `handover_desk_assist` (refused while
+remote assistance is under way, handed over once it ends), on
+`user/handover_desk_test`.
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
   each, after a header: the next HWND's index, so HWNDs are never handed
@@ -31948,7 +31951,10 @@ before and during the pause), on `user/handover_desk_test`.
   start menu under way, the Wi-Fi agent's state on the taskbar (not
   carried yet), a Linux program's windows (served by the Wayland server,
   whose connections are kernel state), a window station whose clipboard
-  holds anything (not carried yet), and what programs hold that the
+  holds anything (not carried yet), remote assistance under way (the
+  helper's frame, the banner and the RDP server's use of them are not in
+  the record: carried, the next kernel would end it without a word;
+  its end not yet logged counts too), and what programs hold that the
   programs' rules refuse (registry keys, a console window still being
   made: "Console windows across a handover").
 - **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
@@ -32613,7 +32619,8 @@ x86_64's).
   cannot take one (`wait_reason`: `handover=0`, or the desktops hold
   what a handover cannot carry yet, `nt::desktop::handover_refusal`: a
   clipboard holding anything, a mouse button held, UAC's prompt up, a
-  console window being opened, ... R9 "Next" 2; `update_waits_desktop`,
+  console window being opened, remote assistance under way, ... R9
+  "Next" 2; `update_waits_desktop`,
   the clipboard) leaves the
   release staged and its files on the disk, and nothing is switched: a
   cold boot runs the installed release, which a later `apply` with a

@@ -8127,6 +8127,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_k32_uefi",
     "handover_net_uefi",
     "handover_desk_screen",
+    "handover_desk_assist",
     "update_desktop",
     "server_profile",
     "server_profile_windows",
@@ -16546,6 +16547,34 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A handover while remote assistance is under way (ROADMAP RS
+        // B5): the helper's frame and the banner are not carried, so the
+        // handover refuses and says why (as the updater's wait reason
+        // does: `desktop::handover_refusal`), the programs go on in the
+        // same kernel; once the assistance ends, the next request hands
+        // over the desktop. handover_desk_test begins the assistance as
+        // the RDP server does (GalaSession's SESSION_ASSIST) on the
+        // console's desktop (the machine's screen, the Console presenter).
+        name: "handover_desk_assist",
+        cmdline: "qemu_exit as=system wallpaper=night handover=1 run=handover_desk_test.exe \
+                  args=assist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "desktop: session 1: remote assistance: galatest sees and controls this desktop",
+            "handover_desk_test: remote assistance begun",
+            "handover: refused: a remote assistance session is active (not carried yet)",
+            "handover_desk_test: not handed over (remote assistance)",
+            "desktop: session 1: remote assistance of galatest ended: its RDP connection closed",
+            "handover_desk_test: remote assistance ended",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // R9 (d): a handover to a newer kernel build with a changed state
         // format (the `handover_next` build, shipped as the boot module
         // kernel-next: PROCESSES version 4 with a new field, the new WRITER
@@ -22917,6 +22946,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_upgrade", "handover_desk"),
     ("handover_desk_downgrade_refused", "handover_desk"),
     ("handover_desk_screen", "handover_desk"),
+    ("handover_desk_assist", "handover_desk"),
     ("handover_desk_console", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
