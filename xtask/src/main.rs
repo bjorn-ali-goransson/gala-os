@@ -8438,6 +8438,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_desk_assist",
     "update_desktop",
     "server_profile",
+    "server_profile_screen",
     "server_profile_windows",
     "gala_cli",
     "hello",
@@ -16978,6 +16979,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP SD: what the server profile's screen shows, as no
+        // desktop comes to take it: the fort, and the log below it
+        // (SERVER_SCREEN), to the last line of a program's, which the
+        // console shows in red for its first word. busybox sleeps while
+        // the picture is taken.
+        name: "server_profile_screen",
+        cmdline: "qemu_exit profile=server run=busybox.exe \
+                  args=sh%20-c%20%22echo%20KERNEL%20text%20goes%20on;%20sleep%2012%22",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "console: the screen shows the fort, and the log below it (no desktop comes)",
+            "profile: server",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // Windows across processes (the kernel's window registry): a
         // child process's windows found and read by its parent
         // (user/windows_across_test/main.c, mingw).
@@ -17397,6 +17414,65 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // R9 "Next" 2: a desktop whose program holds registry keys, as
+        // Task Manager and Explorer do: a key with a value, a volatile
+        // subkey, a subkey deleted while open, an asynchronous change
+        // notification waiting and a change kept for the next request.
+        // The registry's changes (REGISTRY) and the open keys with their
+        // watches (REGISTRY_KEYS) are carried: after the handover the
+        // handles read the same, the volatile key opens by name, the
+        // deleted key's handle still reads ERROR_KEY_DELETED, the waiting
+        // notification fires at a change and the kept change completes a
+        // new request at once.
+        name: "handover_desk_registry",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=registry",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: registry keys open",
+            "handover: carrying the registry's changes since boot: ",
+            "handover: carrying 5 open registry key(s) (1 deleted), 2 change notification(s) \
+             (1 request(s) waiting, 1 change(s) kept)",
+            "handover: generation 1 (from generation 0)",
+            "handover: the registry's changes since boot applied: ",
+            "handover: 5 open registry key(s) resumed, 2 change notification(s)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: the registry keys came across",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "The clipboard across a
+        // handover": handover_desk with a third child holding WinSta0's
+        // clipboard (the owner, a format listener, text and a registered
+        // format of its own). After the handover its sequence number and
+        // owner are the same, a new process reads the same formats and
+        // bytes from the kernel, and its change reaches the listener.
+        name: "handover_desk_clipboard",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=clipboard",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: the clipboard holds text and bytes",
+            "handover: carrying WinSta0's clipboard in session 1: 5 format(s) (",
+            "handover: generation 1 (from generation 0)",
+            "handover: WinSta0's clipboard in session 1 resumed: 5 format(s) (",
+            "handover: session 1's desktop resumed: ",
+            "handover_desk_test: the clipboard came across",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
         // handover_desk on the machine's screen (UEFI's framebuffer, the
         // Console presenter): the next kernel attaches its console without
         // drawing, so the screen keeps the desktop's last frame through
@@ -17420,24 +17496,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // A handover while a program holds a desktop of its own
-        // (CreateDesktop, as Chromium's sandbox makes one): its
-        // descriptor and its windows' desktop are the program's, not
-        // carried yet, so the handover refuses and says why; once the
-        // desktop is closed (and gone) the next request hands the
-        // session's desktop over.
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "Desktops across a handover":
+        // a handover while the program holds window stations and desktops
+        // of its own (CreateWindowStation, CreateDesktop, as Chromium's
+        // sandbox makes them), a window on one of them: they are made
+        // again by name with their descriptors, and after the handover
+        // OpenDesktop and OpenWindowStation find them, the window is on
+        // its desktop, the descriptor is the same.
         name: "handover_desk_altdesk",
         cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
                   run=handover_desk_test.exe args=altdesk",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "handover_desk_test: message posted and sent",
-            "handover_desk_test: a desktop of its own made",
-            "has a window station or desktop a program made (not carried yet)",
-            "handover_desk_test: not handed over (a desktop of its own)",
-            "handover_desk_test: its desktop closed",
-            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover_desk_test: desktops and a window station of its own made",
+            "handover: carrying session 0's desktop: ",
+            "handover: generation 1 (from generation 0)",
+            "handover: 1 window station(s) and 2 desktop(s) a program made, made again",
             "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: its desktops and window station came across",
             "handover_desk_test: the desktop looks the same",
             "handover_desk_test: messages, timer and held key came across",
             "handover_desk_test: input after the handover reached the window",
@@ -17493,7 +17570,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 45 section kinds; with programs)",
+             extended state 0xe7, 49 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17544,14 +17621,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 44 section kinds; with programs)",
+             extended state 0xe7, 48 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 44 section kinds)",
+             extended state 0xe7, 48 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17902,8 +17979,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "update: release 4 staged by pid ",
             "update: release 4 is staged on the boot volume (/gala/4, its ",
             "files written and checked) and waits for a live handover: the desktop holds what a \
-             handover cannot carry yet: the clipboard's contents (not carried yet) (ROADMAP R9 \
-             \"Next\" 2); nothing is switched: a cold boot runs release 3, the installed one",
+             handover cannot carry yet: a program's composition layers on its window \
+             (DirectComposition: Chromium's GPU process; not carried yet) (ROADMAP R9 \"Next\" \
+             2); nothing is switched: a cold boot runs release 3, the installed one",
             "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
             "update_test: ok",
         ],
@@ -23913,10 +23991,13 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_assist", "handover_desk"),
     ("handover_desk_altdesk", "handover_desk"),
     ("handover_desk_console", "handover_desk"),
+    ("handover_desk_registry", "handover_desk"),
+    ("handover_desk_clipboard", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),
     ("watchdog", "busybox"),
+    ("server_profile_screen", "busybox"),
     ("failpoint_heap", "kernel32_test"),
     ("failpoint_frame", "kernel32_test"),
     ("failpoint_random", "kernel32_test"),
@@ -28535,6 +28616,27 @@ const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The server profile's screen, 1280 x 800: under the header (24 rows, and
+/// 8 free) the fort of kernel/assets/fort.txt, 42 x 12 characters of 7 x 16
+/// in white, in the middle (from x 493), then an empty row and the log.
+const SERVER_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "KERNEL text goes on",
+    steps: &[ScreenStep {
+        after: "",
+        input: &[],
+        pixels: &[
+            PixelCheck::Size(1280, 800),
+            PixelCheck::At(4, 4, 0x006c35),               // the header
+            PixelCheck::AnyIn(493, 48, 7, 176, 0xb8bdc6), // the walls (thin: grey)
+            PixelCheck::AnyIn(780, 48, 7, 176, 0xb8bdc6),
+            PixelCheck::AnyIn(514, 80, 150, 80, 0xffffff), // the name
+            PixelCheck::Most(0, 32, 480, 192, 0x102040, 100), // no log there
+            PixelCheck::AnyIn(8, 240, 400, 552, 0xd8dee9), // but here
+            PixelCheck::AnyIn(8, 240, 130, 552, 0xff6060), // "KERNEL text"
+        ],
+    }],
+};
+
 /// user/lx/wl_input_test's windows on a headless desktop (1280 x 800,
 /// the pointer starting in its middle): the first, 200 x 150 with
 /// shasha's frame (server-side decoration), is the first Wayland window
@@ -31151,6 +31253,7 @@ const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
 
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("dcomp_screen_test", DCOMP_SCREEN),
+    ("server_profile_screen", SERVER_SCREEN),
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
         // below Chromium's own tab strip and toolbar: the green body, the

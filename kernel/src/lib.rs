@@ -191,17 +191,25 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     log_screen(crate::display::BOOT_SCREEN.lock().as_ref(), cmdline.flag("noscreen"));
     if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
         let text = cmdline.flag("bootlog");
+        // No desktop comes to take the splash away (ROADMAP SD).
+        let server = cmdline.value("profile") == Some("server");
         // A handover from a desktop on the screen: the screen keeps its
         // last frame until the desktop is shown again (no splash between).
-        let hold = !text && handover::desktop_on_screen(&info);
+        let hold = !text && !server && handover::desktop_on_screen(&info);
         console::attach_framebuffer(
             fb,
             concat!("gala-os ", env!("CARGO_PKG_VERSION"), "  |  qal'a  |  Built in Saudi"),
-            // `bootlog`: the log's text instead of the splash.
-            text,
-            hold,
+            match (text, server, hold) {
+                (true, ..) => console::Show::Log,
+                (_, true, _) => console::Show::Fort,
+                (.., true) => console::Show::Hold,
+                _ => console::Show::Splash,
+            },
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
+        if server && !text {
+            info!("console: the screen shows the fort, and the log below it (no desktop comes)");
+        }
         if hold {
             info!(
                 "console: the screen keeps the desktop's last frame from the previous kernel \
@@ -344,6 +352,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // services"): their identity map built once the kernel's tables are.
     #[cfg(metal)]
     init_efi(&info);
+    // `profile=server` (ROADMAP SD): no graphical interface, ever. Before
+    // `nt::init`, which asks for the screen: it stays the console's.
+    if cmdline.value("profile") == Some("server") {
+        nt::desktop::set_server_profile();
+        info!("profile: server (no desktop, no console windows)");
+    }
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
@@ -434,6 +448,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // C: is made: what is older is made again by the next kernel's boot (a
     // kernel handover reopens the programs' files).
     nt::file::mark_boot_done();
+    // The registry's keys are made too: from here what programs make,
+    // change or delete is noted, so a handover carries it (with or
+    // without `persist`'s log: ARCHITECTURE "Registry keys across a
+    // handover").
+    nt::registry::mark_boot_done();
     // How desktops are shown, before the programs a handover carried go
     // on: their desktops are shown again as they come back.
     // The desktop's wallpaper (`wallpaper=<name>`, else one at random).
@@ -465,11 +484,6 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     if let Some(size) = cmdline.value("presenter_size") {
         nt::desktop::set_local_presenter_size(size);
-    }
-    // `profile=server` (ROADMAP SD): no graphical interface, ever.
-    if cmdline.value("profile") == Some("server") {
-        nt::desktop::set_server_profile();
-        info!("profile: server (no desktop, no console windows)");
     }
     // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
     handover::resume_programs(&info);

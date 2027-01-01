@@ -19,8 +19,7 @@
 //! What cannot be carried yet makes the handover refuse, before the point
 //! of no return, with the reason (`Refusal`): threads blocked in other
 //! system calls (or that never get to a safe point), terminating threads,
-//! impersonation; console windows, jobs; registry keys, object
-//! directories, the AFD
+//! impersonation; console windows, jobs; object directories, the AFD
 //! device and the other object kinds not listed in `programs`;
 //! asynchronous pipe I/O in flight, writable views of files; files a
 //! program wrote (without `persist`) or that complete to a port.
@@ -32,6 +31,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::clipboard;
 use super::consoles;
 use super::desktop;
 use super::programs::{
@@ -40,6 +40,7 @@ use super::programs::{
     SectionRec, SemaphoreRec, ThreadRec, TimerRec, TokenRec, ViewRec, thread_state,
 };
 use super::record::{self, Range, Reader, Record, Wide, Writer, tag};
+use super::registry;
 use super::sockets::{self, RequestRec, SocketRec};
 use crate::mm::PAGE_SIZE;
 use crate::mm::frame::Frame;
@@ -152,6 +153,13 @@ pub struct Programs {
     /// Console sessions and the next session id (None: no session is
     /// carried).
     consoles: Option<(Vec<crate::nt::conhost::Carried<ObjectRef>>, u32)>,
+    /// What the next kernel's boot would not make again of the registry
+    /// (`handover::registry`).
+    registry: registry::Changes,
+    /// The key objects reached, with their watches (objects by id).
+    keys: Vec<registry::Key>,
+    /// The window stations' clipboards anyone used (`handover::clipboard`).
+    clipboards: Vec<clipboard::Board>,
 }
 
 impl Programs {
@@ -474,6 +482,9 @@ fn collect_stopped(
         sockets: Vec::new(),
         desktops: None,
         consoles: None,
+        registry: registry::Changes { whole: false, ops: Vec::new() },
+        keys: Vec::new(),
+        clipboards: Vec::new(),
     };
     // The network stops before anything is written down: from here no
     // frame is taken and nothing acknowledged that the record would not
@@ -482,11 +493,6 @@ fn collect_stopped(
         return Err(Refusal::Kernel("the network did not stop"));
     }
     let stopped_ns = crate::time::raw_monotonic_ns();
-    // A desktop a program made is not carried, nor who is on it (its next
-    // window station call would find them on the user's).
-    if let Some(p) = processes.iter().find(|p| p.ui.on_made_one()) {
-        return Err(Refusal::Process { pid: p.id, what: "on a desktop a program made" });
-    }
     // Live threads' objects first (handles to them name these ids).
     for t in &threads {
         if !processes.iter().any(|q| KArc::ptr_eq(q, &t.snap.process)) {
@@ -508,6 +514,7 @@ fn collect_stopped(
     // the programs' objects.
     collect_desktops(&mut p)?;
     collect_consoles(&mut p)?;
+    collect_clipboards(&mut p)?;
     // Every object reached: what it needs (objects it names get ids too,
     // so the list grows while it is walked), and its frames.
     let mut i = 0;
@@ -540,8 +547,83 @@ fn collect_stopped(
     }
     p.frames.sort_unstable();
     p.frames.dedup();
+    log_made_stations(&p.objects);
     collect_sockets(&mut p, stopped_ns)?;
+    collect_registry(&mut p)?;
     Ok(p)
+}
+
+/// The key objects reached (by their keys' full names, with their
+/// watches) and the registry's changes the next kernel's boot would not
+/// make again: every volatile key, and without a change log (`persist`)
+/// every key made or changed since boot and the boot keys deleted.
+fn collect_registry(p: &mut Programs) -> Result<(), Refusal> {
+    let mut keys = Vec::new();
+    for i in 0..p.objects.len() {
+        let ObjectBody::Key(k) = &p.objects[i].body else { continue };
+        let owner = owner_of(p, &p.objects[i]);
+        let (deleted, path) = crate::nt::registry::with(|r| {
+            if r.is_deleted(k.id) {
+                Ok((true, Vec::new()))
+            } else {
+                Ok((false, r.full_name(k.id)?))
+            }
+        })
+        .map_err(|_| Refusal::Process { pid: owner, what: "a registry key whose name is gone" })?;
+        let watch = match crate::nt::regnotify::carry(k.owner()) {
+            Ok(w) => w,
+            Err(what) => return Err(Refusal::Process { pid: owner, what }),
+        };
+        // Reached with the key object (`needs`): its ids are there.
+        let watch = match watch {
+            Some(w) => Some(w.map(|o| Ok(p.id(&o))).map_err(|_| Refusal::NoMemory)?),
+            None => None,
+        };
+        keys.try_push(registry::Key {
+            object: i as u32 + 1,
+            deleted,
+            path,
+            opened_as: crate::mm::heap::try_to_vec(&k.name)?,
+            watch,
+        })?;
+    }
+    // Without a change log (`persist`) the next kernel's registry is its
+    // boot's: everything since boot goes with the record.
+    let mut ops = Vec::new();
+    let mut whole = false;
+    crate::nt::registry::with(|r| {
+        whole = !r.recording;
+        r.carry_each(whole, |op, volatile| {
+            ops.try_push((op, volatile)).map_err(|_| NtStatus::NO_MEMORY)
+        })
+    })
+    .map_err(|_| Refusal::NoMemory)?;
+    p.registry = registry::Changes { whole, ops };
+    let (k, v, vol, gone) = registry::counts(&p.registry);
+    if !p.registry.ops.is_empty() {
+        crate::info!(
+            "handover: carrying the registry's changes since boot: {k} key(s) ({vol} volatile) and \
+             {v} value(s), {gone} boot key(s) deleted{}",
+            if whole { "" } else { " (the volatile keys: the disk's log keeps the rest)" }
+        );
+    }
+    if !keys.is_empty() {
+        let deleted = keys.iter().filter(|k| k.deleted).count();
+        let watches = keys.iter().filter_map(|k| k.watch.as_ref());
+        let (mut n, mut waiting, mut kept) = (0, 0, 0);
+        for w in watches {
+            n += 1;
+            waiting += w.requests.len();
+            kept += usize::from(w.changed);
+        }
+        crate::info!(
+            "handover: carrying {} open registry key(s) ({deleted} deleted), {n} change \
+             notification(s) ({waiting} request(s) waiting, {kept} change(s) kept)",
+            keys.len()
+        );
+    }
+    p.keys = keys;
+    Ok(())
 }
 
 /// How long the net thread may take to stop.
@@ -662,6 +744,21 @@ fn needs(object: &ObjectRef) -> Result<Vec<ObjectRef>, AllocError> {
         }
         // Its window station (checked with it).
         ObjectBody::Desktop(d) => out.try_push(d.station.clone())?,
+        // Its watch's subordinate key, the waiting requests' events and
+        // completion routines' threads (a synchronous request refuses the
+        // handover in `collect_registry`).
+        ObjectBody::Key(k) => {
+            if let Ok(Some(w)) = crate::nt::regnotify::carry(k.owner()) {
+                if let Some(o) = w.subordinate {
+                    out.try_push(o)?;
+                }
+                for r in w.requests {
+                    for o in r.event.into_iter().chain(r.apc.map(|a| a.0)) {
+                        out.try_push(o)?;
+                    }
+                }
+            }
+        }
         // Its completion port, selected event, requests' events and
         // completion routines' threads.
         ObjectBody::Socket(e) => {
@@ -856,8 +953,8 @@ fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
         let windows = desk.windows.carry().map_err(|_| Refusal::NoMemory)?;
         let hooks = desk.hooks.carry().map_err(|_| Refusal::NoMemory)?;
         // The desktop each window is on, as an object (the next kernel's
-        // desktops have their own numbers); `check_object` refuses one a
-        // program made.
+        // desktops have their own numbers; a program's is made again by
+        // name, WINDOW_STATIONS).
         let mut on = Vec::new();
         for w in windows.windows.iter().filter(|w| w.on != 0) {
             let Some(d) = crate::nt::winsta::desktop_by_id(desk.session, w.on) else {
@@ -927,6 +1024,99 @@ fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
         desks: carried,
     });
     Ok(())
+}
+
+/// Every window station's clipboard anyone used, by the station's name:
+/// its formats and bytes, owner, opener, listeners and sequence numbers
+/// (`nt::clipboard::Clipboard::carry`). The windows and processes it
+/// names are the desktops' and the programs' own, carried with the same
+/// numbers.
+fn collect_clipboards(p: &mut Programs) -> Result<(), Refusal> {
+    use crate::nt::winsta::{self, Plain};
+    let sessions = crate::nt::session::ids().map_err(|_| Refusal::NoMemory)?;
+    for session in sessions {
+        let names = match winsta::station_names(session) {
+            Ok(n) => n,
+            Err(NtStatus::NO_MEMORY) => return Err(Refusal::NoMemory),
+            // No stations in it (yet).
+            Err(_) => continue,
+        };
+        for name in names {
+            let Ok(station) = winsta::station_by_name(session, &name) else { continue };
+            let Some(s) = winsta::station_of(&station) else { continue };
+            let Some(clip) = s.clipboard.carry().map_err(|_| Refusal::NoMemory)? else { continue };
+            let named = winsta::named(&station).map_err(|_| Refusal::NoMemory)?;
+            let owner = named.as_ref().and_then(|n| n.owner);
+            let made = !station.permanent;
+            crate::info!(
+                "handover: carrying {}'s clipboard in session {session}: {} format(s) ({} \
+                 bytes), sequence number {}, owner {}, {} listener(s){}",
+                Plain(&name),
+                clip.formats.len(),
+                clip.bytes(),
+                clip.sequence,
+                OwnerOf(clip.owner),
+                clip.listeners.len(),
+                OpenBy(clip.open)
+            );
+            p.clipboards.try_push(clipboard::Board {
+                session,
+                station: name,
+                owner,
+                made,
+                clip,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The window stations and desktops a program made among the objects
+/// carried, named in the log (WINDOW_STATIONS carries them by name).
+fn log_made_stations(objects: &[ObjectRef]) {
+    use crate::nt::winsta::{self, Plain};
+    for o in objects {
+        let Ok(Some(n)) = winsta::named(o) else { continue };
+        let made = if n.desktop.is_some() { n.made_desktop } else { n.made_station };
+        if !made {
+            continue;
+        }
+        let what = if n.desktop.is_some() { "desktop" } else { "window station" };
+        crate::info!(
+            "handover: carrying the {what} {}{}{} in session {} a program made ({} handle(s))",
+            Plain(&n.station),
+            if n.desktop.is_some() { "\\" } else { "" },
+            Plain(n.desktop.as_deref().unwrap_or(&[])),
+            n.session,
+            o.handle_count()
+        );
+    }
+}
+
+/// A clipboard's owner, for the log.
+struct OwnerOf(Option<(u32, u64)>);
+
+impl fmt::Display for OwnerOf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            None => f.write_str("none"),
+            Some((pid, hwnd)) => write!(f, "pid {pid} window {hwnd:#x}"),
+        }
+    }
+}
+
+/// Who has a clipboard open, for the log.
+struct OpenBy(Option<crate::nt::clipboard::Opener>);
+
+impl fmt::Display for OpenBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            None => Ok(()),
+            Some(o) => {
+                write!(f, ", open by thread {} of pid {} (window {:#x})", o.tid, o.pid, o.hwnd)
+            }
+        }
+    }
 }
 
 /// The console sessions of the carried processes (`nt::conhost::carry`),
@@ -1074,7 +1264,8 @@ fn check_object(
         ObjectBody::Socket(_) => {}
         ObjectBody::AfdDevice => return Err(refuse("a handle to the AFD device")),
         ObjectBody::NamedPipeDevice => return Err(refuse("a handle to the pipe device")),
-        ObjectBody::Key(_) => return Err(refuse("an open registry key")),
+        // By its key's full name, with its watch (`collect_registry`).
+        ObjectBody::Key(_) => {}
         ObjectBody::Job(_) => return Err(refuse("a job object")),
         ObjectBody::Token(t) => {
             if t.data.lock().container.is_some() {
@@ -1083,20 +1274,11 @@ fn check_object(
         }
         // Window stations and desktops go by name (WINDOW_STATIONS): the
         // system's, which the next kernel has or makes (a session's and
-        // a logon session's, with their descriptors). One a program made
-        // (CreateWindowStation, CreateDesktop: a sandbox's) has the
-        // program's descriptor, and its desktop's windows would need it
-        // made again: not carried yet. A station's clipboard is not
-        // carried yet either.
-        ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) if !object.permanent => {
-            return Err(refuse("a window station or desktop a program made (not carried yet)"));
-        }
-        ObjectBody::WindowStation(st) => {
-            if st.clipboard.in_use() {
-                return Err(refuse("the clipboard's contents (not carried yet)"));
-            }
-        }
-        ObjectBody::Desktop(_) => {}
+        // a logon session's, with their descriptors), and a program's
+        // (CreateWindowStation, CreateDesktop: a sandbox's), made again
+        // there with its descriptor (SECURITY). A station's clipboard is
+        // carried by the station's name (CLIPBOARDS, `collect_clipboards`).
+        ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) => {}
         // The service control manager's handles are not carried yet.
         ObjectBody::ScManager(_) | ObjectBody::Service(_) => {
             return Err(refuse("a service control manager handle"));
@@ -1291,6 +1473,24 @@ impl Programs {
             w.end_entry(e)?;
         }
         self.write_desktops(w)?;
+        // The registry: only when there is anything (a record without it
+        // goes to a kernel that predates it).
+        if !self.registry.ops.is_empty() {
+            programs::section(w, tag::REGISTRY)?;
+            registry::write_changes(w, &self.registry)?;
+        }
+        if !self.keys.is_empty() {
+            programs::section(w, tag::REGISTRY_KEYS)?;
+            for k in &self.keys {
+                registry::write_key(w, k)?;
+            }
+        }
+        if !self.clipboards.is_empty() {
+            programs::section(w, tag::CLIPBOARDS)?;
+            for b in &self.clipboards {
+                clipboard::write(w, b)?;
+            }
+        }
         if let Some((sessions, next_id)) = &self.consoles {
             let mut mapped = Vec::new();
             for c in sessions {
@@ -1334,7 +1534,13 @@ impl Programs {
             }
         }
         if !named.is_empty() {
-            programs::section(w, tag::WINDOW_STATIONS)?;
+            let made = named.iter().any(|(_, n)| n.made_station || n.made_desktop);
+            w.section_needing(
+                tag::WINDOW_STATIONS,
+                programs::version_of(tag::WINDOW_STATIONS),
+                record::REQUIRED,
+                desktop::stations_must_read(made),
+            )?;
             for (id, n) in &named {
                 desktop::write_station(w, *id, n)?;
             }
@@ -1842,6 +2048,28 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
     if let Some(mut header) = rec.section(tag::PROCESSES).and_then(|mut r| r.entry()) {
         thread::continue_ids_from(header.u64());
     }
+    // The registry as the programs left it, then their keys in it.
+    if let Some(r) = rec.section(tag::REGISTRY) {
+        restore_registry(r)?;
+    }
+    let mut watches = Vec::new();
+    each(rec, tag::REGISTRY_KEYS, |mut e| {
+        let k = registry::read_key(&mut e).map_err(no_memory)?;
+        let id = crate::nt::registry::with(|r| r.adopt_key(&k.path, k.deleted));
+        let id = id.inspect_err(|s| {
+            warn!(
+                "handover: the open registry key {} is not in this kernel's registry: {s:?}",
+                crate::events::Utf16(&k.path)
+            )
+        })?;
+        let body = crate::nt::registry::KeyObject { id, name: k.opened_as };
+        // Made outside the registry's lock (a key object's drop takes it).
+        let o = new_object(ObjectBody::Key(body))?;
+        if let Some(w) = k.watch {
+            watches.try_push((o.clone(), w)).map_err(no_memory)?;
+        }
+        objects.set(k.object, o)
+    })?;
     // Objects that need nothing else.
     each(rec, tag::EVENTS, |mut e| {
         let ev = EventRec::read(&mut e);
@@ -2018,11 +2246,10 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let body = if input { ObjectBody::ConsoleInput } else { ObjectBody::ConsoleOutput };
         objects.set(id, new_object(body)?)
     })?;
-    // Window stations and desktops: this kernel's, by name.
-    each(rec, tag::WINDOW_STATIONS, |mut e| {
-        let (id, named) = desktop::read_station(&mut e).map_err(no_memory)?;
-        objects.set(id, crate::nt::winsta::find_named(&named)?)
-    })?;
+    // Window stations and desktops: this kernel's, by name; a program's
+    // made again, stations before their desktops, pinned (as by a
+    // handle) until the handles and connections hold them.
+    let _winsta_pins = restore_stations(rec, &mut objects)?;
     // Sockets (milestone (e)): the stack's own state, then the endpoints
     // with their kernel sockets; their requests once the processes and
     // threads they name are there.
@@ -2178,6 +2405,25 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         name(&o, m.head.name)?;
         objects.set(m.head.id, o)
     })?;
+    // The registry's watches, their requests' events and threads there.
+    let watch_count = watches.len();
+    for (o, w) in watches {
+        restore_watch(&o, w, &objects, &find).map_err(|status| Failed {
+            section: tag::REGISTRY_KEYS,
+            index: 0,
+            status,
+        })?;
+    }
+    if let Some(keys) = rec.section(tag::REGISTRY_KEYS) {
+        let mut keys = keys;
+        let mut n = 0;
+        while keys.entry().is_some() {
+            n += 1;
+        }
+        crate::info!(
+            "handover: {n} open registry key(s) resumed, {watch_count} change notification(s)"
+        );
+    }
     // Timers' APCs go to threads rebuilt now.
     for (timer, (thread_id, routine, context)) in &timer_apcs {
         let thread = objects.get(*thread_id).ok_or(NtStatus::INVALID_HANDLE)?.clone();
@@ -2291,6 +2537,14 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             status,
         })?;
     }
+    // The clipboards, over the stations and windows now there.
+    if let Some(r) = rec.section(tag::CLIPBOARDS) {
+        restore_clipboards(r, &find).map_err(|(index, status)| Failed {
+            section: tag::CLIPBOARDS,
+            index,
+            status,
+        })?;
+    }
 
     // Go. The pause is published first: a thread may run on another CPU
     // as soon as it starts and ask GalaHandoverPause at once (a sleep
@@ -2309,6 +2563,60 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         RESUMED.lock().try_push(p.clone()).map_err(no_memory)?;
     }
     Ok((processes.len(), live.len(), pause_ms))
+}
+
+/// REGISTRY: the changes applied over this kernel's boot keys (and the
+/// disk's log), in order; a change whose key is not there is skipped, as
+/// a log's replay skips it.
+fn restore_registry(r: Reader<'_>) -> Result<(), Failed> {
+    let fail =
+        |index: usize, status| Failed { section: tag::REGISTRY, index: index as u32, status };
+    let c = registry::read_changes(r).map_err(|e| match e {
+        None => fail(0, NtStatus::NO_MEMORY),
+        Some(i) => fail(i, NtStatus::INVALID_PARAMETER),
+    })?;
+    let (k, v, vol, gone) = registry::counts(&c);
+    let mut skipped = 0;
+    crate::nt::registry::with(|reg| {
+        for (i, (op, volatile)) in c.ops.iter().enumerate() {
+            match reg.apply_as(op, *volatile) {
+                Ok(()) => {}
+                Err(NtStatus::NO_MEMORY) => return Err(NtStatus::NO_MEMORY),
+                Err(status) => {
+                    skipped += 1;
+                    warn!("handover: registry change {i} not applied: {status:?}");
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(|status| fail(0, status))?;
+    crate::info!(
+        "handover: the registry's changes since boot applied: {k} key(s) ({vol} volatile) and \
+         {v} value(s), {gone} boot key(s) deleted, {skipped} skipped{}",
+        if c.whole { "" } else { " (over the disk's log)" }
+    );
+    Ok(())
+}
+
+/// A key object's carried watch given back: its subordinate key object,
+/// the requests' events and completion routines' threads by id.
+fn restore_watch(
+    key: &ObjectRef,
+    w: crate::nt::regnotify::Carried<u32>,
+    objects: &Objects,
+    find: &dyn Fn(u64) -> Option<KArc<Process>>,
+) -> Result<(), NtStatus> {
+    let ObjectBody::Key(k) = &key.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
+    let w = w.map(|id| objects.get(id).cloned().ok_or(NtStatus::INVALID_HANDLE))?;
+    let subordinate = match &w.subordinate {
+        Some(o) => match &o.body {
+            ObjectBody::Key(s) => Some((o.clone(), s.id)),
+            _ => return Err(NtStatus::OBJECT_TYPE_MISMATCH),
+        },
+        None => None,
+    };
+    crate::nt::regnotify::adopt(k.owner(), k.id, subordinate, w, find)
 }
 
 /// CONSOLE_SESSIONS: each session made again with its state, its host's
@@ -2345,6 +2653,123 @@ fn restore_consoles(
 /// DESKTOPS: each session's registry, hooks and desktop given back (the
 /// desktop made live and shown whole), HWNDs going on from where the
 /// writer's were, the same wallpaper.
+/// WINDOW_STATIONS: each station and desktop object, the system's found
+/// or made as a session makes them, a program's made again by name
+/// (stations first, a desktop needs its station). The pins keep the
+/// program's alive until their handles exist.
+fn restore_stations(
+    rec: &Record<'_>,
+    objects: &mut Objects,
+) -> Result<Vec<crate::nt::object::NamePin>, Failed> {
+    use crate::nt::winsta::{self, Plain};
+    let mut entries = Vec::new();
+    each(rec, tag::WINDOW_STATIONS, |mut e| {
+        let entry = desktop::read_station(&mut e).map_err(no_memory)?;
+        entries.try_push(entry).map_err(no_memory)
+    })?;
+    let mut pins = Vec::new();
+    pins.try_reserve_exact(entries.len()).map_err(|_| Failed {
+        section: tag::WINDOW_STATIONS,
+        index: 0,
+        status: NtStatus::NO_MEMORY,
+    })?;
+    let (mut stations, mut desktops) = (0, 0);
+    for desktops_now in [false, true] {
+        for (index, (id, n)) in entries.iter().enumerate() {
+            if n.desktop.is_some() != desktops_now {
+                continue;
+            }
+            let failed =
+                |status| Failed { section: tag::WINDOW_STATIONS, index: index as u32, status };
+            let pin = winsta::find_named(n).map_err(|st| {
+                crate::warn!(
+                    "handover: window station {}{}{} in session {} not found or made: {st:?}",
+                    Plain(&n.station),
+                    if n.desktop.is_some() { "\\" } else { "" },
+                    Plain(n.desktop.as_deref().unwrap_or(&[])),
+                    n.session
+                );
+                failed(st)
+            })?;
+            objects.set(*id, (*pin).clone()).map_err(failed)?;
+            stations += usize::from(n.desktop.is_none() && n.made_station);
+            desktops += usize::from(n.made_desktop);
+            // Reserved above.
+            pins.try_push(pin).map_err(|_| failed(NtStatus::NO_MEMORY))?;
+        }
+    }
+    if stations + desktops != 0 {
+        crate::info!(
+            "handover: {stations} window station(s) and {desktops} desktop(s) a program made, made \
+             again"
+        );
+    }
+    Ok(pins)
+}
+
+/// CLIPBOARDS: each clipboard onto its station (found or made by name, as
+/// WINDOW_STATIONS' are), its charged bytes charged to their setters
+/// again. A station not found is named; the index is the entry's.
+fn restore_clipboards(
+    mut r: Reader<'_>,
+    find: &dyn Fn(u64) -> Option<KArc<Process>>,
+) -> Result<(), (u32, NtStatus)> {
+    use crate::nt::winsta::{self, Named, Plain};
+    let mut i = 0;
+    while let Some(mut e) = r.entry() {
+        let at = |status| (i, status);
+        let b = clipboard::read(&mut e).map_err(|_| at(NtStatus::NO_MEMORY))?;
+        let named = Named {
+            session: b.session,
+            station: b.station,
+            desktop: None,
+            owner: b.owner,
+            made_station: b.made,
+            made_desktop: false,
+            heap: 0,
+        };
+        // A program's station is there already (WINDOW_STATIONS: its
+        // handles or a connection hold it); the system's is found or made.
+        let station = if named.made_station {
+            winsta::station_by_name(named.session, &named.station)
+        } else {
+            winsta::find_named(&named)
+        };
+        let station = station.map_err(|st| {
+            crate::warn!(
+                "handover: the clipboard's window station {} in session {} is not in this \
+                 kernel: {st:?}",
+                Plain(&named.station),
+                named.session
+            );
+            at(st)
+        })?;
+        let s = winsta::station_of(&station).ok_or(at(NtStatus::OBJECT_TYPE_MISMATCH))?;
+        let (count, bytes, sequence) = (b.clip.formats.len(), b.clip.bytes(), b.clip.sequence);
+        let charge = |pid: u32, len: usize| {
+            let process = find(u64::from(pid))?;
+            crate::nt::clipboard::charge(&process.quota, len).ok()
+        };
+        let uncharged = s.clipboard.adopt(b.clip, charge).map_err(at)?;
+        crate::info!(
+            "handover: {}'s clipboard in session {} resumed: {count} format(s) ({bytes} bytes), \
+             sequence number {sequence}",
+            Plain(&named.station),
+            named.session
+        );
+        if uncharged != 0 {
+            crate::warn!(
+                "handover: {uncharged} format(s) on {}'s clipboard in session {} not charged \
+                 again: their setter is not carried or its paged pool quota refused them",
+                Plain(&named.station),
+                named.session
+            );
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn restore_desktops(r: Reader<'_>, objects: &Objects) -> Result<(), NtStatus> {
     let d = desktop::read(r)?;
     crate::nt::window::continue_hwnds_from(d.next_hwnd);

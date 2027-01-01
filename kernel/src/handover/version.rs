@@ -144,14 +144,23 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   processes' connections to them; written only when there is such
 ///   state. DESKTOPS 2 (`handover_next` only): the handovers a desktop
 ///   came through, marked must-understand to stand in for such a change
-///   (version 1 is read with it 0).
+///   (version 1 is read with it 0). WINDOW_STATIONS 2: a program's
+///   stations and desktops (flags, the desktop's heap size), version 1
+///   read as the system's; must_read 2 only when one is carried
+///   (`desktop::stations_must_read`).
 /// - CONSOLE_SESSIONS 1 (R9 "Next" 2): console sessions (what the kernel
 ///   keeps of each console window); written only when one is carried.
 /// - POLICIES 1: processes' mitigation policies, written only when one has
 ///   any (a policy more is a new version that must be read).
+/// - REGISTRY 1, REGISTRY_KEYS 1 (R9 "Next" 1 and 2): the registry's
+///   changes the next kernel's boot would not make again, the key objects
+///   programs hold with their change notifications; written only when
+///   there is such state.
+/// - CLIPBOARDS 1 (R9 "Next" 2): the window stations' clipboards anyone
+///   used, written only when there is one.
 /// - SLEEP 1: a sleep's waking stub, PCI headers and display mode, written
 ///   only for a sleep (`handover::sleep`).
-pub const KINDS: [Kind; 46] = [
+pub const KINDS: [Kind; 49] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -200,8 +209,11 @@ pub const KINDS: [Kind; 46] = [
     // The release an update handed over for (optional, as above).
     kind(tag::RELEASE, "RELEASE", 1, 0, false),
     present(tag::POLICIES, "POLICIES", 1, 0),
+    present(tag::REGISTRY, "REGISTRY", 1, 0),
+    present(tag::REGISTRY_KEYS, "REGISTRY_KEYS", 1, 0),
+    present(tag::CLIPBOARDS, "CLIPBOARDS", 1, 0),
     present(tag::DESKTOPS, "DESKTOPS", if NEXT { 2 } else { 1 }, if NEXT { 2 } else { 0 }),
-    present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 1, 0),
+    present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 2, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),
     present(tag::CONSOLE_SESSIONS, "CONSOLE_SESSIONS", 1, 0),
     present(tag::SLEEP, "SLEEP", 1, 0),

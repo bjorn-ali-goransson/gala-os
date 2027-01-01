@@ -8,7 +8,8 @@
 // a chosen Edit takes keys, saves, and still has them when it runs again;
 // vi has the same file, if the bundle has vi; Mines opens squares by key
 // and by click, and puts a flag by a long press on a phone; a click takes
-// the demonstration over; nothing runs while a program waits; the
+// the demonstration over; Start fills the window, and the next press the whole
+// screen, with Escape still the program's; nothing runs while a program waits; the
 // Arabic page mirrors all but the screen; BusyBox never without notice.
 import { createServer } from "node:http";
 import { mkdirSync, existsSync, readFileSync } from "node:fs";
@@ -70,7 +71,38 @@ async function open(path, options = {}, broken = null) {
   if (await page.locator("#screen").isVisible()) fail(`${path} started before Start was pressed`);
   await Promise.all([page.waitForEvent("load"), page.click("#start")]);
   await page.waitForFunction(() => window.micro?.state.frames > 0 || window.micro?.state.died);
+  if (!broken) await fills(page);
   return page;
+}
+/** The stage is the window, with all of the screen and the way out in it. */
+async function fills(page) {
+  const seen = await page.evaluate(() => {
+    const box = (id) => document.getElementById(id).getBoundingClientRect();
+    const [stage, screen, out] = [box("whole"), box("screen"), box("fulltoggle")];
+    return {
+      stage: [stage.left, stage.top, stage.width - innerWidth, stage.height - innerHeight],
+      shape: screen.width / screen.height,
+      wide: screen.width / innerWidth,
+      high: screen.height / innerHeight,
+      out: [screen, out].every((r) => r.width > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth),
+    };
+  });
+  if (seen.stage.some((n) => Math.abs(n) > 1) || Math.abs(seen.shape - 4 / 3) > 0.01 || !seen.out) {
+    throw new Error(`it does not fill the window: ${JSON.stringify(seen)}`);
+  }
+  return seen;
+}
+const isFull = (page) => page.evaluate(() => [!!document.fullscreenElement, document.getElementById("whole").classList.contains("full")].join());
+async function becomes(page, what, why) {
+  await page
+    .waitForFunction(
+      (w) => [!!document.fullscreenElement, document.getElementById("whole").classList.contains("full")].join() === w,
+      what,
+      { timeout: 5000 },
+    )
+    .catch(async () => {
+      throw new Error(`${why}: full screen, window: ${await isFull(page)}, not ${what}`);
+    });
 }
 const text = (page) => page.evaluate(() => window.micro.state.text);
 async function shows(page, what, ms = 20000) {
@@ -269,6 +301,8 @@ function spent() {
   return ticks * 10;
 }
 await part("the log is there, and Restart starts over", async () => {
+  await page.click("#fulltoggle");
+  await becomes(page, "false,false", "left by its button");
   await page.click("#logtoggle");
   const log = await page.textContent("#log");
   if (!/micro: edit\.exe: exit 0x0; .* 0 gaps/.test(log)) throw new Error(`no end of Edit's in the log:\n${log}`);
@@ -297,6 +331,54 @@ await part("a click takes the demonstration over", async () => {
   await page.waitForTimeout(6000);
   if (!/ edit\.exe uses/.test(await text(page))) throw new Error(`Edit is gone:\n${await text(page)}`);
   await page.context().close();
+});
+await part("full screen: the next press after Start, Escape stays vi's and Edit's, the button and the browser leave it", async () => {
+  page = await open("/micro/", { reducedMotion: "reduce" });
+  await becomes(page, "false,true", "Start");
+  await page.mouse.click(...(await at(page, 300, 300)));
+  await becomes(page, "true,true", "the next press");
+  await choose(page, 2);
+  await shows(page, "This file was in flash.");
+  await page.keyboard.press("Alt+f");
+  await shows(page, "New File");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(250);
+  await page.keyboard.press("Escape");
+  await shows(page, /^(?![^]*New File)/);
+  await becomes(page, "true,true", "Escape");
+  if (keep) await page.screenshot({ path: join(keep, "full-desktop.png") });
+  await page.click("#fulltoggle");
+  await becomes(page, "false,false", "left by its button");
+  if (await page.evaluate(() => document.querySelector("#main [inert]"))) throw new Error("the page stayed inert");
+  await page.click("#fulltoggle");
+  await becomes(page, "true,true", "entered by its button");
+  await page.evaluate(() => document.exitFullscreen());
+  await becomes(page, "false,false", "left by the browser");
+  // Isolated by now: Start itself is the press.
+  await page.reload();
+  await page.click("#start");
+  await becomes(page, "true,true", "Start, without a reload");
+  await page.context().close();
+});
+await part("a phone without an element's full screen, and on its side", async () => {
+  for (const [path, width, height] of [["/micro/", 390, 844], ["/micro/", 844, 390], ["/ar/micro/", 740, 360]]) {
+    const viewport = { width, height };
+    page = await open(path, { ...devices["Pixel 7"], viewport, screen: viewport }, null);
+    await page.evaluate(() => Object.defineProperty(document, "fullscreenEnabled", { value: false }));
+    await page.touchscreen.tap(...(await at(page, 300, 300)));
+    await page.waitForTimeout(300);
+    await becomes(page, "false,true", "a tap");
+    // Another device's font is wider.
+    if (width > height) await page.addStyleTag({ content: "#choose .btn, .micro-keys button { font-size: 0.9375rem !important }" });
+    await fills(page);
+    await one(page);
+    if (keep) await page.screenshot({ path: join(keep, `full-${viewport.width}.png`) });
+    await page.tap("#keystoggle");
+    const { wide, high } = await fills(page);
+    if (Math.max(wide, high) < 0.95) throw new Error(`without the keyboard the screen is ${wide} by ${high} of the window`);
+    if (keep) await page.screenshot({ path: join(keep, `full-${viewport.width}-no-keys.png`) });
+    await page.context().close();
+  }
 });
 await part("on a phone: the page fits, a tap clicks, a long press puts a flag, the keyboard types", async () => {
   page = await open("/micro/", { ...devices["Pixel 7"] });

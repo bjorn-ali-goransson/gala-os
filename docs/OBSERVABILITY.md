@@ -76,7 +76,7 @@ port.
 
 It opens with gala's fort, the qal'a of `docs/images/gala-banner.png`
 drawn in the characters a serial line is sure to carry
-(`console::banner`, printed before the kernel's first word and on the
+(`kernel/assets/fort.txt`, `console::banner`, printed before the kernel's first word and on the
 page console of the WebAssembly build too). It is not decoration:
 logs are read concatenated, pasted into reports and cut at both ends,
 and the fort is what says that a boot began here and that nothing
@@ -4966,7 +4966,8 @@ The firmware's framebuffer is described at boot (`lib.rs`,
 
 The hardware report's `[display]` section holds the same, in full.
 
-The kernel's screen console mirrors the serial log on the framebuffer;
+The kernel's screen console mirrors the serial log on the framebuffer
+with `bootlog`, and in the server profile below the fort, which stays;
 `cargo xtask screenshot [--uefi] [--at 1,3,5] [--name N] [kernel
 cmdline...]` saves PNGs at chosen times in `target/screenshots/`
 (WORKFLOW "Screenshots"). A picture of a moment nobody can name in
