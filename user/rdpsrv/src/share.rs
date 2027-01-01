@@ -219,10 +219,15 @@ const MAX_REQUEST: u32 = 0x0002_0000;
 pub struct ClientCaps {
     /// General: FASTPATH_OUTPUT_SUPPORTED.
     pub fastpath_output: bool,
+    /// General: NO_BITMAP_COMPRESSION_HDR (compressed bitmaps without
+    /// TS_CD_HEADER).
+    pub no_compression_header: bool,
     /// Bitmap: the depth and size the client takes.
     pub bpp: u16,
     pub width: u16,
     pub height: u16,
+    /// Bitmap: bitmapCompressionFlag (compressed bitmaps taken).
+    pub compression: bool,
     /// Input: inputFlags.
     pub input_flags: u16,
     /// Multifragment update's MaxRequestSize (0: none given).
@@ -277,13 +282,17 @@ pub fn parse_slow(data: &[u8]) -> Result<Slow<'_>> {
                 match kind {
                     1 => {
                         c.skip(10).ok();
-                        caps.fastpath_output = c.u16().is_ok_and(|f| f & 1 != 0);
+                        let flags = c.u16().unwrap_or(0);
+                        caps.fastpath_output = flags & 0x0001 != 0;
+                        caps.no_compression_header = flags & 0x0400 != 0;
                     }
                     2 => {
                         caps.bpp = c.u16().unwrap_or(0);
                         c.skip(6).ok();
                         caps.width = c.u16().unwrap_or(0);
                         caps.height = c.u16().unwrap_or(0);
+                        c.skip(4).ok(); // pad2octets, desktopResizeFlag
+                        caps.compression = c.u16().is_ok_and(|f| f != 0);
                     }
                     13 => caps.input_flags = c.u16().unwrap_or(0),
                     26 => caps.max_request = c.u32().unwrap_or(0),

@@ -31,6 +31,7 @@
 mod assist;
 pub mod battery;
 mod consent;
+pub mod dpi;
 pub mod edid;
 pub mod linux;
 mod paint;
@@ -710,23 +711,27 @@ pub struct Chrome {
 }
 
 impl Window<Chrome> {
-    /// How much of window point (lx, ly) its rounded shape covers.
+    /// How much of window point (lx, ly) (on the screen, from its
+    /// top-left corner) its rounded shape covers. A stretched window's
+    /// shape is its program's, stretched (`Window::scale`).
     fn coverage(&self, lx: i64, ly: i64) -> u8 {
         let square = self.square() || self.popup;
         let (top, bottom) = if square { (0, 0) } else { (RADIUS, RADIUS_BOTTOM) };
-        round_coverage2(lx, ly, self.w.into(), self.h.into(), top, bottom)
+        let (lx, ly) = (self.down(lx), self.down(ly));
+        round_coverage2(lx, ly, self.lw.into(), self.lh.into(), top, bottom)
     }
 
-    /// The colour of window point (lx, ly) inside its shape.
+    /// The colour of window point (lx, ly) (on the screen, from its
+    /// top-left corner) inside its shape: a stretched window's frame and
+    /// client pixels are its program's, each shown over as many screen
+    /// pixels as its scale gives (the nearest: Windows stretches a
+    /// DPI-unaware window's bitmap so).
     fn body(&self, lx: i64, ly: i64, active: bool) -> u32 {
         if self.popup || self.frameless {
-            let (cw, _) = self.client_size();
-            return self
-                .client
-                .get((ly * i64::from(cw) + lx) as usize)
-                .map_or(0x00ff_ffff, |p| p & 0x00ff_ffff);
+            return self.client_at(lx, ly);
         }
-        let (w, h) = (i64::from(self.w), i64::from(self.h));
+        let (lx, ly) = (self.down(lx), self.down(ly));
+        let (w, h) = (i64::from(self.lw), i64::from(self.lh));
         let b = i64::from(BORDER);
         let (rt, rb) = if self.square() { (0, 0) } else { (RADIUS - 1, RADIUS_BOTTOM - 1) };
         let inner = round_coverage2(lx - b, ly - b, w - 2 * b, h - 2 * b, rt, rb);
@@ -759,7 +764,8 @@ impl Window<Chrome> {
         if self.chrome.caption_state == Some(state) && self.chrome.caption.is_some() {
             return;
         }
-        let (w, h) = (i64::from(self.w), i64::from(CAPTION));
+        // As its program draws it: a stretched window's is stretched.
+        let (w, h) = (i64::from(self.lw), i64::from(CAPTION));
         let bg = if active { CAPTION_ACTIVE } else { CAPTION_INACTIVE };
         let Some(mut c) = Canvas::new(w, h, 0xff00_0000 | bg) else {
             // No caption bar (the plain caption colour shows) rather
@@ -934,6 +940,11 @@ pub struct Desktop {
     /// the free functions to free and log outside it.
     assist: Option<assist::Assist>,
     assist_ended: Option<(assist::Assist, &'static str)>,
+    /// The event SESSION_DAMAGE's caller waits on (`take_damage`): set
+    /// when a Remote frame or an assistance's frame gets damage
+    /// (`redraw`, under this lock: the dispatcher's lock comes after a
+    /// desktop's, never before).
+    damage_listener: Option<ObjectRef>,
     /// The session whose desktop this is (Shell::new's), and where typed
     /// text goes as last told to the platform (`note_typing`).
     session: u32,
@@ -1025,6 +1036,7 @@ impl Desktop {
             consent: None,
             consent_answer: None,
             assist: None,
+            damage_listener: None,
             assist_ended: None,
             session: 0,
             typing: Typing::Nothing,
@@ -1970,7 +1982,9 @@ impl Desktop {
             if w.popup || w.frameless {
                 return Hit::Client(w.id);
             }
-            let ww = i64::from(w.w);
+            // The frame as its program draws it (a stretched window's).
+            let (lx, ly) = w.local(x, y);
+            let ww = i64::from(w.lw);
             if ly < i64::from(BORDER + CAPTION) {
                 let close_x = ww - CAPTION_BUTTON - 1;
                 if ly >= 1 && lx >= close_x && lx < ww - 1 {
@@ -3176,6 +3190,12 @@ impl Desktop {
             let r = a.rect(self.s.screen.0);
             self.s.add_damage(r);
             self.assist_ended = Some((a, why));
+            // The frame's reader hears of it: its next read is refused
+            // (the assistance ended), which is how it learns to end the
+            // connection.
+            if let Some(e) = &self.damage_listener {
+                super::wait::set_signal(e, 1);
+            }
         }
     }
 
@@ -4231,6 +4251,12 @@ fn redraw(d: &mut Desktop, r: Rect) -> usize {
     if let Some(a) = d.assist.as_mut() {
         a.frame.shown(r.x as u32, r.y as u32, r.w as u32, r.h as u32);
     }
+    // The frame's reader (rdpsrv) hears of the damage.
+    if (presenter.kind() == Kind::Remote || d.assist.is_some())
+        && let Some(e) = &d.damage_listener
+    {
+        super::wait::set_signal(e, 1);
+    }
     d.presenter = presenter;
     COMPOSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     COMPOSED.fetch_add((r.w * r.h) as u64, core::sync::atomic::Ordering::Relaxed);
@@ -4326,12 +4352,20 @@ impl Uncovered {
     /// its client pixels when nothing is over them.
     fn direct(w: &Window<Chrome>) -> Rect {
         let (b, top) = w.frame();
-        let (b, top) = (i64::from(b), i64::from(top));
+        let (lb, ltop) = (i64::from(b), i64::from(top));
+        // A stretched window's rows: one more each way, where its rows
+        // and the screen's do not meet exactly (composed, not copied).
+        let slack = i64::from(w.scaled());
+        let (b, top) = (w.up(lb) + slack, w.up(ltop) + slack);
         let (ww, wh) = (i64::from(w.w), i64::from(w.h));
         // The rows of rounded corners (the window's, and its frame's
         // inner edge one border in) are composed.
         let rounded = !(w.square() || w.popup);
-        let (above, below) = if rounded { (RADIUS + b, RADIUS_BOTTOM + b) } else { (0, 0) };
+        let (above, below) = if rounded {
+            (w.up(RADIUS + lb) + slack, w.up(RADIUS_BOTTOM + lb) + slack)
+        } else {
+            (0, 0)
+        };
         let y0 = top.max(above);
         let y1 = (wh - b).min(wh - below);
         Rect {
@@ -4350,18 +4384,15 @@ impl Uncovered {
                 continue;
             }
             let w = &d.s.windows[i];
-            let (cw, _) = w.client_size();
             let (ox, oy) = w.client_origin();
-            let base = (y - oy) * i64::from(cw);
             let over = &self.over[..n_over];
             for x in r.x.max(x0)..(r.x + r.w).min(x0 + row.len() as i64) {
                 if over.iter().any(|o| o.contains(x, y)) {
                     continue;
                 }
                 // As `Window::body`: missing pixels white, the fourth
-                // byte not the window's.
-                row[(x - x0) as usize] =
-                    w.client.get((base + x - ox) as usize).map_or(0x00ff_ffff, |p| p & 0x00ff_ffff);
+                // byte not the window's, a stretched window's nearest.
+                row[(x - x0) as usize] = w.client_at(x - ox, y - oy);
                 copied += 1;
             }
         }
@@ -4554,6 +4585,12 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
     let console = shell.session == super::session::active_console();
     let presenter = if console { local_presenter()? } else { Presenter::None };
     let (w, h) = presenter.size().unwrap_or(DEFAULT_SIZE);
+    // The console's desktop is the screen's: its DPI, which is also the
+    // session's system DPI (`dpi::choose`). Another session's is 96.
+    if console {
+        d.s.dpi = dpi::screen();
+        d.s.system_dpi = d.s.dpi;
+    }
     d.set_screen(w, h)?;
     d.set_minute(platform::system_time() / 600_000_000);
     d.s.live = true;
@@ -4666,6 +4703,25 @@ pub fn with<R>(
     result.map(|(r, _)| r)
 }
 
+/// `shell`'s desktop's DPI and system DPI (made live if it was not).
+pub fn dpi_of(shell: &Shell) -> Option<(u32, u32)> {
+    let mut d = shell.d.lock();
+    ensure_live(shell, &mut d).ok()?;
+    Some((d.s.dpi, d.s.system_dpi))
+}
+
+/// `shell`'s desktop shows at `dpi` from now on (the console's: the
+/// screen's, `dpi::set`): windows drawn at a fixed DPI are stretched by
+/// the new scale, per-monitor-aware ones' programs told. How many of
+/// each; STATUS_NOT_SUPPORTED for a desktop the screen does not show.
+pub fn set_dpi(shell: &Shell, dpi: u32, source: u32) -> Result<(usize, usize), NtStatus> {
+    if shell.session != super::session::active_console() {
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
+    dpi::set(dpi, source);
+    with(shell, |d| Ok((d.s.set_dpi(dpi), None)))
+}
+
 /// Attaches a presenter of `kind` to `shell`'s desktop (GalaSession):
 /// it goes live if it was not, a Test frame is `size` (else the
 /// desktop's size; the desktop takes the presenter's size, keeping its
@@ -4720,6 +4776,8 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
     note_frame(shell.session, &presenter);
     let mut d = shell.d.lock();
     let old = d.set_presenter(presenter)?;
+    // The last frame's reader's, not the new one's (it registers again).
+    let listener = d.damage_listener.take();
     let (w, h) = d.s.screen;
     let ended = d.take_assist_ended();
     drop(d);
@@ -4727,6 +4785,7 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
     let was = old.kind();
     // The old frame is freed outside the lock.
     drop(old);
+    drop(listener);
     crate::info!(
         "desktop: session {} is now shown by {} ({w}x{h}; was {})",
         shell.session,
@@ -4780,21 +4839,25 @@ pub struct CarriedShell<O> {
     pub tray_focus: Option<(u64, u32)>,
     /// What showed it (Kind's number) and its frame's size.
     pub presenter: (u32, u32, u32),
+    /// The remote frame's reader's event (SESSION_DAMAGE's: rdpsrv's),
+    /// set again for it after the handover.
+    pub damage_listener: Option<O>,
 }
 
 impl<O> CarriedShell<O> {
     /// The same with every object turned into a `P`.
     pub fn map<P>(
         self,
-        f: impl FnMut(O) -> Result<P, NtStatus>,
+        mut f: impl FnMut(O) -> Result<P, NtStatus>,
     ) -> Result<CarriedShell<P>, NtStatus> {
         Ok(CarriedShell {
-            state: self.state.map(f)?,
+            state: self.state.map(&mut f)?,
             pointer: self.pointer,
             recent: self.recent,
             tray: self.tray,
             tray_focus: self.tray_focus,
             presenter: self.presenter,
+            damage_listener: self.damage_listener.map(f).transpose()?,
         })
     }
 }
@@ -4986,6 +5049,7 @@ impl Shell {
             tray,
             tray_focus: d.tray.focus,
             presenter: (d.presenter.kind() as u32, w, h),
+            damage_listener: d.damage_listener.clone(),
         }))
     }
 }
@@ -5056,6 +5120,20 @@ pub fn adopt(shell: &Shell, c: CarriedShell<ObjectRef>) -> Result<usize, NtStatu
             attach(shell, k, Some((fw, fh)))?;
         }
         _ => {}
+    }
+    // The frame's reader (rdpsrv, carried too) is woken by its event as
+    // before: given again after the attach (which forgets a reader's
+    // event) and set, the frame being whole damage now. Without it the
+    // reader would sleep on an event nothing sets.
+    if let Some(listener) = c.damage_listener {
+        super::wait::set_signal(&listener, 1);
+        // The one it replaces (none but after a console attach) goes
+        // outside the lock, as `attach`'s does.
+        let _was = shell.d.lock().damage_listener.replace(listener);
+        crate::info!(
+            "desktop: session {}: the frame's reader's event (SESSION_DAMAGE) given back and set",
+            shell.session
+        );
     }
     Ok(windows)
 }
@@ -5172,11 +5250,16 @@ pub fn query(shell: &Shell) -> (Kind, bool, (u32, u32), usize) {
 /// since the last call (GalaSession's SESSION_DAMAGE; None: nothing), the
 /// frame's size and its flush count; under remote assistance, the
 /// helper's frame's (`start_assist`). STATUS_INVALID_DEVICE_STATE when
-/// neither is there.
-pub fn take_damage(shell: &Shell) -> Result<Damage, NtStatus> {
+/// neither is there. `listener`, if given, is set from then on whenever
+/// the frame gets damage (`redraw`), in place of any before; a desktop
+/// keeps it until another comes or a presenter is attached.
+pub fn take_damage(shell: &Shell, listener: Option<ObjectRef>) -> Result<Damage, NtStatus> {
     let (damage, ended) = {
         let mut guard = shell.d.lock();
         let d = &mut *guard;
+        if listener.is_some() {
+            d.damage_listener = listener;
+        }
         let ended = d.take_assist_ended();
         let f = match (&mut d.presenter, d.assist.as_mut()) {
             (Presenter::Remote(f), _) => Some(f),

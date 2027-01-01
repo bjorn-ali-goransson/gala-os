@@ -885,6 +885,13 @@ name = "dpapi_test"
 version = "0.1.0"
 
 [[package]]
+name = "dpi_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "dwmapi"
 version = "0.1.0"
 dependencies = [

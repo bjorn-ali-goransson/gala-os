@@ -463,6 +463,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // on: their desktops are shown again as they come back.
     // The desktop's wallpaper (`wallpaper=<name>`, else one at random).
     nt::desktop::choose_wallpaper(cmdline.value("wallpaper"));
+    // The screen's DPI: the boot user's choice in the registry (a kept
+    // one is whole by now), else the panel's recommended scale.
+    nt::desktop::dpi::choose();
     // `linux_mirror=<base URL>` (percent-encoded): the start menu's Linux
     // distributions are fetched from there (ROADMAP LD step 7's scenario).
     if let Some(url) = cmdline.value("linux_mirror") {

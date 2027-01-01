@@ -36,6 +36,7 @@ extern crate alloc;
 // The process heap as Rust's allocator (galapkg uses `alloc`).
 use gala_heap as _;
 
+mod display;
 mod fetch;
 mod gaps;
 mod linux;
@@ -1577,6 +1578,10 @@ fn run_args(a: &Args) -> u32 {
             }
             0
         }
+        Id::Display => display::show(),
+        Id::DisplayScale => display::scale(
+            &alloc::string::String::from_utf16_lossy(text("scale")).to_ascii_lowercase(),
+        ),
         Id::Tray => list_tray(),
         Id::TrayClick => tray_click(a, &p),
         Id::WifiStatus

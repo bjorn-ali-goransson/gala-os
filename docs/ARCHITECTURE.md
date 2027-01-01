@@ -3454,8 +3454,8 @@ asks for one before (xtask's `FB_SHAPES`).
   1920x1080; Limine keeps it); on BIOS Limine reads the EDID (VBE/DDC)
   and sets its preferred mode. So with no `resolution:` the screen is
   at the firmware's choice, which on a laptop is the panel's native
-  mode. DPI stays 96 whatever the panel (ROADMAP HW step 4's open
-  question).
+  mode. The DPI is chosen from the EDID's size ("Display scaling
+  (DPI)").
 - **Limits**: a kernel handover's record carries the mode alone
   (`FRAMEBUFFER`), so a later generation logs `framebuffer: modes and
   EDID not carried over a kernel handover` and its report says the
@@ -19597,6 +19597,102 @@ registry ("Plan: windows across processes").
   GalaDesktopAction's Windows (the registry has them:
   FindWindow/EnumWindows).
 
+### Display scaling (DPI)
+
+What DPI the screen is at, what each program is told and how the
+desktop shows a program that does not draw at it. The design is
+Windows' own ("High DPI Desktop Application Development on Windows",
+"DPI-related APIs and registry settings", the display guidelines for
+Windows 8.1 and the functions' reference pages).
+
+- **The recommended scale** (`display::dpi`, host-tested): from the
+  EDID's physical size and the panel's native mode, the pixels an inch
+  pick the largest of 100, 125, 150, 175 and 200% whose DPI the density
+  reaches (within half a percent: Windows' own table rounds its panels
+  so, and a 23" 4K panel at 191.6 is 200%), then lowered while fewer
+  than 720 effective lines would be left (Table 5's minimum). That is
+  Windows 8.1's rule, and it reproduces every row of the display
+  guidelines' Table 1 (`windows_81_table`). No EDID, or no size in it:
+  100%. A UEFI boot's framebuffer has no EDID (OVMF passes none to
+  Limine), so only a BIOS boot's VBE EDID or virtio-gpu's is read
+  (`display::panel`).
+- **The choice** (`nt::desktop::dpi`): once at boot, after the kept
+  registry is replayed and before the desktop goes live. The user's
+  choice is where Windows keeps it, `HKCU\Control Panel\Desktop`
+  `LogPixels` applied with `Win8DpiScaling` 1 (Table 6); a LogPixels
+  outside 96-192 is logged and left. Else the recommended scale. The
+  log says which and why: `display: DPI 192 (200%), recommended for the
+  panel RHT 286x179 mm: 200% (227.3 pixels an inch)`, or `... the
+  user's (HKCU\Control Panel\Desktop\LogPixels 144, Win8DpiScaling 1);
+  recommended for ...`, with a `display` event `dpi`. The console
+  session's desktop shows at it; another session's desktop (a remote
+  one) is at 96. **Across a handover or a sleep** (both start the
+  kernel again): the boot's choice sees only the registry a boot makes,
+  and a choice `gala display scale` wrote is among what the handover
+  carries (REGISTRY) without `persist`; so once the carried changes are
+  replayed, before the desktops are adopted at it, the DPI is chosen
+  again (`dpi::choose_with_carried_registry`, logged `display: the DPI
+  chosen again, with the registry the handover carried` and the usual
+  line). The windows come across at their own DPI and program size
+  (DESKTOPS). Scenario `dpi_handover`.
+- **GalaDisplayDpi(*info, set)** answers [the screen's DPI, the system
+  DPI, the recommended one, the panel's density in tenths of a pixel
+  an inch (0 unknown), the source (0 no size, 1 recommended, 2 the
+  user's)]; `set` (a DPI of 96-192, or `u32::MAX` for the recommended
+  one) changes it live, logged as `display: DPI 96 (100%, was 192),
+  the user's, set by pid N: 1 window(s) stretched anew, 1
+  per-monitor-aware window(s) told`. `gala display` shows it, `gala
+  display scale <100..200|recommended>` writes the registry (LogPixels
+  and Win8DpiScaling 1, or LogPixels removed and Win8DpiScaling 0) and
+  sets it. The system DPI stays the boot's (Windows' changes only at
+  the next sign-in).
+- **What a program is told** (user32 `dpi.rs`, gdi32, shcore), by the
+  awareness of the calling thread: the process's from
+  SetProcessDpiAwarenessContext (once, and not over the manifest's:
+  then ERROR_ACCESS_DENIED), SetProcessDPIAware, shcore's
+  SetProcessDpiAwareness, else the manifest's `<dpiAwareness>` (a list,
+  the first known wins) or `<dpiAware>`, else unaware; a thread's own
+  from SetThreadDpiAwarenessContext. A DPI-unaware thread is told 96
+  everywhere (GetDpiForSystem, LOGPIXELSX/Y, GetDpiForMonitor's
+  effective DPI) and a screen at 96 DPI's size (SM_CXSCREEN, HORZRES,
+  the monitor's rectangles); a system-aware one the system DPI; a
+  per-monitor-aware one the screen's DPI and its physical size.
+  GetScaleFactorForMonitor is the scale, MDT_RAW_DPI the panel's
+  density. The metrics of what user32 draws (scroll bars, icons,
+  menus, edges) and the fonts SystemParametersInfo gives are at the
+  thread's DPI; GetSystemMetricsForDpi and SystemParametersInfoForDpi
+  at the one asked.
+- **The windows** (`nt::winstate`): a window keeps the DPI its thread
+  drew at when it was made (GalaWindowCreate's style bits 16-31: a DPI,
+  or 0xffff per monitor; user32's `Window::dpi_context`). Its program's
+  numbers (its place, size, client pixels, the mouse's client
+  coordinates, WM_MOVE, GALA_WM_PLACE) are at that DPI; the kernel
+  keeps its place and size on the screen (`x, y, w, h`) and its
+  program's size (`lw, lh`), and maps screen points to its numbers by
+  one `down()` of the scale (screen DPI over its DPI, reduced). So a
+  window at another DPI than the screen's is stretched whole, frame and
+  client, nearest neighbour (`Window::client_at`): a DPI-unaware window
+  on a 200% screen is its pixels at 2 x 2, as Windows' bitmap
+  stretching shows it. A per-monitor-aware window is the screen's and
+  never stretched; on a change its program gets GALA_WM_DPICHANGED,
+  which user32 turns into WM_DPICHANGED (the DPI in both words of
+  wParam, a RECT of its size at the new DPI in lParam), and it draws
+  again. A stretched window is stretched anew by the new scale, keeping
+  its place in its own numbers. The handover record carries each
+  window's DPI and program size ("Desktops across a handover").
+- **Limits**: the frame's metrics are not scaled for an aware program
+  (the desktop draws its frame at one size; AdjustWindowRectExForDpi is
+  AdjustWindowRectEx); the shell (the taskbar, the start menu, the
+  captions of per-monitor-aware windows) is drawn at 100% whatever the
+  scale; a window's rectangle in the cross-process window registry
+  (`nt/window.rs`: another process's GetWindowRect, WindowFromPoint) is
+  in its owner's numbers, not converted for an asking thread of another
+  awareness; a manifest's awareness is read from the executable's
+  embedded manifest (RT_MANIFEST 1), not from a `<name>.exe.manifest`
+  beside it; a kernel from before these fields reads a stretched
+  window's pixels as damage and refuses the handover (a window at the
+  screen's DPI reads as it did); one monitor.
+
 ### Server and desktop workloads
 
 Servers and console programs (nginx, PostgreSQL, Elasticsearch, Go and
@@ -21094,9 +21190,12 @@ then riched20.dll).
   20 reserved palette entries, ICM in the device, no blending in the
   device itself (SHADEBLENDCAPS 0, as a Windows display answers) and a
   blit aligned to a byte. This machine's numbers are the screen's
-  resolution (GalaScreenInfo, the desktop's the same), 96 dpi, 32 bpp,
-  60 Hz and the panel's millimetres derived from the dpi, as a machine
-  whose monitor reports no size does. A memory DC created from the
+  resolution (GalaScreenInfo, the desktop's the same), the DPI, 32 bpp,
+  60 Hz and the panel's millimetres derived from the DPI, as a machine
+  whose monitor reports no size does -- each as the calling thread is
+  told it ("Display scaling (DPI)": LOGPIXELSX/Y the system DPI, 96 and
+  a screen at 96 DPI's size to a DPI-unaware thread; DESKTOPHORZRES and
+  DESKTOPVERTRES the screen's own). A memory DC created from the
   screen answers what the screen answers -- the caps are the device's,
   not the selected bitmap's -- and a handle that is not a DC answers 0
   for every index, with no error.
@@ -22446,8 +22545,9 @@ as winget runs them:
   winnls.h); user32's SetClassLongPtrW (procedure, background, icons,
   style; another index recorded, ERROR_INVALID_INDEX), CharLowerW,
   GetCursor, IsWindowUnicode (every gala window), CountClipboardFormats,
-  AdjustWindowRectExForDpi and PhysicalToLogicalPoint (96 DPI, no
-  scaling), SetGestureConfig, GetGestureInfo and CloseGestureInfoHandle
+  AdjustWindowRectExForDpi and PhysicalToLogicalPoint (gala's frame is
+  one size on the screen and a window's numbers are its program's:
+  "Display scaling (DPI)"), SetGestureConfig, GetGestureInfo and CloseGestureInfoHandle
   (no touch input: no gesture handle is valid; GetGestureInfo's NULL
   GESTUREINFO is ERROR_INVALID_PARAMETER first),
   SPI_GETMOUSEWHEELROUTING (hybrid); gdi32's GetCurrentPositionEx;
@@ -23675,7 +23775,7 @@ stations and desktops a program creates are refused until stage 3).
   GetSecurityDescriptorSacl.
 - userenv's group policy notifications; netapi32's join and DS role (a
   workgroup workstation).
-- user32: DPI awareness (96 DPI), power registrations, device lists
+- user32: power registrations, device lists
   (empty). winmm: audio and MIDI devices (none). ws2_32:
   GetAddrInfoExW (synchronous) and the name-space provider calls.
   dbghelp: MiniDumpWriteDump refused (recorded).
@@ -25723,7 +25823,11 @@ alone in `winstate/tests.rs`.
     frame changed since the last call (x, y, w, h; w 0: nothing), the
     frame's width and height, its flushes (u64); the area is then
     forgotten. Attaching draws the desktop whole, so the first call
-    gives the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
+    gives the whole frame. `arg`, when not 0, is an event handle
+    (EVENT_MODIFY_STATE) set whenever the frame gets damage from then
+    on, in place of an earlier call's (attaching a presenter forgets
+    it; a handover carries it: "Desktops across a handover"), and when
+    the assistance it reads ends. STATUS_INVALID_DEVICE_STATE unless a Remote
     presenter shows the desktop or remote assistance is under way on it;
   - SESSION_ASSIST (6): remote assistance ("Remote sessions from a
     browser"): `arg` 1 begins it on the desktop the Console presenter
@@ -25797,8 +25901,9 @@ client to the state machine over a socket.
   2.2.1), so they are written out with tests from the specification's
   layouts and FreeRDP's captured bytes; IronRDP's client is the
   interoperability check on the host (and xtask's client).
-- **A service in session 0**, one thread with non-blocking sockets
-  under WSAPoll (`MAX_CONNECTIONS` 16): started as SYSTEM (scenarios:
+- **A service in session 0**, one thread with non-blocking sockets,
+  asleep in WSAWaitForMultipleEvents until a socket's event or a
+  session's damage (`MAX_CONNECTIONS` 16; "Updates" below): started as SYSTEM (scenarios:
   `run=rdpsrv.exe restart=rdpsrv.exe`; registering it with the SCM
   is ROADMAP RS's next step). Its settings are Windows' own:
   `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server`
@@ -25890,14 +25995,35 @@ client to the state machine over a socket.
   Windows does). The connection's end detaches it (None): the session
   is kept, disconnected, its programs running, until its program ends
   and the session is gone.
-- **Updates**: every frame period (33 ms) SESSION_DAMAGE gives the
-  area composed since the last call (the union, so a slow client gets
-  fewer, newer frames; none read while more than 2 MiB wait to be sent)
-  and SESSION_FRAME its pixels, sent as uncompressed bitmap updates
-  (`bitmap.rs`: 64 x 64 tiles, rows bottom-up and padded to four
-  pixels, 32-bit BGRX / 24-bit BGR / 16-bit RGB 5-6-5) as fast-path
-  updates, or slow-path Update PDUs for a client without fast-path
-  output. Refresh Rect sends the areas asked; Suppress Output stops
+- **Updates**: rdpsrv sleeps until something wakes it: a socket's
+  network event (one auto-reset event for all, WSAEventSelect: FD_ACCEPT
+  on the listener, FD_READ and FD_CLOSE on each connection, FD_WRITE
+  while its output waits) or a shown session's damage: SESSION_DAMAGE's
+  Argument is an event the kernel sets whenever the Remote frame (or an
+  assistance's frame) gets damage (`redraw`, under the desktop's lock;
+  the dispatcher's lock comes after a desktop's, never before;
+  attaching a presenter forgets it). Damage is read at most once a
+  frame period (33 ms): SESSION_DAMAGE gives the area composed since
+  the last call (the union, so a slow client gets fewer, newer frames;
+  none read while more than 2 MiB wait to be sent, the client's
+  FD_WRITE then waking the loop again) and SESSION_FRAME its pixels,
+  sent in 64 x 64 tiles (`bitmap.rs`; rows bottom-up and padded to
+  four pixels) as fast-path updates, or slow-path Update PDUs for a
+  client without fast-path output. A tile is **compressed** when the
+  client's Bitmap capability set takes compressed bitmaps
+  (bitmapCompressionFlag, which every client sets) and the result is
+  smaller than the tile uncompressed: RDP 6.0 planar at 32 bits
+  ([MS-RDPEGDI] 2.2.2.5.1: the red, green and blue planes without
+  alpha, each scanline after the first as its difference from the one
+  before, in RDP6_RLE_SEGMENTs), interleaved RLE at 24 and 16 bits
+  ([MS-RDPBCGR] 2.2.9.1.1.3.1.2.4: background runs, colour runs and
+  colour images; never two background runs in a row, whose second the
+  decoder would start with the foreground colour); TS_CD_HEADER first
+  unless the client's General set has NO_BITMAP_COMPRESSION_HDR.
+  Uncompressed tiles are 32-bit BGRX / 24-bit BGR / 16-bit RGB 5-6-5.
+  xtask/rdp_client's loopback test has IronRDP decode every form at
+  32, 24 and 16 bits pixel for pixel (the web client is the same
+  IronRDP). Refresh Rect sends the areas asked; Suppress Output stops
   updates until the client wants them again (the whole desktop then).
 - **Input** (`input.rs`, fast-path and slow-path): keys by scan code
   (SESSION_INPUT with virtual key 0: the kernel maps set 1 scan codes
@@ -25913,18 +26039,25 @@ client to the state machine over a socket.
   NTLM identity, CredSSP's version) or its refusal (the reason and
   status), the client's name, build, size, depth, keyboard layout and
   static channels, the capabilities agreed, the session made or
-  reconnected, the presenter attached, the first frame (its area and
-  bytes), the first input, inputs the desktop does not take, the
-  disconnect and the connection's totals (seconds, frames, bytes,
-  input events); keys are counted, never logged. Standard output and
+  reconnected, the presenter attached, the first frame (its area, its
+  bytes, its bitmap data as sent and uncompressed), the first input,
+  inputs the desktop does not take, the disconnect, the connection's
+  totals (seconds, frames, bytes, input events; the bitmap data as
+  sent and uncompressed, in all and a frame) and what woke the server
+  meanwhile (a session's damage, the network, the time); keys are
+  counted, never logged. The capabilities line names the bitmaps'
+  form (planar or interleaved RLE, with or without TS_CD_HEADER, or
+  uncompressed and why). Standard output and
   `%ProgramData%\gala\rdp\rdpsrv.log`. The kernel's side: the
   `presenter` events (`attach` with presenter `remote`), `logon`
   events (the NTLM check, `"how":"ntlm"`, and LogonUserW's), `net`'s
   tcp accept and close.
-- **Limits**: uncompressed bitmaps only (no planar, interleaved,
-  RemoteFX or the graphics pipeline: a full 800 x 600 frame is about
-  1.9 MB); damage is polled each frame period (no wake-up from the
-  compositor); no desktop resize during a connection
+- **Limits**: bitmap updates only (no RemoteFX, the graphics pipeline
+  or drawing orders; no bulk compression of the PDUs): a photograph's
+  tiles go uncompressed when RLE does not make them smaller; a session
+  being attached (its desktop made by a program just started) is
+  retried each frame period for 10 s, the one wait with no event;
+  no desktop resize during a connection
   (Deactivate-Reactivate, [MS-RDPEDISP]); no virtual channels
   (clipboard, audio, drives, RemoteApp); the pointer's shape is the
   client's default (no Pointer Update PDUs; gala's compositor draws no
@@ -33156,7 +33289,9 @@ its agent, `user/wifi_test`: "The Wi-Fi agent across a handover").
     hands out new surface generations, so a mapper maps it again);
   - the WinEvent hooks and the events waiting for them;
   - the window state shasha shows (`nt::winstate`): the top-level
-    windows bottom to top with their places, flags, titles, icons and
+    windows bottom to top with their places, flags, titles, icons,
+    the DPI each is drawn at and its program's size ("Display scaling
+    (DPI)"; a record without them reads as 0 and the window's size) and
     last client pixels (in the record: a 400 x 300 window is 0.4 MB),
     the active, captured, grabbed and hovered windows, the input queued
     for programs, the listeners, kiosk mode;
@@ -33164,7 +33299,16 @@ its agent, `user/wifi_test`: "The Wi-Fi agent across a handover").
     start menu (by name), the notification area's icons and focus, and
     what showed a session other than the console's (Test or Remote: a
     frame of the same size is attached again; the console's is the next
-    kernel's local presenter, `presenter=` or the screen).
+    kernel's local presenter, `presenter=` or the screen), and the
+    frame's reader's event (SESSION_DAMAGE's, rdpsrv's: by object id,
+    after the rest, 0 for none), given back after the attach and set,
+    so the carried RDP server reads the new frame rather than sleep on
+    an event nothing sets (`a_remote_frames_reader_is_carried_with_its_desktop`,
+    the round trip; logged `desktop: session 1: the frame's reader's
+    event (SESSION_DAMAGE) given back and set`). Under a carried remote
+    assistance the same event is the one the resumed assistance's first
+    frame sets (ASSIST, below, is restored after DESKTOPS;
+    `handover_desk_assist` expects both lines).
   - remote assistance under way (ASSIST, `handover::assist`, beside
     DESKTOPS: an entry per session with who helps, the helper's frame's
     size and the frames shown so far). The frame's pixels are the
@@ -34061,14 +34205,19 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 machinery and serves from the host: `feed::update_feeds`,
 `feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
 `update_installed`, `update_waits`, `update_waits_desktop`, `update_desktop`,
-`update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
+`update_badfile` and `update_cut_1` to `_8`, with `update_installed`'s
+aarch64 twin `arm_update_installed` (release 3 laid out on an aarch64
+disk, BOOTAA64.EFI, aarch64's whole release 4 taken, handed over to and
+switched to, a cold boot of it from the disk alone), and
+`update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
 image a local feed's release, as the downloadable image is, with nothing
 given to the updater but what the image ships: "The update feed").
 Every scenario feed's release carries both machines' trees but the
-installed-disk ones', which carry x86_64's alone (the scenarios are
-x86_64's).
+installed-disk ones', which carry their own machine's alone
+(`target/update/installed/` x86_64's, `installed-aarch64/` aarch64's,
+ARM64 builds of the programs and DLLs).
 
 - **What it trusts**: the root the image ships
   (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
@@ -34087,8 +34236,27 @@ x86_64's).
   `status` prints it.
 - **check**: `tuf::update::update` over the feed and the store (every
   rule in "The update feed": signatures, expiry, rollback, lengths and
-  hashes); a newer release's files of this machine are fetched, each
-  checked before it is kept. Nothing reaches the kernel.
+  hashes); the release's files of this machine the store lacks are
+  fetched, each checked before it is kept. Nothing reaches the kernel.
+  **The machine's own copies first** (`Store::local`): a file the
+  machine holds already is taken from there once it is the signed
+  target byte for byte (length and SHA-256, the same check a fetched
+  file passes), and fetched only when it is not: on an installed disk
+  the running release's directory (`/gala/<release>/` on the boot
+  volume, which the kernel reads for any caller: GalaUpdate
+  UPDATE_RUNNING, the file only at the length the caller expects), else
+  the image's release tree (`C:\gala\release.tar`, the tree the feed
+  published, which `gala setup` installs from: a ustar archive read
+  header by header). A machine running the feed's latest release
+  fetches none of its files on its first check (`update_release_image`:
+  `release 2: 0 of this machine's N files fetched (0 bytes)`), and one
+  taking a newer release fetches only what changed from the release it
+  runs (`update_installed`). Each file's line says why it was fetched
+  (`not held here`, `... holds another file there`) or not (`taken
+  from ...`, `kept already`), and a summary counts each and the bytes
+  fetched. A copy is no way round the checks: one that differs is
+  fetched and checked as any file (host tests in `tuf` and
+  `gala::update`).
 - **apply** (an administrator: GalaUpdate's stage, apply and commit are
   refused, STATUS_PRIVILEGE_NOT_HELD, to anyone else): a check, then
   `boot/gala.manifest` and `boot/kernel` of the machine's tree of the

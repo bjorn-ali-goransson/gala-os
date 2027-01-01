@@ -87,7 +87,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Over-the-air updates",
         status: "building",
-        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine with its desktop open takes the release by a handover by itself, its windows and Command Prompts carried; while a program holds what a handover cannot carry yet (a job object, say), the release stays staged and the installed one runs. Nothing runs the update by itself on a schedule yet.",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own, and only the files it does not hold already: its own release is never downloaded again. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk, on either machine, it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine with its desktop open takes the release by a handover by itself, its windows and Command Prompts carried; while a program holds what a handover cannot carry yet (a job object, say), the release stays staged and the installed one runs. Nothing runs the update by itself on a schedule yet.",
       },
       {
         name: "Secure Boot",
@@ -136,7 +136,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Screen and input",
         path: "kernel/src/display",
         status: "works",
-        what: "The firmware's framebuffer in whatever pixel format and size it comes (32-, 24- and 16-bit pixels, 800x600 to 4K), or a virtio-gpu; a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
+        what: "The firmware's framebuffer in whatever pixel format and size it comes (32-, 24- and 16-bit pixels, 800x600 to 4K), or a virtio-gpu, scaled as Windows would scale it (100 to 200%, chosen from the panel's size, and changed with gala display scale): programs that do not know about scaling are drawn larger, the others draw at the screen's DPI. A PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
       },
       {
         name: "DMA protection (IOMMU)",
@@ -334,7 +334,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Remote desktop",
         path: "user/rdpsrv",
         status: "building",
-        what: "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.",
+        what: "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop (sent compressed, and only when it changes), the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.",
       },
       {
         name: "Sharing with a browser",
@@ -726,7 +726,7 @@ export const planned: Planned[] = [
   },
   {
     name: "A remote desktop",
-    what: "mstsc and the Windows App on Windows, macOS, iOS and Android checked against real Windows (FreeRDP connects already, and their SPNEGO logon is answered), faster and resizable desktops, the clipboard, RemoteApp, sound and drives",
+    what: "mstsc and the Windows App on Windows, macOS, iOS and Android checked against real Windows (FreeRDP connects already, and their SPNEGO logon is answered), resizable desktops, the clipboard, RemoteApp, sound and drives",
   },
   {
     name: "A relay for remote sessions",

@@ -84,6 +84,7 @@ unsafe extern "C" {
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GalaScreenInfo(info: *mut [i32; 8]) -> u32;
+    fn GalaDisplayDpi(info: *mut [u32; 8], set: u32) -> u32;
     fn GalaRecordMissing(name: *const u8, length: usize, what: u32, detail: u64) -> u32;
 }
 
@@ -105,9 +106,71 @@ unsafe extern "system" {
     fn UnmapViewOfFile(at: *const c_void) -> i32;
     fn GetCurrentThreadId() -> u32;
     fn SetLastError(code: u32);
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
 }
 
 type Handle = *mut c_void;
+
+/// The DPI the calling thread is told and the screen's, as user32 has
+/// them (ARCHITECTURE "Display scaling (DPI)"): gdi32 does not import
+/// user32 (nor does Windows'), so it asks the loaded user32 for the
+/// thread's awareness; without one, 96 and the kernel's screen DPI.
+/// Returns (the thread's system DPI or 96, the DPI its coordinates are
+/// in, the screen's).
+pub(crate) fn dpi() -> (i32, i32, i32) {
+    let mut info = [0u32; 8];
+    // SAFETY: our buffer of eight u32.
+    let screen = if unsafe { GalaDisplayDpi(&mut info, 0) } == 0 && info[0] != 0 {
+        info[0] as i32
+    } else {
+        96
+    };
+    let user32: [u16; 11] = {
+        let mut w = [0u16; 11];
+        for (i, b) in b"user32.dll".iter().enumerate() {
+            w[i] = u16::from(*b);
+        }
+        w
+    };
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    // The three exports, looked up once (user32 stays loaded once it is).
+    static FOUND: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+    // SAFETY: plain calls with NUL-terminated names; the exports have
+    // these signatures (winuser.h).
+    unsafe {
+        if FOUND[2].load(Ordering::Acquire) == 0 {
+            let m = GetModuleHandleW(user32.as_ptr());
+            if m.is_null() {
+                return (96, 96, screen);
+            }
+            let names: [&[u8]; 3] = [
+                b"GetDpiForSystem\0",
+                b"GetThreadDpiAwarenessContext\0",
+                b"GetAwarenessFromDpiAwarenessContext\0",
+            ];
+            for (slot, name) in FOUND.iter().zip(names) {
+                slot.store(GetProcAddress(m, name.as_ptr()) as usize, Ordering::Release);
+            }
+        }
+        let [system, thread, awareness] = [0, 1, 2].map(|i| FOUND[i].load(Ordering::Acquire));
+        if system == 0 || thread == 0 || awareness == 0 {
+            return (96, 96, screen);
+        }
+        let (system, thread, awareness) =
+            (system as *const c_void, thread as *const c_void, awareness as *const c_void);
+        let system: extern "system" fn() -> u32 = core::mem::transmute(system);
+        let thread: extern "system" fn() -> isize = core::mem::transmute(thread);
+        let awareness: extern "system" fn(isize) -> i32 = core::mem::transmute(awareness);
+        let logpixels = system() as i32;
+        let coordinates = match awareness(thread()) {
+            2 => screen,
+            1 => logpixels,
+            _ => 96,
+        };
+        (logpixels, coordinates, screen)
+    }
+}
 
 /// The quota of objects of its own a process may hold, over every kind
 /// together (brushes, pens, fonts, bitmaps, regions and memory DCs
@@ -827,7 +890,10 @@ const TEXT_CAPS: i32 = 0x0001 | 0x0002 | 0x0004 | 0x0800 | 0x1000 | 0x2000 | 0x4
 ///   silent").
 /// - This machine's numbers: the resolution, the dpi, the panel's
 ///   millimetres (derived from the dpi, as a machine whose monitor
-///   reports no size does) and the refresh rate.
+///   reports no size does) and the refresh rate, as the calling thread
+///   is told them (`dpi`): LOGPIXELSX/Y the system DPI, 96 and a screen
+///   at 96 DPI's size to a DPI-unaware thread (DESKTOPHORZRES and
+///   DESKTOPVERTRES the screen's own).
 /// - 0 for every index, with no error, when the handle is not a DC.
 ///
 /// Every index a program asks for leaves a `reached` row and an index
@@ -839,37 +905,44 @@ pub extern "system" fn GetDeviceCaps(hdc: Handle, index: i32) -> i32 {
         return 0;
     }
     note_cap(index);
-    let (w, h) = screen();
+    let (pw, ph) = screen();
+    // The thread's view (a DPI-unaware one's screen is 96 DPI's, as
+    // Windows virtualizes it), the physical one for DESKTOPHORZRES.
+    let (logpixels, coordinates, screen_dpi) = dpi();
+    let l = |v: i32| (i64::from(v) * i64::from(coordinates) / i64::from(screen_dpi)) as i32;
+    let (w, h) = (l(pw), l(ph));
     match index {
-        0 => 0x4000,                // DRIVERVERSION
-        2 => 1,                     // TECHNOLOGY: DT_RASDISPLAY
-        4 => (w * 254 + 480) / 960, // HORZSIZE (mm)
-        6 => (h * 254 + 480) / 960, // VERTSIZE
-        8 | 118 => w,               // HORZRES, DESKTOPHORZRES
-        10 | 117 => h,              // VERTRES, DESKTOPVERTRES
-        12 => 32,                   // BITSPIXEL
-        14 => 1,                    // PLANES
-        16 | 18 => -1,              // NUMBRUSHES, NUMPENS: no limit
-        20 | 22 => 0,               // NUMMARKERS, NUMFONTS: not a plotter
-        24 => -1,                   // NUMCOLORS: more than 256
-        26 => 0,                    // PDEVICESIZE
-        28 => 511,                  // CURVECAPS: every curve
-        30 => 254,                  // LINECAPS: every line but a bare pixel
-        32 => 255,                  // POLYGONALCAPS: every polygon
-        34 => TEXT_CAPS,            // TEXTCAPS
-        36 => 1,                    // CLIPCAPS: CP_RECTANGLE
-        38 => RASTER_CAPS,          // RASTERCAPS
-        40 | 42 => 36,              // ASPECTX, ASPECTY: a square pixel
-        44 => 51,                   // ASPECTXY: its diagonal
-        88 | 90 => 96,              // LOGPIXELSX/Y
-        104 => 0,                   // SIZEPALETTE: no palette
-        106 => 20,                  // NUMRESERVED
-        108 => 24,                  // COLORRES
-        110..=115 => 0,             // the printer's page and scaling factor
-        116 => 60,                  // VREFRESH
-        119 => 1,                   // BLTALIGNMENT: a byte
-        120 => 0,                   // SHADEBLENDCAPS: the device blends nothing itself
-        121 => 2,                   // COLORMGMTCAPS: CM_DEVICE_ICM
+        0 => 0x4000,                                           // DRIVERVERSION
+        2 => 1,                                                // TECHNOLOGY: DT_RASDISPLAY
+        4 => (w * 254 + 5 * coordinates) / (10 * coordinates), // HORZSIZE (mm)
+        6 => (h * 254 + 5 * coordinates) / (10 * coordinates), // VERTSIZE
+        8 => w,                                                // HORZRES
+        10 => h,                                               // VERTRES
+        118 => pw,                                             // DESKTOPHORZRES
+        117 => ph,                                             // DESKTOPVERTRES
+        12 => 32,                                              // BITSPIXEL
+        14 => 1,                                               // PLANES
+        16 | 18 => -1,                                         // NUMBRUSHES, NUMPENS: no limit
+        20 | 22 => 0,         // NUMMARKERS, NUMFONTS: not a plotter
+        24 => -1,             // NUMCOLORS: more than 256
+        26 => 0,              // PDEVICESIZE
+        28 => 511,            // CURVECAPS: every curve
+        30 => 254,            // LINECAPS: every line but a bare pixel
+        32 => 255,            // POLYGONALCAPS: every polygon
+        34 => TEXT_CAPS,      // TEXTCAPS
+        36 => 1,              // CLIPCAPS: CP_RECTANGLE
+        38 => RASTER_CAPS,    // RASTERCAPS
+        40 | 42 => 36,        // ASPECTX, ASPECTY: a square pixel
+        44 => 51,             // ASPECTXY: its diagonal
+        88 | 90 => logpixels, // LOGPIXELSX/Y: 96 to an unaware thread
+        104 => 0,             // SIZEPALETTE: no palette
+        106 => 20,            // NUMRESERVED
+        108 => 24,            // COLORRES
+        110..=115 => 0,       // the printer's page and scaling factor
+        116 => 60,            // VREFRESH
+        119 => 1,             // BLTALIGNMENT: a byte
+        120 => 0,             // SHADEBLENDCAPS: the device blends nothing itself
+        121 => 2,             // COLORMGMTCAPS: CM_DEVICE_ICM
         _ => unknown_cap(index),
     }
 }

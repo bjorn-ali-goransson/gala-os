@@ -112,6 +112,11 @@ const GALA_WM_PLACE: u32 = 0x0001_0001;
 /// (its caption button, its taskbar button, Win+Down): user32 keeps
 /// IsIconic.
 const GALA_WM_MINIMIZED: u32 = 0x0001_0002;
+/// The screen's DPI changed (the kernel's GALA_WM_DPICHANGED, to a
+/// per-monitor-aware window): wParam the new DPI, lParam the old.
+const GALA_WM_DPICHANGED: u32 = 0x0001_0013;
+/// WM_DPICHANGED.
+const WM_DPICHANGED: u32 = 0x02e0;
 /// A click activates the top-level window (WA_CLICKACTIVE) on its own
 /// thread, before the click itself is dispatched.
 const GALA_WM_ACTIVATE: u32 = 0x0001_0003;
@@ -270,6 +275,11 @@ pub(crate) struct Window {
     /// (GetWindowDpiHostingBehavior; 0 DPI_HOSTING_BEHAVIOR_DEFAULT, 1
     /// MIXED).
     pub(crate) dpi_hosting: i32,
+    /// The DPI awareness context its thread had when it was made, which
+    /// it keeps for life (GetWindowDpiAwarenessContext): the DPI it is
+    /// drawn at and told (`dpi::dpi_of`), and whether the desktop
+    /// stretches it.
+    pub(crate) dpi_context: isize,
 }
 
 /// WM_NCCALCSIZE.
@@ -354,7 +364,7 @@ fn set_frame(i: usize, custom: Option<(i32, i32)>) {
             2
         } else {
             0
-        };
+        } | crate::dpi::desktop_style(w.dpi_context);
         let _ = GalaWindowCreate(x, y, wd as u32, ht as u32, w.title.as_ptr(), len, &mut id, style);
         if id != 0 && w.visible {
             GalaWindowShow(id, 1);
@@ -727,6 +737,7 @@ pub(crate) const NO_WINDOW: Window = Window {
     help_id: 0,
     printing: false,
     dpi_hosting: 0,
+    dpi_context: -1,
 };
 const NO_MSG: Msg =
     Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt: [0; 2], private: 0 };
@@ -1536,6 +1547,9 @@ pub extern "system" fn CreateWindowExW(
     // The bits Windows adds, drops and recomputes for itself, settled
     // here because gala chooses the frame before WM_NCCREATE.
     let (style, ex_style) = settled_styles(style, ex_style, true);
+    // The thread's DPI awareness, which the window keeps (read before the
+    // window lock: the table has a lock of its own).
+    let context = crate::dpi::thread_context();
     if style & WS_CHILD != 0 {
         return crate::tree::create_child(
             ex_style,
@@ -1600,8 +1614,8 @@ pub extern "system" fn CreateWindowExW(
         // Without a screen the window exists but is never shown, and a
         // message-only one has no place on any.
         if !message {
-            let _ =
-                GalaWindowCreate(x, y, w as u32, h as u32, name, len, &mut id, u32::from(popup));
+            let style = u32::from(popup) | crate::dpi::desktop_style(context);
+            let _ = GalaWindowCreate(x, y, w as u32, h as u32, name, len, &mut id, style);
         }
         (pixels, section, id)
     };
@@ -1675,6 +1689,7 @@ pub extern "system" fn CreateWindowExW(
             extra_len: s.classes[class].window_extra,
             printing: false,
             dpi_hosting: hosting,
+            dpi_context: context,
         };
         if s.windows[i].extra.is_null() {
             s.windows[i].extra_len = 0;
@@ -3714,7 +3729,10 @@ fn pump_posted() {
                     crate::tree::moved_by_desktop(top, lparam);
                 }
                 // Snap: the window's thread moves it (DispatchMessage).
-                if message == GALA_WM_PLACE || message == GALA_WM_MINIMIZED {
+                if message == GALA_WM_PLACE
+                    || message == GALA_WM_MINIMIZED
+                    || message == GALA_WM_DPICHANGED
+                {
                     post_input(thread, message_at(top, message, wparam, lparam));
                     continue;
                 }
@@ -4260,7 +4278,23 @@ pub extern "system" fn DispatchMessageW(msg: *const Msg) -> isize {
         crate::tree::minimize(m.hwnd, m.wparam != 0, false);
         return 0;
     }
+    if m.message == GALA_WM_DPICHANGED {
+        return dpi_changed(m.hwnd, m.wparam as u32, m.lparam as u32);
+    }
     SendMessageW(m.hwnd, m.message, m.wparam, m.lparam)
+}
+
+/// The screen went from `old` to `dpi` DPI under a per-monitor-aware
+/// window: WM_DPICHANGED to it, as Windows sends, with MAKEWPARAM(dpi,
+/// dpi) and the rectangle suggested for the new DPI (its place, its size
+/// scaled), which the program may SetWindowPos to.
+fn dpi_changed(hwnd: Hwnd, dpi: u32, old: u32) -> isize {
+    crate::dpi::screen_changed(dpi);
+    let Some(w) = window(hwnd) else { return 0 };
+    let by = |v: i32| (i64::from(v) * i64::from(dpi) / i64::from(old.max(1))) as i32;
+    let rect = [w.x, w.y, w.x + by(w.w), w.y + by(w.h)];
+    let wparam = (dpi as usize) << 16 | dpi as usize;
+    SendMessageW(hwnd, WM_DPICHANGED, wparam, rect.as_ptr() as isize)
 }
 
 #[unsafe(no_mangle)]
@@ -4326,9 +4360,20 @@ pub extern "system" fn GetDoubleClickTime() -> u32 {
 /// of, and 93, which Windows does not document. Each leaves a ledger
 /// row every run rather than a 0 no caller can tell from a measurement
 /// (ROADMAP OF).
+///
+/// The sizes a theme decides are given at the calling thread's DPI
+/// (`dpi::metric_at`: an aware program's at the system's or the
+/// screen's); the frame's and the screen's are the desktop's as the
+/// thread sees them.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
     note_metric(index);
+    crate::dpi::metric_at(index, crate::dpi::thread_dpi())
+}
+
+/// A metric at 96 DPI (the screen's and the frame's as the calling
+/// thread sees them).
+pub(crate) fn base_metric(index: i32) -> i32 {
     let (screen, work) = crate::monitor::screen();
     match index {
         // The screen, the work area and the monitors.

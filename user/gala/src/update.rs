@@ -10,6 +10,14 @@
 //! the updater trusts: TUF's rollback floor) and `blobs\<SHA-256>` (the
 //! release's files, by content, each kept only once checked against the
 //! signed targets). Nothing refused is written there.
+//!
+//! A file of the release this machine holds already is taken from its
+//! copy, once the copy checks out against the signed targets, rather
+//! than fetched (`DiskStore`'s `Store::local`): the running release's
+//! directory on an installed disk's boot volume (the kernel reads it:
+//! `Files::running`), else the image's release tree (`IMAGE_TREE`, the
+//! tree the feed published, which `gala setup` installs from). A machine
+//! that runs the feed's latest release fetches none of its files.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -26,6 +34,9 @@ pub const STORE: &str = "C:\\ProgramData\\gala\\update";
 pub const SHIPPED_ROOT: &str = "C:\\Windows\\System32\\gala\\update-root.json";
 /// The feed's URL the image ships (one line).
 pub const SHIPPED_FEED: &str = "C:\\Windows\\System32\\gala\\update-feed.txt";
+/// The image's release tree: what the update feed published for this
+/// machine, as a ustar archive (`gala setup` installs from it).
+pub const IMAGE_TREE: &str = "C:\\gala\\release.tar";
 /// A release's signed manifest and kernel, by their paths in the
 /// machine's tree (the targets name them under the machine's directory,
 /// `tuf::arch`).
@@ -52,19 +63,69 @@ pub trait Files {
     fn exists(&mut self, path: &str) -> bool;
     /// Makes `path` and its parents (fine if they are there).
     fn make_dirs(&mut self, path: &str) -> Result<(), String>;
+    /// `len` bytes of `path` from `offset` (fewer at its end).
+    fn read_at(&mut self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let b = self.read(path)?;
+        let from = usize::try_from(offset).ok()?.min(b.len());
+        Some(b[from..(from + len).min(b.len())].to_vec())
+    }
+    /// The running release's file at `tree` (its path in the machine's
+    /// tree) of `length` bytes, where the machine keeps it, and where
+    /// that is (the log's words); None where it keeps none.
+    fn running(&mut self, tree: &str, length: u64) -> Option<(Vec<u8>, String)> {
+        let _ = (tree, length);
+        None
+    }
+}
+
+/// A ustar archive's files: each one's path (`./` left out) and where
+/// its bytes are (offset, size).
+type TarIndex = Vec<(String, u64, u64)>;
+
+/// `path`'s files (a ustar archive), read header by header.
+fn tar_index(files: &mut dyn Files, path: &str) -> Option<TarIndex> {
+    let octal = |f: &[u8]| {
+        f.iter()
+            .take_while(|&&c| c != 0 && c != b' ')
+            .try_fold(0u64, |n, &c| c.is_ascii_digit().then(|| n * 8 + u64::from(c - b'0')))
+    };
+    let text = |f: &[u8]| {
+        let end = f.iter().position(|&c| c == 0).unwrap_or(f.len());
+        String::from_utf8_lossy(&f[..end]).into_owned()
+    };
+    let mut index = Vec::new();
+    let mut at = 0u64;
+    loop {
+        let h = files.read_at(path, at, 512)?;
+        if h.len() < 512 || h.iter().all(|&b| b == 0) {
+            return Some(index);
+        }
+        let size = octal(&h[124..136])?;
+        // A regular file ('0', or NUL in old archives); ustar's prefix
+        // before its name.
+        if h[156] == b'0' || h[156] == 0 {
+            let (name, prefix) = (text(&h[..100]), text(&h[345..500]));
+            let full = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            index.push((full.trim_start_matches("./").to_string(), at + 512, size));
+        }
+        at += 512 + size.div_ceil(512) * 512;
+    }
 }
 
 /// The store in directory `dir`.
 pub struct DiskStore<'a> {
     files: RefCell<&'a mut dyn Files>,
     dir: String,
+    /// The image's release tree's files, once read (None inside: there
+    /// is none, or it is not a tar).
+    tree: RefCell<Option<Option<TarIndex>>>,
 }
 
 impl<'a> DiskStore<'a> {
     pub fn new(files: &'a mut dyn Files, dir: &str) -> Result<DiskStore<'a>, String> {
         let dir = dir.trim_end_matches('\\').to_string();
         files.make_dirs(&format!("{dir}\\blobs"))?;
-        Ok(DiskStore { files: RefCell::new(files), dir })
+        Ok(DiskStore { files: RefCell::new(files), dir, tree: RefCell::new(None) })
     }
 
     fn role_path(&self, role: &str) -> String {
@@ -109,6 +170,24 @@ impl Store for DiskStore<'_> {
     fn put_blob(&mut self, sha256: &[u8; 32], bytes: &[u8]) -> Result<(), String> {
         let path = self.blob_path(sha256);
         self.files.borrow_mut().write(&path, bytes)
+    }
+    /// The running release's directory (an installed disk), else the
+    /// image's release tree; `tuf::update` checks what it gives.
+    fn local(&self, path: &str, length: u64) -> Option<(Vec<u8>, String)> {
+        let mut files = self.files.borrow_mut();
+        if let Some(found) = files.running(path, length) {
+            return Some(found);
+        }
+        let mut tree = self.tree.borrow_mut();
+        let index = tree.get_or_insert_with(|| tar_index(&mut **files, IMAGE_TREE));
+        let &(_, at, size) = index.as_ref()?.iter().find(|(p, _, _)| p == path)?;
+        let from = format!("the image's release tree ({IMAGE_TREE})");
+        if size != length {
+            // Another file: not read (the check refuses it by its length).
+            return Some((Vec::new(), from));
+        }
+        let bytes = files.read_at(IMAGE_TREE, at, usize::try_from(size).ok()?)?;
+        Some((bytes, from))
     }
 }
 
@@ -300,6 +379,72 @@ mod tests {
         assert!(matches!(e, Error::NotFor(_)), "{e}");
         assert!(e.to_string().contains("no files for riscv64"), "{e}");
         assert!(!files.0.keys().any(|k| k.contains("blobs\\")), "{:?}", files.0.keys());
+    }
+
+    /// A ustar archive of `files` (names under `./`, as `tar -C dir .`
+    /// writes them).
+    fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in files {
+            let mut h = [0u8; 512];
+            let name = format!("./{name}");
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            let size = format!("{:011o}\0", data.len());
+            h[124..136].copy_from_slice(size.as_bytes());
+            h[156] = b'0';
+            h[257..263].copy_from_slice(b"ustar\0");
+            out.extend_from_slice(&h);
+            out.extend_from_slice(data);
+            out.resize(out.len().div_ceil(512) * 512, 0);
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn the_images_release_tree_is_taken_not_fetched() {
+        let files = [(MANIFEST, &b"manifest"[..]), (KERNEL, &b"kernel"[..])];
+        let mut f = feed(2, 1, &files, NOW + DAY);
+        let mut disk = Mem::default();
+        // The image's tree: the release's files, and one of its own.
+        let image =
+            tar(&[("EFI/BOOT/BOOTX64.EFI", b"efi"), (MANIFEST, b"manifest"), (KERNEL, b"kernel")]);
+        disk.0.insert(IMAGE_TREE.into(), image);
+        let root = f.0["1.root.json"].clone();
+        let mut fetched = Vec::new();
+        let o = {
+            let mut logged = |e: &tuf::update::Event| fetched.push(format!("{e}"));
+            check(&mut disk, "C:\\store", &mut f, &root, NOW, "x86_64", &mut logged).unwrap()
+        };
+        assert_eq!((o.fetched, o.fetched_bytes, o.local, o.local_bytes), (0, 0, 2, 14));
+        assert!(
+            fetched.iter().any(|l| l
+                == "x86_64/boot/kernel: 6 bytes taken from the image's release tree \
+                    (C:\\gala\\release.tar), checked: not fetched"),
+            "{fetched:?}"
+        );
+        let store = DiskStore::new(&mut disk, "C:\\store").unwrap();
+        assert_eq!(store.release_file(&o, KERNEL).unwrap(), b"kernel");
+        // A tree of another release's kernel: that file is fetched, the
+        // log says why.
+        let mut disk = Mem::default();
+        disk.0.insert(IMAGE_TREE.into(), tar(&[(MANIFEST, b"manifest"), (KERNEL, b"kernel 1")]));
+        let mut lines = Vec::new();
+        let o = check(&mut disk, "C:\\s", &mut f, &root, NOW, "x86_64", &mut |e| {
+            lines.push(format!("{e}"))
+        })
+        .unwrap();
+        assert_eq!((o.fetched, o.local), (1, 1));
+        assert!(
+            lines.iter().any(|l| l.starts_with(
+                "x86_64/boot/kernel: 6 bytes fetched and checked (the image's release tree"
+            )),
+            "{lines:?}"
+        );
+        // No tree: every file is fetched.
+        let mut disk = Mem::default();
+        let o = run(&mut disk, &mut f).unwrap();
+        assert_eq!((o.fetched, o.local), (2, 0));
     }
 
     #[test]

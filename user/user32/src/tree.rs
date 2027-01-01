@@ -332,12 +332,14 @@ pub fn create_child(
     }
     // Before the window lock, as in `window::create_window`.
     let hosting = crate::dpi::thread_hosting();
+    let context = crate::dpi::thread_context();
     let created = with(|s| {
         let class = find_class(s, class)?;
         let i = s.windows.iter().position(|w| !w.used)?;
         s.windows[i] = Window {
             used: true,
             dpi_hosting: hosting,
+            dpi_context: context,
             class,
             proc_: s.classes[class].proc_,
             x,

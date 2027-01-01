@@ -918,17 +918,18 @@ pub fn publish_test_release(files: &Path, feed: &Path, now: i64, every_machine: 
 /// The feeds of the update scenarios on an installed disk (`update_installed`,
 /// `update_waits`, `update_badfile`, `update_cut_<n>`), under `out`, made
 /// at `now` with the test feed keys: `release` is a release directory
-/// holding x86_64's tree alone (`x86_64/`: the scenarios are x86_64's), a
-/// whole release 4 (floor 4) sealed for an installed disk (its manifest,
-/// page lists, list of other files, loaders), as an image of release 3
-/// takes it. Published as a release lacking aarch64's tree, so the
-/// updater takes its files under `x86_64/` (tuf::arch).
+/// holding machine `arch`'s tree alone (`x86_64/`, or `aarch64/` for the
+/// aarch64 twins), a whole release 4 (floor 4) sealed for an installed
+/// disk (its manifest, page lists, list of other files, loaders), as an
+/// image of release 3 takes it. Published as a release lacking the other
+/// machine's tree, so the updater takes its files under `<arch>/`
+/// (tuf::arch).
 ///
 /// - `full`: that release.
 /// - `badfile`: that release with a byte of one of its DLLs changed
 ///   after it was sealed: the feed signs the changed file, so only the
 ///   release's own manifest tells it is not the release's.
-pub fn installed_feeds(out: &Path, release: &Path, now: i64) -> Result {
+pub fn installed_feeds(out: &Path, release: &Path, arch: &str, now: i64) -> Result {
     let _ = fs::remove_dir_all(out);
     let k = keys_from(None)?;
     let feed = |name: &str| out.join("feeds").join(name);
@@ -939,7 +940,7 @@ pub fn installed_feeds(out: &Path, release: &Path, now: i64) -> Result {
     if !copied.is_ok_and(|s| s.success()) {
         return Err(format!("copying {} to {}", release.display(), bad.display()));
     }
-    let dll = bad.join("x86_64/boot/kernel32.dll");
+    let dll = bad.join(arch).join("boot/kernel32.dll");
     let mut bytes = read(&dll)?;
     let at = bytes.len() / 2;
     bytes[at] ^= 1;

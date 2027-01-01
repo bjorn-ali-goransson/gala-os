@@ -1,0 +1,61 @@
+gala's patch to QEMU 11.1.3 (GPL-2.0-or-later, as QEMU), applied by
+`cargo xtask qemu` (QEMU_PATCHES in xtask/src/main.rs). Not upstream.
+
+virtio-gpu's EDID gives the panel's size from the UI (QemuUIInfo's
+width_mm and height_mm) or, without one, a size at 100 dots per inch:
+nothing on the command line sets it, so no test can show the guest a
+high-density panel. This adds the properties `width_mm` and `height_mm`
+(output 0's physical size; 0, the default, keeps QEMU's 100 DPI), which
+the generated EDID then carries in its detailed timing and its
+centimetre fields. gala's DPI scenarios boot a 2560x1600 panel of
+286x179 mm with them (ARCHITECTURE "Display scaling (DPI)").
+
+diff -ru a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -111,8 +111,11 @@
+     g->req_state[idx].refresh_rate = info->refresh_rate;
+     g->req_state[idx].width = info->width;
+     g->req_state[idx].height = info->height;
+-    g->req_state[idx].width_mm = info->width_mm;
+-    g->req_state[idx].height_mm = info->height_mm;
++    /* A panel size given on the command line stays the panel's. */
++    g->req_state[idx].width_mm =
++        info->width_mm || idx ? info->width_mm : g->conf.width_mm;
++    g->req_state[idx].height_mm =
++        info->height_mm || idx ? info->height_mm : g->conf.height_mm;
+ 
+     if (info->width && info->height) {
+         g->enabled_output_bitmask |= (1 << idx);
+@@ -199,6 +202,8 @@
+ 
+     g->req_state[0].width = g->conf.xres;
+     g->req_state[0].height = g->conf.yres;
++    g->req_state[0].width_mm = g->conf.width_mm;
++    g->req_state[0].height_mm = g->conf.height_mm;
+ 
+     for (output_idx = 0, node = g->conf.outputs;
+          node; output_idx++, node = node->next) {
+diff -ru a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -131,6 +131,8 @@
+     uint32_t flags;
+     uint32_t xres;
+     uint32_t yres;
++    uint32_t width_mm;
++    uint32_t height_mm;
+     uint64_t hostmem;
+     VirtIOGPUOutputList *outputs;
+ };
+@@ -176,7 +178,9 @@
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+-    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
++    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
++    DEFINE_PROP_UINT32("width_mm", _state, _conf.width_mm, 0), \
++    DEFINE_PROP_UINT32("height_mm", _state, _conf.height_mm, 0)
+ 
+ typedef struct VGPUDMABuf {
+     QemuDmaBuf *buf;

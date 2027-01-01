@@ -2246,6 +2246,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // of the scenario's own local feed, which brings the whole system,
     // the updater's root and the feed's URL (ReleaseImage).
     ("update_release_image", RELEASE_IMAGE_FEED, ""),
+    // Its release tree, as every downloadable image carries it
+    // (installer_modules): the updater takes its own release's files
+    // from it rather than fetch them.
+    ("update_release_image", "target/install/release.tar", "gala"),
     ("linux_menu", "winhttp.dll", "Windows/System32"),
     ("linux_menu", "ws2_32.dll", "Windows/System32"),
     ("linux_menu", "mswsock.dll", "Windows/System32"),
@@ -4428,6 +4432,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("display_test", "gdi32.dll", "Windows/System32"),
     ("display_test", "setupapi.dll", "Windows/System32"),
     ("display_test", "advapi32.dll", "Windows/System32"),
+    // Display scaling (user/dpi_test): the DPI its awareness is told
+    // (shcore's GetDpiForMonitor), the screen's stretching, and `gala
+    // display scale` (gala.exe writes HKCU through advapi32).
+    ("dpi_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("dpi_test", "ntdll.dll", "Windows/System32"),
+    ("dpi_test", "user32.dll", "Windows/System32"),
+    ("dpi_test", "gdi32.dll", "Windows/System32"),
+    ("dpi_test", "shcore.dll", "Windows/System32"),
+    ("dpi_test", "advapi32.dll", "Windows/System32"),
     // The screen at the size and format the firmware gave (user/screen_test,
     // FB_SHAPES), and the display configuration at that size.
     ("screen_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
@@ -4964,6 +4977,7 @@ const USER_PROGRAMS: &[&str] = &[
     "uisettings_test",
     "display_test",
     "screen_test",
+    "dpi_test",
     "d3dkmt_test",
     "keyedmutex_test",
     "atom_test",
@@ -7803,6 +7817,32 @@ mod event_devices_tests {
 }
 
 #[cfg(test)]
+mod input_counters_tests {
+    use super::*;
+
+    /// A handover or a wake starts another kernel, whose input counters
+    /// are elsewhere: the serial log's last line is the one counted.
+    #[test]
+    fn the_last_kernels_counters_are_counted() {
+        let log = std::env::temp_dir().join(format!("input-counters-{}.log", std::process::id()));
+        fs::write(
+            &log,
+            "[info ] input: bytes read at 0xffffffff809f97d0 (physical 0x1865b7d0; keyboard, \
+             mouse: two u64), mouse packets of 4 bytes\n\
+             [info ] handover: generation 1 (from generation 0)\n\
+             [info ] input: bytes read at 0xffffffff809f97d0 (physical 0x43f97d0; keyboard, \
+             mouse: two u64), mouse packets of 4 bytes\n",
+        )
+        .unwrap();
+        let (rest, kind) = input_counters_line(&log).unwrap();
+        let _ = fs::remove_file(&log);
+        assert_eq!(kind, None);
+        assert_eq!(counters_address(&rest), Some(0x43f97d0));
+        assert_eq!(counters_address("no address"), None);
+    }
+}
+
+#[cfg(test)]
 mod screen_dark_tests {
     use super::*;
 
@@ -8482,6 +8522,9 @@ const UEFI_SCENARIOS: &[&str] = &[
     "virtio_gpu",
     "virtio_gpu_reset",
     "amd_iommu_gpu",
+    "dpi_hidpi",
+    "dpi_normal",
+    "dpi_handover",
     "filezilla",
     "console_window",
     "console_attach",
@@ -8521,7 +8564,28 @@ const GPU_SCENARIOS: &[&str] = &[
     "amd_iommu_gpu",
     "handover_desk_virtio",
     "desktop_sleep_virtio",
+    "dpi_hidpi",
+    "dpi_normal",
+    "dpi_handover",
 ];
+
+/// The panel a GPU_SCENARIOS scenario's virtio-gpu describes, where it
+/// is not QEMU's 1280x800 at its default size: (scenario, its mode, its
+/// size in millimetres in the EDID; the size is gala's QEMU patch
+/// virtio-gpu-panel-size, QEMU_PATCHES). The DPI scenarios' panels: a
+/// 13.3" 2560x1600 laptop panel (227 pixels an inch, 200%) and a 24"
+/// 1920x1080 monitor (92, 100%).
+const GPU_PANELS: &[(&str, Panel)] = &[
+    ("dpi_hidpi", Panel { mode: (2560, 1600), mm: (286, 179) }),
+    ("dpi_handover", Panel { mode: (2560, 1600), mm: (286, 179) }),
+    ("dpi_normal", Panel { mode: (1920, 1080), mm: (531, 299) }),
+];
+
+/// A GPU_PANELS panel: its mode and its size in millimetres.
+struct Panel {
+    mode: (u32, u32),
+    mm: (u32, u32),
+}
 
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
@@ -9169,6 +9233,11 @@ const ARM64_TWINS: &[&str] = &[
     // aarch64's (user/update_test).
     "update_release_image",
     "update_release_image_handover",
+    // An update on an installed aarch64 disk: release 3 laid out on it
+    // (`boot_disk`, BOOTAA64.EFI), aarch64's whole release 4 taken beside
+    // it and handed over to, the loader switched, a cold boot of release
+    // 4 from the disk alone.
+    "update_installed",
     "gui_test",
     "start_menu",
     "desktop_at_boot",
@@ -9873,15 +9942,19 @@ const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658
 /// `usb-net-link-state`: usb-net's CDC-ECM NETWORK_CONNECTION notification
 /// carries the NIC queue's link (`set_link`), which it otherwise always
 /// reported up (`usb_dhcp_link`). Each is dropped when a QEMU release with
-/// a fix is pinned.
+/// a fix is pinned. `virtio-gpu-panel-size`: virtio-gpu's `width_mm` and
+/// `height_mm`, the panel's size its EDID gives (QEMU otherwise says 100
+/// DPI whatever the mode), so the DPI scenarios can show a high-density
+/// panel (`dpi_hidpi`); a feature, kept until QEMU has its own.
 const QEMU_PATCHES: &[(&str, &str)] = &[
     ("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch")),
     ("usb-net-link-state", include_str!("../qemu/usb-net-link-state.patch")),
+    ("virtio-gpu-panel-size", include_str!("../qemu/virtio-gpu-panel-size.patch")),
 ];
 /// The build's name, and its directory under `~/.cache/gala-qemu`: the
 /// version and gala's patch level, so a cache of the unpatched build (CI's
 /// included, whose key carries this) is never taken for the patched one.
-const QEMU_BUILD: &str = "11.1.3-gala2";
+const QEMU_BUILD: &str = "11.1.3-gala3";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
@@ -13469,6 +13542,82 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gui_test: ok",
             "exited with status 0x00000000",
             "display: virtio-gpu 1280x800:",
+        ],
+    },
+    Scenario {
+        // Display scaling on a high-density panel (GPU_PANELS: 2560x1600
+        // at 286 x 179 mm, 227 pixels an inch): gala picks 200%, as
+        // Windows recommends for it, DPI-unaware programs are told 96 and
+        // stretched 2x, per-monitor-aware ones are told 192 and not
+        // stretched, and `gala display scale` changes it live (dpi_test;
+        // DPI_HIDPI_SCREEN). ARCHITECTURE "Display scaling (DPI)".
+        name: "dpi_hidpi",
+        cmdline: "qemu_exit wallpaper=night display=virtio run=dpi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "display: DPI 192 (200%), recommended for the panel",
+            "286x179 mm: 200% (227.3 pixels an inch)",
+            "dpi_test: unaware: 96 DPI, screen 1280x800 of 2560x1600",
+            "dpi_test: system DPI 192 (200%), screen 2560x1600",
+            "dpi_test: painted",
+            "display: DPI 96 (100%, was 192), the user's, set by pid",
+            "1 window(s) stretched anew, 1 per-monitor-aware window(s) told",
+            "dpi_test: changed to 96",
+            "display: DPI 192 (200%, was 96), the recommended, set by pid",
+            "dpi_test: back to 192",
+            "xtask: screen ok",
+            "dpi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // dpi_hidpi across a kernel handover (R9): the user's 100%
+        // (`gala display scale 100`, kept in the registry the handover
+        // carries) is what the next kernel shows at, chosen again once the
+        // carried registry is replayed and before the desktop is adopted
+        // at it (`dpi::choose_with_carried_registry`); the windows come
+        // across at their DPI (DPI_HANDOVER_SCREEN).
+        name: "dpi_handover",
+        cmdline: "qemu_exit wallpaper=night display=virtio handover=1 run=dpi_test.exe \
+                  args=handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "display: DPI 192 (200%), recommended for the panel",
+            "dpi_test: painted",
+            "display: DPI 96 (100%, was 192), the user's, set by pid",
+            "dpi_test: changed to 96",
+            "handover: generation 1 (from generation 0)",
+            "display: the DPI chosen again, with the registry the handover carried",
+            "display: DPI 96 (100%), the user's (HKCU\\Control Panel\\Desktop\\LogPixels 96, \
+             Win8DpiScaling 1)",
+            "dpi_test: after the handover: 96 DPI",
+            "display: DPI 192 (200%, was 96), the recommended, set by pid",
+            "dpi_test: back to 192",
+            "xtask: screen ok",
+            "dpi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same program on a 24" 1920x1080 monitor (92 pixels an
+        // inch): 100%, nothing stretched; `gala display scale 200` then
+        // stretches the unaware window 2x (DPI_NORMAL_SCREEN).
+        name: "dpi_normal",
+        cmdline: "qemu_exit wallpaper=night display=virtio run=dpi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "display: DPI 96 (100%), recommended for the panel",
+            "531x299 mm: 100% (91.8 pixels an inch)",
+            "dpi_test: unaware: 96 DPI, screen 1920x1080 of 1920x1080",
+            "dpi_test: system DPI 96 (100%), screen 1920x1080",
+            "dpi_test: painted",
+            "display: DPI 192 (200%, was 96), the user's, set by pid",
+            "dpi_test: changed to 192",
+            "display: DPI 96 (100%, was 192), the recommended, set by pid",
+            "dpi_test: back to 96",
+            "xtask: screen ok",
+            "dpi_test: ok",
+            "exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -17711,6 +17860,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "open registry key(s) (0 deleted)",
             "handover: generation 1 (from generation 0)",
             "open registry key(s) resumed",
+            // rdpsrv's SESSION_DAMAGE event, carried with the desktop.
+            "desktop: session 1: the frame's reader's event (SESSION_DAMAGE) given back and set",
             "handover: session 1's remote assistance resumed: galatest sees and controls it (1280x800, ",
             "handover_desk_test: messages, timer and held key came across",
             "handover_desk_test: the helper's click after the handover reached the window",
@@ -18058,6 +18209,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 2 verified",
+            // Its own release's files come from its release tree, none
+            // from the feed.
+            "taken from the image's release tree (C:\\gala\\release.tar), checked: not fetched",
+            "release 2: 0 of this machine's ",
             "update_test: image: release 2 runs and is current (the root and feed it ships)",
             "has no files for ",
             "update_test: image: a release lacking this machine is refused, nothing staged",
@@ -18739,7 +18894,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(CredSSP version 6, Negotiate (SPNEGO), NTLM chosen); logged on interactively",
             "session 2 made for galatest: C:\\gala\\rdp_test.exe started",
             "session 2 shown by a remote presenter at 800x600",
+            // IronRDP takes compressed bitmaps without TS_CD_HEADER: the
+            // desktop goes planar where that is smaller.
+            "capabilities: 800x600 at 32 bpp, RDP 6.0 planar bitmaps (where smaller than uncompressed; no TS_CD_HEADER)",
             "first frame sent: (0, 0) 800x600",
+            " uncompressed: ",
+            // Woken by the desktop's damage, not a timer.
+            " for a session's damage, ",
             "logtee: rdp_test.log: rdp_test: started in session 2",
             "logtee: rdp_test.log: rdp_test: window shown, its client area at (100, 100), 400x300, teal",
             "logtee: rdp_test.log: rdp_test: WM_LBUTTONDOWN at (200, 100)",
@@ -18763,6 +18924,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "rdpsrv: listening on port 3389 (network level authentication required; sessions start C:\\Windows\\explorer.exe)",
             "session 2 made for galatest: C:\\Windows\\explorer.exe started",
             "desktop: shown window 'This PC' by explorer.exe",
+            "RDP 6.0 planar bitmaps",
             "first frame sent",
             "xtask: net client: rdp ok",
         ],
@@ -23966,6 +24128,9 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("dpi_hidpi", "dpi_test"),
+    ("dpi_handover", "dpi_test"),
+    ("dpi_normal", "dpi_test"),
     ("fb_rgb565_bios", "screen_test"),
     ("fb_rgb888_bios", "screen_test"),
     ("fb_rgb888_uefi", "screen_test"),
@@ -25535,6 +25700,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("busybox", "child processes (pipelines are child processes)"),
     ("cmd_test", "child processes (one NT process per Linux process)"),
     ("gui_test", "needs a screen (the desktop draws on the framebuffer)"),
+    ("dpi_test", "needs a screen (its check is the stretched pixels) and a child process"),
     ("hook_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("hook_match_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
@@ -27345,7 +27511,7 @@ fn run_vm_once(
         }
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
-        add_gpu(&mut cmd);
+        add_gpu(&mut cmd, iso_scenario(iso));
     }
     if PCI_SCENARIOS.contains(&iso_scenario(iso)) {
         add_pci_test_devices(&mut cmd, iso_scenario(iso));
@@ -31112,6 +31278,127 @@ macro_rules! screen_test_check {
     };
 }
 
+/// dpi_test's screen (ARCHITECTURE "Display scaling (DPI)"), its
+/// DPI-unaware window at (100, 100) in its own numbers with a red square
+/// at client (10, 10) to (30, 30), the per-monitor-aware one at (600,
+/// 100) at 96 DPI's with a blue one: at 200% the red square is 40 pixels
+/// on the screen, from (202 + 20, 266 + 20) (the stretched frame is 2 and
+/// 66 pixels), and the blue one 20, from (1201 + 10, 233 + 10). `d`
+/// goes to 100%, where the red square is (111, 143) to (131, 163); `r`
+/// back; Esc ends.
+const DPI_HIDPI_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dpi_test: painted",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(224, 288, 0xff0000),
+                PixelCheck::At(260, 324, 0xff0000), // only if stretched
+                PixelCheck::At(264, 328, 0xffffff),
+                PixelCheck::At(1212, 244, 0x0000ff),
+                PixelCheck::At(1229, 261, 0x0000ff),
+                PixelCheck::At(1233, 265, 0xffffff), // not stretched
+                PixelCheck::Size(2560, 1600),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey d"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: changed to 96",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(112, 144, 0xff0000),
+                PixelCheck::At(129, 161, 0xff0000),
+                PixelCheck::At(133, 165, 0xffffff),
+                PixelCheck::At(1212, 244, 0x0000ff),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey r"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: back to 192",
+            input: &[],
+            pixels: &[PixelCheck::At(260, 324, 0xff0000), PixelCheck::At(1233, 265, 0xffffff)],
+        },
+        ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+    ],
+};
+
+/// DPI_HIDPI_SCREEN with a kernel handover after the change to 100%
+/// (`dpi_handover`): the windows are as the user's 100% shows them after
+/// it, then `r` goes back to 200% as before.
+const DPI_HANDOVER_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dpi_test: painted",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(260, 324, 0xff0000),
+                PixelCheck::At(1233, 265, 0xffffff),
+                PixelCheck::Size(2560, 1600),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey d"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: after the handover: 96 DPI",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(112, 144, 0xff0000),
+                PixelCheck::At(129, 161, 0xff0000),
+                PixelCheck::At(133, 165, 0xffffff),
+                PixelCheck::At(1212, 244, 0x0000ff),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey r"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: back to 192",
+            input: &[],
+            pixels: &[PixelCheck::At(260, 324, 0xff0000), PixelCheck::At(1233, 265, 0xffffff)],
+        },
+        ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+    ],
+};
+
+/// dpi_test's screen at 100% (the same windows, the aware one at (600,
+/// 100)): nothing stretched, then at 200% (`d`) the red square stretched
+/// as on DPI_HIDPI_SCREEN, the blue one as it was.
+const DPI_NORMAL_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dpi_test: painted",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(112, 144, 0xff0000),
+                PixelCheck::At(129, 161, 0xff0000),
+                PixelCheck::At(133, 165, 0xffffff),
+                PixelCheck::At(612, 144, 0x0000ff),
+                PixelCheck::At(629, 161, 0x0000ff),
+                PixelCheck::At(633, 165, 0xffffff),
+                PixelCheck::Size(1920, 1080),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey d"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: changed to 192",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(224, 288, 0xff0000),
+                PixelCheck::At(260, 324, 0xff0000),
+                PixelCheck::At(612, 144, 0x0000ff),
+                PixelCheck::At(633, 165, 0xffffff),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey r"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: back to 96",
+            input: &[],
+            pixels: &[PixelCheck::At(133, 165, 0xffffff), PixelCheck::At(112, 144, 0xff0000)],
+        },
+        ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+    ],
+};
+
 const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
     marker: "gui_test: painted",
     steps: &[
@@ -31815,6 +32102,9 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // the scanout, so the pixels got there by TRANSFER_TO_HOST_2D and
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
+    ("dpi_hidpi", DPI_HIDPI_SCREEN),
+    ("dpi_handover", DPI_HANDOVER_SCREEN),
+    ("dpi_normal", DPI_NORMAL_SCREEN),
     ("screen_test", screen_test_check!(1280, 800)),
     ("fb_rgb565_bios", screen_test_check!(1024, 768)),
     ("fb_rgb888_bios", screen_test_check!(1024, 768)),
@@ -32560,6 +32850,9 @@ struct InputPace {
     /// The counters when this check began (a resumed snapshot's are not
     /// 0), plus what this check has sent since.
     want: (u64, u64),
+    /// `want` when the guest had last read everything: what was sent
+    /// beyond it is still to be read.
+    taken: (u64, u64),
     /// The buttons QEMU's monitor last set (`mouse_button` with the same
     /// state queues nothing).
     buttons: u8,
@@ -32569,6 +32862,33 @@ struct InputPace {
 /// VM's run time: a give-up only (a guest that stopped reading the
 /// controller).
 const PS2_TAKEN_WAIT: Duration = Duration::from_secs(120);
+
+/// The input thread logs one of these once its devices are set up.
+const INPUT_PS2: &str = "input: bytes read at ";
+const INPUT_VIRTIO: &str = "input: virtio events read at ";
+const INPUT_USB: &str = "input: usb reports read at ";
+
+/// The serial log's last input counters line: what follows its words,
+/// and what it counts (None: PS/2 bytes).
+fn input_counters_line(log: &Path) -> Option<(String, Option<Counted>)> {
+    let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
+    text.lines().rev().find_map(|l| {
+        l.split_once(INPUT_VIRTIO)
+            .map(|(_, r)| (r.to_string(), Some(Counted::VirtioEvents)))
+            .or_else(|| {
+                l.split_once(INPUT_USB).map(|(_, r)| (r.to_string(), Some(Counted::UsbReports)))
+            })
+            .or_else(|| l.split_once(INPUT_PS2).map(|(_, r)| (r.to_string(), None)))
+    })
+}
+
+/// The counters' physical address in such a line's rest.
+fn counters_address(rest: &str) -> Option<u64> {
+    rest.split_once("(physical ")
+        .and_then(|(_, r)| r.split(';').next())
+        .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
+        .filter(|&a| a != 0)
+}
 
 /// What the guest's input counters count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32607,6 +32927,9 @@ impl InputPace {
             thread::sleep(Duration::from_millis(20));
             read = guest_ps2_read(monitor, at, &self.file)?;
         }
+        if read == self.want {
+            self.taken = self.want;
+        }
         if read.0 > self.want.0 || read.1 > self.want.1 {
             return Err(format!(
                 "the guest read more {} than were sent (keyboard {} of {}, mouse {} of {}): \
@@ -32636,57 +32959,64 @@ impl InputPace {
     }
 
     /// The guest's counters' physical address and what they count; the
-    /// first time, also where they stand.
+    /// first time, also where they stand. Each kernel has counters of its
+    /// own: after a handover or a wake from sleep the next kernel logs
+    /// where its are (the serial log's last such line), counting from 0,
+    /// and what was still to be read goes to it.
     fn find(
         &mut self,
         monitor: &mut std::os::unix::net::UnixStream,
         log: &Path,
         clock: &mut vmtime::VmClock,
     ) -> Result<(u64, Counted)> {
-        if let Some(g) = self.guest {
-            return Ok(g);
+        if let Some((at, counted)) = self.guest {
+            let latest = input_counters_line(log).and_then(|(rest, _)| counters_address(&rest));
+            match latest {
+                Some(now) if now != at => {
+                    let pending = (self.want.0 - self.taken.0, self.want.1 - self.taken.1);
+                    eprintln!(
+                        "xtask: screen: the guest's input counters are at {now:#x} now (were \
+                         {at:#x}: another kernel, after a handover or a wake), counting from 0 \
+                         with {} keyboard and {} mouse {} still to be read",
+                        pending.0,
+                        pending.1,
+                        self.unit()
+                    );
+                    self.guest = Some((now, counted));
+                    self.want = pending;
+                    self.taken = (0, 0);
+                    return Ok((now, counted));
+                }
+                _ => return Ok((at, counted)),
+            }
         }
-        // The input thread logs one of these once its devices are set up.
-        const PS2: &str = "input: bytes read at ";
-        const VIRTIO: &str = "input: virtio events read at ";
-        const USB: &str = "input: usb reports read at ";
         let began = ScreenWait::start(clock);
         let (rest, kind) = loop {
-            let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
-            let found = text.lines().rev().find_map(|l| {
-                l.split_once(VIRTIO)
-                    .map(|(_, r)| (r.to_string(), Some(Counted::VirtioEvents)))
-                    .or_else(|| {
-                        l.split_once(USB).map(|(_, r)| (r.to_string(), Some(Counted::UsbReports)))
-                    })
-                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), None)))
-            });
-            if let Some(f) = found {
+            if let Some(f) = input_counters_line(log) {
                 break f;
             }
             if let Some(why) = began.over(clock, SCREEN_STEP_WAIT) {
-                return Err(format!("no {PS2:?}, {VIRTIO:?} or {USB:?} in the serial log {why}"));
+                return Err(format!(
+                    "no {INPUT_PS2:?}, {INPUT_VIRTIO:?} or {INPUT_USB:?} in the serial log {why}"
+                ));
             }
             thread::sleep(Duration::from_millis(100));
         };
-        let at = rest
-            .split_once("(physical ")
-            .and_then(|(_, r)| r.split(';').next())
-            .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
-            .filter(|&a| a != 0)
+        let at = counters_address(&rest)
             .ok_or_else(|| format!("no physical address in the input counters line `{rest}`"))?;
         let counted = match kind {
             Some(k) => k,
             None => Counted::Ps2Bytes(
                 rest.split_once("mouse packets of ")
                     .and_then(|(_, r)| r.split_whitespace().next()?.parse().ok())
-                    .ok_or_else(|| format!("unreadable `{PS2}{rest}`"))?,
+                    .ok_or_else(|| format!("unreadable `{INPUT_PS2}{rest}`"))?,
             ),
         };
         self.guest = Some((at, counted));
         self.file = std::path::absolute(log.with_extension("input-counters"))
             .map_err(|e| format!("{}: {e}", log.display()))?;
         self.want = guest_ps2_read(monitor, at, &self.file)?;
+        self.taken = self.want;
         Ok((at, counted))
     }
 
@@ -34175,8 +34505,10 @@ const UPDATE_ROOT: &str = "target/update/update-root.json";
 /// Where scenario `name`'s update feeds are (those on an installed disk
 /// share theirs: a whole release is large).
 fn update_feed_dir(name: &str) -> PathBuf {
-    if INSTALLED_UPDATE_SCENARIOS.contains(&name) {
-        return root().join("target/update/installed");
+    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario_base(name)) {
+        // Each machine's release 4 (the aarch64 twins').
+        let arch = if twin_base(name).is_some() { "installed-aarch64" } else { "installed" };
+        return root().join("target/update").join(arch);
     }
     root().join("target/update").join(name)
 }
@@ -34189,33 +34521,40 @@ const RELEASE4_FILE: &str = "target/update/release4.txt";
 /// a release's tree (no test programs: a release's size, not an image's)
 /// with the update scenarios' DLLs and programs, signed release 4 (floor 4), its
 /// own command line (`run=update_test.exe args=release4`, what its cold
-/// boot runs) and file (RELEASE4_FILE).
-fn make_installed_feeds() -> Result {
-    static MADE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+/// boot runs) and file (RELEASE4_FILE). Of the machine `aarch64` says:
+/// the aarch64 twins' (`arm_update_installed`) is aarch64's, its
+/// programs and DLLs their ARM64 builds.
+fn make_installed_feeds(aarch64: bool) -> Result {
+    static MADE: std::sync::Mutex<[bool; 2]> = std::sync::Mutex::new([false; 2]);
     let mut made = MADE.lock().map_err(|_| "the installed feeds' lock")?;
-    if *made {
+    if made[usize::from(aarch64)] {
         return Ok(());
     }
-    let out = update_feed_dir("update_installed");
-    // A release directory of x86_64's tree alone (the scenarios are
-    // x86_64's): the feed lists its files under `x86_64/` (tuf::arch).
-    let release_dir = root().join("target/update/release4");
+    let (scenario, arch) =
+        if aarch64 { ("arm_update_installed", "aarch64") } else { ("update_installed", "x86_64") };
+    let out = update_feed_dir(scenario);
+    // A release directory of the machine's tree alone (the scenarios are
+    // that machine's): the feed lists its files under `<arch>/`
+    // (tuf::arch).
+    let release_dir = root().join("target/update").join(format!("release4-{arch}"));
     remove_extracted(&release_dir)?;
-    let tree = release_dir.join("x86_64");
+    let tree = release_dir.join(arch);
     fs::create_dir_all(&tree).map_err(|e| format!("creating {tree:?}: {e}"))?;
     let marker = root().join(RELEASE4_FILE);
     fs::write(&marker, "release 4\n").map_err(|e| format!("{marker:?}: {e}"))?;
     let mut extra: Vec<(&str, &str)> =
-        extra_modules("update_installed").into_iter().filter(|(f, _)| *f != UPDATE_ROOT).collect();
+        extra_modules(scenario).into_iter().filter(|(f, _)| *f != UPDATE_ROOT).collect();
     extra.push((RELEASE4_FILE, "gala"));
     // A release's tree carries no test programs: those the scenarios run.
     extra.push(("user/bin/gala.exe", "gala"));
     extra.push(("user/bin/update_test.exe", "gala"));
     let signing = trust::Signing { release: 4, floor: 4, ..trust::DEFAULT };
     let release = RELEASE.load(std::sync::atomic::Ordering::Relaxed);
+    // aarch64's by its name (`aarch64_image`).
+    let name = if aarch64 { "gala-aarch64-update_release4" } else { "test-update_release4" };
     make_iso_unchecked(
         release,
-        "test-update_release4",
+        name,
         "qemu_exit persist as=admin run=update_test.exe args=release4",
         &extra,
         &signing,
@@ -34225,8 +34564,8 @@ fn make_installed_feeds() -> Result {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs() as i64;
-    feed::installed_feeds(&out, &release_dir, now)?;
-    *made = true;
+    feed::installed_feeds(&out, &release_dir, arch, now)?;
+    made[usize::from(aarch64)] = true;
     Ok(())
 }
 
@@ -34240,8 +34579,8 @@ fn make_installed_feeds() -> Result {
 fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) -> Result {
     let scenario = image_scenario(name);
     let out = update_feed_dir(scenario);
-    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario) {
-        make_installed_feeds()?;
+    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario_base(scenario)) {
+        make_installed_feeds(aarch64)?;
     } else {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -34595,8 +34934,14 @@ fn add_pci_test_devices(cmd: &mut Command, scenario: &str) {
 
 /// A virtio-gpu (modern virtio-pci) as the only display, at 1280 x 800
 /// (its preferred mode, which GET_DISPLAY_INFO and the EDID report).
-fn add_gpu(cmd: &mut Command) {
-    cmd.args(["-vga", "none", "-device", "virtio-gpu-pci,xres=1280,yres=800,edid=on"]);
+fn add_gpu(cmd: &mut Command, scenario: &str) {
+    let device = match GPU_PANELS.iter().find(|p| p.0 == scenario) {
+        Some((_, Panel { mode: (w, h), mm: (wmm, hmm) })) => {
+            format!("virtio-gpu-pci,xres={w},yres={h},width_mm={wmm},height_mm={hmm},edid=on")
+        }
+        None => "virtio-gpu-pci,xres=1280,yres=800,edid=on".to_string(),
+    };
+    cmd.args(["-vga", "none", "-device", &device]);
 }
 
 /// A virtio-blk disk backed by the raw image `path`.
@@ -35030,6 +35375,9 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
             "manifest: release 3 verified",
             "releases: at boot: the loader boots release 3 from /EFI/BOOT, release 3 from \
              /boot/limine; release directories: /gala/3; release 3 booted",
+            // Release 4's files that release 3 has too come from its
+            // directory on the disk, not the feed.
+            "taken from the running release's directory on the boot volume, checked: not fetched",
             "update: release 4 staged by pid ",
             "update: release 4: /boot/limine/disk/gala.others written in /gala/4 (1 of ",
             "asked for the handover to release 4",
@@ -37416,7 +37764,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         });
         made.map_err(|e| format!("cannot write {}: {e}", at.display()))?;
     }
-    if MADE_BOOT_DISKS.contains(&name) || INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+    if MADE_BOOT_DISKS.contains(&name) || INSTALLED_UPDATE_SCENARIOS.contains(&scenario_base(name))
+    {
         boot_disk(iso, &path, d.size)?;
     }
     if let Some(((_, lay_out, _), aarch64)) = file_disk(name) {
@@ -37580,7 +37929,7 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
     // R8: earlier boots of another release (its own image, signed so).
     let earlier = match trust::EARLIER_SIGNING.iter().find(|(n, _)| *n == name) {
         // Those of an update on an installed disk run from the disk too.
-        None if EARLIER_FROM_DISK.contains(&name) => None,
+        None if EARLIER_FROM_DISK.contains(&scenario_base(name)) => None,
         // A disk-boot scenario's earlier boots run from a CD: an image of
         // their own name (`earlier-<name>`), which gets one.
         None if boots_from_disk(name) => {

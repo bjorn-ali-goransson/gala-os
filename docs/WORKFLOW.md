@@ -1979,7 +1979,7 @@ ARM64 host); about 4 s to the kernel, most of it the firmware.
 
 xtask runs a pinned QEMU (`QEMU_VERSION` in xtask, 11.1.3) with gala's
 patches (`QEMU_PATCHES`, the files in `xtask/qemu/`), built by `cargo
-xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>` (`11.1.3-gala2`:
+xtask qemu` into `~/.cache/gala-qemu/<QEMU_BUILD>` (`11.1.3-gala3`:
 downloaded from download.qemu.org, SHA-256 checked, patched,
 `x86_64-softmmu` and `aarch64-softmmu` with user networking; a prefix
 with only the first is built again, and CI's cache key names both).
@@ -1990,8 +1990,12 @@ with only the first is built again, and CI's cache key names both).
   patches: `aio-main-loop-wakeup` fixes the lost main-loop wakeup
   below (ROADMAP AR); `usb-net-link-state` makes `usb-net`'s CDC-ECM
   NETWORK_CONNECTION notification carry the link `set_link` gives its
-  NIC (it otherwise says "connected" on every poll; `usb_dhcp_link`).
-  Each goes when a QEMU release with a fix is pinned.
+  NIC (it otherwise says "connected" on every poll; `usb_dhcp_link`);
+  `virtio-gpu-panel-size` gives virtio-gpu the properties `width_mm`
+  and `height_mm`, the panel size its EDID carries (QEMU otherwise
+  derives one at 100 DPI from the mode, so no guest could see a
+  high-density panel: `dpi_hidpi`). The first two go when a QEMU
+  release with a fix is pinned, the third when QEMU has such a property.
 
 - `XTASK_QEMU=<path>` overrides it; without either, xtask uses
   `qemu-system-x86_64` from PATH and says so once. Every run prints which
@@ -6587,7 +6591,10 @@ command line).
   load). So the kernel counts the bytes its input thread reads from each device
   and logs where (`input: bytes read at <address> (physical <address>;
   ...)`); xtask reads them with the monitor's `pmemsave` at the
-  physical address and sends each command only when the guest has
+  physical address (the serial log's last such line: a handover or a
+  wake starts another kernel, whose counters are elsewhere and start
+  at 0, and what was still to be read is counted there, `xtask:
+  screen: the guest's input counters are at ... now`) and sends each command only when the guest has
   read every byte QEMU queued before it (`ps2_bytes` knows what each
   command queues: packets of at most 127 per axis, one per change of
   the buttons, a byte per key press and release, two with E0). A guest
