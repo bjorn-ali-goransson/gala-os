@@ -155,10 +155,22 @@ pub mod tag {
     /// (nt::mitigation). REQUIRED, written only when one has: a reader
     /// that skipped it would let a program do what it gave up.
     pub const POLICIES: u32 = 41;
+    // The registry (ROADMAP R9 "Next" 1 and 2; `handover::registry` has
+    // their formats). REQUIRED, written only when there is such state.
+    /// What the next kernel's boot would not make again of the registry:
+    /// the volatile keys, and without a change log (`persist`) every key
+    /// made or changed since boot and the boot keys deleted.
+    pub const REGISTRY: u32 = 42;
+    /// The key objects programs hold (by their keys' full names), with
+    /// their change notifications and the requests waiting on them.
+    pub const REGISTRY_KEYS: u32 = 43;
+    /// The window stations' clipboards anyone used, by their stations'
+    /// names (`handover::clipboard`).
+    pub const CLIPBOARDS: u32 = 44;
     // Desktops (ROADMAP R9 "Next" 2, RS B5; `handover::desktop` has their
     // formats). REQUIRED, written only when a session has a desktop with
     // windows, a window station or desktop object is carried, or a
-    // process is connected to one. 42 to 47 are left to the release
+    // process is connected to one. 45 to 47 are left to the release
     // sections next to RELEASE.
     /// Each session's window state: the window registry, the WinEvent
     /// hooks, the window state shasha shows (windows and their last
@@ -171,6 +183,12 @@ pub mod tag {
     /// Console sessions (conhost's: output not taken, keys, the line
     /// being typed, modes, the processes in each).
     pub const CONSOLE_SESSIONS: u32 = 51;
+    /// A sleep's (ARCHITECTURE "Sleep (S3)"): the waking stub's page
+    /// below 1 MiB, the PCI functions' headers and the display's mode as
+    /// they were, which the woken kernel restores. REQUIRED, written only
+    /// for a sleep: a reader that skipped it would find the devices as
+    /// the wake left them.
+    pub const SLEEP: u32 = 52;
 }
 
 /// What a kept physical range is (KEPT section).

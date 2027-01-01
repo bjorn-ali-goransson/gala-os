@@ -27,10 +27,17 @@
 //!   which SetWindowPos takes; the unaware window is stretched by the new
 //!   scale. On `r` it goes back to the recommended scale, with another
 //!   WM_DPICHANGED; Esc ends.
+//! - With `handover` on its command line (gala's own, `dpi_handover`:
+//!   nothing of Windows to compare with), once the scale changed it asks
+//!   for a kernel handover (GalaRequestHandover, GalaHandoverPause says
+//!   when it came) and checks the user's choice came across: the
+//!   effective DPI is still the one chosen, the aware window's too, and
+//!   no WM_DPICHANGED came for it. Then `r` and Esc as above.
 //!
 //! Prints `dpi_test: unaware ...`, `dpi_test: system DPI <dpi>
 //! (<percent>%), screen <w>x<h>`, `dpi_test: painted`, then `dpi_test:
-//! changed to <dpi>`, `dpi_test: back to <dpi>` and `dpi_test: ok`, or
+//! changed to <dpi>`, (`dpi_test: after the handover: <dpi> DPI`),
+//! `dpi_test: back to <dpi>` and `dpi_test: ok`, or
 //! `dpi_test: check N got X (line L)` and exits with N.
 
 #![no_std]
@@ -163,6 +170,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
     fn Sleep(ms: u32);
+    fn GetCommandLineW() -> *const u16;
     fn CloseHandle(h: Handle) -> i32;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
@@ -263,6 +271,8 @@ static SYSTEM: AtomicU32 = AtomicU32::new(96);
 static OTHER: AtomicU32 = AtomicU32::new(96);
 static UNAWARE: AtomicUsize = AtomicUsize::new(0);
 static AWARE: AtomicUsize = AtomicUsize::new(0);
+/// `handover` asked (1), and the handover done and checked (2).
+static HANDOVER: AtomicU32 = AtomicU32::new(0);
 
 #[track_caller]
 fn check(cond: bool, got: i64) -> Result<(), u32> {
@@ -439,6 +449,21 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) 
             out(said);
             out_dec(dpi.into());
             out(b"\r\n");
+            if next == 1 && HANDOVER.load(Ordering::SeqCst) == 1 {
+                // From a thread of its own: this one goes on reading its
+                // messages across it.
+                // SAFETY: a thread of this program's.
+                unsafe {
+                    CreateThread(
+                        core::ptr::null(),
+                        0,
+                        handed_over,
+                        core::ptr::null_mut(),
+                        0,
+                        core::ptr::null_mut(),
+                    )
+                };
+            }
             0
         }
         WM_KEYDOWN if wparam == VK_ESCAPE => {
@@ -463,6 +488,82 @@ extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) 
 }
 
 /// Closes the windows if no Esc came in 180 s.
+/// GalaRequestHandover (gala's test-only service 0x7f5a).
+fn request_handover() -> u32 {
+    let status: u32;
+    // SAFETY: a system call with no arguments; the registers it may
+    // change are declared.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("eax") 0x7f5au32 => status,
+            inout("r10") 0usize => _,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    status
+}
+
+/// GalaHandoverPause (gala's test-only service 0x7f5b): (status, the
+/// kernel's generation).
+fn handover_generation() -> (u32, u64) {
+    let mut info = [0u64; 2];
+    let status: u32;
+    // SAFETY: a system call writing 16 bytes to `info`; the registers it
+    // may change are declared.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("eax") 0x7f5bu32 => status,
+            inout("r10") info.as_mut_ptr() => _,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (status, info[0])
+}
+
+/// `handover`: the handover asked for once the scale changed, then the
+/// user's choice checked across it.
+extern "system" fn handed_over(_: *mut c_void) -> u32 {
+    let st = request_handover();
+    check_later(st == 0, st.into());
+    let mut generation = 0;
+    for _ in 0..1200 {
+        let (st, g) = handover_generation();
+        check_later(st == 0, st.into());
+        generation = g;
+        if g >= 1 {
+            break;
+        }
+        // SAFETY: a plain call.
+        unsafe { Sleep(50) };
+    }
+    check_later(generation >= 1, generation as i64);
+    let chosen = OTHER.load(Ordering::SeqCst);
+    // The screen's DPI as the aware thread is told it, and its window's.
+    let effective = told().map_or(0, |t| t[8] as u32);
+    check_later(effective == chosen, effective.into());
+    // SAFETY: a plain query of our window.
+    let window = unsafe { GetDpiForWindow(AWARE.load(Ordering::SeqCst) as Hwnd) };
+    check_later(window == chosen, window.into());
+    check_later(PHASE.load(Ordering::SeqCst) == 1, PHASE.load(Ordering::SeqCst).into());
+    HANDOVER.store(2, Ordering::SeqCst);
+    out(b"dpi_test: after the handover: ");
+    out_dec(chosen.into());
+    out(b" DPI\r\n");
+    0
+}
+
 extern "system" fn watchdog(_: *mut c_void) -> u32 {
     // SAFETY: plain calls; the window handle is the program's.
     unsafe {
@@ -541,7 +642,25 @@ fn window(class: *const u16, title: &str, x: i32, y: i32, w: i32, h: i32) -> Res
     Ok(hwnd)
 }
 
+/// Whether the command line has `word`.
+fn asked(word: &str) -> bool {
+    // SAFETY: the process's command line, NUL-terminated.
+    let line = unsafe { GetCommandLineW() };
+    let mut n = 0;
+    // SAFETY: within the string, up to its NUL.
+    while unsafe { *line.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: the `n` characters just counted.
+    let text = unsafe { core::slice::from_raw_parts(line, n) };
+    let w: &[u8] = word.as_bytes();
+    text.windows(w.len()).any(|t| t.iter().zip(w).all(|(&c, &b)| c == u16::from(b)))
+}
+
 fn run() -> Result<(), u32> {
+    if asked("handover") {
+        HANDOVER.store(1, Ordering::SeqCst);
+    }
     // Unaware: no manifest, no call.
     // SAFETY: plain queries.
     let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
@@ -669,6 +788,8 @@ fn run() -> Result<(), u32> {
         }
     }
     check(PHASE.load(Ordering::SeqCst) == 2, PHASE.load(Ordering::SeqCst).into())?;
+    let h = HANDOVER.load(Ordering::SeqCst);
+    check(h != 1, h.into())?;
     match FAILED.load(Ordering::SeqCst) {
         0 => Ok(()),
         n => Err(n),

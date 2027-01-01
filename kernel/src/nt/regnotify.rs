@@ -380,6 +380,147 @@ pub fn thread_ended(pid: u64, tid: u64) {
     }
 }
 
+/// A watch as data (a kernel handover, `handover::registry`): objects as
+/// `O` (its key objects, the requests' events and completion routines'
+/// threads).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Carried<O> {
+    pub pid: u64,
+    /// The subordinate key object (NtNotifyChangeMultipleKeys).
+    pub subordinate: Option<O>,
+    pub filter: u32,
+    pub tree: bool,
+    /// A change came while no request waited.
+    pub changed: bool,
+    pub requests: Vec<CarriedRequest<O>>,
+}
+
+/// A waiting request as data.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedRequest<O> {
+    pub pid: u64,
+    pub iosb: u64,
+    pub event: Option<O>,
+    /// The completion routine's thread, routine and arguments.
+    pub apc: Option<(O, u64, [u64; 3])>,
+    /// The thread it ends with (None: REG_NOTIFY_THREAD_AGNOSTIC).
+    pub thread: Option<u64>,
+}
+
+impl<O> Carried<O> {
+    /// The same with every object turned into a `P`.
+    pub fn map<P>(
+        self,
+        mut f: impl FnMut(O) -> Result<P, NtStatus>,
+    ) -> Result<Carried<P>, NtStatus> {
+        let mut requests = Vec::new();
+        for r in self.requests {
+            let event = r.event.map(&mut f).transpose()?;
+            let apc = match r.apc {
+                Some((t, routine, args)) => Some((f(t)?, routine, args)),
+                None => None,
+            };
+            let thread = r.thread;
+            let (pid, iosb) = (r.pid, r.iosb);
+            requests
+                .try_push(CarriedRequest { pid, iosb, event, apc, thread })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(Carried {
+            pid: self.pid,
+            subordinate: self.subordinate.map(&mut f).transpose()?,
+            filter: self.filter,
+            tree: self.tree,
+            changed: self.changed,
+            requests,
+        })
+    }
+}
+
+/// The watch of the key object `owner` as data (None: it has none); Err
+/// with the reason when it cannot be carried: a synchronous request
+/// (its thread waits in NtNotifyChangeKey, which is not made again).
+pub fn carry(owner: usize) -> Result<Option<Carried<ObjectRef>>, &'static str> {
+    let watch = WATCHES.lock().iter().find(|w| w.owner == owner).cloned();
+    let Some(w) = watch else { return Ok(None) };
+    let s = w.state.lock();
+    if s.pending.iter().any(|r| r.done.is_some()) {
+        return Err("a synchronous registry change notification waiting");
+    }
+    let mut requests = Vec::new();
+    requests.try_reserve(s.pending.len()).map_err(|_| "out of memory")?;
+    for r in &s.pending {
+        let apc = r.apc.as_ref().map(|(t, a)| (t.clone(), a.routine, a.args));
+        let _ = requests.try_push(CarriedRequest {
+            pid: r.process.id,
+            iosb: r.iosb,
+            event: r.event.clone(),
+            apc,
+            thread: r.thread,
+        });
+    }
+    Ok(Some(Carried {
+        pid: w.pid,
+        subordinate: w._subordinate.clone(),
+        filter: w.filter,
+        tree: w.tree,
+        changed: s.changed,
+        requests,
+    }))
+}
+
+/// A carried watch given back to the key object `owner` (key `key`; the
+/// subordinate's with it), each request with its APC's slot reserved
+/// again and its process found by `process`.
+pub fn adopt(
+    owner: usize,
+    key: KeyId,
+    subordinate: Option<(ObjectRef, KeyId)>,
+    c: Carried<ObjectRef>,
+    process: impl Fn(u64) -> Option<KArc<Process>>,
+) -> Result<(), NtStatus> {
+    let mut pending = Vec::new();
+    for r in c.requests {
+        let p = process(r.pid).ok_or(NtStatus::INVALID_CID)?;
+        let apc = r.apc.map(|(t, routine, args)| (t, UserApc::carried(routine, args, false)));
+        let request = Request {
+            process: p,
+            iosb: r.iosb,
+            event: r.event,
+            apc,
+            done: None,
+            thread: r.thread,
+            reserved: None,
+        };
+        pending.try_push(request.reserve()?).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
+    let (sub_object, sub_key) = match subordinate {
+        Some((o, k)) => (Some(o), Some(k)),
+        None => (None, None),
+    };
+    let w = Watch {
+        owner,
+        pid: c.pid,
+        keys: [Some(key), sub_key],
+        filter: c.filter,
+        tree: c.tree,
+        _subordinate: sub_object,
+        state: IrqMutex::new(State { pending, changed: c.changed }),
+    };
+    let w = KArc::try_new(w).map_err(|_| NtStatus::NO_MEMORY)?;
+    let mut watches = WATCHES.lock();
+    if watches.try_reserve(1).is_err() {
+        drop(watches);
+        // The watch (and its subordinate key object) goes outside the
+        // lock, as in `cleanup`.
+        drop(w);
+        return Err(NtStatus::NO_MEMORY);
+    }
+    let _ = watches.try_push(w);
+    ACTIVE.store(true, Ordering::Release);
+    Ok(())
+}
+
 /// The state dump's lines: each watch, its key, what it watches and who
 /// waits.
 pub fn dump() {

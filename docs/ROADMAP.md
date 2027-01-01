@@ -304,7 +304,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`), taking the files the machine holds already from its own copies (the running release's directory, the image's release tree) so its own release is never downloaded; each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (registry keys) |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold, the clipboard and program-made desktops too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (composition layers, a Linux program's windows) |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -617,7 +617,7 @@ in brackets):
    thread, handle, socket or mapping (the profiler's earlier find:
    `nt::thread::current` scanned every thread on each system call).
 2. Polling where an event would do (the `net` thread's 1 ms poll while a
-   card exists; virtio devices without interrupts: ARCHITECTURE
+   USB adapter is there; virtio devices without interrupts: ARCHITECTURE
    "Known limits").
 3. Fixed sizes that cap throughput or waste memory (TCP buffers: item
    N4; virtqueue slot counts).
@@ -1382,7 +1382,8 @@ desktop can do is reachable from the command line.
 
 **Done so far**:
 - `profile=server` (scenarios `server_profile`,
-  `server_profile_windows`): nothing draws a desktop even with a screen,
+  `server_profile_windows`, `server_profile_screen`): nothing draws a
+  desktop even with a screen (it has the fort and the log below it),
   each session's keeps its windows shown by none, `console=` starts no
   conhost.exe, `gala`'s window commands are not supported.
 - **CLI parity** (scenario `gala_cli`): one kernel entry point,
@@ -9269,7 +9270,7 @@ and an update's floor raised only after the updater's self-check
    the installed release, the old loaders and releases removed (the one
    this boot reads stays until the next cold boot). Where no handover
    can be taken (`handover=0`, or what the desktop holds that a handover
-   cannot carry yet, such as the clipboard's contents: R9 "Next" 2) apply
+   cannot carry yet, such as a window's composition layers: R9 "Next" 2) apply
    stages and says the release waits for a live handover, why, and that
    nothing is switched (`gala system update status`, the hardware
    report's `release:` line, the log). Scenarios `update_installed`
@@ -9278,7 +9279,8 @@ and an update's floor raised only after the updater's self-check
    `virt` from an installed aarch64 disk),
    `update_waits` (staged, waits, cold boot runs release 3),
    `update_waits_desktop` (a boot that takes handovers, its live
-   desktop's clipboard holding text: staged, waits), `update_desktop`
+   desktop holding a window's composition layer: staged, waits),
+   `update_desktop`
    (an installed machine with its desktop on the screen and no test
    options takes release 4 by itself: the boot thread takes the
    updater's request, the new kernel switches the loader and raises the
@@ -9348,24 +9350,30 @@ and processes' connections to them, the screen kept through the pause
 on a framebuffer (`handover_desk`, `handover_desk_upgrade`,
 `handover_desk_downgrade_refused`, `handover_desk_screen`), and console
 windows with what they show, the keys typed and a half-typed line
-(`handover_desk_console`). What cannot be carried makes the
-handover refuse cleanly with the reason.
+(`handover_desk_console`); the registry and the keys programs hold
+(Task Manager's and Explorer's): the registry's volatile keys and,
+without `persist`, its changes since boot, open keys by name (deleted
+ones as deleted), their change notifications with the requests waiting
+and the changes kept (`handover_desk_registry`); every window station's
+clipboard with its formats and bytes, owner, listeners and sequence
+numbers (`handover_desk_clipboard`); window stations and desktops a
+program made, as Chromium's sandbox makes them, with their descriptors,
+the windows on them and the processes and threads set there
+(`handover_desk_altdesk`). What cannot be carried
+makes the handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
 1. Carry what is refused today: threads blocked over 3 s in calls that
    are not restartable (pipe writes on a full pipe, pipe listens); files
    and pipes bound to completion ports and asynchronous pipe requests in
    flight (carry the request: status block, event, port, APC); `gala
-   console attach`'s attachments; jobs; registry keys;
+   console attach`'s attachments; jobs; a synchronous registry change
+   notification waiting (NtNotifyChangeKey's thread is not made again);
    program-made object directories and links; writable file views; a
    handle to the AFD device.
 2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
-   "Refused"), in this order: open registry keys (Task Manager,
-   Explorer) -- what keeps a typical desktop from being carried today;
-   the clipboard; a Linux program's windows (the
-   Wayland server's connections); the Wi-Fi agent's state; window
-   stations and desktops a program made (a sandbox's: Chromium's;
-   `handover_desk_altdesk`) and a
+   "Refused"), in this order: a Linux program's windows (the
+   Wayland server's connections); the Wi-Fi agent's state; a
    window's composition layers (DirectComposition); remote
    assistance under way (`handover_desk_assist`: the helper's frame and
    banner; galaremote's UDP socket and rdpsrv's TCP connection already
@@ -9375,7 +9383,7 @@ handover refuse cleanly with the reason.
    machines take the updater's handover request (only the updater's:
    `syscalls::take_handover_requests`, `update_desktop`). Also neither
    carried nor refused today: byte-range
-   locks, a pipe client's security context, volatile registry keys.
+   locks, a pipe client's security context.
 3. Image pages as frames across a loader change (refused today; the
    layout digest catches a difference only after the point of no
    return, so a newer loader must keep the layout until then).
@@ -9388,7 +9396,7 @@ handover refuse cleanly with the reason.
    update apply`, scenarios `update_handover`, `update_desktop`) is R9's
    first user and its only requester outside test boots; a machine with
    a desktop takes it, and refuses it while a program holds what item 2
-   does not carry yet (registry keys).
+   does not carry yet.
 7. The user-mode half: versioned system images behind an atomic
    pointer, processes restarted one at a time. Done: on an installed
    disk a release's boot files go into a release directory beside the
@@ -11123,7 +11131,8 @@ owner's laptop):
    display scale`), programs told by their awareness, DPI-unaware
    windows stretched, per-monitor-aware ones told WM_DPICHANGED
    (`dpi_hidpi`: a 13.3" 2560x1600 panel at 200%; `dpi_normal`: a 24"
-   1920x1080 monitor at 100%). Left: the shell (taskbar, start menu,
+   1920x1080 monitor at 100%; `dpi_handover`: the user's choice across
+   a kernel handover). Left: the shell (taskbar, start menu,
    the captions of aware windows) drawn at the scale, the frame's
    metrics scaled for aware programs, a settings page in the shell to
    choose the scale (the command line has it), and a UEFI boot's EDID
@@ -11155,22 +11164,44 @@ owner's laptop):
    `_BIF` and `_BST` under GetSystemPowerStatus and
    CallNtPowerInformation(SystemBatteryState) (`power_test` and its
    aarch64 twin, `acpi_battery` and `acpi_power_button` on gala's own
-   SSDT). Next, in this order: (e) the taskbar's battery (the desktop's
-   tray reads `nt::platform::power_status`); (f) the Generic Event
-   Device (ACPI0013) on hardware-reduced machines, its `_CRS`
-   interrupts taken from the GIC and `_EVT` run (aarch64 virt's power
-   button, `system_powerdown` on `arm_` scenarios); (g) the embedded
-   controller (ACPI 6.5 chapter 12: its region, `_GPE` and query
-   methods), which a laptop's battery and lid are behind; (h) the
-   backlight (`_BCL`/`_BCM`/`_BQC`, the display output devices under
-   the graphics adapter); (i) S3, which the lid's default needs:
-   `\_S3`'s sleep types, `_PTS(3)`, the waking vector in the FACS
-   (a real-mode entry that comes back to a 64-bit kernel through
-   the boot path's trampoline), every driver's state saved and its
-   device brought back on `_WAK` (AHCI, xHCI, virtio, the I/O APIC
-   and the local APICs, the HPET), tested on QEMU's S3 (`-global
-   ICH9-LPC.disable_s3=0`, woken through the monitor's
-   `system_wakeup`).
+   SSDT); (e) done: the taskbar's battery icon and its tip, following
+   the power status each second and a Notify at once (ARCHITECTURE
+   "The taskbar's battery icon"; `battery_ui`); (f) done: the Generic
+   Event Device (ACPI0013) on hardware-reduced machines, its `_CRS`'s
+   interrupts taken as GIC SPIs and `_EVT` run, so aarch64 virt's power
+   button shuts the machine down (`arm_power_button`); (g) done: the
+   embedded controller (ACPI 6.5 chapter 12: the ECDT, its region
+   through the protocol, `_REG`, its `_GPE` and `_Qxx` queries), which
+   a laptop's battery and lid are behind, tested on gala's EC SSDT with
+   `ec=sim`, gala's model of an EC's firmware behind its ports
+   (`acpi_ec`, `battery_ui_ec`; ARCHITECTURE "ACPI in the kernel");
+   (h) done: the backlight (`_BCL`/`_BCM`/`_BQC` of the display output
+   device) as Windows offers it, `\\.\LCD`'s IOCTL_VIDEO_*_BRIGHTNESS,
+   with a level for AC power and one for battery and the brightness
+   keys' Notify 0x86/0x87 (`acpi_backlight`; the answer's policy byte and
+   the levels' order are gala's reading of the documentation, to be
+   checked on Windows); (i) done on x86-64: sleep (S3) as a kernel
+   handover to this kernel's own file entered through the firmware
+   (ARCHITECTURE "ACPI in the kernel", Sleep): the lid's close, the
+   sleep button and SetSuspendState (NtInitiatePowerAction) ask it;
+   `\_TTS(3)`, each driver in use asked whether it comes back (the ones
+   the woken kernel sets up afresh do; any other refuses the sleep with
+   its reason), PBT_APMSUSPEND, the programs carried, `\_PTS(3)`, the
+   waking vector and SLP_EN; after the wake the real-mode entry back to
+   the 64-bit kernel through the handover's trampoline, every CPU
+   started again from the MADT, the PCI headers, the standard VGA's
+   mode and q35's ECAM window set again, the clock moved on by the
+   sleep, `\_WAK(3)`, `\_TTS(0)` and PBT_APMRESUMEAUTOMATIC
+   (`acpi_sleep`, `shutdown_sleep`, `shutdown_sleep_refused`,
+   `handover_net_sleep`, `desktop_sleep`; q35 with `-global
+   ICH9-LPC.disable_s3=0`, woken by the monitor's `system_wakeup`,
+   under SeaBIOS and OVMF). Next: the wake sources armed (`_PRW`,
+   `_PSW`, the GPEs' wake enables: today only the host's
+   `system_wakeup` wakes the machine), PBT_APMRESUMESUSPEND once a
+   person is at the machine again, a record on disk of a wake that
+   fails past the serial port's lines, aarch64's PSCI SYSTEM_SUSPEND
+   (refused today, logged), and the owner's laptop (step 6), whose
+   firmware and devices QEMU's do not stand for.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
 
@@ -11629,15 +11660,15 @@ Each entry: what, why it matters, the structural fix, the owning item.
   when all are inherited; a detached one gets NULL, one with a new hidden
   console that console's where its own would be NULL. Fix: the rule in
   `gala_create_process`, with the flags kernel32 already has.
-- **A laptop's battery and lid answer with errors** (open, HW step 5):
-  their `_BST`, `_PSR` and `_LID` read the embedded controller's
-  operation region, which gala refuses (no EC driver), so on such a
-  machine the battery is skipped with a logged AML error and
-  GetSystemPowerStatus says AC, no battery. QEMU's machines have no EC,
-  so the scenarios do not meet it. Fix: the EC (step 5 (g)).
-- **aarch64 virt's power button does nothing** (open, HW step 5): its
-  press is a Generic Event Device interrupt (ACPI0013) that gala does
-  not take. Fix: step 5 (f).
+- **Only the host wakes a sleeping machine** (open, HW step 5 (i)):
+  gala sleeps (S3) and wakes, but arms no wake source (`_PRW`, `_PSW`,
+  the GPEs' wake enables), so on real hardware the power button alone
+  may wake it, as the firmware has it; QEMU is woken by the monitor's
+  `system_wakeup`. Fix: step 5 (i)'s next item.
+- **The embedded controller is tested on a model, not a machine's**
+  (open, HW step 5): QEMU has no EC, so gala's EC driver has only met
+  gala's own model of one (`ec=sim`); a laptop's EC, with its own
+  timing and queries, is first met on the owner's laptop (step 6).
 - **A zero NtDelayExecution never says it did not yield** (open): on
   Windows a zero delay (or NtYieldExecution) with no other thread ready
   returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the
@@ -12118,9 +12149,10 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   on resume; programs told as on Windows (power broadcasts). What a
   handover refuses, hibernation refuses with the same reason (R9's and
   SN's list). It also gives CS a fallback: on a fatal error, try to
-  hibernate before restarting. Sleep (suspend to RAM) is apart and
-  harder: ACPI sleep states and drivers that save and restore device
-  state.
+  hibernate before restarting. Sleep (suspend to RAM, HW step 5 (i))
+  already works this way, the handover entered through the firmware's
+  waking vector; hibernation adds the image on disk and the resume at
+  boot.
 - **Updates that change data layouts, in place**: migrations, as a
   database has for its schema, for the two paths that cannot change a
   layout today. R9's handover needs none (the new kernel rebuilds its

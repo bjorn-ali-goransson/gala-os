@@ -225,6 +225,7 @@ const DEMO_END: &str = "micro: demo: the round is over";
 
 /// What a person must see in a round, one after the other.
 const DEMO_SHOWS: &[&str] = &[
+    "the Saudi operating system", // the fort
     "Next: Microsoft Edit",
     "This file was in flash.",
     "program.",

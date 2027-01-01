@@ -400,8 +400,24 @@ pub struct Smbios {
     pub table: &'static [u8],
 }
 
-/// The firmware's tables (NtQuerySystemInformation's
-/// SystemFirmwareTableInformation, kernel32's GetSystemFirmwareTable).
+/// The panel's backlight (ACPI's display output device with `_BCL`):
+/// its levels in percent, ascending; the levels for AC power and for
+/// battery; the level now.
+#[derive(Clone, Copy, Debug)]
+pub struct Backlight {
+    pub levels: [u8; 101],
+    pub count: usize,
+    pub ac: u8,
+    pub dc: u8,
+    pub now: u8,
+}
+
+impl Backlight {
+    pub fn levels(&self) -> &[u8] {
+        &self.levels[..self.count.min(self.levels.len())]
+    }
+}
+
 /// The machine's power source and batteries, as NtPowerInformation's
 /// SystemBatteryState gives them (capacities in mWh, rates in mW): the
 /// default is a machine on AC power with no battery.
@@ -465,9 +481,29 @@ pub trait Firmware {
     fn power_off() -> &'static str {
         "this platform has no machine of its own to turn off"
     }
+    /// Asks the machine to sleep (S3) for `cause`; Err(why) when it cannot
+    /// be asked (none by default). The sleep happens later, or is refused
+    /// (`nt::power::sleep_refused`).
+    fn request_sleep(_cause: &'static str) -> Result<(), &'static str> {
+        Err("this platform has no machine of its own to put to sleep")
+    }
     /// The power source and batteries now (the default: AC, none).
     fn power_status() -> PowerStatus {
         PowerStatus::default()
+    }
+    /// The power status last read, without reading the batteries again
+    /// (the taskbar's icon each second; `power_status` reads them).
+    fn power_status_known() -> PowerStatus {
+        Self::power_status()
+    }
+    /// The panel's backlight; None without one (the default).
+    fn backlight() -> Option<Backlight> {
+        None
+    }
+    /// Sets the panel's AC and battery levels (`policy` bit 0 AC, bit 1
+    /// battery), or reads its level again (`read`).
+    fn set_backlight(_policy: u8, _ac: u8, _dc: u8, _read: bool) -> Result<(), &'static str> {
+        Err("this platform has no panel")
     }
     /// Whether the firmware's variables (UEFI's runtime services) can be
     /// read and written. None by default: a BIOS machine, gala-um and the
@@ -986,8 +1022,24 @@ pub fn power_off() -> &'static str {
     <P as Firmware>::power_off()
 }
 #[inline]
+pub fn request_sleep(cause: &'static str) -> Result<(), &'static str> {
+    <P as Firmware>::request_sleep(cause)
+}
+#[inline]
 pub fn power_status() -> PowerStatus {
     <P as Firmware>::power_status()
+}
+#[inline]
+pub fn power_status_known() -> PowerStatus {
+    <P as Firmware>::power_status_known()
+}
+#[inline]
+pub fn backlight() -> Option<Backlight> {
+    <P as Firmware>::backlight()
+}
+#[inline]
+pub fn set_backlight(policy: u8, ac: u8, dc: u8, read: bool) -> Result<(), &'static str> {
+    <P as Firmware>::set_backlight(policy, ac, dc, read)
 }
 #[inline]
 pub fn firmware_variables() -> bool {

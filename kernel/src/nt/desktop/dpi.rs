@@ -106,8 +106,20 @@ fn user_choice() -> Option<u32> {
     }
 }
 
-/// Chooses the screen's DPI and says why (`display: DPI ...`). Once at
-/// boot, after the registry is whole, before the desktop goes live.
+/// After a handover's (or a sleep's) registry changes are replayed, before
+/// the carried desktops are adopted: the boot's `choose` saw only the
+/// registry a boot makes, and a choice `gala display scale` wrote since
+/// the first boot is among what the handover carries (without `persist`
+/// nothing else keeps it). Chosen again from the registry as the
+/// programs left it, and said so.
+pub fn choose_with_carried_registry() {
+    crate::info!("display: the DPI chosen again, with the registry the handover carried");
+    choose();
+}
+
+/// Chooses the screen's DPI and says why (`display: DPI ...`). At boot,
+/// after the registry is whole, before the desktop goes live (and again
+/// after a handover's registry: `choose_with_carried_registry`).
 pub fn choose() {
     let panel = crate::display::panel();
     let rec = match panel {

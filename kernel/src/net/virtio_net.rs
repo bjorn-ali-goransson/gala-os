@@ -3,8 +3,14 @@
 //! buffer starts with the 12-byte `virtio_net_hdr` VERSION_1 gives it
 //! (with `num_buffers`; no offloads negotiated, so it is all zeros on
 //! transmit and ignored on receive).
+//!
+//! Its interrupt (MSI-X entry 0, both queues') wakes the `net` thread,
+//! which has it off while it works (`watch`): one interrupt for a burst
+//! of frames, however long. A card without MSI-X, or on a machine that
+//! lends it no vector, is polled (`interrupts`).
 
 use super::card::{RX_BYTES, RX_FRAMES, TX_BYTES, TX_FRAMES, TX_FULL};
+use crate::arch::msix::Msix;
 use crate::arch::pci::{self, Function};
 use crate::arch::virtio::{InitError, ModernDevice};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -32,7 +38,10 @@ const HEADER: usize = 12;
 /// Header plus the largest Ethernet frame without FCS.
 const SLOT: usize = 2048;
 use super::card::MTU;
-const SLOTS: u16 = 32;
+/// Frames each way at once: the most a queue takes (`Virtqueue`).
+const SLOTS: u16 = 64;
+/// The MSI-X entry both queues signal.
+const ENTRY: u16 = 0;
 
 /// `netreset=<n>`: the device is reset under the driver after the n-th
 /// frame sent (the driver's recovery test; 0: never).
@@ -42,6 +51,11 @@ pub static RESETS: AtomicU64 = AtomicU64::new(0);
 
 pub struct VirtioNet {
     dev: ModernDevice,
+    /// None: polled. After `dev`, whose drop resets the card: it signals
+    /// no more when its entry goes.
+    msix: Option<Msix>,
+    /// A frame found no free transmit slot: the next one is waited for.
+    blocked: bool,
     pub mac: [u8; 6],
     pub at: pci::Address,
     /// Its PCI device id (transitional 0x1000, or modern-only 0x1041).
@@ -83,16 +97,65 @@ impl VirtioNet {
         for (i, byte) in mac.iter_mut().enumerate() {
             *byte = dev.config_u8(i as u16);
         }
-        let mut net = Self { dev, mac, at: function.address, device_id: function.device };
+        let msix = Self::route(&function);
+        let (at, device_id) = (function.address, function.device);
+        let mut net = Self { dev, msix, blocked: false, mac, at, device_id };
         net.setup()?;
         Ok(net)
+    }
+
+    /// The card's interrupt, waking the `net` thread.
+    fn route(function: &Function) -> Option<Msix> {
+        let routed =
+            Msix::new(function).and_then(|mut m| m.route(ENTRY, Some(super::tcp::kick)).map(|_| m));
+        routed
+            .inspect_err(|e| {
+                crate::warn!(
+                    "net: virtio-net at {}: no interrupt ({e:?}); polled every millisecond",
+                    function.address
+                );
+            })
+            .ok()
+    }
+
+    /// The interrupts it took; None: it has none, and must be polled.
+    pub fn interrupts(&self) -> Option<u64> {
+        self.msix.as_ref().map(|m| m.taken(ENTRY))
+    }
+
+    /// Before its owner sleeps (`on`) it is to interrupt for a frame, or
+    /// for a transmit slot if one was missing; while its owner works, not.
+    /// Whether there is something already, which it may not interrupt for.
+    pub fn watch(&mut self, on: bool) -> bool {
+        let slots = self.blocked;
+        self.blocked &= on;
+        let mut waiting = false;
+        for (index, wanted) in [(RX, true), (TX, slots)] {
+            if let Some(q) = self.dev.queue(index).filter(|_| wanted) {
+                q.set_interrupts(on);
+                waiting |= q.has_used();
+            }
+        }
+        waiting
     }
 
     /// The queues, the device started, every receive buffer posted.
     fn setup(&mut self) -> Result<(), InitError> {
         self.dev.setup_queue(RX, SLOTS, SLOT, true)?;
         self.dev.setup_queue(TX, SLOTS, SLOT, false)?;
+        // A queue that refuses its entry leaves the card without its
+        // interrupt: polled.
+        if self.msix.is_some()
+            && let Err(e) = [RX, TX].into_iter().try_for_each(|q| self.dev.route_queue(q, ENTRY))
+        {
+            crate::warn!("net: virtio-net at {}: {e:?}; polled every millisecond", self.at);
+            self.msix = None;
+        }
         self.dev.start();
+        self.watch(false);
+        if let Some(tx) = self.dev.queue(TX) {
+            tx.set_interrupts(false);
+        }
         if let Some(rx) = self.dev.queue(RX) {
             for slot in 0..rx.slots() {
                 rx.post(slot, SLOT);
@@ -171,6 +234,8 @@ impl phy::TxToken for TxToken<'_> {
             TX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
             if RESET_AT.load(Ordering::Relaxed) == n {
                 net.dev.reset_now();
+                // It cannot say so itself.
+                super::tcp::kick();
             }
         } else {
             TX_FULL.fetch_add(1, Ordering::Relaxed);
@@ -200,8 +265,8 @@ impl phy::Device for VirtioNet {
     fn transmit(&mut self, _now: Instant) -> Option<TxToken<'_>> {
         self.recover();
         self.reclaim_tx();
-        self.dev.queue(TX)?.free_slot()?;
-        Some(TxToken(self))
+        self.blocked = self.dev.queue(TX)?.free_slot().is_none();
+        (!self.blocked).then_some(TxToken(self))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

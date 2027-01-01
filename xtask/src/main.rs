@@ -1073,6 +1073,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wifi_cli", "kernel32.dll", "Windows/System32"),
     ("wifi_cli", "wlanapi.dll", "Windows/System32"),
     ("wifi_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("battery_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("battery_ui_ec", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("wifi_ui", "user32.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
@@ -1144,6 +1146,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("shutdown_test", "bcrypt.dll", "Windows/System32"),
     ("shutdown_test", "user32.dll", "Windows/System32"),
     ("shutdown_test", "gdi32.dll", "Windows/System32"),
+    // SetSuspendState (`shutdown_sleep`, `shutdown_sleep_refused`).
+    ("shutdown_test", "powrprof.dll", "Windows/System32"),
     ("power_test", "ntdll.dll", "Windows/System32"),
     ("power_test", "kernel32.dll", "Windows/System32"),
     ("power_test", "powrprof.dll", "Windows/System32"),
@@ -1935,6 +1939,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("handover_net_test", "ntdll.dll", "Windows/System32"),
     ("handover_net_test", "kernel32.dll", "Windows/System32"),
     ("handover_net_test", "ws2_32.dll", "Windows/System32"),
+    // The line `sleep` (`handover_net_sleep`): SetSuspendState, with
+    // SeShutdownPrivilege enabled through advapi32.
+    ("handover_net_test", "powrprof.dll", "Windows/System32"),
+    ("handover_net_test", "advapi32.dll", "Windows/System32"),
+    ("handover_net_test", "secur32.dll", "Windows/System32"),
+    ("handover_net_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("handover_net_test", "bcrypt.dll", "Windows/System32"),
     ("go_hello", "ntdll.dll", "Windows/System32"),
     ("go_hello", "kernel32.dll", "Windows/System32"),
     ("go_hello", "bcryptprimitives.dll", "Windows/System32"),
@@ -7801,6 +7812,32 @@ mod event_devices_tests {
 }
 
 #[cfg(test)]
+mod input_counters_tests {
+    use super::*;
+
+    /// A handover or a wake starts another kernel, whose input counters
+    /// are elsewhere: the serial log's last line is the one counted.
+    #[test]
+    fn the_last_kernels_counters_are_counted() {
+        let log = std::env::temp_dir().join(format!("input-counters-{}.log", std::process::id()));
+        fs::write(
+            &log,
+            "[info ] input: bytes read at 0xffffffff809f97d0 (physical 0x1865b7d0; keyboard, \
+             mouse: two u64), mouse packets of 4 bytes\n\
+             [info ] handover: generation 1 (from generation 0)\n\
+             [info ] input: bytes read at 0xffffffff809f97d0 (physical 0x43f97d0; keyboard, \
+             mouse: two u64), mouse packets of 4 bytes\n",
+        )
+        .unwrap();
+        let (rest, kind) = input_counters_line(&log).unwrap();
+        let _ = fs::remove_file(&log);
+        assert_eq!(kind, None);
+        assert_eq!(counters_address(&rest), Some(0x43f97d0));
+        assert_eq!(counters_address("no address"), None);
+    }
+}
+
+#[cfg(test)]
 mod profile_cli_tests {
     use super::*;
 
@@ -8441,6 +8478,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_desk_assist",
     "update_desktop",
     "server_profile",
+    "server_profile_screen",
     "server_profile_windows",
     "gala_cli",
     "hello",
@@ -8460,6 +8498,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "amd_iommu_gpu",
     "dpi_hidpi",
     "dpi_normal",
+    "dpi_handover",
     "filezilla",
     "console_window",
     "console_attach",
@@ -8475,6 +8514,9 @@ const UEFI_SCENARIOS: &[&str] = &[
     "kiosk_watchdog",
     "cmd_prompt",
     "desktop_at_boot",
+    // S3 under OVMF: its resume to the FACS waking vector, the screen
+    // drawn again after the wake.
+    "desktop_sleep",
     "taskmgr",
     "taskstats",
     "explorer",
@@ -8482,13 +8524,15 @@ const UEFI_SCENARIOS: &[&str] = &[
     "tray_test",
     "d2d1_window",
     "wifi_ui",
+    "battery_ui",
+    "battery_ui_ec",
 ];
 
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
 const GPU_SCENARIOS: &[&str] =
-    &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu", "dpi_hidpi", "dpi_normal"];
+    &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu", "dpi_hidpi", "dpi_normal", "dpi_handover"];
 
 /// The panel a GPU_SCENARIOS scenario's virtio-gpu describes, where it
 /// is not QEMU's 1280x800 at its default size: (scenario, its mode, its
@@ -8498,6 +8542,7 @@ const GPU_SCENARIOS: &[&str] =
 /// 1920x1080 monitor (92, 100%).
 const GPU_PANELS: &[(&str, Panel)] = &[
     ("dpi_hidpi", Panel { mode: (2560, 1600), mm: (286, 179) }),
+    ("dpi_handover", Panel { mode: (2560, 1600), mm: (286, 179) }),
     ("dpi_normal", Panel { mode: (1920, 1080), mm: (531, 299) }),
 ];
 
@@ -8573,6 +8618,9 @@ enum NetClient {
     /// handover_net_test's line protocol across a kernel handover
     /// (`handover_net_client`).
     HandoverNet,
+    /// The same across a sleep (S3) the program asks for: the line
+    /// `sleep` in place of `handover`.
+    SleepNet,
     /// UDP datagrams to the guest's port 7, echoed (`udp_client`), and a
     /// name resolved by the guest through QEMU's DNS (10.0.2.3).
     Udp,
@@ -8644,6 +8692,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
     ("handover_net", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("handover_net_uefi", "handover_net_test: listening on port 7", NetClient::HandoverNet),
+    ("handover_net_sleep", "handover_net_test: listening on port 7", NetClient::SleepNet),
     ("go_http", "go_http: listening on port 7", NetClient::Http(GO_HTTP_PAGE)),
     ("net_reset", "go_http: listening on port 7", NetClient::Http(GO_HTTP_PAGE)),
     ("nginx", "using the \"select\" event method", NetClient::Nginx),
@@ -8876,6 +8925,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
     "arm_sched",
     "arm_fault_ud",
     "arm_fault_pagefault",
+    "arm_power_button",
 ];
 
 /// x64 scenarios that also run on the aarch64 kernel, as `arm_<name>`
@@ -10094,6 +10144,18 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
     }
+    if S3_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-global", "ICH9-LPC.disable_s3=0"]);
+    }
+    if NO_S3_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-global", "ICH9-LPC.disable_s3=1"]);
+    }
+    if EC_SCENARIOS.contains(&iso_scenario(iso)) {
+        for table in [EC_SSDT, EC_ECDT] {
+            cmd.arg("-acpitable").arg(format!("file={}", root().join(table).display()));
+        }
+        cmd.args(["-device", "pc-testdev"]);
+    }
     // A framebuffer of its own shape: the display device in place of
     // q35's `-vga std` (FB_SHAPES).
     if let Some(shape) = fb_shape(iso_scenario(iso)) {
@@ -10224,6 +10286,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "; 0 errors; ",
             "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
             "boot: stopping after boot phase acpi (stop_after)",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (f): aarch64 virt's power button, a
+        // hardware-reduced machine's: QEMU's system_powerdown (sent when
+        // power_test waits, LINK_STEPS) raises the Generic Event Device's
+        // interrupt (ACPI0013, its _CRS's GIC SPI), the acpi thread runs
+        // its _EVT, which reads the event selector and notifies the power
+        // button device (PNP0C0C) 0x80, and the machine shuts down as
+        // Windows' default has it: \_TTS and \_PTS where virt has them,
+        // then PSCI SYSTEM_OFF.
+        name: "arm_power_button",
+        cmdline: "run=power_test.exe args=button",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "acpi: Generic Event Device \\_SB_.GED_: interrupt 41 routed (GIC SPI, edge)",
+            "power_test: waiting for the power button",
+            "acpi: Generic Event Device \\_SB_.GED_: interrupt 41: _EVT(41) evaluated",
+            "acpi: Notify(\\_SB_.PWRB, 0x80): the power button pressed",
+            "power: the power button: shutting down (Windows' default action)",
+            "power: the power button asks to turn off the machine (C: written back)",
+            "acpi: entering S5 (soft off) by the architecture's way",
         ],
     },
     Scenario {
@@ -11772,6 +11856,50 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // SetSuspendState (user/shutdown_test args=sleep; ROADMAP HW step
+        // 5 (i)): refused without SeShutdownPrivilege enabled; enabled,
+        // the window gets PBT_APMSUSPEND, the machine sleeps (a handover
+        // to the same kernel through the firmware, S3_SCENARIOS), xtask
+        // wakes it (WAKE_STEPS), the calling thread's wait is carried and
+        // answered TRUE, and the window gets PBT_APMRESUMEAUTOMATIC.
+        name: "shutdown_sleep",
+        cmdline: "qemu_exit as=system run=shutdown_test.exe args=sleep",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " asked the machine to sleep without SeShutdownPrivilege enabled: refused",
+            "shutdown_test: SetSuspendState(FALSE, FALSE, FALSE)",
+            " asks the machine to sleep (NtInitiatePowerAction)",
+            "sleep: S3 asked by a program (NtInitiatePowerAction: SetSuspendState)",
+            "shutdown_test: WM_POWERBROADCAST 0x0000000000000004",
+            "sleep: PBT_APMSUSPEND to 1 window(s), taken",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: woke from S3",
+            "wake: PBT_APMRESUMEAUTOMATIC",
+            "shutdown_test: WM_POWERBROADCAST 0x0000000000000012",
+            "shutdown_test: SetSuspendState returned TRUE after ",
+            "shutdown_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SetSuspendState on a q35 without \_S3 (NO_S3_SCENARIOS): refused
+        // (ERROR_NOT_SUPPORTED), logged, no broadcast; the machine stays
+        // on, and the kernel's file, kept for a sleep, is freed once the
+        // AML says there is none.
+        name: "shutdown_sleep_refused",
+        cmdline: "qemu_exit as=system run=shutdown_test.exe args=sleep_refused",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sleep: the machine offers no S3 (the firmware has no \\_S3 (sleep)): the kernel's file freed",
+            "sleep: S3 asked by a program (NtInitiatePowerAction: SetSuspendState)",
+            "acpi: S3 refused: the firmware has no \\_S3 (sleep); the machine stays on",
+            "shutdown_test: the sleep was refused: ERROR_NOT_SUPPORTED",
+            "shutdown_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The power source and battery a program reads (user/power_test:
         // GetSystemPowerStatus, CallNtPowerInformation's
         // SystemBatteryState) on QEMU's machine, which has neither an AC
@@ -11795,19 +11923,161 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // a battery at 75 percent discharging, a closed lid whose _INI
         // says so with Notify 0x80. GetSystemPowerStatus and
         // SystemBatteryState give the battery's numbers; the lid is
-        // logged with what Windows would do (sleep) and gala does not.
+        // logged closed at boot (a sleep is asked on its close, not for
+        // the state it boots in: acpi_sleep).
         name: "acpi_battery",
         cmdline: "qemu_exit run=power_test.exe args=battery",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "acpi: SSDT \"POWER\" (revision 2, ",
             "acpi: power devices: 1 batteries (\\_SB_.BAT0), 1 AC adapters (\\_SB_.ADP1), 1 lids (\\_SB_.LID0)",
-            "acpi: lid \\_SB_.LID0: closed (Windows' default is to sleep; ",
+            "acpi: lid \\_SB_.LID0: closed",
             "acpi: AC adapter \\_SB_.ADP1: off line",
             "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
             "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
             "power_test: ok",
             "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (e): the taskbar's battery icon on the same
+        // SSDT (ACPI_TABLE_SCENARIOS), the desktop the boot ends on
+        // (BATTERY_UI_SCREEN checks the icon and its tip); power_test
+        // checks the battery as programs read it first. xtask stops the
+        // machine after the screen check.
+        name: "battery_ui",
+        cmdline: "wallpaper=night run=power_test.exe args=battery",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "power_test: ok",
+            "desktop: session 1 is live",
+            "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (g): a laptop's battery, AC adapter and lid
+        // behind an embedded controller (EC_SCENARIOS: gala's EC SSDT
+        // and ECDT; ec=sim, gala's model of an EC's firmware behind its
+        // ports). The ECDT's EC reaches its region before the tables
+        // load, the EC device's _REG(3, 1) lets the firmware read it,
+        // power_test reads the battery through it (RD_EC for every
+        // field), then the host plugs the AC adapter in (EC_AC_STEPS):
+        // the model raises SCI_EVT and its GPE, the acpi thread asks it
+        // (QR_EC) and runs _Q50, whose Notify reads the status again.
+        name: "acpi_ec",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=ec",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: EC: the ECDT names \\_SB.EC0 (UID 1): data port 0x62, command/status port 0x66, GPE 0x17 (ec=sim: ",
+            "acpi: SSDT \"EC\" (revision 2, ",
+            "acpi: EC \\_SB_.EC0_: the ECDT's EC",
+            "acpi: AML Debug: gala SSDT: EC _REG",
+            "acpi: EC \\_SB_.EC0_: _REG(3, 1) evaluated",
+            "0x17 (the embedded controller's)",
+            "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
+            "acpi: EC: ec=sim: the host's events from pc-testdev's port 0xe0",
+            "power_test: plug in the AC adapter",
+            "acpi: EC: ec=sim: the AC adapter plugged in (charging at 20000 mW): query 0x50 raised",
+            "acpi: SCI: GPE 0x17: the embedded controller's (raised by ec=sim's model)",
+            "acpi: EC: query 0x50: \\_SB_.EC0_._Q50 evaluated in ",
+            "acpi: Notify(\\_SB_.ADP1, 0x80): the AC adapter's status changed",
+            "acpi: AC adapter \\_SB_.ADP1: on line",
+            "power_test: on AC power",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (i): the lid closed (the host's event
+        // through ec=sim's EC, EC_LID_STEPS) asks to sleep, Windows'
+        // default; q35 offers S3 (S3_SCENARIOS). The sleep is a handover
+        // to the same kernel through the firmware: every device in use
+        // comes back, power_test is carried, the machine sleeps (SLP_EN);
+        // xtask keeps it asleep 2 s and wakes it (`system_wakeup`); the
+        // waking stub goes from real mode to the kernel, which restores
+        // the PCI headers, moves its clock on by the sleep, starts the
+        // other CPUs again and calls \_WAK(3). power_test's 100 ms wait
+        // across the sleep took over a second.
+        name: "acpi_sleep",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=lid",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: FACS at 0x",
+            "power_test: close the lid",
+            "acpi: EC: ec=sim: the lid closed: query 0x52 raised",
+            "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
+            "acpi: lid \\_SB_.LID0: closed",
+            "acpi: sleep (S3) asked by the lid's close (Windows' default action: sleep)",
+            "sleep: S3 asked by the lid's close",
+            "acpi: S3: \\_S3 SLP_TYPa ",
+            "acpi: S3: the FACS at 0x",
+            "ahci: comes back (set up again after the wake)",
+            "acpi: S3: begun",
+            "handover: carrying 1 process(es)",
+            "sleep: \\_PTS(3) called",
+            "acpi: S3: waking stub at 0x",
+            "acpi: S3: SLP_EN",
+            "gala: wake: real mode",
+            "gala: wake: long mode, into the kernel",
+            "handover: generation 1 (from generation 0)",
+            "wake: woke from S3: the waking stub at 0x",
+            " PCI function header(s) restored, 0 not there",
+            "wake: the TSC ",
+            "handover: clock monotonic",
+            "CPUs online again",
+            "wake: \\_WAK(3) and \\_TTS(0) called",
+            "handover: resumed process power_test.exe",
+            "power_test: the machine slept: a 100 ms wait took ",
+            "power_test: awake again",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (h): the panel's backlight (the EC SSDT's
+        // display output device, its _BCL, _BCM and _BQC through the EC)
+        // as Windows offers it, `\\.\LCD`'s brightness requests
+        // (power_test args=backlight), and the brightness-up key: the
+        // host's event (EC_BRIGHTNESS_UP_STEPS), the EC's query 0x53,
+        // _Q53's Notify 0x86 on the panel, one level up.
+        name: "acpi_backlight",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=backlight",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: panel \\_SB_.GFX0.DD1F: brightness levels [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] (on full power 80, on battery 40); now 50 (_BQC)",
+            "acpi: panel \\_SB_.GFX0.DD1F: on battery at boot: 50 -> 40 percent (_BCM in ",
+            "us; _BQC says 40)",
+            "lcd: pid 4 reads its brightness levels",
+            "lcd: pid 4 sets the brightness: on AC power 70 percent, on battery 60 percent",
+            "acpi: panel \\_SB_.GFX0.DD1F: a program's brightness: 40 -> 60 percent",
+            "lcd: pid 4 sets the brightness: on AC power 90 percent, on battery unchanged",
+            "power_test: press the brightness-up key",
+            "acpi: EC: ec=sim: the brightness-up key: query 0x53 raised",
+            "acpi: EC: query 0x53: \\_SB_.EC0_._Q53 evaluated in ",
+            "acpi: Notify(\\_SB_.GFX0.DD1F, 0x86): the brightness-up key",
+            "acpi: panel \\_SB_.GFX0.DD1F: the brightness-up key: 60 -> 70 percent (_BCM in ",
+            "power_test: the brightness went up",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The battery icon following the EC's Notify on screen
+        // (BATTERY_UI_EC_SCREEN plugs the AC adapter in through the
+        // monitor once the desktop shows the battery, and sees the icon
+        // charging; the desktop comes after the boot's program, so
+        // power_test only reads the battery). xtask stops the machine
+        // after the screen check.
+        name: "battery_ui_ec",
+        cmdline: "wallpaper=night ec=sim run=power_test.exe args=battery",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "power_test: ok",
+            "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+            "acpi: EC: query 0x50: \\_SB_.EC0_._Q50 evaluated in ",
+            "desktop: battery icon: 75%, charging",
+            "xtask: screen ok",
         ],
     },
     Scenario {
@@ -12883,6 +13153,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // desktop_at_boot's desktop across a sleep (ROADMAP HW step 5
+        // (i)), booted by UEFI (OVMF's resume): the lid closed once the desktop is live
+        // (ec=sim, EC_LID_SLEEP_STEPS), the machine asleep and woken,
+        // the desktop drawn again on the standard VGA whose mode the wake
+        // reset and the start menu answering the keyboard
+        // (DESKTOP_SLEEP_SCREEN).
+        name: "desktop_sleep",
+        cmdline: "ec=sim run=hello.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: session 1 is live",
+            "acpi: sleep (S3) asked by the lid's close",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: woke from S3",
+            "wake: PBT_APMRESUMEAUTOMATIC",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // A start menu entry with arguments, as a Windows shortcut has
         // them (its Arguments field): the "Arguments test" tile, whose
         // target is args_test.exe and whose arguments are `alpha "beta
@@ -13176,6 +13466,34 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "display: DPI 96 (100%, was 192), the user's, set by pid",
             "1 window(s) stretched anew, 1 per-monitor-aware window(s) told",
             "dpi_test: changed to 96",
+            "display: DPI 192 (200%, was 96), the recommended, set by pid",
+            "dpi_test: back to 192",
+            "xtask: screen ok",
+            "dpi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // dpi_hidpi across a kernel handover (R9): the user's 100%
+        // (`gala display scale 100`, kept in the registry the handover
+        // carries) is what the next kernel shows at, chosen again once the
+        // carried registry is replayed and before the desktop is adopted
+        // at it (`dpi::choose_with_carried_registry`); the windows come
+        // across at their DPI (DPI_HANDOVER_SCREEN).
+        name: "dpi_handover",
+        cmdline: "qemu_exit wallpaper=night display=virtio handover=1 run=dpi_test.exe \
+                  args=handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "display: DPI 192 (200%), recommended for the panel",
+            "dpi_test: painted",
+            "display: DPI 96 (100%, was 192), the user's, set by pid",
+            "dpi_test: changed to 96",
+            "handover: generation 1 (from generation 0)",
+            "display: the DPI chosen again, with the registry the handover carried",
+            "display: DPI 96 (100%), the user's (HKCU\\Control Panel\\Desktop\\LogPixels 96, \
+             Win8DpiScaling 1)",
+            "dpi_test: after the handover: 96 DPI",
             "display: DPI 192 (200%, was 96), the recommended, set by pid",
             "dpi_test: back to 192",
             "xtask: screen ok",
@@ -16808,6 +17126,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP SD: what the server profile's screen shows, as no
+        // desktop comes to take it: the fort, and the log below it
+        // (SERVER_SCREEN), to the last line of a program's, which the
+        // console shows in red for its first word. busybox sleeps while
+        // the picture is taken.
+        name: "server_profile_screen",
+        cmdline: "qemu_exit profile=server run=busybox.exe \
+                  args=sh%20-c%20%22echo%20KERNEL%20text%20goes%20on;%20sleep%2012%22",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "console: the screen shows the fort, and the log below it (no desktop comes)",
+            "profile: server",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // Windows across processes (the kernel's window registry): a
         // child process's windows found and read by its parent
         // (user/windows_across_test/main.c, mingw).
@@ -17227,6 +17561,65 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // R9 "Next" 2: a desktop whose program holds registry keys, as
+        // Task Manager and Explorer do: a key with a value, a volatile
+        // subkey, a subkey deleted while open, an asynchronous change
+        // notification waiting and a change kept for the next request.
+        // The registry's changes (REGISTRY) and the open keys with their
+        // watches (REGISTRY_KEYS) are carried: after the handover the
+        // handles read the same, the volatile key opens by name, the
+        // deleted key's handle still reads ERROR_KEY_DELETED, the waiting
+        // notification fires at a change and the kept change completes a
+        // new request at once.
+        name: "handover_desk_registry",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=registry",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: registry keys open",
+            "handover: carrying the registry's changes since boot: ",
+            "handover: carrying 5 open registry key(s) (1 deleted), 2 change notification(s) \
+             (1 request(s) waiting, 1 change(s) kept)",
+            "handover: generation 1 (from generation 0)",
+            "handover: the registry's changes since boot applied: ",
+            "handover: 5 open registry key(s) resumed, 2 change notification(s)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: the registry keys came across",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "The clipboard across a
+        // handover": handover_desk with a third child holding WinSta0's
+        // clipboard (the owner, a format listener, text and a registered
+        // format of its own). After the handover its sequence number and
+        // owner are the same, a new process reads the same formats and
+        // bytes from the kernel, and its change reaches the listener.
+        name: "handover_desk_clipboard",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=clipboard",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: the clipboard holds text and bytes",
+            "handover: carrying WinSta0's clipboard in session 1: 5 format(s) (",
+            "handover: generation 1 (from generation 0)",
+            "handover: WinSta0's clipboard in session 1 resumed: 5 format(s) (",
+            "handover: session 1's desktop resumed: ",
+            "handover_desk_test: the clipboard came across",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
         // handover_desk on the machine's screen (UEFI's framebuffer, the
         // Console presenter): the next kernel attaches its console without
         // drawing, so the screen keeps the desktop's last frame through
@@ -17250,24 +17643,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // A handover while a program holds a desktop of its own
-        // (CreateDesktop, as Chromium's sandbox makes one): its
-        // descriptor and its windows' desktop are the program's, not
-        // carried yet, so the handover refuses and says why; once the
-        // desktop is closed (and gone) the next request hands the
-        // session's desktop over.
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "Desktops across a handover":
+        // a handover while the program holds window stations and desktops
+        // of its own (CreateWindowStation, CreateDesktop, as Chromium's
+        // sandbox makes them), a window on one of them: they are made
+        // again by name with their descriptors, and after the handover
+        // OpenDesktop and OpenWindowStation find them, the window is on
+        // its desktop, the descriptor is the same.
         name: "handover_desk_altdesk",
         cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
                   run=handover_desk_test.exe args=altdesk",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "handover_desk_test: message posted and sent",
-            "handover_desk_test: a desktop of its own made",
-            "has a window station or desktop a program made (not carried yet)",
-            "handover_desk_test: not handed over (a desktop of its own)",
-            "handover_desk_test: its desktop closed",
-            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover_desk_test: desktops and a window station of its own made",
+            "handover: carrying session 0's desktop: ",
+            "handover: generation 1 (from generation 0)",
+            "handover: 1 window station(s) and 2 desktop(s) a program made, made again",
             "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: its desktops and window station came across",
             "handover_desk_test: the desktop looks the same",
             "handover_desk_test: messages, timer and held key came across",
             "handover_desk_test: input after the handover reached the window",
@@ -17323,7 +17717,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 45 section kinds; with programs)",
+             extended state 0xe7, 49 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17374,14 +17768,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 44 section kinds; with programs)",
+             extended state 0xe7, 48 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 44 section kinds)",
+             extended state 0xe7, 48 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17736,8 +18130,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "update: release 4 staged by pid ",
             "update: release 4 is staged on the boot volume (/gala/4, its ",
             "files written and checked) and waits for a live handover: the desktop holds what a \
-             handover cannot carry yet: the clipboard's contents (not carried yet) (ROADMAP R9 \
-             \"Next\" 2); nothing is switched: a cold boot runs release 3, the installed one",
+             handover cannot carry yet: a program's composition layers on its window \
+             (DirectComposition: Chromium's GPU process; not carried yet) (ROADMAP R9 \"Next\" \
+             2); nothing is switched: a cold boot runs release 3, the installed one",
             "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
             "update_test: ok",
         ],
@@ -17897,6 +18292,34 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "handover_net_test: connection 3: 3 line(s), 20 in all",
             "handover_net_test: self client ok",
             "handover_net_test: ok",
+        ],
+    },
+    Scenario {
+        // handover_net across a sleep (S3) the program asks for
+        // (SetSuspendState, the line `sleep`; ROADMAP HW step 5 (i)):
+        // the connections, the one waiting in the backlog and the UDP
+        // port carry on across the sleep and the wake (WAKE_STEPS), and
+        // the call returns TRUE after the time asleep.
+        name: "handover_net_sleep",
+        cmdline: "qemu_exit run=handover_net_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_net_test: listening on port 7",
+            "sleep: S3 asked by a program (NtInitiatePowerAction: SetSuspendState)",
+            "handover: carrying 1 process(es)",
+            "socket(s): 2 TCP connection(s), 1 listener(s), 1 UDP socket(s); the network is \
+             stopped",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: woke from S3",
+            "handover: resumed process handover_net_test.exe",
+            "socket(s) resumed; the network was stopped for",
+            "handover_net_test: connection 1: 15 line(s), 15 in all",
+            "handover_net_test: connection 3: 3 line(s), 20 in all",
+            "handover_net_test: SetSuspendState returned TRUE after ",
+            "handover_net_test: ok",
+            "xtask: net client: sleep ok",
+            "exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -23532,6 +23955,7 @@ fn events_flag() -> String {
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
     ("dpi_hidpi", "dpi_test"),
+    ("dpi_handover", "dpi_test"),
     ("dpi_normal", "dpi_test"),
     ("fb_rgb565_bios", "screen_test"),
     ("fb_rgb888_bios", "screen_test"),
@@ -23681,8 +24105,16 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("fwenv_bios", "fwenv_test"),
     ("shutdown_poweroff", "shutdown_test"),
     ("shutdown_reboot", "shutdown_test"),
+    ("shutdown_sleep", "shutdown_test"),
+    ("shutdown_sleep_refused", "shutdown_test"),
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
+    ("battery_ui", "power_test"),
+    ("acpi_ec", "power_test"),
+    ("acpi_backlight", "power_test"),
+    ("acpi_sleep", "power_test"),
+    ("battery_ui_ec", "power_test"),
+    ("arm_power_button", "power_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
     ("kernel32_misc_admin", "kernel32_misc_test"),
@@ -23705,6 +24137,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
     ("handover_net_self", "handover_net_test"),
+    ("handover_net_sleep", "handover_net_test"),
     ("handover_dhcp", "dhcp_test"),
     ("dhcp_renew", "dhcp_test"),
     ("handover_dhcp_renew", "dhcp_test"),
@@ -23719,10 +24152,13 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_assist", "handover_desk"),
     ("handover_desk_altdesk", "handover_desk"),
     ("handover_desk_console", "handover_desk"),
+    ("handover_desk_registry", "handover_desk"),
+    ("handover_desk_clipboard", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),
     ("watchdog", "busybox"),
+    ("server_profile_screen", "busybox"),
     ("failpoint_heap", "kernel32_test"),
     ("failpoint_frame", "kernel32_test"),
     ("failpoint_random", "kernel32_test"),
@@ -24318,6 +24754,7 @@ fn own_devices(name: &str) -> bool {
         PCI_SCENARIOS,
         IOMMU_SCENARIOS,
         ACPI_TABLE_SCENARIOS,
+        EC_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -25133,6 +25570,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
+    ("desktop_sleep", "needs a screen (the desktop drawn again after the wake) and S3"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
     ("install_bios", "a disk and two boots by BIOS (the installer, then the installed disk)"),
     ("install_gui", "a disk, two boots and the installer's window on a screen"),
@@ -25151,6 +25589,11 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wifi_cli", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_none", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
+    ("battery_ui", "needs a screen (the battery icon is on the taskbar)"),
+    ("battery_ui_ec", "needs a screen (the battery icon is on the taskbar)"),
+    ("acpi_ec", "needs the firmware's ACPI tables and an embedded controller"),
+    ("acpi_backlight", "needs the firmware's ACPI tables and an embedded controller"),
+    ("acpi_sleep", "needs the firmware's ACPI tables and an embedded controller"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
@@ -27030,13 +27473,17 @@ fn run_vm_once(
         if let Some(&(line, command)) = link_steps.get(link_sent)
             && fs::read(&log).is_ok_and(|b| b.windows(line.len()).any(|w| w == line.as_bytes()))
         {
-            let note = match monitor_command(&socket, command) {
-                Ok(reply) if reply.is_empty() => format!(
-                    "xtask: link: {command:?} at {:.1} s ({line:?})\n",
-                    start.elapsed().as_secs_f64()
-                ),
-                Ok(reply) => format!("xtask: link: {command:?}: QEMU said {reply:?}\n"),
-                Err(e) => format!("xtask: link: {command:?} not sent: {e}\n"),
+            let note = if command == SYSTEM_WAKEUP {
+                wake_from_s3(&socket, start)
+            } else {
+                match monitor_command(&socket, command) {
+                    Ok(reply) if reply.is_empty() => format!(
+                        "xtask: link: {command:?} at {:.1} s ({line:?})\n",
+                        start.elapsed().as_secs_f64()
+                    ),
+                    Ok(reply) => format!("xtask: link: {command:?}: QEMU said {reply:?}\n"),
+                    Err(e) => format!("xtask: link: {command:?} not sent: {e}\n"),
+                }
             };
             eprint!("{}", note.replace("xtask: ", &format!("xtask: {}: ", iso_scenario(iso))));
             link_notes += &note;
@@ -28329,6 +28776,27 @@ const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
         },
         ScreenStep { after: "", input: &["sendkey a"], pixels: &[] },
     ],
+};
+
+/// The server profile's screen, 1280 x 800: under the header (24 rows, and
+/// 8 free) the fort of kernel/assets/fort.txt, 42 x 12 characters of 7 x 16
+/// in white, in the middle (from x 493), then an empty row and the log.
+const SERVER_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "KERNEL text goes on",
+    steps: &[ScreenStep {
+        after: "",
+        input: &[],
+        pixels: &[
+            PixelCheck::Size(1280, 800),
+            PixelCheck::At(4, 4, 0x006c35),               // the header
+            PixelCheck::AnyIn(493, 48, 7, 176, 0xb8bdc6), // the walls (thin: grey)
+            PixelCheck::AnyIn(780, 48, 7, 176, 0xb8bdc6),
+            PixelCheck::AnyIn(514, 80, 150, 80, 0xffffff), // the name
+            PixelCheck::Most(0, 32, 480, 192, 0x102040, 100), // no log there
+            PixelCheck::AnyIn(8, 240, 400, 552, 0xd8dee9), // but here
+            PixelCheck::AnyIn(8, 240, 130, 552, 0xff6060), // "KERNEL text"
+        ],
+    }],
 };
 
 /// user/lx/wl_input_test's windows on a headless desktop (1280 x 800,
@@ -29791,6 +30259,34 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// desktop_sleep's: once the machine woke from the sleep the lid's close
+/// asked for (EC_LID_SLEEP_STEPS), the desktop drawn again on the
+/// standard VGA the wake reset, and the start menu answering the key.
+const DESKTOP_SLEEP_SCREEN: ScreenCheck = ScreenCheck {
+    // A screen check holds the run's loop while it waits: begun at the
+    // wake, so that the link steps (the lid, the wakeup) go out before.
+    marker: "wake: PBT_APMRESUMEAUTOMATIC",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(880, 780, 40, 12, 0xe0e7f3), // the taskbar
+                PixelCheck::AnyIn(600, 760, 80, 30, 0x167fd6), // the fortress
+                PixelCheck::Varied(0, 0, 1280, 700, 2),        // a wallpaper
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey meta_l"],
+            pixels: &[
+                PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the menu
+                PixelCheck::AnyIn(392, 182, 60, 18, 0x1b1b1b), // "Pinned"
+            ],
+        },
+    ],
+};
+
 /// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
 /// programs started from the desktop, from the page's bundle and
 /// interpreted. The start menu's "Hello window" tile starts gui_test, a
@@ -30360,6 +30856,70 @@ const TRAY_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The taskbar's battery icon (kernel/src/nt/desktop/battery.rs) on
+/// acpi_battery's SSDT: 75 percent, discharging, 3 hours left. On a 1280
+/// x 800 screen its slot is the one left of the clock (1152 - 1184), the
+/// icon's 16 x 16 square from (1160, 768): the body's outline from x 1160
+/// (y 772 - 779), the fill from x 1162 over 7 of the inside's 9 pixels
+/// (to 1168), the empty rest white, the nub at x 1173 - 1174. The pointer
+/// over it: the tip above the taskbar ("Battery status: 3 hr 00 min
+/// (75%) remaining", dark text on the card, which ends 12 above the
+/// taskbar at y 740).
+const BATTERY_UI_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1160, 776, 0x1b1b1b), // the outline
+                PixelCheck::At(1163, 776, 0x1b1b1b), // the fill
+                PixelCheck::At(1168, 776, 0x1b1b1b), // its end, 75 percent
+                PixelCheck::At(1170, 776, 0xffffff), // the empty part
+                PixelCheck::At(1174, 776, 0x1b1b1b), // the nub
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the icon (1168, 776).
+            input: &["mouse_move 255 255", "mouse_move 255 121", "mouse_move 18 0"],
+            pixels: &[
+                PixelCheck::AnyIn(1000, 712, 180, 24, 0x1b1b1b), // the tip's text
+                PixelCheck::AnyIn(1000, 712, 180, 24, 0xf2f4f8), // its card
+            ],
+        },
+    ],
+};
+
+/// The battery icon following a Notify (battery_ui_ec: the battery behind
+/// ec=sim's EC, BATTERY_UI_SCREEN's place): 75 percent on battery, then
+/// the AC adapter plugged in by the host's event (the EC's query 0x50,
+/// the adapter's and battery's Notify 0x80), and the icon charging within
+/// at once: the bolt over the body (green at (1165, 777)), the fill
+/// beside it still there.
+const BATTERY_UI_EC_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1163, 776, 0x1b1b1b), // the fill
+                PixelCheck::At(1170, 776, 0xffffff), // the empty part
+            ],
+        },
+        ScreenStep { after: "", input: &[EC_AC_IN], pixels: &[] },
+        ScreenStep {
+            after: "desktop: battery icon: 75%, charging",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1165, 777, 0x107c10), // the bolt
+                PixelCheck::At(1162, 776, 0x1b1b1b), // the fill under it
+            ],
+        },
+    ],
+};
+
 /// The taskbar's network icon and flyout (user/wifi_test `ui`, `wlan=sim`:
 /// kernel/src/nt/desktop/wifi.rs). On a 1280 x 800 screen the icon is
 /// the slot left of the clock (1152 - 1184, its 16 x 16 bars from (1160,
@@ -30565,6 +31125,42 @@ const DPI_HIDPI_SCREEN: ScreenCheck = ScreenCheck {
         ScreenStep { after: "", input: &["sendkey d"], pixels: &[] },
         ScreenStep {
             after: "dpi_test: changed to 96",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(112, 144, 0xff0000),
+                PixelCheck::At(129, 161, 0xff0000),
+                PixelCheck::At(133, 165, 0xffffff),
+                PixelCheck::At(1212, 244, 0x0000ff),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey r"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: back to 192",
+            input: &[],
+            pixels: &[PixelCheck::At(260, 324, 0xff0000), PixelCheck::At(1233, 265, 0xffffff)],
+        },
+        ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+    ],
+};
+
+/// DPI_HIDPI_SCREEN with a kernel handover after the change to 100%
+/// (`dpi_handover`): the windows are as the user's 100% shows them after
+/// it, then `r` goes back to 200% as before.
+const DPI_HANDOVER_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dpi_test: painted",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(260, 324, 0xff0000),
+                PixelCheck::At(1233, 265, 0xffffff),
+                PixelCheck::Size(2560, 1600),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey d"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: after the handover: 96 DPI",
             input: &[],
             pixels: &[
                 PixelCheck::At(112, 144, 0xff0000),
@@ -30940,6 +31536,7 @@ const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
 
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("dcomp_screen_test", DCOMP_SCREEN),
+    ("server_profile_screen", SERVER_SCREEN),
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
         // below Chromium's own tab strip and toolbar: the green body, the
@@ -31207,6 +31804,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("start_menu_args", START_MENU_ARGS_SCREEN),
     ("wasm_start_menu_args", START_MENU_ARGS_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
+    ("desktop_sleep", DESKTOP_SLEEP_SCREEN),
     // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
     ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
     ("wasm_gui_test", GUI_TEST_SCREEN),
@@ -31271,6 +31869,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
     ("wifi_ui", WIFI_UI_SCREEN),
+    ("battery_ui", BATTERY_UI_SCREEN),
+    ("battery_ui_ec", BATTERY_UI_EC_SCREEN),
     ("d2d1_window", D2D1_WINDOW_SCREEN),
     ("lx_wl_input", WL_INPUT_SCREEN),
     ("lx_simple_shm", SIMPLE_SHM_SCREEN),
@@ -31288,6 +31888,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
     ("dpi_hidpi", DPI_HIDPI_SCREEN),
+    ("dpi_handover", DPI_HANDOVER_SCREEN),
     ("dpi_normal", DPI_NORMAL_SCREEN),
     ("screen_test", screen_test_check!(1280, 800)),
     ("fb_rgb565_bios", screen_test_check!(1024, 768)),
@@ -32034,6 +32635,9 @@ struct InputPace {
     /// The counters when this check began (a resumed snapshot's are not
     /// 0), plus what this check has sent since.
     want: (u64, u64),
+    /// `want` when the guest had last read everything: what was sent
+    /// beyond it is still to be read.
+    taken: (u64, u64),
     /// The buttons QEMU's monitor last set (`mouse_button` with the same
     /// state queues nothing).
     buttons: u8,
@@ -32043,6 +32647,33 @@ struct InputPace {
 /// VM's run time: a give-up only (a guest that stopped reading the
 /// controller).
 const PS2_TAKEN_WAIT: Duration = Duration::from_secs(120);
+
+/// The input thread logs one of these once its devices are set up.
+const INPUT_PS2: &str = "input: bytes read at ";
+const INPUT_VIRTIO: &str = "input: virtio events read at ";
+const INPUT_USB: &str = "input: usb reports read at ";
+
+/// The serial log's last input counters line: what follows its words,
+/// and what it counts (None: PS/2 bytes).
+fn input_counters_line(log: &Path) -> Option<(String, Option<Counted>)> {
+    let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
+    text.lines().rev().find_map(|l| {
+        l.split_once(INPUT_VIRTIO)
+            .map(|(_, r)| (r.to_string(), Some(Counted::VirtioEvents)))
+            .or_else(|| {
+                l.split_once(INPUT_USB).map(|(_, r)| (r.to_string(), Some(Counted::UsbReports)))
+            })
+            .or_else(|| l.split_once(INPUT_PS2).map(|(_, r)| (r.to_string(), None)))
+    })
+}
+
+/// The counters' physical address in such a line's rest.
+fn counters_address(rest: &str) -> Option<u64> {
+    rest.split_once("(physical ")
+        .and_then(|(_, r)| r.split(';').next())
+        .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
+        .filter(|&a| a != 0)
+}
 
 /// What the guest's input counters count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32081,6 +32712,9 @@ impl InputPace {
             thread::sleep(Duration::from_millis(20));
             read = guest_ps2_read(monitor, at, &self.file)?;
         }
+        if read == self.want {
+            self.taken = self.want;
+        }
         if read.0 > self.want.0 || read.1 > self.want.1 {
             return Err(format!(
                 "the guest read more {} than were sent (keyboard {} of {}, mouse {} of {}): \
@@ -32110,57 +32744,64 @@ impl InputPace {
     }
 
     /// The guest's counters' physical address and what they count; the
-    /// first time, also where they stand.
+    /// first time, also where they stand. Each kernel has counters of its
+    /// own: after a handover or a wake from sleep the next kernel logs
+    /// where its are (the serial log's last such line), counting from 0,
+    /// and what was still to be read goes to it.
     fn find(
         &mut self,
         monitor: &mut std::os::unix::net::UnixStream,
         log: &Path,
         clock: &mut vmtime::VmClock,
     ) -> Result<(u64, Counted)> {
-        if let Some(g) = self.guest {
-            return Ok(g);
+        if let Some((at, counted)) = self.guest {
+            let latest = input_counters_line(log).and_then(|(rest, _)| counters_address(&rest));
+            match latest {
+                Some(now) if now != at => {
+                    let pending = (self.want.0 - self.taken.0, self.want.1 - self.taken.1);
+                    eprintln!(
+                        "xtask: screen: the guest's input counters are at {now:#x} now (were \
+                         {at:#x}: another kernel, after a handover or a wake), counting from 0 \
+                         with {} keyboard and {} mouse {} still to be read",
+                        pending.0,
+                        pending.1,
+                        self.unit()
+                    );
+                    self.guest = Some((now, counted));
+                    self.want = pending;
+                    self.taken = (0, 0);
+                    return Ok((now, counted));
+                }
+                _ => return Ok((at, counted)),
+            }
         }
-        // The input thread logs one of these once its devices are set up.
-        const PS2: &str = "input: bytes read at ";
-        const VIRTIO: &str = "input: virtio events read at ";
-        const USB: &str = "input: usb reports read at ";
         let began = ScreenWait::start(clock);
         let (rest, kind) = loop {
-            let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
-            let found = text.lines().rev().find_map(|l| {
-                l.split_once(VIRTIO)
-                    .map(|(_, r)| (r.to_string(), Some(Counted::VirtioEvents)))
-                    .or_else(|| {
-                        l.split_once(USB).map(|(_, r)| (r.to_string(), Some(Counted::UsbReports)))
-                    })
-                    .or_else(|| l.split_once(PS2).map(|(_, r)| (r.to_string(), None)))
-            });
-            if let Some(f) = found {
+            if let Some(f) = input_counters_line(log) {
                 break f;
             }
             if let Some(why) = began.over(clock, SCREEN_STEP_WAIT) {
-                return Err(format!("no {PS2:?}, {VIRTIO:?} or {USB:?} in the serial log {why}"));
+                return Err(format!(
+                    "no {INPUT_PS2:?}, {INPUT_VIRTIO:?} or {INPUT_USB:?} in the serial log {why}"
+                ));
             }
             thread::sleep(Duration::from_millis(100));
         };
-        let at = rest
-            .split_once("(physical ")
-            .and_then(|(_, r)| r.split(';').next())
-            .and_then(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok())
-            .filter(|&a| a != 0)
+        let at = counters_address(&rest)
             .ok_or_else(|| format!("no physical address in the input counters line `{rest}`"))?;
         let counted = match kind {
             Some(k) => k,
             None => Counted::Ps2Bytes(
                 rest.split_once("mouse packets of ")
                     .and_then(|(_, r)| r.split_whitespace().next()?.parse().ok())
-                    .ok_or_else(|| format!("unreadable `{PS2}{rest}`"))?,
+                    .ok_or_else(|| format!("unreadable `{INPUT_PS2}{rest}`"))?,
             ),
         };
         self.guest = Some((at, counted));
         self.file = std::path::absolute(log.with_extension("input-counters"))
             .map_err(|e| format!("{}: {e}", log.display()))?;
         self.want = guest_ps2_read(monitor, at, &self.file)?;
+        self.taken = self.want;
         Ok((at, counted))
     }
 
@@ -32305,6 +32946,9 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         // one ABS_MT_POSITION event, the command a SYN_REPORT.
         Some("touch_down" | "touch_move") => Ok((0, 2 + 2 + 1)),
         Some("touch_up") => Ok((0, 2 + 1)),
+        // A write to an I/O port (`o /b <port> <value>`: ec=sim's host
+        // events through pc-testdev, EC_SCENARIOS) queues no input.
+        Some("o") => Ok((0, 0)),
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
@@ -32330,7 +32974,7 @@ fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             Ok((0, packets + if wheel { USB_WHEEL_REPORTS } else { 0 }))
         }
         Some("mouse_button") => ps2_bytes(command, 1, buttons),
-        Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        Some("sendkey" | "o") => ps2_bytes(command, 1, &mut 0),
         // usb-tablet (`qmp_input`): a report per command.
         Some("abs") => Ok((0, 1)),
         Some("abs_button") => {
@@ -32409,6 +33053,9 @@ fn ps2_bytes(command: &str, packet: u64, buttons: &mut u8) -> Result<(u64, u64)>
             }
             (bytes, 0)
         }
+        // A write to an I/O port (`o /b <port> <value>`: ec=sim's host
+        // events through pc-testdev, EC_SCENARIOS) queues no input.
+        Some("o") => (0, 0),
         _ => {
             return Err(format!(
                 "input command {command:?}: what it queues is not known (ps2_bytes)"
@@ -33136,7 +33783,23 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_serial_slow_gone", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
     ("acpi_power_button", POWER_BUTTON_STEPS),
+    ("arm_power_button", POWER_BUTTON_STEPS),
+    ("acpi_ec", EC_AC_STEPS),
+    ("acpi_backlight", EC_BRIGHTNESS_UP_STEPS),
+    ("acpi_sleep", EC_LID_STEPS),
+    ("shutdown_sleep", WAKE_STEPS),
+    ("desktop_sleep", EC_LID_SLEEP_STEPS),
+    ("handover_net_sleep", WAKE_STEPS),
 ];
+
+/// desktop_sleep's steps: the lid closed once the desktop is live, then
+/// the machine woken once it sleeps.
+const EC_LID_SLEEP_STEPS: &[(&str, &str)] =
+    &[("desktop: session 1 is live", "o /b 0xe0 0x03"), ("acpi: S3: SLP_EN", SYSTEM_WAKEUP)];
+
+/// The step of a scenario whose program asks to sleep: the machine woken
+/// once it sleeps (`SYSTEM_WAKEUP`).
+const WAKE_STEPS: &[(&str, &str)] = &[("acpi: S3: SLP_EN", SYSTEM_WAKEUP)];
 
 /// acpi_power_button's step: the power button pressed (QEMU's ACPI power
 /// button event, PWRBTN_STS) once power_test waits for it.
@@ -33145,7 +33808,86 @@ const POWER_BUTTON_STEPS: &[(&str, &str)] =
 
 /// Scenarios whose machine has gala's own SSDT besides QEMU's tables
 /// (`POWER_SSDT`, `-acpitable`): an AC adapter, a battery and a lid.
-const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button"];
+const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button", "battery_ui"];
+
+/// Scenarios whose machine has a laptop's embedded controller: gala's
+/// SSDT with an EC and the battery, AC adapter and lid behind it
+/// (`EC_SSDT`) and its ECDT (`EC_ECDT`), both with `-acpitable`; the
+/// kernel's `ec=sim` puts gala's model of an EC's firmware behind its
+/// ports (QEMU has no EC), and QEMU's pc-testdev carries the host's
+/// events to it (`o /b 0xe0 <n>` in the monitor: `EC_AC_IN` and the
+/// other bytes of kernel/src/acpi/ec.rs' `event`).
+const EC_SCENARIOS: &[&str] =
+    &["acpi_ec", "battery_ui_ec", "acpi_backlight", "acpi_sleep", "desktop_sleep"];
+
+/// Scenarios whose q35 offers S3 (`\_S3` in QEMU's DSDT:
+/// `-global ICH9-LPC.disable_s3=0`, QEMU's default, named so that the
+/// scenario does not depend on it).
+const S3_SCENARIOS: &[&str] =
+    &["acpi_sleep", "shutdown_sleep", "handover_net_sleep", "desktop_sleep"];
+
+/// Scenarios whose q35 offers no S3 (`-global ICH9-LPC.disable_s3=1`: no
+/// `\_S3`).
+const NO_S3_SCENARIOS: &[&str] = &["shutdown_sleep_refused"];
+const EC_SSDT: &str = "kernel/aml/fixtures/ec.aml";
+const EC_ECDT: &str = "kernel/aml/fixtures/ecdt.aml";
+
+/// The host's event for ec=sim: the AC adapter plugged in.
+const EC_AC_IN: &str = "o /b 0xe0 0x01";
+
+/// acpi_ec's step: the AC adapter plugged in once power_test waits.
+const EC_AC_STEPS: &[(&str, &str)] = &[("power_test: plug in the AC adapter", EC_AC_IN)];
+
+/// acpi_sleep's steps: the lid closed (ec=sim's event 3) once power_test
+/// waits, then the machine woken once it sleeps (`SYSTEM_WAKEUP`).
+const EC_LID_STEPS: &[(&str, &str)] =
+    &[("power_test: close the lid", "o /b 0xe0 0x03"), ("acpi: S3: SLP_EN", SYSTEM_WAKEUP)];
+
+/// The step that wakes a machine from S3 (`wake_from_s3`): QEMU's
+/// `system_wakeup`, once QEMU says the guest is suspended (it refuses a
+/// wakeup before), after `SLEEP_HOLD` asleep.
+const SYSTEM_WAKEUP: &str = "system_wakeup";
+/// How long a scenario's machine is kept asleep: long enough that the
+/// guest's clock must count it (a 100 ms wait across it ends after it).
+const SLEEP_HOLD: Duration = Duration::from_secs(2);
+/// How long the guest may take from its SLP_EN line to being suspended
+/// before the step reports it never slept (the write follows the line).
+const SUSPEND_WAIT: Duration = Duration::from_secs(30);
+
+/// `SYSTEM_WAKEUP`'s step: waits for QEMU to say the guest is suspended,
+/// keeps it asleep `SLEEP_HOLD`, wakes it; the note for the run's
+/// output (when it suspended and woke, from the run's start).
+fn wake_from_s3(socket: &Path, start: Instant) -> String {
+    let asked = Instant::now();
+    loop {
+        match monitor_command(socket, "info status") {
+            Ok(r) if r.contains("suspended") => break,
+            Ok(r) if asked.elapsed() >= SUSPEND_WAIT => {
+                return format!(
+                    "xtask: link: the guest did not suspend within {} s of its SLP_EN line (QEMU: {r:?})\n",
+                    SUSPEND_WAIT.as_secs()
+                );
+            }
+            Ok(_) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => return format!("xtask: link: \"info status\" not sent: {e}\n"),
+        }
+    }
+    let suspended = start.elapsed().as_secs_f64();
+    thread::sleep(SLEEP_HOLD);
+    match monitor_command(socket, SYSTEM_WAKEUP) {
+        Ok(r) if r.is_empty() => format!(
+            "xtask: link: the guest suspended at {suspended:.1} s; {SYSTEM_WAKEUP:?} at {:.1} s\n",
+            start.elapsed().as_secs_f64()
+        ),
+        Ok(r) => format!("xtask: link: {SYSTEM_WAKEUP:?}: QEMU said {r:?}\n"),
+        Err(e) => format!("xtask: link: {SYSTEM_WAKEUP:?} not sent: {e}\n"),
+    }
+}
+
+/// acpi_backlight's step: the brightness-up key (ec=sim's event 5) once
+/// power_test waits.
+const EC_BRIGHTNESS_UP_STEPS: &[(&str, &str)] =
+    &[("power_test: press the brightness-up key", "o /b 0xe0 0x05")];
 
 /// gala's SSDT for ACPI_TABLE_SCENARIOS, compiled from its ASL beside it
 /// (WORKFLOW "ACPI test tables").
@@ -33713,7 +34455,9 @@ fn serve_page() -> Result {
     let mut stdin = std::io::stdin().lock();
     // No request begins with a small letter: user/iobench's commands do.
     match stdin.read(&mut byte) {
-        Ok(1) if byte[0].is_ascii_lowercase() => return bench_peer(byte[0], &mut stdin),
+        Ok(1) if byte[0].is_ascii_lowercase() => {
+            return bench_peer(byte[0], &mut stdin, &mut std::io::stdout().lock());
+        }
         Ok(n) => head.extend(&byte[..n]),
         Err(_) => {}
     }
@@ -33801,10 +34545,9 @@ fn serve_page() -> Result {
 
 /// The peer of user/iobench on one connection (standard input and output),
 /// told `command` (its module's documentation).
-fn bench_peer(command: u8, from: &mut dyn std::io::Read) -> Result {
-    use std::io::{Read, Write};
+fn bench_peer(command: u8, from: &mut dyn std::io::Read, out: &mut dyn std::io::Write) -> Result {
+    use std::io::Read;
     let error = |e: std::io::Error| format!("iobench's peer: {e}");
-    let mut out = std::io::stdout().lock();
     let mut buffer = vec![0x5a; 1 << 20];
     match command {
         b'e' => loop {
@@ -37149,7 +37892,7 @@ fn net_client(port: u16) -> Result {
 /// connection opened before the handover that waits in the listener's
 /// backlog with its first line unread, a third opened after it. Every
 /// answer must come, in order, and no connection may be reset.
-fn handover_net_client(port: u16) -> Result {
+fn handover_net_client(port: u16, across: &str) -> Result {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     type Conn = (TcpStream, BufReader<TcpStream>);
@@ -37195,7 +37938,7 @@ fn handover_net_client(port: u16) -> Result {
     // the handover.
     udp.send(b"early-udp").map_err(|e| format!("udp send: {e}"))?;
     thread::sleep(Duration::from_millis(500));
-    ask(&mut first, "handover", "3 handover requested")?;
+    ask(&mut first, across, &format!("3 {across} requested"))?;
     // Sent at once: it reaches a kernel that is stopping or starting.
     ask(&mut first, "during", "4 during")?;
     for i in 0..10 {
@@ -37383,7 +38126,8 @@ fn run_net_client(
         NetClient::Ftp => ftp_client(port),
         NetClient::WebDriver => webdriver_client(port),
         NetClient::Wpt => wpt::client(port, serve_log, monitor),
-        NetClient::HandoverNet => handover_net_client(port),
+        NetClient::HandoverNet => handover_net_client(port, "handover"),
+        NetClient::SleepNet => handover_net_client(port, "sleep"),
         NetClient::Udp => udp_client(port),
         NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
         NetClient::Rdp => rdp_client_check(port, "check"),
@@ -37407,6 +38151,7 @@ fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String
         NetClient::Psql => "psql",
         NetClient::Ftp => "ftp",
         NetClient::HandoverNet => "handover",
+        NetClient::SleepNet => "sleep",
         NetClient::Udp => "udp",
         NetClient::WebDriver => "webdriver",
         NetClient::Wpt => "wpt",

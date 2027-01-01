@@ -136,6 +136,12 @@ pub struct Registry {
     free_lost: bool,
     /// Changes are recorded (nt::reglog) while this is on.
     pub recording: bool,
+    /// The boot's own keys are made (`mark_boot_done`): from here the
+    /// keys made, changed or deleted are noted as such (`Node::boot`,
+    /// `Node::dirty`, the tombstones) with or without a change log, so a
+    /// kernel handover can carry what the next kernel's boot would not
+    /// make again (`carry_each`).
+    tracking: bool,
     replaying: bool,
     ops: Vec<RegOp>,
     ops_lost: bool,
@@ -238,6 +244,7 @@ impl Registry {
             free: Vec::new(),
             free_lost: false,
             recording: false,
+            tracking: false,
             replaying: false,
             ops: Vec::new(),
             ops_lost: false,
@@ -431,7 +438,7 @@ impl Registry {
             deleted: false,
             opens: 0,
             security: None,
-            boot: !self.recording && !self.replaying,
+            boot: !self.tracks(),
             dirty: false,
         };
         // Room first, so that a failure leaves the tree as it was.
@@ -638,7 +645,7 @@ impl Registry {
         // What can fail first: the new name and the old full name the
         // change log records.
         let new_name = copy(name).map_err(nomem)?;
-        let logged = self.recording || self.replaying;
+        let logged = self.tracks();
         let old = if logged { Some(self.full_name(id)) } else { None };
         let p = self.node_mut(parent)?;
         let Some(at) = p.children.iter().position(|&c| c == id) else {
@@ -886,6 +893,17 @@ fn value_maxima(node: &Node) -> (u32, u32) {
 /// class `class`: (the whole structure, the size of its fixed part).
 /// The change log (nt::reglog): recording, replay and snapshots.
 impl Registry {
+    /// Whether changes are noted (a change log records them, one is
+    /// replayed, or the boot's keys are made: `mark_boot_done`).
+    fn tracks(&self) -> bool {
+        self.recording || self.replaying || self.tracking
+    }
+
+    /// The boot's own keys are made: changes are noted from here on.
+    pub fn mark_boot_done(&mut self) {
+        self.tracking = true;
+    }
+
     fn push_op(&mut self, op: RegOp) {
         if self.ops.try_push(op).is_err() {
             self.ops_lost = true;
@@ -895,7 +913,7 @@ impl Registry {
     /// Records a change of key `id` (not of a volatile one), marking it
     /// dirty.
     fn record(&mut self, id: KeyId, make: impl FnOnce(Vec<u16>, &Node) -> Option<RegOp>) {
-        let active = self.recording || self.replaying;
+        let active = self.tracks();
         let Ok(n) = self.node_mut(id) else { return };
         if n.volatile || !active {
             return;
@@ -917,7 +935,7 @@ impl Registry {
     /// Records that key `id` goes (a tombstone if the boot made it).
     fn record_delete(&mut self, id: KeyId) {
         let Ok(n) = self.node(id) else { return };
-        if n.volatile || !(self.recording || self.replaying) {
+        if n.volatile || !self.tracks() {
             return;
         }
         let boot = n.boot;
@@ -1025,9 +1043,15 @@ impl Registry {
     /// Replays one change (marking what it touches dirty, recording
     /// nothing). A change to a key that is not there is skipped.
     pub fn apply(&mut self, op: &RegOp) -> Result<(), NtStatus> {
+        self.apply_as(op, false)
+    }
+
+    /// `apply`, a CreateKey making its key volatile with `volatile` (a
+    /// kernel handover's volatile keys, `carry_each`).
+    pub fn apply_as(&mut self, op: &RegOp, volatile: bool) -> Result<(), NtStatus> {
         let was = core::mem::replace(&mut self.recording, false);
         self.replaying = true;
-        let result = self.apply_inner(op);
+        let result = self.apply_inner(op, volatile);
         self.replaying = false;
         self.recording = was;
         match result {
@@ -1036,15 +1060,20 @@ impl Registry {
         }
     }
 
-    fn apply_inner(&mut self, op: &RegOp) -> Result<(), NtStatus> {
+    fn apply_inner(&mut self, op: &RegOp, volatile: bool) -> Result<(), NtStatus> {
         match op {
             RegOp::CreateKey { key, class, last_write, reset } => {
                 let mut at = ROOT;
-                for component in Self::components(Self::absolute(key)?) {
+                let mut components = Self::components(Self::absolute(key)?).peekable();
+                while let Some(component) = components.next() {
                     let component = component?;
+                    let last = components.peek().is_none();
                     at = match self.child(at, component)? {
                         Some(next) => next,
-                        None => self.create_child(at, component, false, class, *last_write)?,
+                        None => {
+                            let v = volatile && last;
+                            self.create_child(at, component, v, class, *last_write)?
+                        }
                     };
                 }
                 let n = self.node_mut(at)?;
@@ -1150,6 +1179,104 @@ impl Registry {
         }
         Ok(())
     }
+}
+
+/// A kernel handover's side of the registry (ROADMAP R9, ARCHITECTURE
+/// "Registry keys across a handover").
+impl Registry {
+    /// What the next kernel's boot would not make again, one change at a
+    /// time to `f` with whether its key is volatile: with `all` (no change
+    /// log keeps them) the boot keys that are gone and every key made or
+    /// changed since boot, as `snapshot_each` writes them; then, either
+    /// way, every volatile key (parents first) with its descriptor and
+    /// values, which no log keeps.
+    pub fn carry_each(
+        &self,
+        all: bool,
+        mut f: impl FnMut(RegOp, bool) -> Result<(), NtStatus>,
+    ) -> Result<(), NtStatus> {
+        if all {
+            for t in &self.tombstones {
+                f(RegOp::DeleteKey { key: copy(t).map_err(nomem)? }, false)?;
+            }
+        }
+        let mut stack = Vec::new();
+        stack.try_push(ROOT).map_err(nomem)?;
+        while let Some(id) = stack.pop() {
+            let n = self.node(id)?;
+            if n.volatile || (all && n.dirty) {
+                let key = self.full_name(id)?;
+                let k = || copy(&key).map_err(nomem);
+                let class = copy(&n.class).map_err(nomem)?;
+                let create =
+                    RegOp::CreateKey { key: k()?, class, last_write: n.last_write, reset: true };
+                f(create, n.volatile)?;
+                if let Some(sd) = &n.security {
+                    let descriptor = copy_bytes(sd).ok_or(NtStatus::NO_MEMORY)?;
+                    f(RegOp::SetSecurity { key: k()?, descriptor }, n.volatile)?;
+                }
+                for v in &n.values {
+                    let (name, data) = (copy(&v.name).map_err(nomem)?, copy_bytes(&v.data));
+                    let data = data.ok_or(NtStatus::NO_MEMORY)?;
+                    f(RegOp::SetValue { key: k()?, name, kind: v.kind, data }, n.volatile)?;
+                }
+            }
+            for &c in n.children.iter().rev() {
+                stack.try_push(c).map_err(nomem)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The key a carried key object refers to (by its full name), retained
+    /// for a new key object; a key deleted while open is made again as a
+    /// deleted key that only that object refers to (its handles read
+    /// STATUS_KEY_DELETED, as before).
+    pub fn adopt_key(&mut self, full: &[u16], deleted: bool) -> Result<KeyId, NtStatus> {
+        if !deleted {
+            let id = self.by_name(full)?;
+            self.retain(id);
+            return Ok(id);
+        }
+        let node = Node {
+            name: Vec::new(),
+            parent: ROOT,
+            children: Vec::new(),
+            values: Vec::new(),
+            class: Vec::new(),
+            last_write: 0,
+            volatile: false,
+            deleted: true,
+            opens: 1,
+            security: None,
+            boot: false,
+            dirty: false,
+        };
+        match self.take_free() {
+            Some(slot) => {
+                self.nodes[slot] = Some(node);
+                Ok(slot)
+            }
+            None => {
+                self.nodes.try_push(Some(node)).map_err(nomem)?;
+                Ok(self.nodes.len() - 1)
+            }
+        }
+    }
+
+    /// Whether key `id` was deleted while open (a handover carries its
+    /// object as such).
+    pub fn is_deleted(&self, id: KeyId) -> bool {
+        matches!(self.nodes.get(id), Some(Some(n)) if n.deleted)
+    }
+}
+
+/// The boot's own keys are made (`Registry::mark_boot_done`).
+pub fn mark_boot_done() {
+    let _ = with(|r| {
+        r.mark_boot_done();
+        Ok(())
+    });
 }
 
 pub fn value_information(value: &Value, class: u32) -> Result<(Vec<u8>, usize), NtStatus> {
@@ -1920,6 +2047,72 @@ mod tests {
         assert!(r.lookup(k, &w("Temp")).is_err());
         let kept = r.lookup(k, &w("Kept")).unwrap();
         assert_eq!(r.value(kept, &w("t")).unwrap().data, [3, 0, 0, 0]);
+    }
+
+    /// A kernel handover's registry: without a change log the keys made,
+    /// changed and deleted since boot are noted all the same
+    /// (`mark_boot_done`), and `carry_each` applied over a fresh boot's
+    /// keys gives the same registry, volatile keys included; with a log
+    /// only the volatile keys are carried.
+    #[test]
+    fn a_handover_carries_the_changes_and_the_volatile_keys() {
+        let mut r = reg();
+        r.mark_boot_done();
+        change(&mut r);
+        r.recording = false;
+        let carried = |r: &Registry, all| {
+            let mut ops = Vec::new();
+            r.carry_each(all, |op, v| {
+                ops.push((op, v));
+                Ok(())
+            })
+            .unwrap();
+            ops
+        };
+        let ops = carried(&r, true);
+        let mut next = reg();
+        next.mark_boot_done();
+        for (op, v) in &ops {
+            next.apply_as(op, *v).unwrap();
+        }
+        let vol = next.lookup(ROOT, &w("MACHINE\\SOFTWARE\\Gala\\Vol")).unwrap();
+        assert!(next.nodes[vol].as_ref().unwrap().volatile);
+        assert_eq!(next.value(vol, &w("x")).unwrap().data, [1, 0, 0, 0]);
+        // The rest is what a log's replay gives (`check`, which wants no
+        // volatile key: gone once deleted).
+        next.delete_key(vol, 9).unwrap();
+        check(&next);
+        // Carried again from the next kernel: the same changes.
+        let mut again = reg();
+        for (op, v) in &ops {
+            again.apply_as(op, *v).unwrap();
+        }
+        assert_eq!(carried(&again, true), ops);
+        // With a log (`persist`): the volatile keys alone.
+        let only: Vec<_> = carried(&r, false);
+        assert!(!only.is_empty() && only.iter().all(|(_, v)| *v));
+        // Without `mark_boot_done` a change is a boot key's: nothing to
+        // carry but the volatile keys.
+        let mut untracked = reg();
+        let sw = untracked.lookup(ROOT, &w("MACHINE\\SOFTWARE")).unwrap();
+        untracked.create(sw, &w("Early"), 0, &[], 9).unwrap();
+        assert!(carried(&untracked, true).is_empty());
+    }
+
+    /// A key deleted while open comes back as a deleted key its object
+    /// alone refers to: STATUS_KEY_DELETED, freed with that object.
+    #[test]
+    fn a_deleted_key_is_adopted_as_deleted() {
+        let mut r = reg();
+        let k = r.adopt_key(&[], true).unwrap();
+        assert!(r.is_deleted(k));
+        assert_eq!(r.value(k, &[]).err(), Some(KEY_DELETED));
+        r.release(k);
+        assert!(r.nodes[k].is_none());
+        let by_name = r.adopt_key(&w("\\REGISTRY\\MACHINE\\SOFTWARE\\Beta"), false).unwrap();
+        assert!(!r.is_deleted(by_name));
+        assert_eq!(r.nodes[by_name].as_ref().unwrap().opens, 1);
+        assert!(r.adopt_key(&w("\\REGISTRY\\MACHINE\\Nowhere"), false).is_err());
     }
 
     #[test]

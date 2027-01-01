@@ -916,16 +916,6 @@ impl Connection {
     pub fn origin(&self) -> Origin {
         self.0.lock().origin
     }
-
-    /// Whether the process or one of its threads is on a station or
-    /// desktop a program made (a handover carries none).
-    pub fn on_made_one(&self) -> bool {
-        let s = self.0.lock();
-        let made = |o: &ObjectRef| !o.permanent;
-        s.station.as_ref().is_some_and(made)
-            || s.threads.iter().any(|t| made(&t.2))
-            || matches!(s.resolved.as_ref().map(started), Some(Ok((st, d))) if made(&st) || made(&d))
-    }
 }
 
 /// The objects a resolution names.
@@ -946,26 +936,24 @@ impl State {
 /// A window station or desktop object by name, as a kernel handover
 /// carries it: its session, its station's name and, for a desktop, its
 /// own; for a logon session's station, the user its descriptors are
-/// made for (their owner). Only the system's stations and desktops are
-/// carried (a program's refuses the handover: `carry::check_object`):
-/// permanent objects every session makes again (`make_session`,
-/// `logon_station`), so the next kernel finds or makes the same one.
+/// made for (their owner). The system's are permanent objects every
+/// session makes again (`make_session`, `logon_station`), so the next
+/// kernel finds or makes the same one; a program's (CreateWindowStation,
+/// CreateDesktop: a sandbox's) are made again by name, empty, their
+/// descriptors the handover's SECURITY section's, and live as long as
+/// their handles and connections there.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Named {
     pub session: u32,
     pub station: Vec<u16>,
     pub desktop: Option<Vec<u16>>,
     pub owner: Option<Sid>,
-}
-
-/// Whether session `session`'s interactive station (WinSta0) holds a
-/// clipboard a kernel handover would lose (`Clipboard::in_use`; the
-/// handover refuses it, `handover::carry::check_object`).
-pub fn interactive_clipboard_in_use(session: u32) -> bool {
-    let name = w(INTERACTIVE);
-    station_by_name(session, &name[..INTERACTIVE.len()])
-        .ok()
-        .and_then(|o| station_of(&o).map(|s| s.clipboard.in_use()))
-        .unwrap_or(false)
+    /// The station is a program's (not permanent).
+    pub made_station: bool,
+    /// The desktop is a program's.
+    pub made_desktop: bool,
+    /// The desktop's heap size (UOI_HEAPSIZE, KB).
+    pub heap: u32,
 }
 
 /// The desktop numbered `id` (`Desktop::id`, what a window's record says
@@ -989,9 +977,9 @@ pub fn desktop_number(o: &ObjectRef) -> Option<u64> {
 
 /// `o`'s names, if it is a window station or desktop.
 pub fn named(o: &ObjectRef) -> Result<Option<Named>, NtStatus> {
-    let (station, desktop) = match (station_of(o), desktop_of(o)) {
-        (Some(_), _) => (o, None),
-        (None, Some(d)) => (&d.station, Some(owned(&d.name)?)),
+    let (station, desktop, made_desktop, heap) = match (station_of(o), desktop_of(o)) {
+        (Some(_), _) => (o, None, false, 0),
+        (None, Some(d)) => (&d.station, Some(owned(&d.name)?), !o.permanent, d.heap),
         (None, None) => return Ok(None),
     };
     let s = station_of(station).ok_or(NtStatus::OBJECT_TYPE_MISMATCH)?;
@@ -1001,17 +989,38 @@ pub fn named(o: &ObjectRef) -> Result<Option<Named>, NtStatus> {
         let security = station.security.lock();
         security.as_deref().and_then(|b| super::security::Descriptor::parse(b).ok()?.owner)
     };
-    Ok(Some(Named { session: s.session, station: owned(&s.name)?, desktop, owner }))
+    Ok(Some(Named {
+        session: s.session,
+        station: owned(&s.name)?,
+        desktop,
+        owner,
+        made_station: !station.permanent,
+        made_desktop,
+        heap,
+    }))
 }
 
 /// The station or desktop `n` names, in this kernel: the session made if
 /// it is not yet, a logon session's station made if it is not
-/// (`logon_station` makes them on first use as well).
-pub fn find_named(n: &Named) -> Result<ObjectRef, NtStatus> {
+/// (`logon_station` makes them on first use as well), a program's made
+/// again, empty and with no descriptor yet (the caller gives it the one
+/// carried). Pinned as by a handle: a program's lives while the pin does,
+/// until its handles and connections hold it. Made ones are logged.
+pub fn find_named(n: &Named) -> Result<NamePin, NtStatus> {
     super::session::ensure(n.session)?;
     let interactive = same(&n.station, &w(INTERACTIVE)[..INTERACTIVE.len()]);
     let station = match station_by_name(n.session, &n.station) {
         Ok(s) => s,
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND) if n.made_station => {
+            let (station, _) = create_station(n.session, &n.station, Vec::new())?;
+            log!(
+                info,
+                "winsta: window station {} in session {} made again (a program's)",
+                Plain(&n.station),
+                n.session
+            );
+            station
+        }
         // A logon session's station, made on first use: made for its
         // user, as `logon_station` makes it.
         Err(NtStatus::OBJECT_NAME_NOT_FOUND) if !interactive => {
@@ -1020,13 +1029,23 @@ pub fn find_named(n: &Named) -> Result<ObjectRef, NtStatus> {
         }
         Err(e) => return Err(e),
     };
-    match &n.desktop {
-        None => Ok((*station).clone()),
-        Some(name) => station_of(&station)
-            .and_then(|s| s.desktop(name))
-            .map(|d| (*d).clone())
-            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND),
+    let Some(name) = &n.desktop else { return Ok(station) };
+    let s = station_of(&station).ok_or(NtStatus::OBJECT_TYPE_MISMATCH)?;
+    if let Some(d) = s.desktop(name) {
+        return Ok(d);
     }
+    if !n.made_desktop {
+        return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+    }
+    let (desktop, _) = create_desktop(&station, name, n.heap, Vec::new())?;
+    log!(
+        info,
+        "winsta: desktop {}\\{} in session {} made again (a program's)",
+        Plain(&n.station),
+        Plain(name),
+        n.session
+    );
+    Ok(desktop)
 }
 
 /// A resolved connection as data: its station and desktop, each with the

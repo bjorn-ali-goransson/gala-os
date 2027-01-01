@@ -72,6 +72,9 @@ fn not_yet(name: &str) -> Option<&'static str> {
     if crate::trust::EARLIER_SIGNING.iter().any(|(n, _)| *n == name) {
         return Some("boots another release first");
     }
+    if matches!(name, "update_release_image" | "update_release_image_handover") {
+        return Some("its image is a release tree of a feed made for it (boot-test's)");
+    }
     if matches!(crate::net_marker(name), Some((_, NetClient::Kiosk(_) | NetClient::Wpt))) {
         return Some("its client drives QEMU's monitor");
     }
@@ -146,6 +149,7 @@ impl Net {
         }
         let client = match marker {
             Some((marker, kind)) => {
+                crate::build_client_program(&kind)?;
                 let lease = PortLease::new()?;
                 let guest = crate::guest_port(name);
                 args.extend(["--net-forward".into(), format!("127.0.0.1:{}={guest}", lease.0)]);
@@ -159,7 +163,8 @@ impl Net {
 
 /// Answers each connection to the port it returns with an `xtask
 /// serve-page` of its own, as QEMU does for boot-test, until this process
-/// ends.
+/// ends. user/iobench's are answered here: it measures connections, not
+/// how long a program takes to start.
 fn serve_pages(log: &Path) -> Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("serve-page: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("serve-page: {e}"))?.port();
@@ -172,7 +177,18 @@ fn serve_pages(log: &Path) -> Result<u16> {
         for stream in listener.incoming().flatten() {
             let (exe, env) = (exe.clone(), env.clone());
             std::thread::spawn(move || {
-                let Ok(out) = stream.try_clone() else { return };
+                let Ok(mut out) = stream.try_clone() else { return };
+                let mut command = [0];
+                if let Ok(1) = stream.peek(&mut command)
+                    && command[0].is_ascii_lowercase()
+                {
+                    let mut from = &stream;
+                    let _ = from.read(&mut command);
+                    if let Err(e) = crate::bench_peer(command[0], &mut from, &mut out) {
+                        eprintln!("xtask: {e}");
+                    }
+                    return;
+                }
                 let mut page = Command::new(exe);
                 page.arg("serve-page").envs(env);
                 page.stdin(OwnedFd::from(stream)).stdout(OwnedFd::from(out));
@@ -185,12 +201,16 @@ fn serve_pages(log: &Path) -> Result<u16> {
     Ok(port)
 }
 
-fn galavm_binary() -> PathBuf {
-    crate::target_dir().join("debug").join("galavm")
+/// galavm, built with `release` as the kernel is. An unoptimized build has
+/// its libraries unoptimized too, smoltcp among them: the network then
+/// carries a tenth of what it does.
+fn galavm_binary(release: bool) -> PathBuf {
+    crate::target_dir().join(if release { "release" } else { "debug" }).join("galavm")
 }
 
 /// What to boot, and where what it says goes.
 struct Machine<'a> {
+    release: bool,
     tree: &'a Path,
     cpus: u32,
     memory_mib: u64,
@@ -214,7 +234,7 @@ struct Machine<'a> {
 fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
     let (screen, timeout, log) = (m.screen, m.timeout, m.log);
     let t0 = Instant::now();
-    let mut command = Command::new(galavm_binary());
+    let mut command = Command::new(galavm_binary(m.release));
     for disk in m.disks {
         command.arg("--disk").arg(disk);
     }
@@ -576,7 +596,8 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
     if selected.iter().any(|s| crate::needs_aarch64_kernel(s.name)) {
         crate::build_kernel_aarch64(release)?;
     }
-    crate::run_cmd(crate::cargo().args(["build", "--package", "galavm"]))?;
+    let profile = if release { "release" } else { "dev" };
+    crate::run_cmd(crate::cargo().args(["build", "--package", "galavm", "--profile", profile]))?;
     let dir = crate::target_dir().join("galavm");
     fs::create_dir_all(&dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
     let mut failed = Vec::new();
@@ -607,6 +628,7 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
         }
         let net = Net::new(s.name, dir.join(format!("{}.serve.log", s.name)))?;
         let machine = Machine {
+            release,
             net: net.as_ref(),
             tree: &tree,
             cpus,

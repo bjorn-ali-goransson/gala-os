@@ -42,7 +42,7 @@
 //!   whose release directory is not whole yet; STATUS_NOT_SUPPORTED where
 //!   this boot cannot take a live handover (`wait_reason`: `handover=0`,
 //!   or the desktops hold what a handover cannot carry yet, such as a
-//!   clipboard holding anything, R9 "Next" 2): the release waits,
+//!   window's composition layers, R9 "Next" 2): the release waits,
 //!   staged, and nothing is switched. An elevated
 //!   caller only. It is the only way to ask for a handover outside test
 //!   boots (GalaRequestHandover answers only `handover=<n>`'s), and it
@@ -103,8 +103,9 @@ pub const STATUS_LEN_INSTALLED: u64 = 128;
 /// Why this boot cannot take a live handover (`wait_reason`).
 pub const WAIT_NONE: u64 = 0;
 pub const WAIT_NO_HANDOVER: u64 = 1;
-/// The desktops hold what a handover cannot carry yet (a clipboard
-/// holding anything, a mouse button held, ...: `desktop::handover_refusal`).
+/// The desktops hold what a handover cannot carry yet (a window's
+/// composition layers, a mouse button held, ...:
+/// `desktop::handover_refusal`).
 pub const WAIT_NOT_CARRIED: u64 = 2;
 /// The status's flags.
 const SIGNED: u64 = 1;

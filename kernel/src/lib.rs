@@ -172,6 +172,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
 
     log_boot_info(&info);
     handover::report(&info);
+    // After a sleep (S3): the PCI functions' headers and the display's
+    // mode back before anything draws or probes (ARCHITECTURE "Sleep
+    // (S3)").
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    handover::sleep::wake_early(&info);
     let summary = log_memory_map(&info);
     #[cfg(all(metal, not(test)))]
     if let Some(id) = hwreport {
@@ -186,17 +191,25 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     log_screen(crate::display::BOOT_SCREEN.lock().as_ref(), cmdline.flag("noscreen"));
     if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
         let text = cmdline.flag("bootlog");
+        // No desktop comes to take the splash away (ROADMAP SD).
+        let server = cmdline.value("profile") == Some("server");
         // A handover from a desktop on the screen: the screen keeps its
         // last frame until the desktop is shown again (no splash between).
-        let hold = !text && handover::desktop_on_screen(&info);
+        let hold = !text && !server && handover::desktop_on_screen(&info);
         console::attach_framebuffer(
             fb,
             concat!("gala-os ", env!("CARGO_PKG_VERSION"), "  |  qal'a  |  Built in Saudi"),
-            // `bootlog`: the log's text instead of the splash.
-            text,
-            hold,
+            match (text, server, hold) {
+                (true, ..) => console::Show::Log,
+                (_, true, _) => console::Show::Fort,
+                (.., true) => console::Show::Hold,
+                _ => console::Show::Splash,
+            },
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
+        if server && !text {
+            info!("console: the screen shows the fort, and the log below it (no desktop comes)");
+        }
         if hold {
             info!(
                 "console: the screen keeps the desktop's last frame from the previous kernel \
@@ -273,9 +286,18 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     phase(&cmdline, "pci");
     // The firmware's AML: loaded, its devices initialized and the PCI
     // interrupt routing read before the drivers that need it
-    // (`acpi=off`: the FADT read, no AML).
+    // (`acpi=off`: the FADT read, no AML; `ec=sim`: gala's model of an
+    // embedded controller behind the EC's ports, QEMU having none).
     #[cfg(all(metal, any(target_arch = "x86_64", target_arch = "aarch64")))]
-    acpi::init(&info, cmdline.value("acpi") == Some("off"));
+    acpi::init(&info, cmdline.value("acpi") == Some("off"), cmdline.value("ec") == Some("sim"));
+    // After a sleep: `\_WAK(3)`, `\_TTS(0)`; the kernel's file kept only
+    // if the machine sleeps or a handover= asks for it.
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    {
+        handover::sleep::after_acpi();
+        let wanted = handover::wanted(&cmdline) && cmdline.value("handover_image").is_none();
+        handover::sleep::keep_kernel_file(&mut info, wanted);
+    }
     phase(&cmdline, "acpi");
     // The event stream by DMA when the machine has a virtio console (x86:
     // its port costs an exit a byte; aarch64 writes a file by semihosting).
@@ -330,6 +352,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // services"): their identity map built once the kernel's tables are.
     #[cfg(metal)]
     init_efi(&info);
+    // `profile=server` (ROADMAP SD): no graphical interface, ever. Before
+    // `nt::init`, which asks for the screen: it stays the console's.
+    if cmdline.value("profile") == Some("server") {
+        nt::desktop::set_server_profile();
+        info!("profile: server (no desktop, no console windows)");
+    }
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
@@ -420,6 +448,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // C: is made: what is older is made again by the next kernel's boot (a
     // kernel handover reopens the programs' files).
     nt::file::mark_boot_done();
+    // The registry's keys are made too: from here what programs make,
+    // change or delete is noted, so a handover carries it (with or
+    // without `persist`'s log: ARCHITECTURE "Registry keys across a
+    // handover").
+    nt::registry::mark_boot_done();
     // How desktops are shown, before the programs a handover carried go
     // on: their desktops are shown again as they come back.
     // The desktop's wallpaper (`wallpaper=<name>`, else one at random).
@@ -455,13 +488,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(size) = cmdline.value("presenter_size") {
         nt::desktop::set_local_presenter_size(size);
     }
-    // `profile=server` (ROADMAP SD): no graphical interface, ever.
-    if cmdline.value("profile") == Some("server") {
-        nt::desktop::set_server_profile();
-        info!("profile: server (no desktop, no console windows)");
-    }
     // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
     handover::resume_programs(&info);
+    // After a sleep: the windows told the machine is back.
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    handover::sleep::after_programs();
     // Handover requests: the updater's (`gala system update apply`, for
     // the release it staged) on every boot but `handover=0`'s; with
     // `handover=<n>` any program's too (GalaRequestHandover, tests).
@@ -1712,9 +1743,15 @@ fn take_back_boot_memory(info: &mut BootInfo, cmdline: &Cmdline) {
         );
         return;
     }
-    // The kernel's own file is read only by a handover to the same kernel,
-    // which `handover=` alone asks for (not with `handover_image=`).
-    let file_kept = handover::wanted(cmdline) && cmdline.value("handover_image").is_none();
+    // The kernel's own file is read only by a handover to the same kernel:
+    // `handover=` alone asks for one (not with `handover_image=`), and so
+    // does a sleep (S3) on x86_64, on every boot that takes handover
+    // requests (not `handover=0`): kept until the AML says whether the
+    // machine sleeps (`handover::sleep::keep_kernel_file`).
+    let for_sleep =
+        cfg!(all(metal, target_arch = "x86_64")) && cmdline.value("handover") != Some("0");
+    let file_kept =
+        for_sleep || handover::wanted(cmdline) && cmdline.value("handover_image").is_none();
     let file = info.kernel_file;
     if !file_kept {
         info.kernel_file = None;
@@ -2652,6 +2689,12 @@ fn run_linux_programs(
 /// A handover request came (the updater's, or a test's): hands over, or
 /// logs why not and goes on in this kernel.
 fn take_handover(info: &BootInfo, cmdline: &Cmdline) {
+    // A sleep (S3) asked for is a handover of its own (`handover::sleep`).
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    if let Some(cause) = acpi::sleep::take_pending() {
+        handover::sleep::sleep(info, cmdline, cause);
+        return;
+    }
     match handover::go(info, cmdline) {
         handover::HandoverError::Refused(why) => warn!("handover: refused: {why}"),
         handover::HandoverError::Incompatible(why) => warn!("handover: refused: {why}"),

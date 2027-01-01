@@ -614,7 +614,23 @@ pub fn run(
             unsafe { (api.map_gpa_range)(m.partition, host, gpa, len, WHvMapGpaRangeFlagRead) };
         check(hr, &format!("WHvMapGpaRange of a device at {gpa:#x}"))?;
     }
-    // Dropped before `m`, and so before the partition is deleted.
+    // The devices' interrupts, as the message each is. Dropped before `m`,
+    // and so before the partition is deleted, as is `_shown`.
+    let (request, partition) = (api.request_interrupt, m.partition);
+    let _connected = pci.map(|p| {
+        p.interrupts().connect(Box::new(move |address, data| {
+            let (bits, destination, vector) = whpbits::message(address, data);
+            let control =
+                WHV_INTERRUPT_CONTROL { _bitfield: bits, Destination: destination, Vector: vector };
+            let size = size_of::<WHV_INTERRUPT_CONTROL>() as u32;
+            // SAFETY: the interrupt's description and its size; the
+            // partition lives as long as this is connected.
+            let hr = unsafe { request(partition, &raw const control, size) };
+            if let Err(e) = check(hr, "WHvRequestInterrupt") {
+                say(format_args!("galavm: a device's {data:#x} to {address:#x}: {e}"));
+            }
+        }))
+    });
     let mut _shown = None;
     if let Some(s) = screen {
         let len = s.mode().bytes();
@@ -779,10 +795,16 @@ impl Processor<'_> {
             mmio::Value::High(n) => register(n)? >> 8,
             mmio::Value::Immediate(value) => value,
         };
-        if !shared.device_write(exit.Gpa, &value.to_le_bytes()[..usize::from(store.size)]) {
+        let size = usize::from(store.size);
+        let Some(there) = shared.device_read(exit.Gpa, size) else { return Ok(false) };
+        let mut old = [0; 8];
+        old[..size].copy_from_slice(&there);
+        let (value, flags) = store.result(u64::from_le_bytes(old), value, vp.Rflags);
+        if !shared.device_write(exit.Gpa, &value.to_le_bytes()[..size]) {
             return Ok(false);
         }
-        self.set(&[WHvX64RegisterRip], &[reg64(vp.Rip + u64::from(store.length))])?;
+        let rip = reg64(vp.Rip + u64::from(store.length));
+        self.set(&[WHvX64RegisterRip, WHvX64RegisterRflags], &[rip, reg64(flags)])?;
         Ok(true)
     }
 

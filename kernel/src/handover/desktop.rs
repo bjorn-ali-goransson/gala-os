@@ -37,7 +37,12 @@
 //! WINDOW_STATIONS an entry per station or desktop object: id, session,
 //!                 station name, desktop name (empty: a station), 0 or 1
 //!                 and the owner's SID (68 bytes: a logon session's
-//!                 station, made for that user if the next kernel has not)
+//!                 station, made for that user if the next kernel has not);
+//!                 since version 2, flags (MADE_STATION, MADE_DESKTOP: a
+//!                 program's, made again by name) and the desktop's heap
+//!                 size (KB). Version 1 reads them as 0 (the system's:
+//!                 a writer of version 1 carried no program's); an entry
+//!                 with a flag needs a version-2 reader (`must_read`)
 //! WINSTA_CONNECTIONS an entry per process: pid, how its station was
 //!                 chosen (origin, its parent's pid), what it asked for,
 //!                 the inherited station's id and its handle's access,
@@ -380,7 +385,10 @@ fn write_shell<O>(
     w.u32(fu)?;
     w.u32(s.presenter.0)?;
     w.u32(s.presenter.1)?;
-    w.u32(s.presenter.2)
+    w.u32(s.presenter.2)?;
+    // After the rest: a kernel from before ignores it (its reader then
+    // sleeps until its own timer, as with no event given).
+    w.u32(s.damage_listener.as_ref().map_or(0, id))
 }
 
 /// Reads DESKTOPS (object ids as they are): STATUS_INVALID_PARAMETER for
@@ -652,6 +660,8 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
     let focused = e.u32() != 0;
     let focus = (e.u64(), e.u32());
     let presenter = (e.u32(), e.u32(), e.u32());
+    // Written after the rest (0: none, or a kernel from before).
+    let listener = e.u32();
     Ok(CarriedShell {
         state: winstate::Carried {
             windows,
@@ -674,7 +684,20 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
         tray,
         tray_focus: focused.then_some(focus),
         presenter,
+        damage_listener: (listener != 0).then_some(listener),
     })
+}
+
+/// WINDOW_STATIONS' flags: the station, the desktop, is a program's.
+pub const MADE_STATION: u32 = 1;
+pub const MADE_DESKTOP: u32 = 2;
+
+/// WINDOW_STATIONS' `must_read`: a station or desktop a program made
+/// would be taken for the system's (or not found) by a reader older than
+/// version 2.
+pub fn stations_must_read(any_made: bool) -> u16 {
+    let k = version::kind_of(super::record::tag::WINDOW_STATIONS).map_or(0, |k| k.must_read);
+    if any_made { k.max(2) } else { k }
 }
 
 /// A window station or desktop object as WINDOW_STATIONS carries it.
@@ -692,6 +715,10 @@ pub fn write_station(w: &mut Writer, id: u32, n: &Named) -> Result<(), AllocErro
             w.bytes(&sid.to_padded())?;
         }
     }
+    let flags = if n.made_station { MADE_STATION } else { 0 }
+        | if n.made_desktop { MADE_DESKTOP } else { 0 };
+    w.u32(flags)?;
+    w.u32(n.heap)?;
     w.end_entry(e)
 }
 
@@ -703,7 +730,19 @@ pub fn read_station(e: &mut Reader<'_>) -> Result<(u32, Named), AllocError> {
         0 => None,
         _ => Sid::parse(&e.array::<68>()),
     };
-    Ok((id, Named { session, station, desktop: is_desktop.then_some(desktop), owner }))
+    let (flags, heap) = (e.u32(), e.u32());
+    Ok((
+        id,
+        Named {
+            session,
+            station,
+            desktop: is_desktop.then_some(desktop),
+            owner,
+            made_station: flags & MADE_STATION != 0,
+            made_desktop: flags & MADE_DESKTOP != 0,
+            heap,
+        },
+    ))
 }
 
 fn origin_code(o: Origin) -> (u32, u64) {

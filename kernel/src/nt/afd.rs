@@ -738,13 +738,14 @@ fn attempt_inner(
     match op {
         Op::Recv { buffers, peek } => {
             let capacity: usize = buffers.iter().map(|&(_, l)| l).sum();
-            let mut buf = bounce()?;
-            let want = capacity.min(CHUNK);
-            let got = if *peek {
-                tcp::peek(id, &mut buf[..want])?
-            } else {
-                tcp::recv(id, &mut buf[..want])?
-            };
+            // Asked first: most attempts find nothing, or less than was
+            // asked for, and then need no buffer or a small one.
+            let queued = tcp::readable(id)?;
+            if queued == 0 {
+                return Ok(Some(0));
+            }
+            let mut buf = bounce(capacity.min(CHUNK).min(queued))?;
+            let got = if *peek { tcp::peek(id, &mut buf)? } else { tcp::recv(id, &mut buf)? };
             let mut copied = 0;
             for &(addr, len) in buffers.iter() {
                 if copied == got {
@@ -758,8 +759,13 @@ fn attempt_inner(
         }
         Op::Send { buffers, done } => {
             let total: usize = buffers.iter().map(|&(_, l)| l).sum();
-            let mut buf = bounce()?;
+            let mut buf = Vec::new();
             while *done < total {
+                let room = match tcp::writable(id) {
+                    Ok(room) => room,
+                    Err(NetError::WouldBlock) => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                };
                 // The buffer and offset holding byte `done`.
                 let (mut at, mut skip) = (0, *done);
                 while skip >= buffers[at].1 {
@@ -767,7 +773,10 @@ fn attempt_inner(
                     at += 1;
                 }
                 let (addr, len) = buffers[at];
-                let n = (len - skip).min(CHUNK);
+                let n = (len - skip).min(CHUNK).min(room);
+                if buf.len() < n {
+                    buf = bounce(n)?;
+                }
                 user_read(process, addr + skip as u64, &mut buf[..n])?;
                 match tcp::send(id, &buf[..n]) {
                     Ok(queued) => *done += queued,
@@ -779,9 +788,9 @@ fn attempt_inner(
         }
         Op::RecvFrom { buffers, peek, address, address_len } => {
             let capacity: usize = buffers.iter().map(|&(_, l)| l).sum();
-            let mut buf = bounce()?;
             // A datagram is at most an MTU, less than CHUNK.
-            let got = udp::recv_from(id, &mut buf[..capacity.min(CHUNK)], *peek)?;
+            let mut buf = bounce(capacity.min(CHUNK))?;
+            let got = udp::recv_from(id, &mut buf, *peek)?;
             let mut copied = 0;
             for &(addr, len) in buffers.iter() {
                 if copied == got.copied {
@@ -810,7 +819,7 @@ fn attempt_inner(
             if total > CHUNK {
                 return Err(NetError::TooLarge.into());
             }
-            let mut buf = bounce()?;
+            let mut buf = bounce(total)?;
             let mut at = 0;
             for &(addr, len) in buffers.iter() {
                 user_read(process, addr, &mut buf[at..at + len])?;
@@ -1763,10 +1772,13 @@ fn buffers(r: &Request<'_>) -> Result<Vec<(u64, usize)>, NtStatus> {
     Ok(out)
 }
 
-fn bounce() -> Result<Vec<u8>, NtStatus> {
+/// `len` bytes (at most CHUNK) between a program's memory and a socket. No
+/// longer than what they are for: from a page up, making one and giving it
+/// back maps and unmaps kernel pages, which costs more than the copy.
+fn bounce(len: usize) -> Result<Vec<u8>, NtStatus> {
     let mut buf = Vec::new();
-    buf.try_reserve_exact(CHUNK).map_err(|_| NtStatus::NO_MEMORY)?;
-    buf.resize(CHUNK, 0);
+    buf.try_reserve_exact(len).map_err(|_| NtStatus::NO_MEMORY)?;
+    buf.resize(len, 0);
     Ok(buf)
 }
 
