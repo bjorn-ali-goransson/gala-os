@@ -3717,7 +3717,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `run=<file>[,<file>...]` | run those boot modules as user processes, one after another (each between `run: begin` and `run: end` log lines) |
 | `args=<percent-encoded>[,...]` | their command-line arguments, in the same order (`%2C` for a comma) |
 | `start=<file>[,<file>...]`, `start_args=...` | start those programs first without waiting for them (a server for the `run=` programs); they end with the boot (`start: <name> (pid <n>, as <account>)`) |
-| `start_as=system` | the `start=` programs run as SYSTEM (services, session 0) while the `run=` programs stay the boot user's (`filezilla_sftp`: sshd beside a desktop program) |
+| `start_as=system` | the `start=` programs run as SYSTEM (services, session 0) while the `run=` programs stay the boot user's (`filezilla_sftp`: sshd beside a desktop program); `start_as=system,user`, one each in order (the last for the rest): `user` runs as the boot user on the console's desktop (`remote_session`: rdpsrv as a service, rdp_test's window on the owner's screen) |
 | `start_wait=<file>[,...]` | those `start=` programs are waited for before the next one starts (`ssh-keygen -A` before sshd), logged as `start: <name> (pid <n>) finished with status <s>` (a warning every minute it has not) |
 | `console=<program>` | that `start=`/`run=` program (module or file name) gets a console window ("Console windows") |
 | `cwd=C:/dir` | their current directory (default `C:\gala\`) |
@@ -18503,7 +18503,7 @@ registry ("Plan: windows across processes").
 | Number | Call | What it does |
 |---|---|---|
 | 0x7f30 | GalaWindowCreate(x, y, w, h, title, title_len, *id, style) | a top-level window (style 1: popup) |
-| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized |
+| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized, 3 shown without activating (SW_SHOWNOACTIVATE, SW_SHOWNA) |
 | 0x7f32 | GalaWindowPresent(id, x, y, w, h, pixels, stride) | copies a client rectangle in |
 | 0x7f33 | GalaWindowDestroy(id) | |
 | 0x7f34 | GalaWindowListen(event) | the event set when input is queued |
@@ -24531,7 +24531,16 @@ alone in `winstate/tests.rs`.
     frame's width and height, its flushes (u64); the area is then
     forgotten. Attaching draws the desktop whole, so the first call
     gives the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
-    presenter shows the desktop.
+    presenter shows the desktop or remote assistance is under way on it;
+  - SESSION_ASSIST (6): remote assistance ("Remote sessions from a
+    browser"): `arg` 1 begins it on the desktop the Console presenter
+    shows, the buffer the helper's name (UTF-16, at most 64 units), and
+    SESSION_DAMAGE, SESSION_FRAME and SESSION_INPUT then work on it at
+    the screen's size, as with a Remote presenter, while the Console
+    presenter keeps showing it; `arg` 0 ends it.
+    STATUS_INVALID_DEVICE_STATE unless the console shows the desktop,
+    STATUS_DEVICE_BUSY while someone else helps, STATUS_NOT_FOUND to
+    end one that is not under way.
 
   user/ntrt has `gala_session`, `session_query`, `session_frame` and
   `session_input`; ntdll (testntdll) exports GalaSession for gala.exe.
@@ -24734,6 +24743,149 @@ client to the state machine over a socket.
   nothing can show them (the server profile, a machine with no screen
   and no `presenter=`): such a machine takes RDP once booted with
   `presenter=none`.
+
+### Remote sessions from a browser (B6)
+
+A remote user on another network sees and controls the owner's own
+screen - the console session, as it is on the machine - from any
+browser, through a QR code, with nothing but gala's computer and the
+browser in the path: remote assistance, as Quick Assist and TeamViewer
+give it (ROADMAP RS step B6; the rules in SECURITY "Remote sessions
+from a browser"). The parts:
+
+- **galaremote.exe** (`user/galaremote`; `gala remote allow [--port N]
+  [--router a.b.c.d[:port]] [--expires secs] [--rdp N]` runs it, so the
+  crypto stays out of gala.exe): a console program, run by an
+  administrator. It finds the router (the default gateway, GetAdaptersInfo,
+  or `--router`) and its own address toward it (a UDP socket connected
+  there: getsockname gives the route's local address, as on Windows),
+  then asks for UDP port 3390: PCP MAP (RFC 6887), then NAT-PMP
+  (RFC 6886), each sent at 250 ms, 500 ms, 1 s and 2 s; an address that
+  is already public needs no mapping. The mapping lives 120 s and is
+  renewed at half its life; if the router moves it, the offer is
+  withdrawn. An external address in 100.64.0.0/10 (carrier-grade NAT) or
+  a private range, or no answer at all, ends the offer before it starts
+  with "remote: your network does not accept incoming connections:
+  <why>" (exit 3). Then it draws the link's QR code in the console
+  (`qrcodegen-no-heap`, byte mode, error correction L: the 104-character
+  link is version 5, 37 modules and a quiet zone of 2, drawn two rows per
+  line with the half blocks U+2580, U+2584 and U+2588 in black on bright
+  white; gdi32 draws the block elements U+2580-U+2590 itself as filled
+  rectangles, which the console's bitmap font lacks) and the link as
+  text, and waits.
+- **The link** (`user/remote_link`, no_std): `https://gala-os.com/connect/#`
+  and base64url of version 1, the address (IPv4 or IPv6), the port, the
+  certificate's SHA-256 and a 16-byte secret (56 or 68 bytes). The
+  fragment never leaves the browser.
+- **WebRTC Direct** (`user/webrtc`: `stun`, `dtls`, `sctp`, `direct`,
+  each a no_std crate with host tests against its RFC's vectors), as
+  libp2p specifies it: gala is ICE-lite at the link's address; the page
+  makes an offer and sets as the answer an SDP it synthesises from the
+  link (`remote_link::answer_sdp`), so there is no signalling server.
+  ICE's ufrag and password are derived from the secret (HMAC-SHA-256);
+  checks are verified with MESSAGE-INTEGRITY and FINGERPRINT and
+  answered only when they verify (RFC 8445, 8489; RFC 7983 demultiplexes
+  STUN and DTLS on the one port). DTLS 1.2 server (RFC 6347), suite
+  ECDHE-ECDSA-AES128-GCM-SHA256 with the extended master secret, use_srtp
+  answered as browsers require, the client's certificate required and
+  recorded, no HelloVerifyRequest (ICE has already checked the peer).
+  SCTP over DTLS (RFC 8261, 9260: congestion control, retransmission,
+  RE-CONFIG for closing streams) and DCEP (RFC 8832) for the one data
+  channel, `gala`. One browser at a time; another is answered Busy.
+- **The offer** (`galaremote::offer::Offer`, sans-I/O, tested on the host
+  by `cargo xtask remote-page`): Waiting, Pairing, Asking (60 s),
+  Connecting, Bridged, Over. The pairing (`remote_link::pair`): gala
+  sends HELLO (its name, attempts left); the browser and gala exchange
+  SPAKE2 messages (PAKE_A, PAKE_B) on the six-digit code, with the
+  secret and both DTLS fingerprints in the transcript, then key
+  confirmations (CONFIRM_A, CONFIRM_B) or WRONG with the attempts left;
+  three wrong codes per offer, then DENIED. A right code asks the owner
+  ("Let them see and control this screen, everything on it? They log on
+  with an account of this computer. Press Y to allow, N to refuse.");
+  APPROVED or DENIED (owner, attempts, timed out, withdrawn) follow. A
+  browser that leaves before approval resets the endpoint and the offer
+  stands; after approval its leaving ends the offer.
+- **The bridge**: once approved, galaremote writes a one-use ticket
+  (`rdpsrv::assist`: a fresh 32-byte secret and its own session's id,
+  the console's) in `%ProgramData%\gala\remote\assist.ticket`, where
+  only SYSTEM and Administrators can write, connects to rdpsrv on
+  127.0.0.1:3389 (`--rdp`), sends one line, `GALA-ASSIST <secret in
+  hex>`, and copies bytes both ways between the TCP connection and the
+  data channel (16 KiB messages, at most 256 KiB buffered toward the
+  browser). rdpsrv takes the line from a loopback peer only, reads the
+  ticket, deletes it and compares the secrets in constant time; no
+  ticket, another secret, a malformed line or a peer from afar refuses
+  the connection. RDP after the line is unchanged, NLA included: the
+  helper logs on with an account of this machine, which names them on
+  the banner.
+- **Remote assistance** (`kernel/src/nt/desktop/assist.rs`, GalaSession's
+  SESSION_ASSIST): the RDP desktop's size is the console's screen
+  (`Connection::fix_desktop`, whatever the client asked; the Demand
+  Active's Bitmap Capability Set tells the client), and when the
+  connection is active rdpsrv begins the assistance on the ticket's
+  session for the logon's user. The Console presenter keeps showing
+  the desktop; every area composed for the screen is also written to the
+  assistance's frame, a Remote frame's twin (damage, flushes), drawn
+  whole first, which SESSION_DAMAGE and SESSION_FRAME read as for a
+  Remote presenter. The helper's input comes back as SESSION_INPUT,
+  beside the machine's keyboard and mouse: one pointer, one focus,
+  whoever moves last; the helper's input is refused while UAC's prompt
+  is up (the owner answers it on their screen). An amber banner at the
+  screen's top says "Remote session: <name> is connected and sees and
+  controls this screen" with an End button; it is composed above the
+  windows on both the screen and the helper's frame, and presses on it
+  go to it alone. The owner's End, the console leaving the session (a
+  console switch) or the screen's size changing ends the assistance:
+  the frame goes, SESSION_DAMAGE answers STATUS_INVALID_DEVICE_STATE,
+  rdpsrv closes the connection, galaremote ends the offer. rdpsrv's
+  own-session mode stays for plain RDP logons (mstsc on port 3389):
+  a connection with no ticket gets the user's session, made or kept,
+  as before. One helper at a time (STATUS_DEVICE_BUSY).
+- **The page** (`web/connect`, `web/src/connect.ts`, its texts in
+  `web/src/content.ts` and `ar.ts`; WebAssembly in `web/connect-wasm`,
+  a workspace of its own, bound with wasm-bindgen's CLI by
+  `web/build-connect.mjs`): RTCPeerConnection with no ICE servers, the
+  pairing form, the logon form, then IronRDP's connector and session
+  crates driven sans-I/O over the channel (TLS by rustls with
+  RustCrypto's provider, CredSSP with NTLM by sspi), the desktop drawn
+  on a canvas, mouse, wheel and keys (scan codes) sent as fast-path
+  input. A PDU is taken only once all of it has arrived (a hint's size
+  is known from the header alone). A panic in the module is written to
+  the console before the abort.
+
+Invariants: nothing listens unless an offer is open; every way an offer
+ends removes the mapping and closes the port; the screen is shown only
+after the link (ICE), the right certificate (DTLS), the code (SPAKE2),
+the owner's Y, the ticket only an administrator's galaremote writes and
+an account's password (CredSSP), in that order; while anyone sees the
+screen the banner is on it, and the owner's End ends it.
+
+Observability: every step is a `remote:` line on galaremote's console
+and the serial log (`remote: mapping:`, `remote: link:`, `remote: ice:`,
+`remote: dtls:` with the browser's certificate and the alert that ended
+a refused handshake, `remote: sctp:`, `remote: channel:`,
+`remote: pairing:` with the attempts left, `remote: owner:`,
+`remote: assistance:` (the ticket written), `remote: session:`,
+`remote: offer over: <why>`, the SCTP statistics, `remote: mapping:
+removed`, `remote: UDP port N closed`); rdpsrv's `rdp: connection N:
+remote assistance of session S ...` (the ticket taken, or why the
+connection was refused), `... will see and control session S, the
+console's (WxH)`, `... the remote assistance of session S ended on this
+machine`; the kernel's `desktop: session S: remote assistance: <name>
+sees and controls this desktop` and `... remote assistance of <name>
+ended: <why> (N frames shown)`, with `assist` window events (start,
+end); OBSERVABILITY "Serial log" lists them. The page's states and console lines
+(`connect: ...`) are what xtask's driver records.
+
+Limits: IPv4 port mapping only (UPnP-IGD and a global IPv6 address
+next); no relay, so carrier-grade NAT and routers that map nothing get
+no session; the helper needs an account of this machine with a
+password (CredSSP; a helper with none is the next step); the helper's
+view is the screen's size, not resized to their window (the page
+scales it); a screen size change ends the assistance; one browser per
+offer and one helper at a time; galaremote needs an administrator (the
+DTLS key and the ticket are where only administrators can write), so
+no start menu tile yet (ROADMAP RS step B6's next).
 
 ### Target design (B3-B5)
 

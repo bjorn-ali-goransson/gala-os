@@ -66,6 +66,8 @@ pub struct Connection {
     width: u16,
     height: u16,
     bpp: u16,
+    /// The desktop's size whatever the client asks (`fix_desktop`).
+    fixed: Option<(u16, u16)>,
 }
 
 impl Connection {
@@ -84,7 +86,16 @@ impl Connection {
             width: 0,
             height: 0,
             bpp: 32,
+            fixed: None,
         }
+    }
+
+    /// The desktop is `w` x `h` whatever size the client asks for (remote
+    /// assistance: the console's screen, which the helper's client shows
+    /// as it is; [MS-RDPBCGR] 3.3.5.3.13, the Demand Active's Bitmap
+    /// Capability Set gives the client the server's size).
+    pub fn fix_desktop(&mut self, w: u16, h: u16) {
+        self.fixed = Some((w.min(MAX_SIDE), h.min(MAX_SIDE)));
     }
 
     /// The bytes to send now.
@@ -128,8 +139,8 @@ impl Connection {
                 {
                     return Err(Error("the client's serverSelectedProtocol differs"));
                 }
-                self.width = data.width.min(MAX_SIDE);
-                self.height = data.height.min(MAX_SIDE);
+                (self.width, self.height) =
+                    self.fixed.unwrap_or((data.width.min(MAX_SIDE), data.height.min(MAX_SIDE)));
                 self.bpp = data.bpp;
                 self.channels = mcs::channel_ids(&data);
                 let response = mcs::connect_response(&data, self.requested);

@@ -47,6 +47,19 @@ fn read(path: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// The file at `path`, deleted once read (a one-use ticket); None when
+/// there is none or it cannot be read.
+pub fn take(path: &str) -> Option<Vec<u8>> {
+    let data = read(path);
+    // SAFETY: kernel32 with our name.
+    if data.is_some() && unsafe { DeleteFileW(wide(path).as_ptr()) } == 0 {
+        // SAFETY: an error code, read at once.
+        let e = unsafe { GetLastError() };
+        log!("rdpsrv: {path} could not be deleted after it was read: error {e}");
+    }
+    data
+}
+
 /// A security descriptor for SDDL `sddl`, LocalAlloc'd (freed by the
 /// caller), or null.
 fn descriptor(sddl: &str) -> *mut c_void {

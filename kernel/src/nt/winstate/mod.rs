@@ -697,6 +697,23 @@ impl<X: Default> State<X> {
 
     /// Shows or hides a window (shown: on top and active).
     pub fn show(&mut self, id: u32, owner: u64, visible: bool) -> Result<Rect, NtStatus> {
+        self.show_as(id, owner, visible, true)
+    }
+
+    /// Shows a window on top without activating it (ShowWindow's
+    /// SW_SHOWNOACTIVATE and SW_SHOWNA): the active window, which the
+    /// keyboard's keys go to, stays as it was.
+    pub fn show_inactive(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
+        self.show_as(id, owner, true, false)
+    }
+
+    fn show_as(
+        &mut self,
+        id: u32,
+        owner: u64,
+        visible: bool,
+        activate: bool,
+    ) -> Result<Rect, NtStatus> {
         let shadow = self.shadow;
         let win = self.find(id, owner)?;
         let was = win.visible;
@@ -734,7 +751,7 @@ impl<X: Default> State<X> {
             }
             let popup = self.window(id).is_some_and(|w| w.popup);
             self.raise(id);
-            if !popup {
+            if !popup && activate {
                 self.activate(Some(id));
             }
             // Kiosk mode: the program's framed window covers the screen,

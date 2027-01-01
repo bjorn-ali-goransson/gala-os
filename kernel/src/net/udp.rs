@@ -234,6 +234,30 @@ pub fn connect(id: SocketId, peer: Option<Addr>) -> Result<(), NetError> {
     })
 }
 
+/// The socket's name (getsockname): its bound address, except that a
+/// socket bound to the unspecified address with a default peer reports
+/// the address of the interface the route to the peer leaves by, as
+/// Windows gives a connected datagram socket the route's local address
+/// (a program learns its own address this way: a STUN or port mapping
+/// client). Receiving still follows the bound address.
+pub fn name(id: SocketId) -> Result<Addr, NetError> {
+    with_stack_quiet(|s| {
+        let entry = s.entry(id)?;
+        let local = entry.local;
+        let peer = udp_of(entry)?.peer;
+        let Some(peer) = peer.filter(|_| local.ip.is_unspecified()) else { return Ok(local) };
+        let ip = match s.side_from(local.ip, peer.ip)? {
+            Side::Lo => peer.ip,
+            side => match s.card_at(side).and_then(|c| c.ip) {
+                Some(a) => super::Ip::V4(a),
+                // The card has no address yet (no DHCP lease).
+                None => local.ip,
+            },
+        };
+        Ok(Addr { ip, port: local.port })
+    })
+}
+
 /// The largest datagram an interface sends (its MTU less the headers).
 fn max_datagram(s: &Stack, side: Side) -> usize {
     let mtu = match side {

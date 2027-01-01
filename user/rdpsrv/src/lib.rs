@@ -21,6 +21,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod assist;
 pub mod bitmap;
 pub mod cert;
 pub mod connection;

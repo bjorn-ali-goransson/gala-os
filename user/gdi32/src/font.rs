@@ -788,6 +788,19 @@ impl Metrics {
         // leaning right.
         let slant = |y: i32| if self.italic { (self.ascent - y) / 4 } else { 0 };
         match self.kind {
+            Kind::Mono { .. } if let Some(fill) = block_element(c) => {
+                // The block elements (U+2580..U+2590) a console draws QR
+                // codes and bars with, which the bitmap font has not got:
+                // the cell's rectangle, whole pixels, from edge to edge so
+                // that neighbouring cells join.
+                let (x0, x1) = (fill.0 * self.width / 8, fill.1 * self.width / 8);
+                let (y0, y1) = (fill.2 * self.height / 8, fill.3 * self.height / 8);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        put(x, y, 255);
+                    }
+                }
+            }
             Kind::Mono { raster, bold, width } => {
                 let weight = if bold { FontWeight::Bold } else { FontWeight::Regular };
                 let Some(g) =
@@ -1077,4 +1090,19 @@ pub fn text_metrics(f: &LogFont) -> TextMetricW {
         pitch_and_family: if m.fixed() { 0x30 } else { 0x27 },
         char_set: realized_charset(f),
     }
+}
+
+/// A block element's rectangle in eighths of the cell (left, right, top,
+/// bottom), for the ones made of one rectangle: U+2580 upper half,
+/// U+2581..U+2588 the lower eighths to the full block, U+2589..U+258F
+/// the left eighths, U+2590 the right half.
+fn block_element(c: char) -> Option<(i32, i32, i32, i32)> {
+    let n = u32::from(c);
+    Some(match n {
+        0x2580 => (0, 8, 0, 4),
+        0x2581..=0x2588 => (0, 8, 8 - (n - 0x2580) as i32, 8),
+        0x2589..=0x258f => (0, 8 - (n - 0x2588) as i32, 0, 8),
+        0x2590 => (4, 8, 0, 8),
+        _ => return None,
+    })
 }

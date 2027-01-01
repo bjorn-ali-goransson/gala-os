@@ -10,7 +10,13 @@
 //! (100, 100) of the screen (AdjustWindowRectEx gives the frame around
 //! it), teal (0x008080): the client looks for it at a known place. A
 //! framed window, since it must take the keyboard: a window shown is
-//! activated, a popup is not on gala's desktop. Each
+//! activated, a popup is not on gala's desktop. Given two numbers at the
+//! end of its command line (`rdp_test.exe 860 100`) it is a bystander
+//! there instead: its client area at that point, shown with
+//! SW_SHOWNOACTIVATE, so the foreground stays with the program the
+//! keyboard is for (remote_session: galaremote's console window, which
+//! the owner answers, starts at about the same time; a click activates
+//! rdp_test). Each
 //! WM_LBUTTONDOWN marks the point in magenta (10 x 10 from it) and is
 //! reported with its client coordinates; each WM_KEYDOWN with its
 //! virtual key. It runs until the session ends, so a reconnect finds it
@@ -73,6 +79,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetCurrentProcessId() -> u32;
+    fn GetCommandLineW() -> *const u16;
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> Bool;
     fn CreateDirectoryW(path: *const u16, sa: *const c_void) -> Bool;
     fn CreateFileW(
@@ -130,6 +137,7 @@ unsafe extern "system" {
 /// WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU.
 const STYLE: u32 = 0x00c8_0000;
 const SW_SHOW: i32 = 5;
+const SW_SHOWNOACTIVATE: i32 = 4;
 const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000f;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -239,6 +247,27 @@ extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isiz
     }
 }
 
+/// The client area's origin when the command line ends with two numbers
+/// (a bystander's window, shown without activating it).
+fn origin() -> Option<(i32, i32)> {
+    let mut line = [0u8; 256];
+    let mut n = 0;
+    // SAFETY: kernel32's command line, NUL-terminated.
+    unsafe {
+        let p = GetCommandLineW();
+        while n < line.len() && *p.add(n) != 0 {
+            line[n] = u8::try_from(*p.add(n)).unwrap_or(b'?');
+            n += 1;
+        }
+    }
+    let text = core::str::from_utf8(&line[..n]).unwrap_or("");
+    let mut words = text.split_ascii_whitespace().rev();
+    match (words.next().map(str::parse::<i32>), words.next().map(str::parse::<i32>)) {
+        (Some(Ok(y)), Some(Ok(x))) => Some((x, y)),
+        _ => None,
+    }
+}
+
 fn main() -> u32 {
     let null = core::ptr::null_mut();
     // SAFETY: plain calls with our names, structures and handles.
@@ -285,7 +314,9 @@ fn main() -> u32 {
             report!("rdp_test: RegisterClassExW failed: {}", GetLastError());
             return 1;
         }
-        let mut r = Rect { left: 100, top: 100, right: 500, bottom: 400 };
+        let bystander = origin();
+        let (x, y) = bystander.unwrap_or((100, 100));
+        let mut r = Rect { left: x, top: y, right: x + 400, bottom: y + 300 };
         AdjustWindowRectEx(&mut r, STYLE, 0, 0);
         let hwnd = CreateWindowExW(
             0,
@@ -305,7 +336,7 @@ fn main() -> u32 {
             report!("rdp_test: CreateWindowExW failed: {}", GetLastError());
             return 1;
         }
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, if bystander.is_some() { SW_SHOWNOACTIVATE } else { SW_SHOW });
         UpdateWindow(hwnd);
         let mut origin = [0i32; 2];
         ClientToScreen(hwnd, &mut origin);

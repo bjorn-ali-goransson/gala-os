@@ -25,6 +25,19 @@ pub struct Prebuilt {
 }
 
 pub const PREBUILT: &[Prebuilt] = &[
+    // wasm-bindgen's CLI (MIT OR Apache-2.0), the release of the version
+    // web/connect-wasm pins: binds the connect page's WebAssembly to
+    // JavaScript for the remote_* scenarios (xtask/src/webrtc.rs
+    // page_dist; website.yml fetches the same release). Not unpacked
+    // here: webrtc.rs takes the one binary out of the tarball. The
+    // SHA-256 measured at the first fetch.
+    Prebuilt {
+        name: "wasm-bindgen",
+        url: "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz",
+        checksum: "98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862",
+        members: &["wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz"],
+        excludes: &[],
+    },
     Prebuilt {
         name: "caddy",
         url: "https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_windows_amd64.zip",

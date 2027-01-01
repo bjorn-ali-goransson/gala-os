@@ -2,7 +2,8 @@
 // index.html by prerender.mjs (title, descriptions, the address and its
 // alternates). English is index.html's own; the Arabic comes from ar.ts
 // like the page's.
-import { microPath, pagePath, translate, tryPath, type Lang } from "./i18n";
+import { connectPath, microPath, pagePath, translate, tryPath, type Lang } from "./i18n";
+import { connect } from "./content";
 
 const SITE = "https://gala-os.com";
 
@@ -69,5 +70,20 @@ export function microHead(lang: Lang): Head {
     shortDescription: t("The kernel for a $7 chip, in a browser tab: Microsoft Edit and Mines in 416 KB of RAM."),
     imageAlt: t("Microsoft Edit on gala micro's monitor, with the free RAM on the last row."),
     alternates: (["en", "ar"] as Lang[]).map((l) => ({ lang: l, url: SITE + microPath[l] })),
+  };
+}
+
+/** The remote session page's head (Connect.tsx), per language. */
+export function connectHead(lang: Lang): Head {
+  const t = (s: string) => translate(lang, s);
+  return {
+    lang,
+    dir: lang === "ar" ? "rtl" : "ltr",
+    url: SITE + connectPath[lang],
+    title: t(connect.title),
+    description: t(connect.description),
+    shortDescription: t(connect.description),
+    imageAlt: t("gala's desktop with the start menu open: pinned Windows apps, and Ubuntu under Linux distributions."),
+    alternates: (["en", "ar"] as Lang[]).map((l) => ({ lang: l, url: SITE + connectPath[l] })),
   };
 }

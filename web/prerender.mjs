@@ -2,7 +2,8 @@
 // dist/index.html, Arabic into dist/ar/index.html (right to left), so the
 // deployed site is real markup that needs no JavaScript to read; and the
 // "gala in your browser" page the same way into dist/try/index.html and
-// dist/ar/try/index.html, with its service worker beside each. Also
+// dist/ar/try/index.html, with its service worker beside each, and the
+// remote session page into dist/connect/ and dist/ar/connect/. Also
 // writes the two files crawlers read alongside them, sitemap.xml and
 // llms.txt, both generated here so they cannot drift from the page.
 // gala micro's page (/micro/, /ar/micro/) comes the same way, if its bundle
@@ -22,9 +23,11 @@ const templatePath = resolve(here, "dist/index.html");
 const template = readFileSync(templatePath, "utf8");
 const tryTemplatePath = resolve(here, "dist/try/index.html");
 const tryTemplate = readFileSync(tryTemplatePath, "utf8");
+const connectTemplatePath = resolve(here, "dist/connect/index.html");
+const connectTemplate = readFileSync(connectTemplatePath, "utf8");
 
 // pathToFileURL: a bare absolute path is not an importable URL on Windows.
-const { render, renderTry, renderMicro, head, tryHead, microHead, missing, llmsText } = await import(
+const { render, renderTry, renderMicro, renderConnect, head, tryHead, microHead, connectHead, missing, llmsText } = await import(
   pathToFileURL(resolve(here, "dist-ssr/entry-server.js")).href
 );
 
@@ -88,6 +91,8 @@ const microTemplate = readFileSync(resolve(here, "dist/micro/index.html"), "utf8
 const microPages = micro
   ? ["en", "ar"].map((lang) => page(lang, microTemplate, microHead(lang), renderMicro(lang, micro)))
   : [];
+const connectEnglish = page("en", connectTemplate, connectHead("en"), renderConnect("en"));
+const connectArabic = page("ar", connectTemplate, connectHead("ar"), renderConnect("ar"));
 const untranslated = missing();
 if (untranslated.length > 0) {
   throw new Error(
@@ -104,6 +109,12 @@ writeFileSync(resolve(here, "dist/ar/try/index.html"), tryArabic);
 // A service worker's scope is at most its own directory, so the Arabic
 // page has its own copy (public/try/coi-sw.js is the one source).
 copyFileSync(resolve(here, "dist/try/coi-sw.js"), resolve(here, "dist/ar/try/coi-sw.js"));
+// The remote session page: both languages load the one module in
+// dist/connect/pkg/ (build-connect.mjs). Not in the sitemap: it is
+// opened from a link gala makes, and asks not to be indexed.
+writeFileSync(connectTemplatePath, connectEnglish);
+mkdirSync(resolve(here, "dist/ar/connect"), { recursive: true });
+writeFileSync(resolve(here, "dist/ar/connect/index.html"), connectArabic);
 
 if (micro) {
   mkdirSync(resolve(here, "dist/ar/micro"), { recursive: true });
@@ -162,5 +173,6 @@ console.log(
   `prerendered ${english.length} bytes into dist/index.html and ${arabic.length} into dist/ar/index.html, ` +
     `${tryEnglish.length} into dist/try/index.html and ${tryArabic.length} into dist/ar/try/index.html, ` +
     `${micro ? `${microPages[0].length} into dist/micro/index.html, ` : "no dist/micro, "}` +
+    `${connectEnglish.length} into dist/connect/index.html and ${connectArabic.length} into dist/ar/connect/index.html, ` +
     `${llms.length} bytes into dist/llms.txt, sitemap lastmod ${lastmod}`,
 );

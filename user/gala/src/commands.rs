@@ -203,6 +203,7 @@ pub enum Id {
     Kiosk,
     KioskOff,
     Update,
+    RemoteAllow,
     Mcp,
 }
 
@@ -680,6 +681,37 @@ pub static COMMANDS: &[Command] = &[
         ..cmd(Id::Update, &["system", "update"], C::Machine, E::Changes)
     },
     Command {
+        summary: "let someone see and control your screen from a browser: a QR code and a link to gala-os.com/connect, a pairing code, your approval, then they log on over RDP and a banner shows while they are connected",
+        more: "Runs in this console until the session ends or the offer expires (Esc or Ctrl+C withdraws it). One UDP port is opened on the router (PCP or NAT-PMP; a public address needs none) and closed again at the end; the link carries the public address and port, the fingerprint of this machine's certificate (%ProgramData%\\gala\\remote) and a fresh secret, and goes to no server. The remote user types the code shown here, you press Y, and they log on with an account of this machine as an RDP client would (rdpsrv.exe must be running). Behind a router that maps no ports, or behind your provider's NAT, it says so and stops: there is no relay yet. An administrator only.",
+        args: &[
+            shown(opt("port", Kind::Value, "the UDP port to offer (default 3390)"), "<port>"),
+            shown(
+                opt(
+                    "router",
+                    Kind::Value,
+                    "the router to ask for the port (default: the default gateway; port 5351)",
+                ),
+                "<address>[:<port>]",
+            ),
+            shown(
+                opt(
+                    "expires",
+                    Kind::Value,
+                    "seconds the offer stays open with nobody let in (10 to 3600; default 600)",
+                ),
+                "<seconds>",
+            ),
+            shown(
+                opt("rdp", Kind::Value, "the RDP server's TCP port on this machine (default 3389)"),
+                "<port>",
+            ),
+        ],
+        open_world: true,
+        own: true,
+        tool: false,
+        ..cmd(Id::RemoteAllow, &["remote", "allow"], C::Sessions, E::Changes)
+    },
+    Command {
         summary: "a Model Context Protocol server on standard input and output: these commands as tools",
         more: "JSON-RPC 2.0, one message a line. Only the commands that read are offered yet; gala_tools describes them all by category. Its log is on standard error.",
         tool: false,
@@ -707,10 +739,16 @@ pub const EXIT_CODES: &[(u32, &str)] = &[
     (0, "done"),
     (1, "usage"),
     (2, "not found"),
-    (3, "not supported here (no graphical shell; an installer type or source not supported yet)"),
+    (
+        3,
+        "not supported here (no graphical shell; an installer type or source not supported yet; a network that accepts no incoming connections)",
+    ),
     (4, "failed (an install rolled back)"),
     (5, "a download whose SHA-256 is not the manifest's"),
-    (6, "needs administrator rights (--scope machine for a portable package; kiosk mode)"),
+    (
+        6,
+        "needs administrator rights (--scope machine for a portable package; kiosk mode; a remote session)",
+    ),
     (7, "cancelled (nothing was changed)"),
 ];
 
