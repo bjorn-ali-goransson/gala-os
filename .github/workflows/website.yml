@@ -157,7 +157,8 @@ jobs:
       - name: The Arabic page is real markup, right to left
         run: |
           set -euo pipefail
-          grep -q '<html lang="ar" dir="rtl">' web/dist/ar/index.html
+          # (prerender.mjs marks it data-micro when gala micro is published.)
+          grep -Eq '<html [^>]*lang="ar" dir="rtl">' web/dist/ar/index.html
           grep -q 'id="usb"' web/dist/ar/index.html
           grep -q 'hreflang="ar" href="https://gala-os.com/ar/"' web/dist/index.html
           grep -q "<loc>https://gala-os.com/ar/</loc>" web/dist/sitemap.xml
