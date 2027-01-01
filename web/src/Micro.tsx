@@ -6,6 +6,8 @@
 // without BusyBox there is no vi, nor the notice that goes with it.
 import { Logo } from "./App";
 import { browser, busyboxSource, microPage } from "./content";
+// The kernel's own (console.rs): what gala micro opens with, too.
+import fort from "../../kernel/assets/fort.txt?raw";
 import { downloads, megabytes, programs, type MicroManifest } from "./micro-bundle";
 import { LangProvider, microPath, pagePath, translate, useLang, useT, type Lang } from "./i18n";
 
@@ -21,6 +23,8 @@ export function microTexts(lang: Lang) {
     keys: Object.fromEntries(Object.entries(microPage.keys).map(([k, v]) => [k, t(v)])) as Record<string, string>,
     showKeys: t(microPage.showKeys),
     hideKeys: t(microPage.hideKeys),
+    fullScreen: t(microPage.fullScreen),
+    leaveFull: t(microPage.leaveFull),
     showLog: t(microPage.showLog),
     hideLog: t(microPage.hideLog),
     copyLog: t(microPage.copyLog),
@@ -91,6 +95,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
               hidden
             ></canvas>
             <div className="micro-start" id="start-panel">
+              <pre className="micro-fort" aria-hidden="true">{fort}</pre>
               <button className="btn try-go" id="start" type="button">
                 {t(microPage.start)}
               </button>
@@ -119,6 +124,9 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
             <button type="button" id="keystoggle" aria-controls="keyboard" hidden>
               {t(microPage.showKeys)}
             </button>
+            <button type="button" id="fulltoggle" hidden>
+              {t(microPage.fullScreen)}
+            </button>
           </p>
           <p className="micro-help" id="keys-help">
             <ByHand {...microPage.keysHelp} />
@@ -129,6 +137,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
         <section>
           <h2>{t(microPage.howTitle)}</h2>
           <ul>
+            <li>{t(microPage.fullHow)}</li>
             {(["mouse", "touch"] as const).map((by) =>
               microPage.how[by].map((h) => (
                 <li key={h} className={`by-${by}`}>

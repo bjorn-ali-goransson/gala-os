@@ -55,7 +55,7 @@ leaves behind".)
 | Import tracing (into any DLL) | `kernel/src/nt/traceimports.rs`, `arm_imports` in `user/testntdll/src/lib.rs` | `imports=<program>[!<dll>][:<n>]` (with `imports_repeat=<n>` for every call through a slot, not only the first, `imports_answers=<n>` for what each call answered, `imports_strings=<n>` for what reads as text at a call and at a trapped return, `imports_bytes=<n>` for the bytes at the places that read as none, `imports_except=<text>[,<text>...]` for the imports to leave unarmed, `imports_in=<image>` for the one image whose slots are armed) with `events=call`; `import` and `ret` events, each with `from`, the image whose import slot the call went through; `imports:` lines |
 | A program's own telemetry (ETW) | `kernel/src/nt/etw/mod.rs`, `user/advapi32/src/trace.rs` | `etw=<provider or name>[:<level>[:<keyword>[:<n>]]]`; `etw:` lines |
 | Crash record across reboots | `kernel/src/crash.rs` | `crash:` lines on the next boot |
-| Kernel handover | `kernel/src/handover` | `handover:` lines: what is carried (`carrying N process(es)`, `carrying session N's desktop: W window(s) on the screen, R in the registry, P posted and S sent message(s), I input message(s) waiting, K key(s) released`), `refused: <why>` (the programs and desktop go on), what the next kernel converted or skipped, `resumed`, `session N's desktop resumed: ...`, `carrying console N: host pid H, P process(es), B byte(s) of output not shown yet, K key(s) queued, C character(s) being typed, R byte(s) of lines waiting` and `console N resumed: ...` (a console window's session), `requests are taken from the updater only` and `<program> (pid N) asked for a handover: refused: only the updater asks for one` (who may ask, ARCHITECTURE "The updater"), `the desktop's wallpaper is <name>, as before` (this boot had chosen another); `console: the screen keeps the desktop's last frame ...` (a handover from a desktop on the screen); WORKFLOW "Debugging a kernel handover (R9)" |
+| Kernel handover | `kernel/src/handover` | `handover:` lines: what is carried (`carrying N process(es)`, `carrying session N's desktop: W window(s) on the screen, R in the registry, P posted and S sent message(s), I input message(s) waiting, K key(s) released`), `refused: <why>` (the programs and desktop go on), what the next kernel converted or skipped, `resumed`, `session N's desktop resumed: ...`, `carrying console N: host pid H, P process(es), B byte(s) of output not shown yet, K key(s) queued, C character(s) being typed, R byte(s) of lines waiting` and `console N resumed: ...` (a console window's session), `requests are taken from the updater only` and `<program> (pid N) asked for a handover: refused: only the updater asks for one` (who may ask, ARCHITECTURE "The updater"), `the desktop's wallpaper is <name>, as before` (this boot had chosen another); `console: the screen keeps the desktop's last frame ...` (a handover from a desktop on the screen); `carrying session N's composition layers: L layer(s) over W window(s) (B bytes of pictures)` and `session N's composition layers resumed: ...` (LAYERS); `carrying wlanapi session N of process P: sources S, Q queued, D dropped`, `carrying session N's network icon: agent pid P, <icon>`, `carrying the wireless interface: connected with profile X (BSS B) ...` and `session N's network icon resumed: ...` (WIFI), `carrying Linux process P (name): T thread(s), F fd(s), ...` per process and `carrying N Linux process(es): ... open file description(s), pipes and memfds with their bytes, unix sockets, connections with the messages queued and fds in flight, epoll sets with their entries` (or `refused: process P has <what>`), the next kernel's `Linux process P goes on: ...`, `rebuilt N Linux process(es): ...`, `N frame(s) shared copy-on-write again` (a fork's pages) and `run: <path> goes on from the previous kernel (pid P)` (LX_*, ARCHITECTURE "Linux programs across a handover"), with the next kernel's `wlan: session N (pid P) carried by the handover: ...` (an `adopt` wlan event), `wlan: connected to "X" (carried by the handover)` or `the connection ... could not be made again: disconnected`, and `desktop: the network icon's agent (pid P) came across the handover: not started again`; on virtio-gpu `leaving the virtio-gpu at B:D.F running, showing its last picture (WxH, scanout S; K KiB of memory kept ...)` or why it is reset with the others, then the next kernel's `display: virtio-gpu at ..., taken over from the previous kernel: the screen was dark N us ...` (the reset to the picture shown again, measured) or why not and `... reset; its memory freed`; WORKFLOW "Debugging a kernel handover (R9)" |
 | Hot swap marks (not a real run) | `kernel/src/hotswap.rs`, `xtask/src/hotswap.rs` | `hotswap:` lines (a kernel swap's `hotswap: kernel: ...`: its identity, the window, each patched function, the stack check and how long the CPUs were stopped), `"ev":"hotswap"`, the `hotswap` ledger entry, crash reports, state dumps, triage; `XTASK_HOTSWAP_WHY=1` for why xtask counts a function as changed |
 | Clock checks | `kernel/src/time.rs`, `kernel/src/clockcal.rs`, `xtask/src/clockcheck.rs` | `tsc:`, `clock:`, `xtask: clock:` lines |
 | Early boot (QEMU side, phases) | `xtask/src/telemetry.rs`, `arch::bootphase` | `.qemu.log`, `.bios.log`, `.phases.log` (galavm's `--phases <file>`), `xtask:` lines |
@@ -76,7 +76,7 @@ port.
 
 It opens with gala's fort, the qal'a of `docs/images/gala-banner.png`
 drawn in the characters a serial line is sure to carry
-(`console::banner`, printed before the kernel's first word and on the
+(`kernel/assets/fort.txt`, `console::banner`, printed before the kernel's first word and on the
 page console of the WebAssembly build too). It is not decoration:
 logs are read concatenated, pasted into reports and cut at both ends,
 and the fort is what says that a boot began here and that nothing
@@ -404,14 +404,22 @@ Lines that tools and agents rely on:
   static channels, `capabilities: ...`, `session S made for <user>:
   <program> started` or `reconnected to <user>'s session S`, `session S
   shown by a remote presenter at WxH (+ms)`, `first frame sent: (x, y)
-  WxH, B bytes of bitmap updates (+ms)` and `the first frame was on the
+  WxH, B bytes of bitmap updates (S of bitmap data, R uncompressed:
+  P%) (+ms)` and `the first frame was on the
   wire T ms after it was queued`, `first input to session S: <what>`,
   once each the input the desktop does not take (`the Middle button is
   not taken yet (ignored)`, Unicode keys, the horizontal wheel), `the
   client suspends|wants updates`, `the client disconnected (reason R)`,
   `session S disconnected (kept: its programs run on)`, and last
   `connection N closed: <why> (seconds; frames, bytes of updates, input
-  events)`. Refusals say why and what the client was told:
+  events; bitmap data S bytes for R uncompressed: P%, s bytes a frame
+  for r)` with `the server woke N times meanwhile: D for a session's
+  damage, S for the network, T on time` (a session that changes little
+  shows few wakes, none of them a timer's beyond the housekeeping
+  second). `capabilities: WxH at B bpp, <form>` names the bitmaps'
+  form: `RDP 6.0 planar bitmaps` (32 bits) or `interleaved RLE
+  bitmaps` (24, 16) with or without TS_CD_HEADER, or `uncompressed
+  bitmaps (the client takes no compressed ones)`. Refusals say why and what the client was told:
   `refused: the client offers SSL without network level authentication;
   answered HYBRID_REQUIRED_BY_SERVER`, `refused: no negotiation request
   (Standard RDP Security only); dropped`, `refused: NLA: <why> (0x<status>);
@@ -480,8 +488,13 @@ Lines that tools and agents rely on:
   assistance: <name> sees and controls this desktop (WxH); the banner's
   End ends it`, a refusal while someone else helps, and `desktop:
   session S: remote assistance of <name> ended: <why> (N frames
-  shown)`, with `assist` window events (`op` start or end, the session,
-  the helper, the size or why).
+  shown)`, with `assist` window events (`op` start, resume or end, the
+  session, the helper, the size or why). Across a kernel handover:
+  `handover: carrying session S's remote assistance: <name> sees and
+  controls it (WxH, N frame(s) shown; ...)` before it, `handover:
+  session S's remote assistance resumed: ...` after it, or, when the
+  next kernel cannot go on with it, `desktop: session S: remote
+  assistance of <name> ended: <why> (at the kernel handover)`.
 - Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
   `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
   entered by pid P (gala.exe, user U): ...; kept for every boot`,
@@ -807,8 +820,36 @@ Lines that tools and agents rely on:
   `power: PSCI SYSTEM_OFF returned ...`). Events: at boot `acpi: power
   devices: 1 batteries (\_SB_.BAT0), 1 AC adapters (\_SB_.ADP1), 1
   lids (\_SB_.LID0), 0 power button devices, 0 sleep button devices`,
-  each lid's state (`acpi: lid \_SB_.LID0: closed (Windows' default is
-  to sleep; gala does not sleep yet ...): nothing done`), each
+  each lid's state (`acpi: lid \_SB_.LID0: closed`), the FACS (`acpi:
+  FACS at 0x...: version V, 64 bytes, hardware signature 0x...`), each
+  sleep asked, by whom, and each of its steps with its time since the
+  request (`acpi: sleep (S3) asked by the lid's close ...`, `sleep: S3
+  asked by ...: a handover to this kernel through the firmware`,
+  `acpi: S3: \_S3 SLP_TYPa 1, SLP_TYPb 1 (N us)`, each driver in use
+  and whether it comes back, `acpi: S3: 00:1f.2 (8086:2922) ahci: comes
+  back (set up again after the wake)` or a warning `...: cannot come
+  back from sleep`, `sleep: PBT_APMSUSPEND to N window(s), taken (N ms
+  after the request)`, the handover's own lines, `sleep: \_PTS(3)
+  called; the devices stop now (N ms ...)`, `acpi: S3: waking stub at
+  0x9b000 ...; bus mastering off on N PCI function(s)`, `acpi: S3: FACS
+  waking vector <- 0x9b000; SLP_TYP 1/1, then SLP_EN`, `acpi: S3:
+  SLP_EN`); a refusal says why (`acpi: S3 refused: ...; the machine
+  stays on`, with a `sleep refused` event), and a machine that did not
+  sleep says so (`acpi: S3: the machine did not sleep: ...; the new
+  kernel is entered directly`, then `wake: the machine did not sleep`).
+  The wake: the waking entry's own lines on COM1 (`gala: wake: real
+  mode`, `protected mode`, `long mode, into the kernel`: a wake that
+  fails leaves on the serial port how far it got), then the woken
+  kernel's `wake: woke from S3: the waking stub at ... reached the
+  handover's trampoline`, each PCI header set again with what the wake
+  left (`wake: PCI 00:01.0 (1234:1111): header restored (the wake left
+  command 0x0000, BAR0 0x8; now 0x0103, 0xfd000008)`), the display's
+  mode and the chipset's registers, how the clock went on (`wake: the
+  TSC counted on through the sleep: N ms (the RTC: N s)` or `... the
+  clock goes on by the RTC's N s`), `wake: \_WAK(3) and \_TTS(0)
+  called` and `wake: PBT_APMRESUMEAUTOMATIC to N window(s)`; a `sleep`
+  event per program's request and a `woke` event (`"slept":true`), and
+  the dump's count of sleeps asked, refused and entered), each
   adapter's and battery's (`acpi: AC adapter \_SB_.ADP1: off line`,
   `acpi: battery \_SB_.BAT0: 40000 of 50000 mWh designed at its last
   full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)`;
@@ -819,7 +860,30 @@ Lines that tools and agents rely on:
   routed: no ACPI events). Each SCI: a line per PM1 block with what
   fired (`acpi: SCI: PM1a status 0x0100: the power button`) and per GPE
   with its method (`acpi: SCI: GPE 0x02: \_GPE._E02`; one enabled with
-  no method is a warning); each Notify, `acpi: Notify(\_SB_.LID0,
+  no method is a warning); a hardware-reduced machine's Generic Event
+  Devices at boot (`acpi: Generic Event Device \_SB_.GED_: interrupt
+  [41] (edge, active high)`, `... interrupt 41 routed (GIC SPI, edge)`
+  or a warning that it is not), and each of their interrupts (`...
+  interrupt 41: _EVT(41) evaluated in N us`, or the failure with its
+  place); the embedded controller (`acpi: EC: the ECDT names \_SB.EC0
+  (UID 1): data port 0x62, command/status port 0x66, GPE 0x17`, `acpi:
+  EC \_SB_.EC0_: _REG(3, 1) evaluated`, or `acpi: no embedded
+  controller ...`; with `ec=sim` the words saying it is gala's model,
+  and each host event, `acpi: EC: ec=sim: the AC adapter plugged in
+  (charging at 20000 mW): query 0x50 raised`), each of its GPEs (`acpi:
+  SCI: GPE 0x17: the embedded controller's`) and queries (`acpi: EC:
+  query 0x50: \_SB_.EC0_._Q50 evaluated in N us`, a failed query with
+  the command, what it waited for and the status), its region's failed
+  accesses (the first 8), and in the dump its reads, writes, queries,
+  timeouts, stale bytes and longest wait (`statedump: acpi: EC: ...`)
+  with the last timeout; the panel (`acpi: panel \_SB_.GFX0.DD1F:
+  brightness levels [...] (on full power 80, on battery 40); now 50
+  (_BQC)`, each change with why, the `_BCM`'s time and what `_BQC`
+  says after: `acpi: panel ...: the brightness-up key: 60 -> 70 percent
+  (_BCM in N us; _BQC says 70)`), the programs' requests on `\\.\LCD`
+  (`lcd: pid P sets the brightness: ...`, the first 8 queries, each
+  refusal with its request and status) and the dump's `statedump: lcd:`
+  and `statedump: acpi: panel:` lines; each Notify, `acpi: Notify(\_SB_.LID0,
   0x80): the lid's status changed`. The power button: `power: the power
   button: shutting down (Windows' default action)`, then the `shutdown`
   event (`"by":"power button"`) and `power: the power button asks to
@@ -1006,6 +1070,19 @@ Lines that tools and agents rely on:
   is in any of them; an SSID is.
 - `display:` at the end of a boot (virtio-gpu commands, flushes, mode
   changes, errors, resets, the last error).
+- The screen's DPI (ARCHITECTURE "Display scaling (DPI)"): `display:
+  DPI 192 (200%), recommended for the panel RHT 286x179 mm: 200% (227.3
+  pixels an inch)` once at boot -- the chosen DPI, whose it is (the
+  recommendation, or `the user's (HKCU\Control Panel\Desktop\LogPixels
+  N, Win8DpiScaling 1)`) and what the panel's size and density made the
+  recommendation (`... pixels an inch ask for 175%, which would leave
+  fewer than 720 lines`, `no EDID`, `the screen gives no size`); a LogPixels out of range is a warning and left; a
+  `display` event `dpi` with the same numbers. A change: `display: DPI
+  96 (100%, was 192), the user's, set by pid N: X window(s) stretched
+  anew, Y per-monitor-aware window(s) told`. A program drawn at the wrong
+  size: the first line says what the screen is at, `gala display` what
+  the program's awareness is told, and dpi_test what Windows would
+  answer.
 - Pool and handle quotas (`nt::quota`; ARCHITECTURE "Pool and handle
   quotas"): `quota: pid P (x.exe) over its nonpaged pool: U in use + N >
   limit L` (or `paged pool`, `handle limit`) when a process is refused,
@@ -1200,7 +1277,7 @@ fails the scenario that lost them and names how many.
 | `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`: the root port, `path`: the place behind hubs as the log writes it, `controller`, `route`: the route string, `id`: the device's number since boot with its controller in bits 16 up, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`, `path`, `controller`, `route`) for one that could not be set up. Devices present at boot are not events. Scenarios `nic_hotplug_test`, `usb_hub_hotplug`, `usb_serial` |
 | `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); NTLM network logons (secur32's server side, GalaLogonNetwork) with `how` `ntlm`; `impersonation` (a thread given a token at identification level because its process may not impersonate it: pid, token id, `how` SetThreadToken or ImpersonateNamedPipeClient, level; with the log line `security: pid P (x.exe) impersonates token T at identification level (...)`; ARCHITECTURE "Access tokens"); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console denied` (a process refused hosting a console or starting a program in it by its id: id, pid, what; with the warning `security: pid P (x) may not host console N: ...`); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`); a process moved between consoles (ROADMAP CA, nt::conattach): `console attach` (id, pid, name, host, by: `gala` for `gala console attach` or `AttachConsole`, for: the process named, handles: standard handles swapped), `console detach` (id, pid, name, why: `gala console detach` or `its window closed`, handles put back), `console free` (FreeConsole: the session it left, 0 for the serial line), `console alloc` (AllocConsole: the new session, 0 without a screen). Without the category: `console:` lines for each (`... attached to console M ... K standard handle(s) swapped`, `... detached from console M ...`, `... frees its console`, `... allocates console M`, `console: session M closes: no process is in it any more`) and the state dump's `statedump: consoles:` (each session: origin, host, pending output, member processes) and `statedump: console attachments:` (each attached process's swapped handles and what each was) |
-| `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
+| `display` | `dpi`: the screen's DPI chosen at boot (`dpi`, `recommended`, `source` 0 no size / 1 recommended / 2 the user's, `ppi_x10`); virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
 | `clock` | `clock_cal` (how the TSC was calibrated; `confirmed`: one short sample agreed with the rates CPUID states: "Clock checks"), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
 | `file` | `access denied` (an open or creation of a file, directory or registry key refused by its descriptor, or by its parent's for a creation: `by`, `type` file, directory or key, `what` open or create, `name` (the full path: `C:\...`, `\REGISTRY\...`), `desired` (for a creation, the right needed on the parent: FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY or KEY_CREATE_SUB_KEY), the token's `user`, `integrity`, `package` (an app container's SID, else empty) and `elevation_type` (1 default, 2 full, 3 filtered), `status`; the first 64 refusals of a boot and every hundredth after are also warnings, `security: pid B (x.exe) may not create file C:\Windows\System32\x.tmp: access 0x00000002 of its directory denied to token S-1-5-21-...-1001 at Medium, filtered (not elevated): 0xc0000022 (N file and key refusals so far)`, so a program that writes the machine's state unelevated says what it was refused and as whom; scenarios `acl_test`, ARCHITECTURE "Access checks"), `writeback` (a sync of C:'s pending changes: `cause` lazy, flush buffers, write-through, throttle, flush key, program end, shutdown, handover, old layout; `pages` written, `records` appended, `dirty` pages queued at its start, `ms`; ARCHITECTURE "A disk-backed C:"), `writeback throttle` (a call that found more than the dirty limit queued and wrote back itself: `dirty`, `limit`; scenarios `writeback_crash`, `writeback_lazy`); `open`: each NtCreateFile/NtOpenFile with the name as given, its root directory handle, the handle made and the status (the opens no ledger line names); `package`: each path served from a
 Click-to-Run package's VFS tree instead of the machine's own (nt::pkgview,
@@ -1220,7 +1297,7 @@ the `pid`, the path `asked` for and the path `served` (scenario
 | `firmware` | the firmware's variables (ARCHITECTURE "UEFI runtime services"): an `efivar` event for every NtQuerySystemEnvironmentValueEx and NtSetSystemEnvironmentValueEx that reaches the firmware or is refused (`pid`, `op`: get or set, `name`, `guid` in registry form, `attributes`, `bytes`, `efi`: the EFI_STATUS's name, `status`: the NT status answered). Without the category, a write or delete is an `efi: pid P sets "Boot0004" {8BE4DF61-...} (110 bytes, attributes 0x7)` line and a call that fails other than by an answer (not found, buffer too small) a warning. At boot, `efi: runtime services at ...` (or `efi: no runtime services (<why>)`, or `... not callable: <why>`) and `efi: booted through Boot#### "<description>"` say whether the variables are there and which boot option booted the machine; between them one `efi: region <start>..<end> type <n> attributes <a>: <how mapped>` line per runtime region the identity map holds and `efi: GetVariable at ..., SetVariable at ...; bounce buffer at ...`, what a fault inside the firmware is read against. Scenarios `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`, `install_free_space_esp`, `arm_install_free_space_esp` |
 | `serial` | the serial ports (nt::serial, ARCHITECTURE "Serial ports"): `serial` events with `what` and the `port` (`COM2`) and `pid`: `attached` (a USB adapter named after boot: `device`, `kind`, `usb_port`, `id`; those at boot are in the log only), `gone` (its adapter unplugged: `device`, and the `pid` that has it open, 0 for none), `open` (`lines`: the modem status bits, `kind`: the transport, `mode`: synchronous or overlapped), `refused` (`owner`: who has it open), `close` (`received`, `sent`, `unread`, the `overrun`, `parity`, `framing`, `breaks` and `queue_overrun` counts, the requests `pended` and `cancelled`, and the UART's `interrupts` with `irq_received`, `irq_transmit`, `irq_line`, `irq_modem`, `irq_none`), `pending` (`op`: read, write, WaitCommEvent: an overlapped request that did not finish in its call), `completed` (`op`, `status` in hex, `bytes`: every request that went through the notification, at once or later), `cancel` (`count`: requests ended by CancelIo/CancelIoEx), `linux` (a Linux descriptor's request that changed something: `request` such as TCSETSF, TIOCMSET, TCFLSH, TIOCSBRK, and the `device`, `/dev/ttyS1`); `attached` and `open` carry the port's Linux name (`linux`), `settings` (`baud`, `line` as `8N1`, the handflow's `control` and `replace`), `timeouts` (the five COMMTIMEOUTS values), `purge` (`flags`), `error` (`kind`: overrun, parity, framing, break with the `count` of that kind, or queue full with `lost`), `lines` (the modem status bits after a change), `flow` (XON/XOFF since the last: `xoff_received`, `xon_received`, `xoff_sent`, `xon_sent`, `set_xoff`, `set_xon`, and `paused`, `held_off`, `paused_ms` when a pause ended, `queued`; the `close` event carries the four counts too). Without the category: `serial:` lines for the port found, a port let go step by step (`its adapter is gone: its names go first, then its requests fail`, `removed from SERIALCOMM`, `removed from the Plug and Play tree`, `unlinked`, `the device is gone`: a program that saw it gone before the last line is a broken order, ARCHITECTURE "Serial ports", unplugged), each open with its settings and lines, a refused open, the settings when they change, the first line error of each kind per open and a full queue (warnings), line changes, cancelled pending requests and each close with its counts; the state dump's `statedump: serial:` line has each port's state and transport. In `serial_test`'s and `usb_serial`'s scenarios xtask's peer adds `xtask: serial peer:` lines after the run (WORKFLOW `SERIAL_SCENARIOS`, `USB_SERIAL_SCENARIOS`) |
 | `kiosk` | kiosk mode (nt::kiosk, ARCHITECTURE "Kiosk mode"): `kiosk enter` (`program`, `by`: `boot` or the user, `pid`, `watchdog`), `kiosk start` (`program`, `pid`, `run`), `kiosk exit` (`program`, `pid`, `status`, `ran_ms`, `watchdog`: whether the watchdog ended it), `kiosk restart` (`program`, `delay_ms`, `restart`), `kiosk watchdog` (`program`, `pid`, `waited_ms`, `limit_s`), `kiosk not started` (`program`, `status`), `kiosk key held back` (`keys`, `vk`), `kiosk refused` (`what`, `by`, `pid`, `image`: a standard user's `gala kiosk off` or `gala kiosk <program>`), `kiosk leave` (`program`, `by`, `pid`, `image`, `running`: the program's pid, which keeps running). The same as `kiosk:` log lines, which come whatever the mask. Scenarios `kiosk`, `kiosk_watchdog` |
-| `update` | gala's updater (ARCHITECTURE "The updater"): `update` events with `pid`, `step`, `outcome` and `release`: the updater's own steps (`step` `check`, `outcome` the line: `checking <feed> (store ...) for x86_64's files`, `timestamp 3 taken`, `x86_64: 80 of the release's 240 files (... bytes) are this machine's, under x86_64/`, `x86_64/boot/kernel: 3 MiB fetched and checked`) and refusals (`step` `refused`, `outcome` the reason: an expired timestamp, keys root does not list, a changed blob, a rollback, `release 3 has no files for aarch64: it carries x86_64's`), the kernel's `stage` (`staged`, or its refusal: `refused`), `install` (`installed` when the release's last file is written, `not written`, `refused`: a file not its lists'), `apply` (`handover asked`, `no handover here`, `waits for a live handover`, `not installed`, `nothing staged`), `commit` (`committed`, `switched`, `not switched`, `release directory refused`, `no disk`, `no release`, `disk error`), and a non-administrator's `not elevated`. The same as `update:` log lines, which come whatever the mask: `update: pid N: <step>`, `update: pid N: refused: <why>` (warnings), `update: release 4 staged by pid N (manifest verified with key ..., rollback floor 3; its kernel ... bytes, <build>); release 3 runs`, `update: the release pid N gave is refused: <why>; nothing is staged`, `update: release 4 stays staged (its kernel): it waits for a live handover: this boot takes no handover requests`; on an installed disk `update: release 4: /boot/kernel written in /gala/4 (3 of 26 files)`, `update: release 4 is staged on the boot volume (/gala/4, its 26 files written and checked) and waits for a live handover: <why>; nothing is switched: a cold boot runs release 3, the installed one`, `update: release 4's /boot/kernel32.dll is refused: <why>; the release is dropped ...; nothing is switched`, `update: release 4's directory /gala/4 read back: ...`, `update: the loader is switched to release 4 (...)`, `update: removed N release directories and M old loader directories; ...`, and the boot volume's `releases:` lines (at boot, after a handover, after a commit: which release each loader directory boots, the release directories, what runs; a half switch finished, older releases removed: ARCHITECTURE "The boot volume"); `update: pid N asked for the handover to release 4`, `update: release 4 checked by pid N: the disk's floor is release 3 (was 3), highest release seen 4 (was 3); ...`; after the handover, `manifest: release 4 verified (handed over to by an update; ...)`. `gala system update status` prints what runs, what is staged, what is installed, what is staged on the disk and what it waits for, what boots next, the disk's floor, the machine whose files it takes and the store's release; the hardware report's `release:` line the same; `cargo xtask feed check` prints each machine's files of the feed's release. `failpoint=power_cut:nth:<step>` logs `power cut: step N (<what>): ...` before it stops the machine. Scenarios `update_refused_*`, `update_staged`, `update_handover`, `update_installed`, `update_waits`, `update_waits_desktop`, `update_badfile`, `update_cut_*`, `update_release_image*` and their `arm_` twins |
+| `update` | gala's updater (ARCHITECTURE "The updater"): `update` events with `pid`, `step`, `outcome` and `release`: the updater's own steps (`step` `check`, `outcome` the line: `checking <feed> (store ...) for x86_64's files`, `timestamp 3 taken`, `x86_64: 80 of the release's 240 files (... bytes) are this machine's, under x86_64/`, `x86_64/boot/kernel: 3 MiB fetched and checked (not held here)`, or `(... holds another file there)` when the machine's copy is not the release's, `x86_64/boot/kernel32.dll: N bytes taken from the image's release tree (C:\gala\release.tar), checked: not fetched` or `from the running release's directory on the boot volume`, `kept already`, then `release 2: F of this machine's N files fetched (B bytes), L taken from the copies this machine holds (B bytes), K in the store already`: why each file was or was not fetched, and the bytes fetched) and refusals (`step` `refused`, `outcome` the reason: an expired timestamp, keys root does not list, a changed blob, a rollback, `release 3 has no files for aarch64: it carries x86_64's`), the kernel's `stage` (`staged`, or its refusal: `refused`), `install` (`installed` when the release's last file is written, `not written`, `refused`: a file not its lists'), `apply` (`handover asked`, `no handover here`, `waits for a live handover`, `not installed`, `nothing staged`), `commit` (`committed`, `switched`, `not switched`, `release directory refused`, `no disk`, `no release`, `disk error`), and a non-administrator's `not elevated`. The same as `update:` log lines, which come whatever the mask: `update: pid N: <step>`, `update: pid N: refused: <why>` (warnings), `update: release 4 staged by pid N (manifest verified with key ..., rollback floor 3; its kernel ... bytes, <build>); release 3 runs`, `update: the release pid N gave is refused: <why>; nothing is staged`, `update: release 4 stays staged (its kernel): it waits for a live handover: this boot takes no handover requests`; on an installed disk `update: release 4: /boot/kernel written in /gala/4 (3 of 26 files)`, `update: release 4 is staged on the boot volume (/gala/4, its 26 files written and checked) and waits for a live handover: <why>; nothing is switched: a cold boot runs release 3, the installed one`, `update: release 4's /boot/kernel32.dll is refused: <why>; the release is dropped ...; nothing is switched`, `update: release 4's directory /gala/4 read back: ...`, `update: the loader is switched to release 4 (...)`, `update: removed N release directories and M old loader directories; ...`, and the boot volume's `releases:` lines (at boot, after a handover, after a commit: which release each loader directory boots, the release directories, what runs; a half switch finished, older releases removed: ARCHITECTURE "The boot volume"); `update: pid N asked for the handover to release 4`, `update: release 4 checked by pid N: the disk's floor is release 3 (was 3), highest release seen 4 (was 3); ...`; after the handover, `manifest: release 4 verified (handed over to by an update; ...)`. `gala system update status` prints what runs, what is staged, what is installed, what is staged on the disk and what it waits for, what boots next, the disk's floor, the machine whose files it takes and the store's release; the hardware report's `release:` line the same; `cargo xtask feed check` prints each machine's files of the feed's release. `failpoint=power_cut:nth:<step>` logs `power cut: step N (<what>): ...` before it stops the machine. Scenarios `update_refused_*`, `update_staged`, `update_handover`, `update_installed`, `update_waits`, `update_waits_desktop`, `update_badfile`, `update_cut_*`, `update_release_image*`, and the `arm_` twins of `update_installed` and `update_release_image*` |
 | `sound` | the sound device's streams (kernel/src/sound, ARCHITECTURE "Sound"), a stream's with its `stream` (the device's id) and, but for `sound xrun`, the owner's `pid`: `sound open` (`input`, `rate`, `channels`, `bits`, `float`, `period_frames`, `periods`), `sound start` (`position`), `sound stop` (`position`, `program_frames`, `latency_bytes`: the device's last answer), `sound close` (the same counts), `sound underrun` (the device starved: `position`, `queued`; one per episode), `sound overrun` (a capture ring left full: `position`, `dropped` frames), `sound xrun` (the device's own report), `sound jack` (`jack`, `connected`), `sound error` (`request`, `error`: a request that failed, the device's status among the errors), `sound reset` (`resets`: the device was set up again, the streams with it); the mixer's (WASAPI's shared mode): `sound mix open` (`stream`, `input`, the device format, `period_frames`, `periods`), `sound mix close` (`frames`; `drained`, `ok` when a playback mix played its buffer out first), `sound client open` (`client`, `stream`, `input`, `pid`, the program's `rate`, `channels`, `bits`, `float`, `event_driven`, `converted`, `buffer_frames`, `period_frames`, `clients`, `running`), `sound client start` (`position`, `clients`, `running`), `sound client stop` (`position`, `program_frames`, `clients`, `running`), `sound client close` (`program_frames`, `position`, `underruns`, `overrun_frames`, `clients`, `running`), `sound client underrun` (`client`, `pid`, `position`: a running client with nothing for a period, once per episode), `sound client overrun` (`client`, `pid`, `position`, `dropped`) |
 
 A `record` boot's recording also goes to this port (`"ev":"rec"`,
@@ -4868,7 +4945,12 @@ status 2) stands on standard error too.
   keeps from it (twenty of either sort at most). When the card stops:
   `galavm: net: N frames from the machine, N to it; N connections out (N
   failed), N in, datagrams from N ports; N KiB sent, N KiB received; N
-  not let through, N datagrams dropped; slept N times`.
+  not let through, N datagrams dropped; slept N times`. The kernel's side
+  of it at the end of a run (`net::log_stats`): `net: N frames received,
+  N sent, ... N polls`, `net: the card interrupted N times` (or `no card
+  interrupts: any is polled every millisecond`) and `virtio: devices told
+  of new buffers N times, spared N times`, of which the second should be
+  by far the larger while there is traffic.
 - **What the guest wanted and galavm does not have**: `galavm: port
   0x...: a read of N byte(s) to a port galavm does not model (all ones)`
   or `a write ... (ignored)`, once for each port and direction; on KVM
@@ -4915,7 +4997,8 @@ The firmware's framebuffer is described at boot (`lib.rs`,
 
 The hardware report's `[display]` section holds the same, in full.
 
-The kernel's screen console mirrors the serial log on the framebuffer;
+The kernel's screen console mirrors the serial log on the framebuffer
+with `bootlog`, and in the server profile below the fort, which stays;
 `cargo xtask screenshot [--uefi] [--at 1,3,5] [--name N] [kernel
 cmdline...]` saves PNGs at chosen times in `target/screenshots/`
 (WORKFLOW "Screenshots"). A picture of a moment nobody can name in

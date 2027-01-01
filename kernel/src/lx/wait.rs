@@ -117,13 +117,19 @@ pub fn block(call: &Call<'_>) -> Result<(), u16> {
         s.set_sleeper(call.tid, Some(me));
         s.deliverable(call.tid).is_some()
     };
-    if stop || ending(call) {
+    // A kernel handover stopping the programs (`lx::carry::stop`, which
+    // sets its flag before it wakes the sleepers it finds): EINTR, and
+    // the call is made again (`dispatch`'s rewind).
+    if stop || ending(call) || super::carry::stopping() {
         platform::wake(me);
     }
     platform::wait();
     call.lx.signals.lock().set_sleeper(call.tid, None);
     super::timer::fire(call);
-    if ending(call) || call.lx.signals.lock().deliverable(call.tid).is_some() {
+    if ending(call)
+        || call.lx.signals.lock().deliverable(call.tid).is_some()
+        || super::carry::stopping()
+    {
         return Err(EINTR);
     }
     Ok(())

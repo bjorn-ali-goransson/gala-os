@@ -1523,7 +1523,7 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
             .map_err(|(e, other)| (e, other.map(|o| alloc::string::String::from(o.as_str()))))
     };
     assert_eq!(begin("galatest"), Err((NtStatus::INVALID_DEVICE_STATE, None)));
-    assert_eq!(take_damage(&one).err(), Some(NtStatus::INVALID_DEVICE_STATE));
+    assert_eq!(take_damage(&one, None).err(), Some(NtStatus::INVALID_DEVICE_STATE));
     one.d.lock().set_presenter(Presenter::Console).unwrap();
     // A frame of another size than the screen's is not the screen.
     let small = assist::Assist::new(Frame::new(320, 200).unwrap(), "galatest");
@@ -1536,7 +1536,7 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     assert_eq!(begin("someone"), Err((NtStatus::DEVICE_BUSY, Some("galatest".into()))));
     // The first damage is the whole screen; the frame is what the
     // desktop composes, the banner included.
-    let first = take_damage(&one).unwrap();
+    let first = take_damage(&one, None).unwrap();
     assert_eq!(first.area, Some(Rect { x: 0, y: 0, w: 640, h: 480 }));
     assert_eq!(first.size, (640, 480));
     let mut px = [0u32; 1];
@@ -1550,7 +1550,14 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     read_frame(&one, Rect { x: banner.x + 3, y: 3, w: 1, h: 1 }, &mut px).unwrap();
     assert_eq!(px[0], assist::BAND);
     assert_eq!(one.d.lock().pixel(banner.x + 3, 3), assist::BAND, "on the screen too");
-    assert_eq!(take_damage(&one).unwrap().area, None);
+    // The reader's event (rdpsrv's): it hears of the end too.
+    use crate::nt::object::{Event, EventType, KObject, ObjectBody};
+    let event = KObject::new(ObjectBody::Event(Event {
+        kind: EventType::Synchronization,
+        dispatcher: crate::nt::wait::Dispatcher::new(0),
+    }))
+    .unwrap();
+    assert_eq!(take_damage(&one, Some(event.clone())).unwrap().area, None);
     // The helper's input: the right button (see the Test frame's test).
     let at = |buttons| Injected::Pointer { x: 41 + 30, y: 63 + 20, buttons };
     for buttons in [0, 2, 0] {
@@ -1566,17 +1573,25 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
         assert_eq!(d.s.active, Some(a));
     }
     // The pointer moved: damage, mirrored.
-    assert!(take_damage(&one).unwrap().area.is_some());
+    assert!(take_damage(&one, None).unwrap().area.is_some());
     // The owner's End: a click released on it.
     {
         let mut d = one.d.lock();
         let (x, y) = (banner.x + end.x + 4, end.y + 4);
         for buttons in [0, 1, 0] {
+            // What the release's redraw could not set (the console's
+            // own, once the assistance ended): the end sets it.
+            crate::nt::wait::set_signal(&event, 0);
             for r in go(&mut d, x, y, buttons) {
                 redraw(&mut d, r);
             }
         }
         assert!(d.assist.is_none());
+        assert_eq!(
+            event.dispatcher().unwrap().signal_state(),
+            1,
+            "the reader hears that the assistance ended"
+        );
         assert_eq!(
             d.take_assist_ended().map(|e| e.1),
             Some("the owner ended it (End on the banner)")
@@ -1587,7 +1602,7 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
         );
         assert_ne!(d.pixel(banner.x + 3, 3), assist::BAND, "the banner went");
     }
-    assert_eq!(take_damage(&one).err(), Some(NtStatus::INVALID_DEVICE_STATE));
+    assert_eq!(take_damage(&one, None).err(), Some(NtStatus::INVALID_DEVICE_STATE));
     assert_eq!(inject(&one, at(0)).err(), Some(NtStatus::INVALID_DEVICE_STATE));
     assert_eq!(
         read_frame(&one, Rect { x: 0, y: 0, w: 1, h: 1 }, &mut px).err(),
@@ -1609,44 +1624,86 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     assert!(d.assist.is_none());
 }
 
-/// A kernel handover refuses while remote assistance is under way on a
-/// desktop (`carry_refusal`, which the updater's wait reason asks too):
-/// the helper's frame and banner are not in the record. Once it ends
-/// and its end is logged (`take_assist_ended`), the desktop is carried.
+/// Remote assistance under way on a desktop is carried (`carry_assist`:
+/// the next kernel makes the helper's frame and banner again); one that
+/// has just ended refuses (`carry_refusal`, which the updater's wait
+/// reason asks too) until its end is logged (`take_assist_ended`).
 #[test]
-fn a_handover_refuses_while_remote_assistance_is_active() {
+fn a_handover_carries_remote_assistance_under_way() {
     let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
     one.d.lock().set_presenter(Presenter::Console).unwrap();
     assert!(one.carry().unwrap().is_some());
     let a = assist::Assist::new(Frame::new(640, 480).unwrap(), "galatest");
     assert!(one.d.lock().begin_assist(a).is_ok());
-    let why = Some("a remote assistance session is active (not carried yet)");
+    // Under way: carried (the helper, the frame's size and count).
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert!(one.carry().unwrap().is_some());
+    let (name, size, _) = carry_assist(&one).unwrap();
+    assert_eq!((name.as_str(), size), ("galatest", (640, 480)));
+    // Ended, its line not yet written: refused until it is.
+    one.d.lock().end_assist("its RDP connection closed");
+    let why = Some("a remote assistance that just ended (its end not logged yet)");
     assert_eq!(carry_refusal(&one.d.lock()), why);
     assert_eq!(one.carry().err(), why);
-    // Ended, its line not yet written: still refused.
-    one.d.lock().end_assist("its RDP connection closed");
-    assert_eq!(one.carry().err(), why);
+    assert!(carry_assist(&one).is_none());
     assert!(one.d.lock().take_assist_ended().is_some());
     assert_eq!(carry_refusal(&one.d.lock()), None);
     assert!(one.carry().unwrap().is_some());
 }
 
-/// A window's composition layers (DirectComposition: Chromium's GPU
-/// process) are not carried: the handover refuses while one is there,
-/// and goes ahead once it has gone.
+/// The network icon's agent and what it last showed are carried
+/// (`carry_wifi`, `adopt_wifi`: the next kernel shows the same icon and
+/// does not start another agent); an agent that has not shown its first
+/// state yet refuses, and so does the flyout open.
 #[test]
-fn a_handover_refuses_a_windows_composition_layers() {
-    use crate::nt::winstate::layers::{Level, Part};
+fn a_handover_carries_the_wifi_agent_and_its_icon() {
     let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    assert_eq!(carry_wifi(&one), None);
+    set_wifi_agent(&one, 40);
+    let starting = Some("the Wi-Fi agent starting (its first state not shown yet)");
+    assert_eq!(carry_refusal(&one.d.lock()), starting);
+    let text: Vec<u16> = "wifi\t1\t1\t4\t90\tgala-wpa2\n".encode_utf16().collect();
+    let state = wifi::State::parse(&text).unwrap();
+    one.d.lock().set_wifi_state(state);
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert_eq!(carry_wifi(&one), Some((40, Some(state))));
+    let (two, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    adopt_wifi(&two, 40, Some(state));
+    assert_eq!(wifi_agent_of(&two), Some(40));
+    assert_eq!(carry_wifi(&two), Some((40, Some(state))));
+    let mut words = [0u8; 160];
+    let n = wifi_words(Some(&state), &mut words);
+    assert_eq!(&words[..n], b"connected to gala-wpa2 (4 bars)");
+}
+
+/// A window's composition layers (DirectComposition: Chromium's GPU
+/// process) are carried: nothing on the desktop refuses them, and the
+/// carried state holds the layer and the painted picture under it.
+#[test]
+fn a_handover_carries_a_windows_composition_layers() {
+    use crate::nt::winstate::layers::{Level, Part};
+    let (one, id) = shell_with_window(1, 9, 0x00ff_ff00);
     let px = [0xffu8; 4 * 4];
     let part = Part { w: 2, h: 2, r: Rect { x: 0, y: 0, w: 2, h: 2 }, bytes: &px, stride: 8 };
     one.d.lock().s.compose(0x10010, 9, Level::Above, &part).unwrap();
-    let why = carry_refusal(&one.d.lock());
-    assert!(why.is_some_and(|w| w.starts_with("a program's composition layers")), "{why:?}");
-    assert_eq!(one.carry().err(), why);
-    one.d.lock().s.drop_layers(|_, _, _| true);
+    let clip = Rect { x: 0, y: 0, w: 640, h: 480 };
+    let place = crate::nt::winstate::layers::Place { window: id, x: 10, y: 40, clip };
+    one.d.lock().s.place_layers(0x10010, Some(place)).unwrap();
     assert_eq!(carry_refusal(&one.d.lock()), None);
-    assert!(one.carry().unwrap().is_some());
+    let c = one.carry().unwrap().unwrap();
+    let l = &c.state.layers;
+    assert_eq!(l.layers.len(), 1);
+    assert_eq!((l.layers[0].hwnd, l.layers[0].owner, l.layers[0].place), (0x10010, 9, Some(place)));
+    assert_eq!(l.bases.len(), 1);
+    assert_eq!(l.bases[0].0, id);
+    // Under the layer, the painted picture; in the client, the blend.
+    let w = c.state.windows.iter().find(|w| w.id == id).unwrap();
+    use crate::nt::winstate::{BORDER, CAPTION, client_dims};
+    let (b, top) = (BORDER, BORDER + CAPTION);
+    let cw = client_dims(300, 200, b, top).0 as usize;
+    let at = (40 - top) as usize * cw + (10 - b) as usize;
+    assert_eq!(w.client[at] & 0x00ff_ffff, 0x00ff_ffff);
+    assert_eq!(l.bases[0].1[at] & 0x00ff_ffff, 0x00ff_ff00);
 }
 
 /// A bare desktop (nothing can show it: the server profile, no screen and
@@ -2381,4 +2438,263 @@ fn the_drawn_wallpaper_is_kept() {
             assert_eq!(w.unmarked(x, y), w.drawn(x, y), "{x},{y}");
         }
     }
+}
+
+use crate::nt::winstate::{DPI_PER_MONITOR, GALA_WM_DPICHANGED, STYLE_DPI_SHIFT};
+
+/// A DPI-unaware program's window on a 200% screen (ARCHITECTURE
+/// "Display scaling (DPI)"): its program's coordinates and pixels are
+/// 96 DPI's, the screen shows each of its pixels as 2 x 2, its frame
+/// included, and what the mouse does comes back in its coordinates.
+#[test]
+fn a_dpi_unaware_window_is_stretched_and_an_aware_one_is_not() {
+    let mut d = Desktop::new();
+    d.s.dpi = 192;
+    d.set_screen(1280, 800).unwrap();
+    d.s.live = true;
+    let unaware = 96 << STYLE_DPI_SHIFT;
+    let a = d.create(1, 50, 40, 200, 150, &title("96"), unaware).unwrap();
+    let w = d.s.window(a).unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h, w.lw, w.lh, w.scale), (100, 80, 400, 300, 200, 150, (2, 1)));
+    // Its buffer is its program's size; its client area is twice that.
+    assert_eq!(w.client_size(), (198, 116));
+    assert_eq!(w.client_origin(), (100 + 2, 80 + 66));
+    d.show(a, 1, true).unwrap();
+    let red = [0x00ff_0000u32; 4];
+    let area = d.present(a, Rect { x: 10, y: 10, w: 2, h: 2 }, &red, 2).unwrap();
+    assert_eq!(area, Rect { x: 102 + 20, y: 146 + 20, w: 4, h: 4 });
+    for (x, y, c) in [(122, 166, 0xff0000), (125, 169, 0xff0000), (126, 166, 0xffffff)] {
+        assert_eq!(d.pixel(x, y), c, "({x}, {y})");
+    }
+    // The composition (copied where nothing covers it) is `pixel`'s.
+    d.set_presenter(Presenter::Test(Frame::new(1280, 800).unwrap())).unwrap();
+    redraw(&mut d, Rect { x: 0, y: 0, w: 1280, h: 800 });
+    frame_matches(&d);
+    // A click at screen (124, 168) is client (11, 11) to its program.
+    click(&mut d, 124, 168);
+    let mut out = [InputEvent::NONE; 8];
+    let n = d.s.take_input(1, &mut out);
+    let down = out[..n].iter().find(|e| e.message == WM_LBUTTONDOWN).unwrap();
+    assert_eq!(down.lparam, 11 << 16 | 11);
+    // Its caption's close button: the program's frame, stretched (the
+    // top right 46 x 32 of its 200 are 92 x 64 on the screen).
+    assert_eq!(d.hit(100 + 400 - 10, 80 + 20), Hit::Button(a, CaptionButton::Close));
+    // Placed by its program at (0, 0) 300 x 200: (0, 0) 600 x 400.
+    d.place(a, 1, 0, 0, 300, 200).unwrap();
+    let w = d.s.window(a).unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h), (0, 0, 600, 400));
+    // A per-monitor-aware window is the screen's: not stretched.
+    let b =
+        d.create(2, 700, 100, 300, 200, &title("pm"), DPI_PER_MONITOR << STYLE_DPI_SHIFT).unwrap();
+    let w = d.s.window(b).unwrap();
+    assert_eq!((w.x, w.w, w.scale, w.client_size()), (700, 300, (1, 1), (298, 166)));
+    // The screen goes to 150%: the unaware one is 1.5 times its size,
+    // the aware one's program told.
+    assert_eq!(d.s.set_dpi(144), (1, 1));
+    let w = d.s.window(a).unwrap();
+    assert_eq!((w.w, w.h, w.scale), (450, 300, (3, 2)));
+    let n = d.s.take_input(2, &mut out);
+    assert!(
+        out[..n]
+            .iter()
+            .any(|e| e.message == GALA_WM_DPICHANGED && e.wparam == 144 && e.lparam == 192)
+    );
+}
+
+/// A desktop move of a stretched window reaches its program as its own
+/// numbers: GALA_WM_PLACE and WM_MOVE over the scale.
+#[test]
+fn a_stretched_windows_moves_are_its_programs_numbers() {
+    let mut s: State<()> = State::new(Shadow { reach: 0, drop: 0 });
+    s.screen = (1280, 800);
+    s.live = true;
+    s.dpi = 192;
+    let a = s.create(1, 10, 10, 200, 150, &title("96"), 96 << STYLE_DPI_SHIFT).unwrap();
+    s.send_place(a, (200, 100, 640, 400));
+    s.send(a, WM_MOVE, 0, 102 | 166 << 16);
+    let mut out = [InputEvent::NONE; 4];
+    let n = s.take_input(1, &mut out);
+    assert_eq!(n, 2);
+    assert_eq!((out[0].wparam, out[0].lparam), (100 | 50 << 16, 320 | 200 << 16));
+    assert_eq!(out[1].lparam, 51 | 83 << 16);
+}
+
+/// SESSION_DAMAGE's event: set when a Remote frame gets damage, not
+/// before; attaching another presenter forgets it.
+#[test]
+fn a_remote_frames_reader_hears_of_its_damage() {
+    use crate::nt::object::{Event, EventType, KObject, ObjectBody};
+    let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    let event = KObject::new(ObjectBody::Event(Event {
+        kind: EventType::Synchronization,
+        dispatcher: crate::nt::wait::Dispatcher::new(0),
+    }))
+    .unwrap();
+    let state = |e: &ObjectRef| e.dispatcher().unwrap().signal_state();
+    one.d.lock().set_presenter(Presenter::Remote(Frame::new(640, 480).unwrap())).unwrap();
+    // Drawn whole at attaching: the first call takes it all.
+    assert!(take_damage(&one, Some(event.clone())).unwrap().area.is_some());
+    assert_eq!(state(&event), 0, "nothing new yet");
+    redraw(&mut one.d.lock(), Rect { x: 10, y: 10, w: 20, h: 20 });
+    assert_eq!(state(&event), 1, "damage sets it");
+    assert_eq!(
+        take_damage(&one, None).unwrap().area,
+        Some(Rect { x: 10, y: 10, w: 20, h: 20 }),
+        "a call without an event keeps the one given"
+    );
+    crate::nt::wait::set_signal(&event, 0);
+    redraw(&mut one.d.lock(), Rect { x: 0, y: 0, w: 5, h: 5 });
+    assert_eq!(state(&event), 1);
+    // A presenter attached (`attach` forgets the reader's event): no
+    // more.
+    let listener = {
+        let mut d = one.d.lock();
+        d.set_presenter(Presenter::Remote(Frame::new(640, 480).unwrap())).unwrap();
+        d.damage_listener.take()
+    };
+    assert!(listener.is_some());
+    crate::nt::wait::set_signal(&event, 0);
+    redraw(&mut one.d.lock(), Rect { x: 0, y: 0, w: 5, h: 5 });
+    assert_eq!(state(&event), 0);
+}
+
+/// acpi_battery's battery (kernel/aml/fixtures/power.asl): 30000 of
+/// 40000 mWh, discharging at 10000 mW, AC off line.
+fn discharging() -> platform::PowerStatus {
+    platform::PowerStatus {
+        ac_online: Some(false),
+        battery_present: true,
+        charging: false,
+        discharging: true,
+        max_mwh: 40000,
+        remaining_mwh: 30000,
+        rate_mw: -10000,
+        estimated_s: Some(3 * 3600),
+        alert_low: 2000,
+        alert_warning: 4000,
+    }
+}
+
+fn tip_of(s: &platform::PowerStatus) -> alloc::string::String {
+    let mut b = [0u8; 96];
+    let n = battery::tip(&battery::Shown::of(s).unwrap(), &mut b);
+    alloc::string::String::from(core::str::from_utf8(&b[..n]).unwrap())
+}
+
+/// The battery's tip in Windows' words for each state, and the charge
+/// rounded down as GetSystemPowerStatus rounds it.
+#[test]
+fn the_battery_tip_says_what_windows_says() {
+    let s = discharging();
+    assert_eq!(tip_of(&s), "Battery status: 3 hr 00 min (75%) remaining");
+    let s2 = platform::PowerStatus { estimated_s: Some(5400 + 59), ..s };
+    assert_eq!(tip_of(&s2), "Battery status: 1 hr 30 min (75%) remaining");
+    let s3 = platform::PowerStatus { estimated_s: None, remaining_mwh: 39999, ..s };
+    assert_eq!(tip_of(&s3), "Battery status: 99% remaining");
+    let charging = platform::PowerStatus {
+        ac_online: Some(true),
+        charging: true,
+        discharging: false,
+        rate_mw: 20000,
+        estimated_s: None,
+        ..s
+    };
+    assert_eq!(tip_of(&charging), "Battery status: 75% available (plugged in, charging)");
+    let held = platform::PowerStatus { charging: false, rate_mw: 0, ..charging };
+    assert_eq!(tip_of(&held), "Battery status: 75% available (plugged in, not charging)");
+    let full = platform::PowerStatus { remaining_mwh: 40000, ..held };
+    assert_eq!(tip_of(&full), "Battery status: fully charged (100%)");
+    // No battery: no icon.
+    assert_eq!(battery::Shown::of(&platform::PowerStatus::default()), None);
+    let mut b = [0u8; 160];
+    let n = battery::words(battery::Shown::of(&s).as_ref(), &mut b);
+    assert_eq!(&b[..n], b"75%, on battery, 3 hr 00 min left");
+}
+
+/// The battery icon: in the slot next to the clock while there is a
+/// battery (the programs' icons left of it), its fill as far as the
+/// charge goes, red when low, a bolt while charging, its tip under the
+/// pointer; it follows the status and goes with the battery.
+#[test]
+fn the_battery_icon_follows_the_power_status() {
+    let (mut d, _) = desktop_with_window();
+    assert!(d.set_power(&platform::PowerStatus::default()).is_none(), "no battery, no change");
+    let s = discharging();
+    let (before, now) = d.set_power(&s).unwrap();
+    assert_eq!(before, None);
+    assert_eq!(now.and_then(|n| n.percent), Some(75));
+    assert!(d.set_power(&s).is_none(), "the same status is no change");
+    let r = d.battery_slot().unwrap();
+    assert_eq!(r, Rect { x: 1024 - CLOCK_W - tray::SLOT, y: 768 - 48 + 4, w: tray::SLOT, h: 40 });
+    // The icon's 16 x 16 square, centred: the body's outline at its
+    // left, the fill up to 75 percent of the inside's 9 pixels (7).
+    let (ix, iy) = (r.x + (r.w - 16) / 2, r.y + (r.h - 16) / 2);
+    assert_eq!(d.pixel(ix, iy + 8), TEXT, "the outline");
+    assert_eq!(d.pixel(ix + 2, iy + 8), TEXT, "the fill's start");
+    assert_eq!(d.pixel(ix + 8, iy + 8), TEXT, "the fill at 7 of 9");
+    assert_eq!(d.pixel(ix + 10, iy + 8), 0x00ff_ffff, "the empty part");
+    assert_eq!(d.pixel(ix + 14, iy + 8), TEXT, "the nub");
+    // A program's icon goes left of it.
+    let data = tray::Data {
+        flags: tray::NIF_MESSAGE | tray::NIF_ICON,
+        hwnd: 0x20040,
+        uid: 3,
+        callback: 0x8001,
+        icon: [0xffff_0000u32; tray::ICON * tray::ICON].to_vec(),
+        ..tray::Data::default()
+    };
+    d.tray_op(7, tray::NIM_ADD, &data).unwrap();
+    let t = d.tray_rect(tray::Key::Id(0x20040, 3)).unwrap();
+    assert_eq!(t.x, r.x - tray::SLOT);
+    // Its tip under the pointer.
+    go(&mut d, r.x + r.w / 2, r.y + r.h / 2, 0);
+    let card = d.card.as_ref().map(|(c, _)| *c).unwrap();
+    assert!(card.y + card.h <= 768 - 48);
+    assert_eq!(d.pixel(card.x + 4, card.y + card.h / 2), MENU_COLOR);
+    // Low: red.
+    let low = platform::PowerStatus { remaining_mwh: 4000, estimated_s: Some(1440), ..s };
+    d.set_power(&low).unwrap();
+    assert_eq!(d.pixel(ix + 2, iy + 8), battery::LOW);
+    // Charging: the bolt.
+    let charging = platform::PowerStatus {
+        ac_online: Some(true),
+        charging: true,
+        discharging: false,
+        estimated_s: None,
+        ..s
+    };
+    let (_, now) = d.set_power(&charging).unwrap();
+    assert!(now.is_some_and(|n| n.charging && n.plugged));
+    let bolt = (0..16).flat_map(|y| (0..16).map(move |x| (x, y)));
+    assert!(bolt.into_iter().any(|(x, y)| d.pixel(ix + x, iy + y) == battery::BOLT));
+    // The battery taken out: no icon, no tip.
+    let (_, now) = d.set_power(&platform::PowerStatus::default()).unwrap();
+    assert_eq!(now, None);
+    assert!(d.battery_slot().is_none());
+    assert!(d.card.is_none());
+    assert_eq!(d.tray_rect(tray::Key::Id(0x20040, 3)).unwrap().x, r.x);
+}
+
+/// SESSION_DAMAGE's event across a handover: the carried desktop names
+/// it (DESKTOPS writes its object id; `adopt` gives it back after the
+/// remote frame is attached again, and sets it, so the frame's reader,
+/// rdpsrv, carried too, reads the new frame rather than sleep on an event
+/// nothing sets).
+#[test]
+fn a_remote_frames_reader_is_carried_with_its_desktop() {
+    use crate::nt::object::{Event, EventType, KObject, ObjectBody};
+    let (one, _) = shell_with_window(7, 9, 0x00ff_ff00);
+    let event = KObject::new(ObjectBody::Event(Event {
+        kind: EventType::Synchronization,
+        dispatcher: crate::nt::wait::Dispatcher::new(0),
+    }))
+    .unwrap();
+    one.d.lock().set_presenter(Presenter::Remote(Frame::new(640, 480).unwrap())).unwrap();
+    assert!(one.carry().unwrap().unwrap().damage_listener.is_none(), "none given yet");
+    take_damage(&one, Some(event.clone())).unwrap();
+    let carried = one.carry().unwrap().unwrap();
+    assert!(
+        carried.damage_listener.as_ref().is_some_and(|l| crate::mm::heap::KArc::ptr_eq(l, &event))
+    );
+    assert_eq!(carried.presenter.0, Kind::Remote as u32);
 }

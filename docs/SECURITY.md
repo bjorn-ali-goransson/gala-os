@@ -124,9 +124,11 @@ restricting SIDs (CreateRestrictedToken); source; elevation type.
   NtSetInformationToken (0x7f23), NtAllocateLocallyUniqueId (0x7f22), and gala's GalaLogonUser
   (0x7f21) in the role of NtCreateToken. advapi32's token functions are
   wrappers over them (`user/advapi32/src/token.rs`).
-- SeShutdownPrivilege (LUID 19) guards turning the machine off and
-  restarting it: NtShutdownSystem (ExitWindowsEx's) refuses a caller
-  without it enabled with STATUS_PRIVILEGE_NOT_HELD, logged. Every
+- SeShutdownPrivilege (LUID 19) guards turning the machine off,
+  restarting it and putting it to sleep: NtShutdownSystem
+  (ExitWindowsEx's) and NtInitiatePowerAction (SetSuspendState's)
+  refuse a caller without it enabled with STATUS_PRIVILEGE_NOT_HELD,
+  logged. Every
   token holds it disabled (a standard user's too, as on Windows' client
   editions), so a program enables it first (`shutdown_test`). The
   installer's ACTION_RESTART is a separate path, for an elevated caller.

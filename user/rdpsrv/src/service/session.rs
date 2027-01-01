@@ -49,10 +49,13 @@ pub struct Damage {
     pub size: (u32, u32),
 }
 
-pub fn damage(session: u32) -> Result<Damage, u32> {
+/// The damage, forgotten then; `event` is set when the frame gets more
+/// (GalaSession registers it on the session's desktop, until another).
+pub fn damage(session: u32, event: Handle) -> Result<Damage, u32> {
     let mut out = [0u32; 8];
-    // SAFETY: a 32-byte output.
-    let st = unsafe { GalaSession(SESSION_DAMAGE, session, 0, out.as_mut_ptr() as u64, 32) };
+    // SAFETY: a 32-byte output; our event's handle.
+    let st =
+        unsafe { GalaSession(SESSION_DAMAGE, session, event as u64, out.as_mut_ptr() as u64, 32) };
     if st != 0 {
         return Err(st);
     }

@@ -373,7 +373,7 @@ fn key_ids_are_the_canonical_keys_hash() {
 
 mod flow {
     use super::*;
-    use crate::update::{Error, Event, Outcome, Remote, Store, update};
+    use crate::update::{Error, Event, Outcome, Remote, Store, Why, update};
     use alloc::collections::BTreeMap;
     use alloc::string::String;
 
@@ -395,6 +395,8 @@ mod flow {
     struct Disk {
         meta: BTreeMap<String, Vec<u8>>,
         blobs: BTreeMap<[u8; 32], Vec<u8>>,
+        /// The machine's own copies (`Store::local`), by tree path.
+        held: BTreeMap<String, Vec<u8>>,
     }
 
     impl Store for Disk {
@@ -415,6 +417,10 @@ mod flow {
         ) -> core::result::Result<(), String> {
             self.blobs.insert(*sha256, bytes.to_vec());
             Ok(())
+        }
+        fn local(&self, path: &str, length: u64) -> Option<(Vec<u8>, String)> {
+            let b = self.held.get(path).filter(|b| b.len() as u64 == length)?;
+            Some((b.clone(), "the image".into()))
         }
     }
 
@@ -506,7 +512,8 @@ mod flow {
             assert!(!b.fetched.contains(&Target::of(other).blob_path()), "{arch}: {:?}", b.fetched);
             assert!(events.contains(&Event::Fetched {
                 path: format!("{arch}/boot/kernel"),
-                bytes: kernel.len() as u64
+                bytes: kernel.len() as u64,
+                why: Why::NotHeld,
             }));
             assert!(events.iter().any(|e| matches!(e, Event::Machine { files: 2, of: 6, .. })));
         }
@@ -569,7 +576,11 @@ mod flow {
         );
         assert_eq!(d.blobs.len(), 2);
         assert!(d.meta.contains_key("timestamp") && d.meta.contains_key("targets"));
-        assert!(events.contains(&Event::Fetched { path: "boot/kernel".into(), bytes: 8 }));
+        assert!(events.contains(&Event::Fetched {
+            path: "boot/kernel".into(),
+            bytes: 8,
+            why: Why::NotHeld
+        }));
         // Again: only the timestamp is fetched; nothing changes.
         b.fetched.clear();
         let (r, _) = run(&mut b, &mut d, &root, NOW);
@@ -595,6 +606,51 @@ mod flow {
                 .iter()
                 .any(|p| p.contains(&hex(&Target::of(b"a library that stays").sha256)))
         );
+    }
+
+    #[test]
+    fn the_machines_own_copies_are_taken_not_fetched() {
+        let k = keys();
+        let root = shipped(&k);
+        // The image holds release 1's files: nothing of the release is
+        // fetched.
+        let mut d = Disk::default();
+        d.held.insert("boot/kernel".into(), b"kernel 1".to_vec());
+        d.held.insert("boot/lib.dll".into(), b"a library that stays".to_vec());
+        let mut b = bucket(&k, 1, b"kernel 1");
+        let (r, events) = run(&mut b, &mut d, &root, NOW);
+        let o = r.unwrap();
+        assert_eq!((o.fetched, o.fetched_bytes, o.local, o.files), (0, 0, 2, 2));
+        assert_eq!(o.local_bytes, 8 + 20);
+        assert!(!b.fetched.iter().any(|p| p.starts_with("blobs/")), "{:?}", b.fetched);
+        assert!(events.contains(&Event::Local {
+            path: "boot/kernel".into(),
+            bytes: 8,
+            from: "the image".into()
+        }));
+        assert_eq!(d.blobs[&Target::of(b"kernel 1").sha256], b"kernel 1");
+        // Release 2: its new kernel is fetched, the library that stays
+        // taken from the copy already in the store; a copy of another
+        // release's kernel (the same length) is not the target.
+        let mut b = bucket(&k, 2, b"kernel 2");
+        let (r, events) = run(&mut b, &mut d, &root, NOW);
+        let o = r.unwrap();
+        assert_eq!((o.fetched, o.fetched_bytes, o.local), (1, 8, 0));
+        assert!(events.contains(&Event::Fetched {
+            path: "boot/kernel".into(),
+            bytes: 8,
+            why: Why::CopyDiffers("the image".into())
+        }));
+        // A copy that differs and a feed that tampers: refused all the
+        // same (the copy is no way round the checks).
+        let mut d = Disk::default();
+        d.held.insert("boot/kernel".into(), b"kernel X".to_vec());
+        let mut b = bucket(&k, 1, b"kernel 1");
+        b.files.insert(Target::of(b"kernel 1").blob_path(), b"kernel Y".to_vec());
+        let (r, _) = run(&mut b, &mut d, &root, NOW);
+        assert!(matches!(r, Err(Error::Refused { refusal: Refusal::Hash { .. }, .. })), "{r:?}");
+        assert!(!d.blobs.contains_key(&Target::of(b"kernel 1").sha256));
+        assert!(!d.blobs.contains_key(&Target::of(b"kernel X").sha256));
     }
 
     #[test]

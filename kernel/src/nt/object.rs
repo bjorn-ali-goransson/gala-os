@@ -537,6 +537,10 @@ pub enum ObjectBody {
     WlanDevice,
     /// An open of it: one wlanapi client session.
     WlanFile(super::wlan::File),
+    /// `\Device\LCD` (`\\.\LCD`): the panel's brightness (nt::lcd).
+    LcdDevice,
+    /// An open of it. Signaled.
+    Lcd(Dispatcher),
     /// `\Device\Serial<n>` (`\??\COM<n+1>`): the serial port of index
     /// n in nt::serial's list.
     SerialDevice(u8),
@@ -734,6 +738,8 @@ impl KObject {
             ObjectBody::SharedGpuFile(_) => "File",
             ObjectBody::WlanDevice => "Device",
             ObjectBody::WlanFile(_) => "File",
+            ObjectBody::LcdDevice => "Device",
+            ObjectBody::Lcd(_) => "File",
             ObjectBody::SerialDevice(_) => "Device",
             ObjectBody::SerialFile(_) => "File",
             ObjectBody::SoundStream(_) => "File",
@@ -787,7 +793,7 @@ impl KObject {
             ObjectBody::File(f) => Some(&*f.dispatcher),
             ObjectBody::Socket(e) => Some(&e.state.dispatcher),
             ObjectBody::Pipe(p) => Some(&*p.dispatcher),
-            ObjectBody::Null(d) => Some(d),
+            ObjectBody::Null(d) | ObjectBody::Lcd(d) => Some(d),
             ObjectBody::Disk(d) => Some(&d.dispatcher),
             ObjectBody::VolumeFile(d) => Some(d),
             ObjectBody::SharedGpuFile(f) => Some(&f.dispatcher),
@@ -805,6 +811,7 @@ impl KObject {
             | ObjectBody::NullDevice
             | ObjectBody::SharedGpuDevice
             | ObjectBody::WlanDevice
+            | ObjectBody::LcdDevice
             | ObjectBody::SerialDevice(_)
             | ObjectBody::SoundStream(_)
             | ObjectBody::GpuDevice
@@ -851,6 +858,8 @@ impl KObject {
             | ObjectBody::SharedGpuFile(_)
             | ObjectBody::WlanDevice
             | ObjectBody::WlanFile(_)
+            | ObjectBody::LcdDevice
+            | ObjectBody::Lcd(_)
             | ObjectBody::SerialDevice(_)
             | ObjectBody::SerialFile(_)
             | ObjectBody::SoundStream(_)

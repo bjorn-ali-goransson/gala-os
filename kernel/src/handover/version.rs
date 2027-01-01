@@ -35,7 +35,7 @@ use super::elf::KernelImage;
 use super::record::{self, tag};
 
 /// The `handover_next` build: a stand-in for the next release, with a
-/// changed state format (PROCESSES version 4, the WRITER section, the
+/// changed state format (PROCESSES version 5, the WRITER section, the
 /// CLOCK section's in-memory structure laid out differently). The boot
 /// tests hand over between it and the default build both ways.
 pub const NEXT: bool = cfg!(feature = "handover_next");
@@ -111,7 +111,10 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   must_read 2). 3 (RS B1): the process's session (a version-2 reader
 ///   takes its token's TokenSessionId, the same unless the token was moved
 ///   to another session after the process started: must_read stays 2).
-///   4 (`handover_next` only): the handovers the process came through,
+///   4 (ROADMAP LX "Next" 8): the personality (a version-3 reader would
+///   rebuild a Linux process as an NT one: must_read 4 only when a Linux
+///   process is carried, `programs::processes_must_read`). 5
+///   (`handover_next` only): the handovers the process came through,
 ///   marked must-understand to stand in for such a change.
 /// - THREADS 2: how a thread stood (USER, START: a version-1 reader would
 ///   make a USER thread's "call" again), suspend counts, APCs, the
@@ -144,12 +147,37 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   processes' connections to them; written only when there is such
 ///   state. DESKTOPS 2 (`handover_next` only): the handovers a desktop
 ///   came through, marked must-understand to stand in for such a change
-///   (version 1 is read with it 0).
+///   (version 1 is read with it 0). WINDOW_STATIONS 2: a program's
+///   stations and desktops (flags, the desktop's heap size), version 1
+///   read as the system's; must_read 2 only when one is carried
+///   (`desktop::stations_must_read`).
 /// - CONSOLE_SESSIONS 1 (R9 "Next" 2): console sessions (what the kernel
 ///   keeps of each console window); written only when one is carried.
 /// - POLICIES 1: processes' mitigation policies, written only when one has
 ///   any (a policy more is a new version that must be read).
-pub const KINDS: [Kind; 45] = [
+/// - REGISTRY 1, REGISTRY_KEYS 1 (R9 "Next" 1 and 2): the registry's
+///   changes the next kernel's boot would not make again, the key objects
+///   programs hold with their change notifications; written only when
+///   there is such state.
+/// - CLIPBOARDS 1 (R9 "Next" 2): the window stations' clipboards anyone
+///   used, written only when there is one.
+/// - ASSIST 1 (RS B5): remote assistance under way (the helper, the
+///   frame's size and its count of frames shown); written only when one
+///   is.
+/// - LAYERS 1 (R9 "Next" 2): the windows' composition layers and the
+///   painted pictures under them; written only when a window has one.
+/// - SCANOUT 1 (R9 "Next" 2): a virtio-gpu left running and the memory
+///   it was given; written only when the device is left running.
+/// - WIFI 1 (R9 "Next" 2): the wlanapi sessions, the interface's
+///   connection and the desktops' network icons with their agents;
+///   written only when the device was opened or a desktop has an agent.
+/// - SLEEP 1: a sleep's waking stub, PCI headers and display mode, written
+///   only for a sleep (`handover::sleep`).
+/// - LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS,
+///   LX_CONNECTIONS, LX_EPOLLS 1 (ROADMAP LX "Next" 8): the Linux
+///   processes' own state (`handover::linux`); written only when a Linux
+///   process is carried (each only when it has such state).
+pub const KINDS: [Kind; 60] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -161,7 +189,7 @@ pub const KINDS: [Kind; 45] = [
     kind(tag::KEPT, "KEPT", 1, 0, false),
     kind(tag::KERNEL_FILE, "KERNEL_FILE", 1, 0, false),
     kind(tag::USER_FRAMES, "USER_FRAMES", 1, 0, true),
-    kind(tag::PROCESSES, "PROCESSES", if NEXT { 4 } else { 3 }, if NEXT { 4 } else { 2 }, true),
+    kind(tag::PROCESSES, "PROCESSES", if NEXT { 5 } else { 4 }, if NEXT { 5 } else { 2 }, true),
     kind(tag::ADDRESS_SPACES, "ADDRESS_SPACES", 1, 0, true),
     kind(tag::THREADS, "THREADS", 3, 2, true),
     kind(tag::EVENTS, "EVENTS", 1, 0, true),
@@ -198,10 +226,25 @@ pub const KINDS: [Kind; 45] = [
     // The release an update handed over for (optional, as above).
     kind(tag::RELEASE, "RELEASE", 1, 0, false),
     present(tag::POLICIES, "POLICIES", 1, 0),
+    present(tag::REGISTRY, "REGISTRY", 1, 0),
+    present(tag::REGISTRY_KEYS, "REGISTRY_KEYS", 1, 0),
+    present(tag::CLIPBOARDS, "CLIPBOARDS", 1, 0),
     present(tag::DESKTOPS, "DESKTOPS", if NEXT { 2 } else { 1 }, if NEXT { 2 } else { 0 }),
-    present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 1, 0),
+    present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 2, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),
     present(tag::CONSOLE_SESSIONS, "CONSOLE_SESSIONS", 1, 0),
+    present(tag::ASSIST, "ASSIST", 1, 0),
+    present(tag::LAYERS, "LAYERS", 1, 0),
+    present(tag::SCANOUT, "SCANOUT", 1, 0),
+    present(tag::WIFI, "WIFI", 1, 0),
+    present(tag::SLEEP, "SLEEP", 1, 0),
+    present(tag::LX_PROCESSES, "LX_PROCESSES", 1, 0),
+    present(tag::LX_FILES, "LX_FILES", 1, 0),
+    present(tag::LX_PIPES, "LX_PIPES", 1, 0),
+    present(tag::LX_MEMFDS, "LX_MEMFDS", 1, 0),
+    present(tag::LX_SOCKETS, "LX_SOCKETS", 1, 0),
+    present(tag::LX_CONNECTIONS, "LX_CONNECTIONS", 1, 0),
+    present(tag::LX_EPOLLS, "LX_EPOLLS", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

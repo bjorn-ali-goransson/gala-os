@@ -81,10 +81,10 @@
 //!   release 3 and waits for a live handover (`gala` exits 3, saying
 //!   why); nothing is switched: the loader boots release 3.
 //! - `waits_desktop` (`handover=1`, after windc_test made the console
-//!   session's desktop live): text put on the clipboard first, the same,
-//!   the reason what the desktop holds that a handover cannot carry yet
-//!   (the clipboard's contents, ROADMAP R9 "Next" 2; a live desktop
-//!   alone is carried: scenario update_desktop).
+//!   session's desktop live): the same, the reason what a program holds
+//!   that a handover cannot carry yet: this program holds a job object
+//!   (ROADMAP R9 "Next" 1; a live desktop alone is carried: scenario
+//!   update_desktop).
 //! - `badfile`: a DLL of the release changed after it was signed: the
 //!   kernel refuses it, the release is dropped (`gala` exits 4), its
 //!   directory removed, nothing switched.
@@ -120,6 +120,7 @@ unsafe extern "system" {
     fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> Bool;
     fn ExitProcess(code: u32) -> !;
     fn CloseHandle(h: Handle) -> Bool;
+    fn CreateJobObjectW(security: *const c_void, name: *const u16) -> Handle;
     fn GetCommandLineW() -> *const u16;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
@@ -158,51 +159,6 @@ unsafe extern "system" {
     fn GetFileAttributesW(name: *const u16) -> u32;
     fn FindNextFileW(h: Handle, data: *mut u32) -> Bool;
     fn FindClose(h: Handle) -> Bool;
-    fn LoadLibraryA(name: *const u8) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
-    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
-    fn GlobalLock(mem: Handle) -> *mut c_void;
-    fn GlobalUnlock(mem: Handle) -> Bool;
-}
-
-/// Text on the clipboard (CF_UNICODETEXT "gala"), through user32 loaded
-/// here (the other cases do not need it). Whether it is there.
-fn fill_clipboard() -> bool {
-    type Open = unsafe extern "system" fn(usize) -> Bool;
-    type Plain = unsafe extern "system" fn() -> Bool;
-    type Set = unsafe extern "system" fn(u32, Handle) -> Handle;
-    // SAFETY: NUL-terminated names; each function's type is user32's.
-    unsafe {
-        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
-        if user32.is_null() {
-            return false;
-        }
-        let f = |name: &core::ffi::CStr| GetProcAddress(user32, name.as_ptr().cast());
-        let (open, empty, set, close) = (
-            f(c"OpenClipboard"),
-            f(c"EmptyClipboard"),
-            f(c"SetClipboardData"),
-            f(c"CloseClipboard"),
-        );
-        if [open, empty, set, close].iter().any(|p| p.is_null()) {
-            return false;
-        }
-        let open: Open = core::mem::transmute(open);
-        let empty: Plain = core::mem::transmute(empty);
-        let set: Set = core::mem::transmute(set);
-        let close: Plain = core::mem::transmute(close);
-        let text = GlobalAlloc(2, 16); // GMEM_MOVEABLE
-        if text.is_null() || open(0) == 0 {
-            return false;
-        }
-        let p = GlobalLock(text).cast::<u16>();
-        for (i, &ch) in b"gala\0".iter().enumerate() {
-            *p.add(i) = u16::from(ch);
-        }
-        GlobalUnlock(text);
-        let ok = empty() != 0 && set(13, text) == text; // CF_UNICODETEXT
-        close() != 0 && ok
-    }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -302,7 +258,7 @@ impl W {
 
 /// `gala`'s output (stdout and stderr together).
 struct Output {
-    b: [u8; 16384],
+    b: [u8; 65536],
     n: usize,
 }
 
@@ -315,7 +271,7 @@ impl Output {
 /// Runs `gala.exe system update <words>`: its exit code and output, the
 /// output printed as it is (each line prefixed).
 fn gala(words: &[&[u8]]) -> (u32, Output) {
-    let mut o = Output { b: [0; 16384], n: 0 };
+    let mut o = Output { b: [0; 65536], n: 0 };
     let null = core::ptr::null_mut();
     let sa = SecurityAttributes { length: 24, descriptor: null, inherit: 1 };
     let (mut r, mut w) = (null, null);
@@ -575,14 +531,17 @@ fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
         })(),
         b"waits" | b"waits_desktop" => (|| {
             // Why it waits: `handover=0`, or (`waits_desktop`, a boot that
-            // takes handovers) the clipboard's contents on the desktop,
-            // which a handover cannot carry yet.
+            // takes handovers) a job object this program holds, which a
+            // handover cannot carry yet (kept open until the process
+            // ends).
             let desktop = case == b"waits_desktop";
             if desktop {
-                c.ok(fill_clipboard(), b"text is on the clipboard")?;
+                // SAFETY: a plain call; the handle is kept.
+                let job = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
+                c.ok(!job.is_null(), b"a job object made")?;
             }
             let (why, reason): (&[u8], u64) = if desktop {
-                (b"waits for a live handover: the desktop holds what a handover cannot carry yet", 2)
+                (b"waits for a live handover: a program holds what a handover cannot carry yet", 3)
             } else {
                 (b"waits for a live handover: this boot takes no handover requests", 1)
             };
@@ -790,7 +749,19 @@ fn image(c: &mut Checks, before: &[u64; 16]) -> Result<(), u32> {
         o.has(concat(&mut b1, &[b"are this machine's, under ", ARCH, b"/"])),
         b"it takes this machine's files of the release",
     )?;
-    c.ok(o.has(concat(&mut b1, &[ARCH, b"/boot/kernel: "])), b"this machine's kernel is fetched")?;
+    // The image's own release: every file taken from its release tree
+    // (C:\gala\release.tar, checked against the signed targets), none
+    // fetched.
+    c.ok(
+        o.has(concat(&mut b1, &[ARCH, b"/boot/kernel: "])) && o.has(b" taken from the image's release tree (C:\\gala\\release.tar), checked: not fetched"),
+        b"this machine's kernel is taken from the image's release tree",
+    )?;
+    c.ok(
+        o.has(b"release 2: 0 of this machine's "),
+        b"the first check fetches none of the release's files",
+    )?;
+    c.ok(o.has(b" files fetched (0 bytes), "), b"no byte of them")?;
+    c.ok(!o.has(b"bytes fetched and checked"), b"no file is fetched")?;
     c.ok(!o.has(concat(&mut b1, &[OTHER, b"/"])), b"none of the other machine's files is")?;
     let s = status();
     c.ok(s[4] == 0 && s[0] == 2, b"a check stages nothing")?;

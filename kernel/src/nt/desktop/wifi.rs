@@ -106,7 +106,7 @@ pub struct Net {
 }
 
 impl Net {
-    const NONE: Net = Net {
+    pub const NONE: Net = Net {
         ssid: Ssid::EMPTY,
         bars: 0,
         quality: 0,

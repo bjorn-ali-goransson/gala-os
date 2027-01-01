@@ -29,7 +29,9 @@
 //! desktop workloads" and "Presenters (B3a)".
 
 mod assist;
+pub mod battery;
 mod consent;
+pub mod dpi;
 pub mod edid;
 pub mod linux;
 mod paint;
@@ -58,6 +60,7 @@ use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
+pub use assist::Name as AssistName;
 use core::sync::atomic::{AtomicBool, Ordering};
 use paint::{Canvas, Font, Picture, Wallpaper, blend, over, round_coverage2, shadow_alpha};
 pub use present::{DEFAULT_SIZE, Frame, Kind, MAX_SIDE as MAX_FRAME_SIDE, Presenter};
@@ -667,6 +670,8 @@ enum Hit {
     /// The network icon (the shell's own, right of the programs'), and
     /// its open flyout.
     WifiIcon,
+    /// The battery icon (the shell's own, next to the clock).
+    BatteryIcon,
     WifiPanel,
     /// The balloon (NIF_INFO) on show.
     Balloon,
@@ -706,23 +711,27 @@ pub struct Chrome {
 }
 
 impl Window<Chrome> {
-    /// How much of window point (lx, ly) its rounded shape covers.
+    /// How much of window point (lx, ly) (on the screen, from its
+    /// top-left corner) its rounded shape covers. A stretched window's
+    /// shape is its program's, stretched (`Window::scale`).
     fn coverage(&self, lx: i64, ly: i64) -> u8 {
         let square = self.square() || self.popup;
         let (top, bottom) = if square { (0, 0) } else { (RADIUS, RADIUS_BOTTOM) };
-        round_coverage2(lx, ly, self.w.into(), self.h.into(), top, bottom)
+        let (lx, ly) = (self.down(lx), self.down(ly));
+        round_coverage2(lx, ly, self.lw.into(), self.lh.into(), top, bottom)
     }
 
-    /// The colour of window point (lx, ly) inside its shape.
+    /// The colour of window point (lx, ly) (on the screen, from its
+    /// top-left corner) inside its shape: a stretched window's frame and
+    /// client pixels are its program's, each shown over as many screen
+    /// pixels as its scale gives (the nearest: Windows stretches a
+    /// DPI-unaware window's bitmap so).
     fn body(&self, lx: i64, ly: i64, active: bool) -> u32 {
         if self.popup || self.frameless {
-            let (cw, _) = self.client_size();
-            return self
-                .client
-                .get((ly * i64::from(cw) + lx) as usize)
-                .map_or(0x00ff_ffff, |p| p & 0x00ff_ffff);
+            return self.client_at(lx, ly);
         }
-        let (w, h) = (i64::from(self.w), i64::from(self.h));
+        let (lx, ly) = (self.down(lx), self.down(ly));
+        let (w, h) = (i64::from(self.lw), i64::from(self.lh));
         let b = i64::from(BORDER);
         let (rt, rb) = if self.square() { (0, 0) } else { (RADIUS - 1, RADIUS_BOTTOM - 1) };
         let inner = round_coverage2(lx - b, ly - b, w - 2 * b, h - 2 * b, rt, rb);
@@ -755,7 +764,8 @@ impl Window<Chrome> {
         if self.chrome.caption_state == Some(state) && self.chrome.caption.is_some() {
             return;
         }
-        let (w, h) = (i64::from(self.w), i64::from(CAPTION));
+        // As its program draws it: a stretched window's is stretched.
+        let (w, h) = (i64::from(self.lw), i64::from(CAPTION));
         let bg = if active { CAPTION_ACTIVE } else { CAPTION_INACTIVE };
         let Some(mut c) = Canvas::new(w, h, 0xff00_0000 | bg) else {
             // No caption bar (the plain caption colour shows) rather
@@ -930,12 +940,19 @@ pub struct Desktop {
     /// the free functions to free and log outside it.
     assist: Option<assist::Assist>,
     assist_ended: Option<(assist::Assist, &'static str)>,
+    /// The event SESSION_DAMAGE's caller waits on (`take_damage`): set
+    /// when a Remote frame or an assistance's frame gets damage
+    /// (`redraw`, under this lock: the dispatcher's lock comes after a
+    /// desktop's, never before).
+    damage_listener: Option<ObjectRef>,
     /// The session whose desktop this is (Shell::new's), and where typed
     /// text goes as last told to the platform (`note_typing`).
     session: u32,
     typing: Typing,
     /// The network icon and flyout (`wifi`).
     wifi: wifi::Wifi,
+    /// The battery icon (`battery`): None without a battery.
+    battery: Option<battery::Shown>,
     /// The system key combination kiosk mode last held back (`kiosk_key`)
     /// for the free functions to log (a `Desktop` method must not), and
     /// how many it held back.
@@ -1019,10 +1036,12 @@ impl Desktop {
             consent: None,
             consent_answer: None,
             assist: None,
+            damage_listener: None,
             assist_ended: None,
             session: 0,
             typing: Typing::Nothing,
             wifi: wifi::Wifi::new(),
+            battery: None,
             held_back: None,
             held_back_count: 0,
         }
@@ -1674,7 +1693,7 @@ impl Desktop {
     fn tray_slots(&self) -> Vec<((u64, u32), Rect)> {
         let n = self.tray.visible().count() as i64;
         let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
-        let own = i64::from(self.wifi_slot().is_some());
+        let own = i64::from(self.wifi_slot().is_some()) + i64::from(self.battery.is_some());
         let x0 = self.s.screen.0 - CLOCK_W - (n + own) * tray::SLOT;
         let mut out = Vec::new();
         for (i, icon) in self.tray.visible().enumerate() {
@@ -1689,7 +1708,36 @@ impl Desktop {
     fn wifi_slot(&self) -> Option<Rect> {
         self.wifi.shown()?;
         let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
+        let right = self.s.screen.0 - CLOCK_W - i64::from(self.battery.is_some()) * tray::SLOT;
+        Some(Rect { x: right - tray::SLOT, y: top, w: tray::SLOT, h: 40 })
+    }
+
+    /// The battery icon's slot, next to the clock (the network icon left
+    /// of it), while the machine has a battery.
+    fn battery_slot(&self) -> Option<Rect> {
+        self.battery?;
+        let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
         Some(Rect { x: self.s.screen.0 - CLOCK_W - tray::SLOT, y: top, w: tray::SLOT, h: 40 })
+    }
+
+    /// The machine's power status now: the battery icon follows it. The
+    /// icon's words before and after when it changed.
+    pub fn set_power(
+        &mut self,
+        status: &platform::PowerStatus,
+    ) -> Option<(Option<battery::Shown>, Option<battery::Shown>)> {
+        let now = battery::Shown::of(status);
+        if now == self.battery {
+            return None;
+        }
+        let before = core::mem::replace(&mut self.battery, now);
+        if now.is_none() && self.hover == Hit::BatteryIcon {
+            self.hover = Hit::Nothing;
+        }
+        self.taskbar_dirty = true;
+        self.card_dirty = true;
+        self.refresh();
+        Some((before, now))
     }
 
     /// The open network flyout's rectangle: at the right, above the
@@ -1911,6 +1959,9 @@ impl Desktop {
             if self.wifi_slot().is_some_and(|r| r.contains(x, y)) {
                 return Hit::WifiIcon;
             }
+            if self.battery_slot().is_some_and(|r| r.contains(x, y)) {
+                return Hit::BatteryIcon;
+            }
             for (key, r) in self.tray_slots() {
                 if r.contains(x, y) {
                     return Hit::Tray(key.0, key.1);
@@ -1931,7 +1982,9 @@ impl Desktop {
             if w.popup || w.frameless {
                 return Hit::Client(w.id);
             }
-            let ww = i64::from(w.w);
+            // The frame as its program draws it (a stretched window's).
+            let (lx, ly) = w.local(x, y);
+            let ww = i64::from(w.lw);
             if ly < i64::from(BORDER + CAPTION) {
                 let close_x = ww - CAPTION_BUTTON - 1;
                 if ly >= 1 && lx >= close_x && lx < ww - 1 {
@@ -2177,7 +2230,7 @@ impl Desktop {
         for h in [old, hit] {
             match h {
                 Hit::Start | Hit::Task(_) | Hit::Taskbar => self.taskbar_dirty = true,
-                Hit::Tray(..) | Hit::WifiIcon => {
+                Hit::Tray(..) | Hit::WifiIcon | Hit::BatteryIcon => {
                     self.taskbar_dirty = true;
                     self.card_dirty = true;
                 }
@@ -2278,7 +2331,12 @@ impl Desktop {
                 }
             }
             Hit::WifiPanel => self.wifi_pointer(x, y, true, false),
-            Hit::Nothing | Hit::Taskbar | Hit::Balloon | Hit::BarMenuItem | Hit::BarMenu => {}
+            Hit::Nothing
+            | Hit::Taskbar
+            | Hit::Balloon
+            | Hit::BarMenuItem
+            | Hit::BarMenu
+            | Hit::BatteryIcon => {}
         }
     }
 
@@ -3132,6 +3190,12 @@ impl Desktop {
             let r = a.rect(self.s.screen.0);
             self.s.add_damage(r);
             self.assist_ended = Some((a, why));
+            // The frame's reader hears of it: its next read is refused
+            // (the assistance ended), which is how it learns to end the
+            // connection.
+            if let Some(e) = &self.damage_listener {
+                super::wait::set_signal(e, 1);
+            }
         }
     }
 
@@ -3297,6 +3361,15 @@ impl Desktop {
             let (ix, iy) = (x + (r.w - side) / 2, y + (r.h - side) / 2);
             wifi::bars_icon(&mut c, ix, iy, state.bars, state.is_connected());
         }
+        // The battery icon, lit under the pointer.
+        if let (Some(r), Some(shown)) = (self.battery_slot(), self.battery) {
+            let (x, y) = (r.x, r.y - top);
+            if self.hover == Hit::BatteryIcon {
+                c.round_rect(x + 2, y + 4, r.w - 4, r.h - 8, 4, 0x00ff_ffff, 0x00ff_ffff, 130);
+            }
+            let side = tray::ICON as i64;
+            battery::icon(&mut c, x + (r.w - side) / 2, y + (r.h - side) / 2, &shown);
+        }
         // The clock: the time over the date, right-aligned.
         let (time, tn, date, dn) = clock(self.minute);
         let tw = Font::Ui12.measure(time[..tn].iter().map(|&b| b as char));
@@ -3342,6 +3415,20 @@ impl Desktop {
                 c.text(16, y, utf16(&b.text[from..to]), TEXT_DIM, Font::Ui12, r.w - 16);
                 y += 18;
             }
+            return Some((r, c));
+        }
+        if self.hover == Hit::BatteryIcon {
+            let shown = self.battery?;
+            let slot = self.battery_slot()?;
+            let mut tip = [0u8; 96];
+            let n = battery::tip(&shown, &mut tip);
+            let text = core::str::from_utf8(&tip[..n]).unwrap_or("Battery");
+            let tw = Font::Ui12.measure(text.chars()).min(420);
+            let r = self.card_rect(tw + 18, 30, Some(slot));
+            let mut c = Canvas::new(r.w, r.h, 0)?;
+            c.round_rect(0, 0, r.w, r.h, 4, MENU_COLOR, MENU_COLOR, 255);
+            c.round_outline(0, 0, r.w, r.h, 4, MENU_BORDER, 255);
+            c.text(9, 8, text.chars(), TEXT, Font::Ui12, r.w - 9);
             return Some((r, c));
         }
         if self.hover == Hit::WifiIcon && self.wifi.flyout.is_none() {
@@ -4164,6 +4251,12 @@ fn redraw(d: &mut Desktop, r: Rect) -> usize {
     if let Some(a) = d.assist.as_mut() {
         a.frame.shown(r.x as u32, r.y as u32, r.w as u32, r.h as u32);
     }
+    // The frame's reader (rdpsrv) hears of the damage.
+    if (presenter.kind() == Kind::Remote || d.assist.is_some())
+        && let Some(e) = &d.damage_listener
+    {
+        super::wait::set_signal(e, 1);
+    }
     d.presenter = presenter;
     COMPOSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     COMPOSED.fetch_add((r.w * r.h) as u64, core::sync::atomic::Ordering::Relaxed);
@@ -4259,12 +4352,20 @@ impl Uncovered {
     /// its client pixels when nothing is over them.
     fn direct(w: &Window<Chrome>) -> Rect {
         let (b, top) = w.frame();
-        let (b, top) = (i64::from(b), i64::from(top));
+        let (lb, ltop) = (i64::from(b), i64::from(top));
+        // A stretched window's rows: one more each way, where its rows
+        // and the screen's do not meet exactly (composed, not copied).
+        let slack = i64::from(w.scaled());
+        let (b, top) = (w.up(lb) + slack, w.up(ltop) + slack);
         let (ww, wh) = (i64::from(w.w), i64::from(w.h));
         // The rows of rounded corners (the window's, and its frame's
         // inner edge one border in) are composed.
         let rounded = !(w.square() || w.popup);
-        let (above, below) = if rounded { (RADIUS + b, RADIUS_BOTTOM + b) } else { (0, 0) };
+        let (above, below) = if rounded {
+            (w.up(RADIUS + lb) + slack, w.up(RADIUS_BOTTOM + lb) + slack)
+        } else {
+            (0, 0)
+        };
         let y0 = top.max(above);
         let y1 = (wh - b).min(wh - below);
         Rect {
@@ -4283,18 +4384,15 @@ impl Uncovered {
                 continue;
             }
             let w = &d.s.windows[i];
-            let (cw, _) = w.client_size();
             let (ox, oy) = w.client_origin();
-            let base = (y - oy) * i64::from(cw);
             let over = &self.over[..n_over];
             for x in r.x.max(x0)..(r.x + r.w).min(x0 + row.len() as i64) {
                 if over.iter().any(|o| o.contains(x, y)) {
                     continue;
                 }
                 // As `Window::body`: missing pixels white, the fourth
-                // byte not the window's.
-                row[(x - x0) as usize] =
-                    w.client.get((base + x - ox) as usize).map_or(0x00ff_ffff, |p| p & 0x00ff_ffff);
+                // byte not the window's, a stretched window's nearest.
+                row[(x - x0) as usize] = w.client_at(x - ox, y - oy);
                 copied += 1;
             }
         }
@@ -4487,6 +4585,12 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
     let console = shell.session == super::session::active_console();
     let presenter = if console { local_presenter()? } else { Presenter::None };
     let (w, h) = presenter.size().unwrap_or(DEFAULT_SIZE);
+    // The console's desktop is the screen's: its DPI, which is also the
+    // session's system DPI (`dpi::choose`). Another session's is 96.
+    if console {
+        d.s.dpi = dpi::screen();
+        d.s.system_dpi = d.s.dpi;
+    }
     d.set_screen(w, h)?;
     d.set_minute(platform::system_time() / 600_000_000);
     d.s.live = true;
@@ -4599,6 +4703,25 @@ pub fn with<R>(
     result.map(|(r, _)| r)
 }
 
+/// `shell`'s desktop's DPI and system DPI (made live if it was not).
+pub fn dpi_of(shell: &Shell) -> Option<(u32, u32)> {
+    let mut d = shell.d.lock();
+    ensure_live(shell, &mut d).ok()?;
+    Some((d.s.dpi, d.s.system_dpi))
+}
+
+/// `shell`'s desktop shows at `dpi` from now on (the console's: the
+/// screen's, `dpi::set`): windows drawn at a fixed DPI are stretched by
+/// the new scale, per-monitor-aware ones' programs told. How many of
+/// each; STATUS_NOT_SUPPORTED for a desktop the screen does not show.
+pub fn set_dpi(shell: &Shell, dpi: u32, source: u32) -> Result<(usize, usize), NtStatus> {
+    if shell.session != super::session::active_console() {
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
+    dpi::set(dpi, source);
+    with(shell, |d| Ok((d.s.set_dpi(dpi), None)))
+}
+
 /// Attaches a presenter of `kind` to `shell`'s desktop (GalaSession):
 /// it goes live if it was not, a Test frame is `size` (else the
 /// desktop's size; the desktop takes the presenter's size, keeping its
@@ -4653,6 +4776,8 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
     note_frame(shell.session, &presenter);
     let mut d = shell.d.lock();
     let old = d.set_presenter(presenter)?;
+    // The last frame's reader's, not the new one's (it registers again).
+    let listener = d.damage_listener.take();
     let (w, h) = d.s.screen;
     let ended = d.take_assist_ended();
     drop(d);
@@ -4660,6 +4785,7 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
     let was = old.kind();
     // The old frame is freed outside the lock.
     drop(old);
+    drop(listener);
     crate::info!(
         "desktop: session {} is now shown by {} ({w}x{h}; was {})",
         shell.session,
@@ -4713,21 +4839,25 @@ pub struct CarriedShell<O> {
     pub tray_focus: Option<(u64, u32)>,
     /// What showed it (Kind's number) and its frame's size.
     pub presenter: (u32, u32, u32),
+    /// The remote frame's reader's event (SESSION_DAMAGE's: rdpsrv's),
+    /// set again for it after the handover.
+    pub damage_listener: Option<O>,
 }
 
 impl<O> CarriedShell<O> {
     /// The same with every object turned into a `P`.
     pub fn map<P>(
         self,
-        f: impl FnMut(O) -> Result<P, NtStatus>,
+        mut f: impl FnMut(O) -> Result<P, NtStatus>,
     ) -> Result<CarriedShell<P>, NtStatus> {
         Ok(CarriedShell {
-            state: self.state.map(f)?,
+            state: self.state.map(&mut f)?,
             pointer: self.pointer,
             recent: self.recent,
             tray: self.tray,
             tray_focus: self.tray_focus,
             presenter: self.presenter,
+            damage_listener: self.damage_listener.map(f).transpose()?,
         })
     }
 }
@@ -4737,10 +4867,10 @@ impl<O> CarriedShell<O> {
 /// What a kernel handover would refuse now on the desktops, asked before
 /// one is (the updater's status, `update_calls::wait_reason`): a busy
 /// console window (`conhost::carry_refusal`), a desktop's state
-/// (`carry_refusal`: remote assistance under way among them), a
-/// session's clipboard holding anything. None when
+/// (`carry_refusal`: a button held, an install under way). None when
 /// nothing is; the handover checks again with everything stopped (what
-/// programs hold, such as open registry keys, only it can tell).
+/// programs hold, such as a job or a desktop a program made, only it can
+/// tell).
 pub fn handover_refusal() -> Option<&'static str> {
     if let Some(why) = super::conhost::carry_refusal() {
         return Some(why);
@@ -4754,17 +4884,9 @@ pub fn handover_refusal() -> Option<&'static str> {
         {
             return Some(why);
         }
-        drop(d);
-        if super::winsta::interactive_clipboard_in_use(desk.session) {
-            return Some("the clipboard's contents (not carried yet)");
-        }
     }
     None
 }
-
-/// Why a desktop whose windows have composition layers is not carried.
-const LAYERS: &str = "a program's composition layers on its window (DirectComposition: Chromium's \
-                      GPU process; not carried yet)";
 
 pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.buttons != 0 || d.drag.is_some() || d.resize.is_some() {
@@ -4782,20 +4904,95 @@ pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.launch.is_some() || d.linux_launch.is_some() || d.wifi.launch.is_some() {
         return Some("a program the start menu is starting");
     }
-    if d.wifi.agent.is_some() {
-        return Some("the Wi-Fi agent's state on the taskbar (not carried yet)");
+    // The Wi-Fi agent and its icon are carried (`carry_wifi`); the
+    // flyout open, or a password it holds for `gala wifi connect`, are
+    // not (each is short-lived).
+    if d.wifi.flyout.is_some() || d.wifi.secret.is_some() {
+        return Some("the network flyout open on the taskbar");
     }
-    if d.s.has_layers() {
-        return Some(LAYERS);
+    // An agent that has not said what to show is still starting (its
+    // first state comes within moments of its start).
+    if d.wifi.agent.is_some() && d.wifi.state.is_none() {
+        return Some("the Wi-Fi agent starting (its first state not shown yet)");
     }
-    // The helper's frame, banner and the RDP server's use of them are not
-    // in the record: carried, the next kernel would end the assistance
-    // without a word (the RDP server finds the frame gone). Ended but not
-    // yet logged counts too: its line would be lost.
-    if d.assist.is_some() || d.assist_ended.is_some() {
-        return Some("a remote assistance session is active (not carried yet)");
+    // An assistance under way is carried (`carry_assist`, ASSIST); one
+    // that ended and whose end is not logged yet is not: its line would
+    // be lost (the next poll logs it).
+    if d.assist_ended.is_some() {
+        return Some("a remote assistance that just ended (its end not logged yet)");
     }
     None
+}
+
+/// The remote assistance under way on `shell`'s desktop, as a handover
+/// carries it (`handover::assist`): who helps, the frame's size and the
+/// frames shown so far. Its pixels are the screen's, drawn again.
+pub fn carry_assist(shell: &Shell) -> Option<(AssistName, (u32, u32), u64)> {
+    let d = shell.d.lock();
+    d.assist.as_ref().map(|a| (a.name(), a.frame.size(), a.frame.flushes()))
+}
+
+/// A carried remote assistance goes on (the next kernel, after the
+/// desktop is made live): the helper's frame made again at the same size,
+/// drawn whole with the banner, its count going on from `flushes`, so
+/// the RDP server's next SESSION_DAMAGE is the whole screen. Err says why
+/// it cannot (the assistance then ends, logged: the RDP server finds it
+/// gone and closes the connection, as after the owner's End).
+pub fn resume_assist(
+    shell: &Shell,
+    helper: &str,
+    size: (u32, u32),
+    flushes: u64,
+) -> Result<(), &'static str> {
+    {
+        let d = shell.d.lock();
+        if !d.s.live {
+            return Err("the desktop is not live in this kernel");
+        }
+        if d.presenter.kind() != Kind::Console {
+            return Err("the console's screen does not show the desktop in this kernel");
+        }
+        if (i64::from(size.0), i64::from(size.1)) != d.s.screen {
+            return Err("the screen's size changed across the handover");
+        }
+    }
+    let frame = Frame::new(size.0, size.1).ok_or("no memory for the helper's frame")?;
+    frame.continue_flushes(flushes);
+    let a = assist::Assist::new(frame, helper);
+    let mut d = shell.d.lock();
+    let begun = d.begin_assist(a);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+    match begun {
+        Ok(()) => {
+            crate::events::emit(
+                crate::events::Category::Window,
+                "assist",
+                format_args!(
+                    r#""op":"resume","session":{},"helper":"{helper}","w":{},"h":{}"#,
+                    shell.session, size.0, size.1
+                ),
+            );
+            Ok(())
+        }
+        Err((NtStatus::DEVICE_BUSY, _)) => Err("someone else is helping already"),
+        Err(_) => Err("the console moved or the screen changed meanwhile"),
+    }
+}
+
+/// Logs a carried assistance that could not go on (`resume_assist`'s
+/// reason), as an ended one is.
+pub fn note_assist_lost(session: u32, helper: &str, why: &str) {
+    crate::warn!(
+        "desktop: session {session}: remote assistance of {helper} ended: {why} (at the kernel \
+         handover); the RDP server closes its connection"
+    );
+    crate::events::emit(
+        crate::events::Category::Window,
+        "assist",
+        format_args!(r#""op":"end","session":{session},"helper":"{helper}","why":"{why}""#),
+    );
 }
 
 impl Shell {
@@ -4814,7 +5011,6 @@ impl Shell {
             super::winstate::NotCarried::Served(_) => {
                 "a Linux program's windows (served by the Wayland server)"
             }
-            super::winstate::NotCarried::Layers => LAYERS,
             super::winstate::NotCarried::NoMemory => nomem,
         })?;
         let mut recent = Vec::new();
@@ -4853,6 +5049,7 @@ impl Shell {
             tray,
             tray_focus: d.tray.focus,
             presenter: (d.presenter.kind() as u32, w, h),
+            damage_listener: d.damage_listener.clone(),
         }))
     }
 }
@@ -4867,9 +5064,15 @@ pub fn adopt(shell: &Shell, c: CarriedShell<ObjectRef>) -> Result<usize, NtStatu
     let nomem = |_| NtStatus::NO_MEMORY;
     let (kind, fw, fh) = c.presenter;
     let windows = c.state.windows.len();
+    let layers = c.state.layers.layers.len();
     let wakes = {
         let mut d = shell.d.lock();
         d.s.adopt(c.state)?;
+        if layers > 0 {
+            // What GalaWindowCompose and the window calls look at before
+            // taking the desktop's lock.
+            shell.layered.store(true, Ordering::Release);
+        }
         // Made live here, at its presenter's size; the windows keep
         // their places (set_screen keeps them).
         d.s.live = false;
@@ -4917,6 +5120,20 @@ pub fn adopt(shell: &Shell, c: CarriedShell<ObjectRef>) -> Result<usize, NtStatu
             attach(shell, k, Some((fw, fh)))?;
         }
         _ => {}
+    }
+    // The frame's reader (rdpsrv, carried too) is woken by its event as
+    // before: given again after the attach (which forgets a reader's
+    // event) and set, the frame being whole damage now. Without it the
+    // reader would sleep on an event nothing sets.
+    if let Some(listener) = c.damage_listener {
+        super::wait::set_signal(&listener, 1);
+        // The one it replaces (none but after a console attach) goes
+        // outside the lock, as `attach`'s does.
+        let _was = shell.d.lock().damage_listener.replace(listener);
+        crate::info!(
+            "desktop: session {}: the frame's reader's event (SESSION_DAMAGE) given back and set",
+            shell.session
+        );
     }
     Ok(windows)
 }
@@ -5033,11 +5250,16 @@ pub fn query(shell: &Shell) -> (Kind, bool, (u32, u32), usize) {
 /// since the last call (GalaSession's SESSION_DAMAGE; None: nothing), the
 /// frame's size and its flush count; under remote assistance, the
 /// helper's frame's (`start_assist`). STATUS_INVALID_DEVICE_STATE when
-/// neither is there.
-pub fn take_damage(shell: &Shell) -> Result<Damage, NtStatus> {
+/// neither is there. `listener`, if given, is set from then on whenever
+/// the frame gets damage (`redraw`), in place of any before; a desktop
+/// keeps it until another comes or a presenter is attached.
+pub fn take_damage(shell: &Shell, listener: Option<ObjectRef>) -> Result<Damage, NtStatus> {
     let (damage, ended) = {
         let mut guard = shell.d.lock();
         let d = &mut *guard;
+        if listener.is_some() {
+            d.damage_listener = listener;
+        }
         let ended = d.take_assist_ended();
         let f = match (&mut d.presenter, d.assist.as_mut()) {
             (Presenter::Remote(f), _) => Some(f),
@@ -5167,6 +5389,18 @@ pub fn read_frame(shell: &Shell, r: Rect, out: &mut [u32]) -> Result<((u32, u32)
 pub fn process_ended(shell: &Shell, owner: u64) {
     let mut d = shell.d.lock();
     if !d.s.live {
+        // No windows yet; an agent that ended is still no agent (a
+        // handover would look for it among the programs).
+        if d.wifi.agent == Some(owner) {
+            d.wifi.agent = None;
+            d.wifi.state = None;
+            drop(d);
+            crate::warn!(
+                "desktop: session {}: the wifi agent (pid {owner}) ended before the desktop \
+                 showed",
+                shell.session
+            );
+        }
         return;
     }
     d.destroy_owned(owner);
@@ -6422,6 +6656,36 @@ pub fn set_wifi_agent(shell: &Shell, pid: u64) {
     shell.d.lock().wifi.agent = Some(pid);
 }
 
+/// The desktop's Wi-Fi agent and what its icon shows, as a kernel
+/// handover carries them (`handover::wifi`): None when it has none.
+pub fn carry_wifi(shell: &Shell) -> Option<(u64, Option<wifi::State>)> {
+    let d = shell.d.lock();
+    d.wifi.agent.map(|pid| (pid, d.wifi.state))
+}
+
+/// Takes a carried Wi-Fi agent and its icon (the next kernel, before the
+/// programs' threads start): the icon shows what it showed, and the
+/// agent is not started again (`wifi_agent_of`).
+pub fn adopt_wifi(shell: &Shell, pid: u64, state: Option<wifi::State>) {
+    let mut d = shell.d.lock();
+    d.wifi.agent = Some(pid);
+    d.wifi.state = state;
+    d.taskbar_dirty = true;
+    d.card_dirty = true;
+    d.refresh();
+}
+
+/// The desktop's Wi-Fi agent, if it has one (after a handover, the one
+/// that came across).
+pub fn wifi_agent_of(shell: &Shell) -> Option<u64> {
+    shell.d.lock().wifi.agent
+}
+
+/// What the icon shows, for the log.
+pub fn wifi_words(state: Option<&wifi::State>, buf: &mut [u8]) -> usize {
+    wifi_icon_words(state.filter(|s| s.present), buf)
+}
+
 /// GalaDesktopAction's WifiState from process `pid`: what the network
 /// icon and flyout show. STATUS_NOT_SUPPORTED where nothing shows the
 /// desktop (bare); STATUS_ACCESS_DENIED from a process other than the
@@ -6607,6 +6871,14 @@ pub fn tick() {
     let changed = platform::screen_changed();
     let minute = platform::system_time() / 600_000_000;
     let Ok(ids) = super::session::ids() else { return };
+    // The batteries read again every POLL_TICKS (those that change
+    // without a Notify), else the status last read (a Notify reads it).
+    let n = CLOCK_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let power = if n.is_multiple_of(battery::POLL_TICKS) {
+        platform::power_status()
+    } else {
+        platform::power_status_known()
+    };
     for id in ids {
         let Some(desk) = super::session::desk(id) else { continue };
         let mut d = desk.shell.d.lock();
@@ -6619,6 +6891,7 @@ pub fn tick() {
             resize(&mut d, w, h);
         }
         d.set_minute(minute);
+        let battery = d.set_power(&power);
         if d.tray.tick() {
             d.tray_changed();
             d.refresh();
@@ -6627,7 +6900,53 @@ pub fn tick() {
         let posts = d.take_tray_posts();
         drop(d);
         tell_tray(&desk.shell, posts);
+        if let Some((_, now)) = battery {
+            tell_battery(id, now.as_ref());
+        }
     }
+}
+
+/// WM_POWERBROADCAST.
+const WM_POWERBROADCAST: u32 = 0x0218;
+
+/// WM_POWERBROADCAST with `event` (a PBT_ value: PBT_APMSUSPEND before a
+/// sleep, PBT_APMRESUMEAUTOMATIC after it), posted to every top-level
+/// window of every session, shown or not (not the message-only ones), as
+/// Windows broadcasts it; how many windows it went to.
+pub fn power_broadcast(event: u64) -> usize {
+    let Ok(ids) = super::session::ids() else { return 0 };
+    ids.into_iter()
+        .filter_map(super::session::desk)
+        .map(|desk| desk.windows.broadcast(WM_POWERBROADCAST, event, 0))
+        .sum()
+}
+
+/// Whether a message of `power_broadcast`'s still waits for its program,
+/// in any session.
+pub fn broadcast_waiting() -> bool {
+    let Ok(ids) = super::session::ids() else { return false };
+    ids.into_iter()
+        .filter_map(super::session::desk)
+        .any(|desk| desk.windows.waiting(WM_POWERBROADCAST))
+}
+
+/// The battery icon's change in the log and as a `window` event.
+fn tell_battery(session: u32, now: Option<&battery::Shown>) {
+    let mut b = [0u8; 160];
+    let n = battery::words(now, &mut b);
+    let words = core::str::from_utf8(&b[..n]).unwrap_or("");
+    crate::info!("desktop: battery icon: {words}");
+    let mut t = [0u8; 96];
+    let tn = now.map_or(0, |s| battery::tip(s, &mut t));
+    crate::events::emit(
+        crate::events::Category::Window,
+        "battery icon",
+        format_args!(
+            r#""session":{session},"icon":{},"tip":{}"#,
+            crate::events::Str(words),
+            crate::events::Str(core::str::from_utf8(&t[..tn]).unwrap_or(""))
+        ),
+    );
 }
 
 /// The screen is now w x h: the shell is laid out again and everything

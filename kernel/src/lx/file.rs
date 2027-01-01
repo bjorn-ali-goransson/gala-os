@@ -399,6 +399,44 @@ impl OpenFile {
             access: READ_WRITE,
         }
     }
+
+    /// The access it opened its node with (read 1, write 2, delete 4): a
+    /// kernel handover's record (`lx::carry`).
+    pub fn access_bits(&self) -> u32 {
+        u32::from(self.access.read)
+            | u32::from(self.access.write) << 1
+            | u32::from(self.access.delete) << 2
+    }
+
+    /// A description a kernel handover carried: `node` opened again with
+    /// the access it had (`access_bits`), sharing everything.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt(
+        node: NodeId,
+        dir: bool,
+        readable: bool,
+        writable: bool,
+        path_only: bool,
+        append: bool,
+        position: u64,
+        cursor: Cursor,
+        access: u32,
+    ) -> core::result::Result<OpenFile, FsError> {
+        let access =
+            Access { read: access & 1 != 0, write: access & 2 != 0, delete: access & 4 != 0 };
+        with_fs(|fs| fs.open(node, access, SHARE_ALL))?;
+        Ok(OpenFile {
+            node,
+            dir,
+            readable,
+            writable,
+            path_only,
+            append: AtomicBool::new(append),
+            position: IrqMutex::new(position),
+            cursor: IrqMutex::new(cursor),
+            access,
+        })
+    }
 }
 
 /// What a read-write open asks of the file system.

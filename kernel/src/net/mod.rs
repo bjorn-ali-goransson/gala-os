@@ -301,6 +301,15 @@ pub fn log_stats() {
         polls,
         sockets,
     );
+    match tcp::interrupts() {
+        Some(n) => info!("net: the card interrupted {n} times"),
+        None => info!("net: no card interrupts: any is polled every millisecond"),
+    }
+    info!(
+        "virtio: devices told of new buffers {} times, spared {} times",
+        crate::arch::virtio::NOTIFIED.load(Ordering::Relaxed),
+        crate::arch::virtio::SPARED.load(Ordering::Relaxed)
+    );
     // Peers TCP gave up on (`tcp::Stack::give_up`): only when any.
     let gave_up = tcp::GAVE_UP.each_ref().map(|n| n.load(Ordering::Relaxed));
     if gave_up.iter().any(|&n| n > 0) {

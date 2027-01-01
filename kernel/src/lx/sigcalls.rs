@@ -181,7 +181,7 @@ pub fn rt_sigtimedwait(call: &Call<'_>, set: u64, info: u64, timeout: u64, size:
             return Err(EINVAL);
         }
         let ns = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
-        Some(platform::monotonic_ns().saturating_add(ns))
+        Some(call.deadline_after(ns))
     } else {
         None
     };

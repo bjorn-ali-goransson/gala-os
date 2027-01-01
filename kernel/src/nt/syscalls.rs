@@ -232,6 +232,8 @@ pub const NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f63;
 /// the pinned build (reached through ntdll's export).
 pub const NT_SHUTDOWN_SYSTEM: u32 = 0x7f79;
 pub const NT_POWER_INFORMATION: u32 = 0x7f7a;
+/// NtInitiatePowerAction (gala's number until verified).
+pub const NT_INITIATE_POWER_ACTION: u32 = 0x7f7b;
 pub const GALA_WINDOW_REGISTER: u32 = 0x7f41;
 pub const GALA_WINDOW_UPDATE: u32 = 0x7f42;
 pub const GALA_WINDOW_UNREGISTER: u32 = 0x7f43;
@@ -265,6 +267,8 @@ pub const GALA_WINDOW_WAIT_IDLE: u32 = 0x7f6c;
 /// UAC's elevation: a program started with the caller's full token once
 /// the user has said yes (shell32's "runas"; nt::elevate).
 pub const GALA_ELEVATE: u32 = 0x7f6d;
+/// GalaDisplayDpi: the screen's DPI, and the user's change of it.
+pub const GALA_DISPLAY_DPI: u32 = 0x7f6e;
 /// WinEvents across processes (SetWinEventHook, UnhookWinEvent,
 /// NotifyWinEvent, the hooking thread's records; nt::winevent).
 pub const GALA_WIN_EVENT_HOOK: u32 = 0x7f70;
@@ -462,6 +466,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     ),
     (NT_SHUTDOWN_SYSTEM, "NtShutdownSystem", 1, power_calls::nt_shutdown_system),
     (NT_POWER_INFORMATION, "NtPowerInformation", 5, power_calls::nt_power_information),
+    (NT_INITIATE_POWER_ACTION, "NtInitiatePowerAction", 4, power_calls::nt_initiate_power_action),
     (NT_SET_INFORMATION_THREAD, "NtSetInformationThread", 4, nt_set_information_thread),
     (NT_YIELD_EXECUTION, "NtYieldExecution", 0, nt_yield_execution),
     (NT_QUEUE_APC_THREAD, "NtQueueApcThread", 5, nt_queue_apc_thread),
@@ -527,6 +532,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WINDOW_LISTEN, "GalaWindowListen", 1, gala_window_listen),
     (GALA_WINDOW_INPUT, "GalaWindowInput", 3, gala_window_input),
     (GALA_SCREEN_INFO, "GalaScreenInfo", 1, gala_screen_info),
+    (GALA_DISPLAY_DPI, "GalaDisplayDpi", 2, gala_display_dpi),
     (GALA_WINDOW_PLACE, "GalaWindowPlace", 5, gala_window_place),
     (GALA_WINDOW_SET_TITLE, "GalaWindowSetTitle", 3, gala_window_set_title),
     (GALA_WINDOW_CAPTURE, "GalaWindowCapture", 1, gala_window_capture),
@@ -3722,6 +3728,53 @@ fn gala_screen_info(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// GalaDisplayDpi(*Info, Set): the caller's desktop's DPI
+/// (ARCHITECTURE "Display scaling (DPI)"), as eight u32: the DPI it shows
+/// at, the session's system DPI, the DPI recommended for the panel, the
+/// panel's density in tenths of a pixel an inch (0: not known), where
+/// the DPI came from (0 nothing to measure, 1 the recommendation, 2 the
+/// user's), then zeros. `Set` not 0: the console's desktop shows at that
+/// DPI from now on (96-192; its caller, `gala display scale`, keeps the
+/// choice in the registry), and `*Info` is what it is then.
+/// STATUS_INVALID_PARAMETER for a DPI out of range, STATUS_NOT_SUPPORTED
+/// for a desktop the screen does not show.
+fn gala_display_dpi(call: &mut Call<'_>) -> NtStatus {
+    let (out, set) = (arg!(call, 0), arg!(call, 1) as u32);
+    let shell = &call.process.desk.shell;
+    if set != 0 {
+        if set != super::desktop::dpi::SET_RECOMMENDED
+            && crate::display::dpi::accepted(set).is_none()
+        {
+            return NtStatus::INVALID_PARAMETER;
+        }
+        let (dpi, source) = super::desktop::dpi::target(set);
+        let was = super::desktop::dpi::screen();
+        let (stretched, told) = tri!(super::desktop::set_dpi(shell, dpi, source));
+        let whose = if source == super::desktop::dpi::SOURCE_USER {
+            "the user's"
+        } else {
+            "the recommended"
+        };
+        crate::info!(
+            "display: DPI {dpi} ({}%, was {was}), {whose}, set by pid {}: {stretched} window(s) stretched anew, {told} per-monitor-aware window(s) told",
+            crate::display::dpi::percent_of(dpi),
+            call.process.id
+        );
+    }
+    let Some((dpi, system)) = super::desktop::dpi_of(shell) else {
+        return NtStatus::NOT_SUPPORTED;
+    };
+    let [_, recommended, ppi, source] = super::desktop::dpi::info();
+    let mut bytes = [0u8; 32];
+    for (i, v) in [dpi, system, recommended, ppi, source].iter().enumerate() {
+        bytes[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    if call.process.write(out, &bytes).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    NtStatus::SUCCESS
+}
+
 /// GalaWindowInput(*Records, MaxRecords, *Count): takes the input waiting
 /// for the calling process's windows, oldest first, without waiting. A
 /// record is 32 bytes: the window's id (u32), the message (u32), wParam
@@ -5632,6 +5685,11 @@ pub fn restartable(number: u32) -> bool {
             // across a handover").
             | GALA_CONSOLE_INPUT_EVENTS
             | GALA_CONSOLE_CTRL
+            // A wlanapi session's wait for its next notification
+            // (IOCTL_WAIT, `restart_as` checks it is that): the queue
+            // is carried, and a notification is taken only as the call
+            // returns (ARCHITECTURE "The Wi-Fi agent across a handover").
+            | NT_DEVICE_IO_CONTROL_FILE
     )
 }
 
@@ -5652,6 +5710,26 @@ pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> Option<(u3
     }
     if !restartable(number) {
         return None;
+    }
+    if number == NT_DEVICE_IO_CONTROL_FILE {
+        // Only IOCTL_WAIT on a wlanapi session (any other request may
+        // have done part of its work).
+        let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
+            return None;
+        };
+        let entry = process.handles.lock().get(Handle(handle))?;
+        if !matches!(&entry.object.body, ObjectBody::WlanFile(_)) {
+            return None;
+        }
+        let code = match super::abi::saved_arg(process.guest, regs, 5) {
+            ArgSlot::Value(v) => v as u32,
+            ArgSlot::Stack(at) => {
+                let mut b = [0u8; 4];
+                process.read(at, &mut b).ok()?;
+                u32::from_le_bytes(b)
+            }
+        };
+        return (code == super::wlan::IOCTL_WAIT).then_some((number, *regs));
     }
     if number == NT_READ_FILE {
         let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
@@ -5681,36 +5759,59 @@ pub fn keyed_event_kind(number: u32) -> Option<bool> {
     }
 }
 
+/// Asks the boot thread for a sleep (S3), which it takes as a handover
+/// (`acpi::sleep::request` has noted the cause): false where this boot
+/// takes no handover requests (`handover=0`).
+pub fn request_sleep() -> bool {
+    request_handover()
+}
+
 /// GalaRequestHandover(): asks the kernel to hand the machine over to a
 /// fresh copy of itself (test-only, `handover=<n>`); it happens once every
 /// thread of every program is at a safe point (ROADMAP R9 (b)).
 /// STATUS_ACCESS_DENIED, logged with the caller, on any other boot: only
 /// the updater asks for a handover there (GalaUpdate's UPDATE_APPLY).
 fn gala_request_handover(call: &mut Call<'_>) -> NtStatus {
+    if request_test_handover(call.process.name, call.process.id) {
+        NtStatus::SUCCESS
+    } else {
+        NtStatus::ACCESS_DENIED
+    }
+}
+
+/// A program's own request for a kernel handover (GalaRequestHandover,
+/// the Linux personality's too: `lx::carry`): served in a test run
+/// (`handover=1`), refused and logged otherwise.
+pub fn request_test_handover(name: &str, pid: u64) -> bool {
     let event = HANDOVER_REQUEST.lock().clone();
     match event {
         Some(event) if TEST_REQUESTS.load(core::sync::atomic::Ordering::Relaxed) => {
             wait::set_signal(&event, 1);
-            NtStatus::SUCCESS
+            true
         }
         _ => {
             crate::warn!(
-                "handover: {} (pid {}) asked for a handover: refused: only the updater asks for \
-                 one (gala system update apply, for the release it staged)",
-                call.process.name,
-                call.process.id
+                "handover: {name} (pid {pid}) asked for a handover: refused: only the updater \
+                 asks for one (gala system update apply, for the release it staged)"
             );
             crate::events::emit(
                 crate::events::Category::Update,
                 "update",
                 format_args!(
-                    r#""pid":{},"step":"request handover","outcome":"not the updater","release":0"#,
-                    call.process.id
+                    r#""pid":{pid},"step":"request handover","outcome":"not the updater","release":0"#
                 ),
             );
-            NtStatus::ACCESS_DENIED
+            false
         }
     }
+}
+
+/// The last handover that carried programs: its generation and pause
+/// (ms) (GalaHandoverPause's answer).
+pub fn handover_pause() -> (u64, u64) {
+    use core::sync::atomic::Ordering;
+    let generation = HANDOVER_PAUSE[0].load(Ordering::Acquire);
+    (generation, HANDOVER_PAUSE[1].load(Ordering::Relaxed))
 }
 
 /// The last kernel handover that carried programs: the generation it
@@ -5736,9 +5837,7 @@ pub fn set_handover_pause(generation: u64, ms: u64) {
 /// at the deadline or when the threads go on, whichever is later); tests
 /// bound their sleeps by it instead of guessing the handover's time.
 fn gala_handover_pause(call: &mut Call<'_>) -> NtStatus {
-    use core::sync::atomic::Ordering;
-    let generation = HANDOVER_PAUSE[0].load(Ordering::Acquire);
-    let ms = HANDOVER_PAUSE[1].load(Ordering::Relaxed);
+    let (generation, ms) = handover_pause();
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&generation.to_le_bytes());
     out[8..].copy_from_slice(&ms.to_le_bytes());
@@ -7277,6 +7376,11 @@ impl Call<'_> {
         self.names_device(attrs_ptr, |b| matches!(b, ObjectBody::WlanDevice))
     }
 
+    /// Whether OBJECT_ATTRIBUTES names `\Device\LCD` (nt::lcd).
+    fn names_lcd(&self, attrs_ptr: u64) -> Result<Option<ObjectRef>, NtStatus> {
+        self.names_device(attrs_ptr, |b| matches!(b, ObjectBody::LcdDevice))
+    }
+
     /// The serial port OBJECT_ATTRIBUTES names (`\Device\Serial1`,
     /// `\??\COM2`; nt::serial), if it names one. Nothing below a port.
     fn names_serial(&self, attrs_ptr: u64) -> Result<Option<(ObjectRef, u8)>, NtStatus> {
@@ -7373,6 +7477,9 @@ impl Call<'_> {
         } else if let Some(device) = tri!(self.names_wlan(attrs_ptr)) {
             granted = tri!(security_calls::check_object(self, &device, access));
             (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
+        } else if let Some(device) = tri!(self.names_lcd(attrs_ptr)) {
+            granted = tri!(security_calls::check_object(self, &device, access));
+            (tri!(super::lcd::open(self.process.id)), file::FILE_OPENED)
         } else if let Some(device) = tri!(self.names_gpu(attrs_ptr)) {
             // The device's descriptor decides (nt::gpu); each open is one
             // DrmFile.
@@ -8362,6 +8469,27 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_iosb(iosb, NtStatus::SUCCESS, out.len() as u64));
         finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
         return NtStatus::SUCCESS;
+    }
+    if let ObjectBody::Lcd(_) = &entry.object.body {
+        // nt::lcd: every request completes in the call.
+        let apc = tri!(io_apc(call, iosb));
+        let mut data = [0u8; 3];
+        let n = (input_len as usize).min(data.len());
+        if input != 0 && call.process.read(input, &mut data[..n]).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        let event = tri!(start_io(call, &entry.object, event));
+        let (status, information) =
+            match super::lcd::control(call.process.id, code, &data[..n], output_len as usize) {
+                Ok(a) if a.len > 0 && call.process.write(output, &a.bytes[..a.len]).is_err() => {
+                    (NtStatus::ACCESS_VIOLATION, 0)
+                }
+                Ok(a) => (NtStatus::SUCCESS, a.len as u64),
+                Err(e) => (e, 0),
+            };
+        tri!(call.write_iosb(iosb, status, information));
+        finish_io(&entry.object, event.as_ref(), apc, status);
+        return status;
     }
     if let ObjectBody::SharedGpuFile(file) = &entry.object.body {
         let _ = apc;
@@ -10686,6 +10814,7 @@ fn nt_query_volume_information_file(call: &mut Call<'_>) -> NtStatus {
         ObjectBody::Null(_) => Some(0x15), // FILE_DEVICE_NULL
         ObjectBody::Disk(_) => Some(super::disk::FILE_DEVICE_DISK),
         ObjectBody::SerialFile(_) => Some(super::serial::FILE_DEVICE_SERIAL_PORT),
+        ObjectBody::Lcd(_) => Some(super::lcd::FILE_DEVICE_VIDEO),
         ObjectBody::VolumeFile(_) if class == file::FILE_FS_DEVICE_INFORMATION => {
             Some(super::disk::FILE_DEVICE_DISK)
         }

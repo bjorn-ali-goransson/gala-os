@@ -9,7 +9,7 @@
 //! device, which then changes what is read. That makes a device's status
 //! free to look at, which drivers that poll do all the time.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::memory::Ram;
 use crate::output::say;
@@ -26,6 +26,11 @@ const STATUS: usize = 0x06;
 const HAS_CAPABILITIES: u8 = 1 << 4;
 const BAR0: usize = 0x10;
 const CAPABILITIES: usize = 0x34;
+/// The MSI-X capability's id, and the bits of its message control that can
+/// be written (6.8.2: MSI-X on, and every entry masked).
+pub const MSIX: u8 = 0x11;
+pub const MSIX_ON: u16 = 1 << 15;
+pub const MSIX_MASKED: u16 = 1 << 14;
 
 /// What a function says it is.
 #[derive(Clone, Copy, Debug, Default)]
@@ -37,6 +42,38 @@ pub struct Identity {
     pub revision: u8,
     /// Base class, subclass, programming interface.
     pub class: [u8; 3],
+}
+
+type Deliver = Box<dyn Fn(u64, u32) + Send + Sync>;
+
+/// How a device's messages (a write of `data` to `address`, which is what
+/// an MSI-X interrupt is) reach the machine's processors: through the
+/// hypervisor, once there is a machine.
+#[derive(Default)]
+pub struct Interrupts(RwLock<Option<Deliver>>);
+
+impl Interrupts {
+    /// Messages go to `deliver` until what is returned is dropped; when it
+    /// is, none is being delivered any more.
+    pub fn connect(&self, deliver: Deliver) -> Connection<'_> {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(deliver);
+        Connection(self)
+    }
+
+    /// Sends one; without a machine it is lost, as on one that is off.
+    pub fn send(&self, address: u64, data: u32) {
+        if let Some(deliver) = &*self.0.read().unwrap_or_else(PoisonError::into_inner) {
+            deliver(address, data);
+        }
+    }
+}
+
+pub struct Connection<'a>(&'a Interrupts);
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        *self.0.0.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 pub trait Device: Send + Sync {
@@ -52,6 +89,9 @@ pub trait Device: Send + Sync {
 
     /// The guest wrote `data` at `offset` of its registers.
     fn write(&self, offset: u64, data: &[u8]);
+
+    /// The guest wrote the message control of its MSI-X capability.
+    fn msix_control(&self, _control: u16) {}
 }
 
 struct Function {
@@ -66,11 +106,13 @@ struct Function {
 struct Space {
     bytes: [u8; 256],
     writable: [u8; 256],
+    /// Where its MSI-X capability's message control is.
+    msix: Option<usize>,
 }
 
 impl Space {
     fn new(id: Identity, capabilities: &[Vec<u8>], (base, len): (u64, u64)) -> Space {
-        let mut space = Space { bytes: [0; 256], writable: [0; 256] };
+        let mut space = Space { bytes: [0; 256], writable: [0; 256], msix: None };
         space.set(0x00, &id.vendor.to_le_bytes());
         space.set(0x02, &id.device.to_le_bytes());
         space.set(0x08, &[id.revision, id.class[2], id.class[1], id.class[0]]);
@@ -94,6 +136,11 @@ impl Space {
             space.set(at, capability);
             space.bytes[at + 1] = 0;
             space.bytes[link] = at as u8;
+            if capability[0] == MSIX {
+                space.msix = Some(at + 2);
+                let can = (MSIX_ON | MSIX_MASKED).to_le_bytes();
+                space.writable[at + 2..at + 4].copy_from_slice(&can);
+            }
             (link, at) = (at + 1, (at + capability.len()).next_multiple_of(4));
         }
         space
@@ -121,10 +168,12 @@ impl Space {
 /// Bus 0.
 pub struct Pci {
     functions: Vec<Function>,
+    interrupts: Arc<Interrupts>,
 }
 
 impl Pci {
-    pub fn new(devices: Vec<Arc<dyn Device>>) -> Pci {
+    /// `interrupts`: where the devices send theirs.
+    pub fn new(devices: Vec<Arc<dyn Device>>, interrupts: Arc<Interrupts>) -> Pci {
         // A bridge from the host to PCI; its ids are QEMU's, which has a
         // range of them for virtual machines.
         let bridge =
@@ -143,13 +192,25 @@ impl Pci {
                 bar: (base, len),
             });
         }
-        Pci { functions }
+        Pci { functions, interrupts }
+    }
+
+    pub fn interrupts(&self) -> &Interrupts {
+        &self.interrupts
     }
 
     /// The memory the guest reads the devices' registers in, and where:
     /// (guest-physical address, registers).
     pub fn registers(&self) -> impl Iterator<Item = (u64, &Ram)> {
         self.functions.iter().filter_map(|f| Some((f.bar.0, f.device.as_ref()?.registers())))
+    }
+
+    /// What a device's registers say at `gpa`; None: there is no device.
+    pub fn read(&self, gpa: u64, len: usize) -> Option<Vec<u8>> {
+        let end = gpa.checked_add(len as u64)?;
+        let mut all = self.registers();
+        let (at, registers) = all.find(|(at, r)| gpa >= *at && end <= at + r.size())?;
+        registers.read(gpa - at, len as u64)
     }
 
     /// The guest wrote `data` at `gpa`: whether a device is there.
@@ -203,6 +264,12 @@ impl Pci {
                 now.unwrap_or(0)
             ));
         }
+        let control = space.msix.filter(|c| (at..at + data.len()).any(|b| b / 2 == c / 2));
+        let control = control.map(|c| u16::from_le_bytes([space.bytes[c], space.bytes[c + 1]]));
+        drop(space);
+        if let (Some(control), Some(device)) = (control, &f.device) {
+            device.msix_control(control);
+        }
     }
 }
 
@@ -237,7 +304,8 @@ mod tests {
     fn bus() -> (Pci, [Arc<Dummy>; 2]) {
         let dummy = |len| Arc::new(Dummy(Ram::zeroed(len), Mutex::default()));
         let devices = [dummy(0x1000), dummy(0x4000)];
-        (Pci::new(vec![devices[0].clone(), devices[1].clone()]), devices)
+        let all: Vec<Arc<dyn Device>> = vec![devices[0].clone(), devices[1].clone()];
+        (Pci::new(all, Arc::default()), devices)
     }
 
     fn read(pci: &Pci, device: u32, at: u32) -> u32 {

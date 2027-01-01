@@ -1001,6 +1001,34 @@ pub fn install(n: u64, tree: &str, data: &[u8]) -> Result<release::Written, Fail
     })
 }
 
+/// What the running release's directory holds at a tree path
+/// (`read_served`).
+pub enum Served {
+    Missing,
+    /// A file of another size (not read).
+    OtherSize(u64),
+    Bytes(Vec<u8>),
+}
+
+/// The file at `tree` (a release tree's path: `boot/kernel`) of the
+/// release the boot's files are read from, as its directory on the volume
+/// holds it, read only if it is `length` bytes (the updater's copy of a
+/// file it would otherwise fetch; it checks the bytes against the signed
+/// targets).
+pub fn read_served(tree: &str, length: u64) -> Result<Served, Fail> {
+    let n = served_release().ok_or(Fail::Not(NotWritable::NoReleaseDirectory))?;
+    with_volume(|w, io| {
+        let p = release::Path::in_release(n, tree).ok_or(Fail::Refused(Refusal::NoMemory))?;
+        Ok(match w.resolve(io, p.as_str())? {
+            Some(node) if !node.dir && u64::from(node.size) == length => {
+                Served::Bytes(w.read_file(io, node)?)
+            }
+            Some(node) if !node.dir => Served::OtherSize(u64::from(node.size)),
+            _ => Served::Missing,
+        })
+    })
+}
+
 /// Removes release `n`'s directory (an install refused). Never the
 /// release the boot's files are read from.
 pub fn remove_release(n: u64) -> Result<bool, Fail> {

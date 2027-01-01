@@ -2,8 +2,11 @@
 //! (NtShutdownSystem, `syscalls::power_calls`) or for the power button
 //! (`acpi`'s SCI: Windows' default action for it is to shut down), and
 //! the power source and battery a program reads (NtPowerInformation's
-//! SystemBatteryState, through `platform::power_status`). ARCHITECTURE
-//! "ACPI in the kernel".
+//! SystemBatteryState, through `platform::power_status`), and the sleep
+//! a program asks for (NtInitiatePowerAction, under powrprof's
+//! SetSuspendState: `sleep`, answered by `sleep_refused`, or carried
+//! across the sleep's handover as done). ARCHITECTURE "ACPI in the
+//! kernel", "Sleep (S3)".
 
 use super::platform;
 use crate::events::{self, Category};
@@ -70,4 +73,57 @@ pub fn power_button() {
 
 fn button_thread(_: usize) {
     shut_down(Cause::PowerButton, false, "turn off");
+}
+
+/// The sleep programs wait for (NtInitiatePowerAction, synchronous): the
+/// event they wait on and, once signalled, the answer (a refusal's; a
+/// sleep that happens is seen by the waiters as their call's return
+/// after the wake: the handover carries them as done).
+static SLEEP_WAIT: crate::sync::IrqMutex<
+    Option<(super::object::ObjectRef, super::status::NtStatus)>,
+> = crate::sync::IrqMutex::named("nt.power.sleep", None);
+
+/// `pid` (`name`) asks the machine to sleep: the event to wait on for a
+/// refusal (`sleep_answer` then says it), or why it cannot be asked.
+pub fn sleep(pid: u64, name: &str) -> Result<super::object::ObjectRef, &'static str> {
+    use super::object::{Event, EventType, KObject, ObjectBody};
+    use super::wait::Dispatcher;
+    events::emit(Category::Process, "sleep", format_args!(r#""pid":{pid}"#));
+    crate::info!("power: pid {pid} ({name}) asks the machine to sleep (NtInitiatePowerAction)");
+    let event = {
+        let mut w = SLEEP_WAIT.lock();
+        match w.as_ref() {
+            // One asked before and not answered yet: the same answer.
+            Some((e, _)) if e.dispatcher().is_some_and(|d| d.signal_state() <= 0) => e.clone(),
+            _ => {
+                let e = KObject::new(ObjectBody::Event(Event {
+                    kind: EventType::Notification,
+                    dispatcher: Dispatcher::new(0),
+                }))
+                .map_err(|_| "no memory")?;
+                *w = Some((e.clone(), super::status::NtStatus::SUCCESS));
+                e
+            }
+        }
+    };
+    platform::request_sleep("a program (NtInitiatePowerAction: SetSuspendState)")?;
+    Ok(event)
+}
+
+/// The sleep asked for did not happen (refused, or given up before the
+/// point of no return): the programs waiting for it are answered
+/// `status`.
+pub fn sleep_refused(status: super::status::NtStatus) {
+    let w = SLEEP_WAIT.lock().as_mut().map(|(e, s)| {
+        *s = status;
+        e.clone()
+    });
+    if let Some(e) = w {
+        super::wait::set_signal(&e, 1);
+    }
+}
+
+/// The answer the waiters of `sleep` get once its event is signalled.
+pub fn sleep_answer() -> super::status::NtStatus {
+    SLEEP_WAIT.lock().as_ref().map_or(super::status::NtStatus::SUCCESS, |(_, s)| *s)
 }

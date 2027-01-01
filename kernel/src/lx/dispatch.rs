@@ -86,9 +86,26 @@ pub struct Call<'a> {
     pub tid: u64,
     /// Set by rt_sigreturn: the registers the call returns with.
     pub resume: Cell<Option<UserRegs>>,
+    /// The deadline (monotonic ns) the call's relative timeout made
+    /// (`deadline_after`): what a kernel handover that stops the call
+    /// carries to its making again.
+    deadline: Cell<Option<u64>>,
+    /// The deadline a kernel handover carried for this call, made again
+    /// after it (`lx::carry`).
+    carried: Cell<Option<u64>>,
 }
 
 impl Call<'_> {
+    /// The deadline of a relative timeout of `ns` from now: the carried
+    /// one when a kernel handover stopped this call and made it again
+    /// (its timeout counts from when it was first made, as if it had
+    /// never been stopped).
+    pub fn deadline_after(&self, ns: u64) -> u64 {
+        let d = self.carried.get().unwrap_or_else(|| platform::monotonic_ns().saturating_add(ns));
+        self.deadline.set(Some(d));
+        d
+    }
+
     /// System call argument `i` (where the architecture's Linux ABI has
     /// it: `machine::syscall_arg`).
     pub fn arg(&self, i: usize) -> u64 {
@@ -141,7 +158,17 @@ fn serve(frame: &mut SyscallFrame) {
         frame.set_result(errno::to_return(ENOSYS));
         return;
     };
-    let call = Call { process, lx, frame, tid, resume: Cell::new(None) };
+    // A call a kernel handover stopped, made again: its deadline.
+    let carried = super::carry::take_restart(&lx, tid, number);
+    let call = Call {
+        process,
+        lx,
+        frame,
+        tid,
+        resume: Cell::new(None),
+        deadline: Cell::new(None),
+        carried: Cell::new(carried),
+    };
     // The first argument as entered: aarch64's result register is x0, so
     // a restarted call needs it back (`machine::restart`).
     let arg0 = call.arg(0);
@@ -204,6 +231,16 @@ fn serve(frame: &mut SyscallFrame) {
     crate::flight::progress(platform::current().as_usize());
     if let Some(me) = thread::current() {
         thread::set_in_linux_call(&me, None);
+    }
+    // Stopped by a kernel handover (EINTR with no signal for it): made
+    // again once the programs go on, here or in the next kernel.
+    if rax == errno::to_return(errno::EINTR)
+        && call.resume.get().is_none()
+        && let Some(regs) = super::carry::rewind(&call, number, arg0, call.deadline.get())
+    {
+        drop(call);
+        platform::continue_with(regs);
+        return;
     }
     let Call { process, lx, resume, .. } = call;
     frame.set_result(rax);
@@ -516,6 +553,10 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
         nr::TIME => time::time(call, a(0)),
         nr::NANOSLEEP => time::nanosleep(call, a(0), a(1)),
         nr::CLOCK_NANOSLEEP => time::clock_nanosleep(call, a(0), a(1), a(2), a(3)),
+        // gala's own (ENOSYS on Linux): a test program's kernel handover
+        // (`lx::carry`).
+        super::carry::GALA_REQUEST_HANDOVER => super::carry::request_handover(call),
+        super::carry::GALA_HANDOVER_PAUSE => super::carry::handover_pause(call, a(0)),
         _ => missing(call, number),
     }
 }

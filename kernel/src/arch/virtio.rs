@@ -16,7 +16,7 @@
 
 use super::dma::DmaRegion;
 use super::pci::Function;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 const STATUS_ACKNOWLEDGE: u8 = 1;
 const STATUS_DRIVER: u8 = 2;
@@ -26,6 +26,7 @@ const STATUS_FAILED: u8 = 0x80;
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 const AVAIL_F_NO_INTERRUPT: u16 = 1;
+const USED_F_NO_NOTIFY: u16 = 1;
 const PAGE: usize = 4096;
 
 /// Queues per device (a sound card has four: control, event, tx, rx).
@@ -100,10 +101,27 @@ impl Virtqueue {
 
     /// Asks the device to interrupt when it uses a buffer (`on`), or not
     /// (the default: the available ring's NO_INTERRUPT flag, a hint the
-    /// device may ignore).
-    fn set_interrupts(&mut self, on: bool) {
+    /// device may ignore). Turned on, `has_used` must be asked once more:
+    /// the device may have looked at the flag just before.
+    pub fn set_interrupts(&mut self, on: bool) {
         let n = usize::from(self.size);
         self.rings.write(16 * n, if on { 0 } else { AVAIL_F_NO_INTERRUPT });
+        fence(Ordering::SeqCst);
+    }
+
+    /// Whether the device asks to be told of new buffers (2.7.10: it looks
+    /// again after it has turned this on, so buffers already on the ring
+    /// are found either way).
+    fn wants_notify(&self) -> bool {
+        // What was made available before the device's flag.
+        fence(Ordering::SeqCst);
+        self.rings.read::<u16>(self.used_offset) & USED_F_NO_NOTIFY == 0
+    }
+
+    /// Whether the device has finished with a slot not taken back yet
+    /// (`pop_used`).
+    pub fn has_used(&self) -> bool {
+        self.rings.read::<u16>(self.used_offset + 2) != self.last_used
     }
 
     /// Whether the device holds any slot (has not used it yet).
@@ -291,9 +309,12 @@ fn inside_bar(offset: u32, len: u64, bar_len: u64) -> bool {
 /// (`MODERN_STATUS`): no mapping is made here.
 pub fn reset_all() -> u32 {
     let mut count = 0;
+    let keep = KEEP_RUNNING.load(Ordering::Acquire);
     for slot in &MODERN_STATUS {
         let status = slot.load(Ordering::Acquire);
-        if status != 0 {
+        // The device left running for the next kernel (its memory kept;
+        // `ModernDevice::keep_running_across_handover`).
+        if status != 0 && status != keep {
             // SAFETY: a registered address is the device_status byte of a
             // live ModernDevice's common configuration (mapped uncached for
             // as long as the kernel runs: MMIO mappings are never removed);
@@ -398,9 +419,17 @@ fn find_layout(caps: &[(u8, u8)], read: impl Fn(u8) -> u32) -> Option<ModernLayo
     })
 }
 
+/// Times devices were told of new buffers, and times they asked not to be.
+pub static NOTIFIED: AtomicU64 = AtomicU64::new(0);
+pub static SPARED: AtomicU64 = AtomicU64::new(0);
+
 /// Modern devices' device_status addresses, for `reset_all` (0: free).
 static MODERN_STATUS: [core::sync::atomic::AtomicU64; 8] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The device_status address of the device a kernel handover leaves
+/// running (0: none), which `reset_all` skips.
+static KEEP_RUNNING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// A virtio device driven through the modern PCI interface. The queues
 /// are the same split virtqueues as the legacy ones (`Virtqueue`), their
@@ -684,6 +713,28 @@ impl ModernDevice {
         status & (STATUS_FAILED | STATUS_NEEDS_RESET) != 0 || status & STATUS_DRIVER_OK == 0
     }
 
+    /// Leaves the device running across a kernel handover (`keep`):
+    /// `reset_all` skips it, so what it shows stays shown; the memory it
+    /// was given (`queue_memory`, and its driver's own) must then be kept
+    /// for the next kernel, which resets it before it lets that memory
+    /// go. `false`: reset with the others (a handover given up).
+    pub fn keep_running_across_handover(&self, keep: bool) {
+        let me = self.common + C_DEVICE_STATUS as u64;
+        let value = if keep { me } else { 0 };
+        let _ = KEEP_RUNNING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            (keep || now == me).then_some(value)
+        });
+    }
+
+    /// The memory the device was given for its queues (their rings and
+    /// buffer slots): each area's physical address and bytes.
+    pub fn queue_memory(&self, mut f: impl FnMut(u64, u64)) {
+        for q in self.queues.iter().flatten() {
+            f(q.rings.phys(), q.rings.len() as u64);
+            f(q.buffers.phys(), q.buffers.len() as u64);
+        }
+    }
+
     /// Sets the device up again in place (after it gave up or was reset):
     /// reset, the old queues freed (the device no longer uses them), the
     /// features negotiated again; set up the queues and `start` again.
@@ -707,12 +758,17 @@ impl ModernDevice {
         self.queues.get(usize::from(index))?.as_ref()
     }
 
-    /// Tells the device that queue `index` has new buffers.
+    /// Tells the device that queue `index` has new buffers, unless it says
+    /// that it is looking (`Virtqueue::wants_notify`): under a hypervisor
+    /// each time told is an exit from the machine.
     pub fn notify(&mut self, index: u16) {
         let i = usize::from(index);
-        if i >= MAX_QUEUES || self.queues[i].is_none() {
+        let Some(queue) = self.queues.get(i).and_then(Option::as_ref) else { return };
+        if !queue.wants_notify() {
+            SPARED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        NOTIFIED.fetch_add(1, Ordering::Relaxed);
         let at = u64::from(self.queue_notify[i]) * u64::from(self.notify_multiplier);
         let addr = core::ptr::with_exposed_provenance_mut::<u16>((self.notify + at) as usize);
         // SAFETY: the queue's notify address inside the notify structure
@@ -776,6 +832,7 @@ impl Drop for ModernDevice {
     fn drop(&mut self) {
         // Reset: the device stops using the queues before they are freed.
         self.set_status(0);
+        self.keep_running_across_handover(false);
         if let Some(i) = self.registered {
             MODERN_STATUS[i].store(0, Ordering::Release);
         }
@@ -823,6 +880,32 @@ impl DmaBuffer {
             }
         }
         Some(Self { regions, len: bytes })
+    }
+
+    /// Memory a previous kernel gave a device, taken over after a kernel
+    /// handover (`handover::scanout`): `chunks` (physical address,
+    /// bytes), page-aligned, in order, of which `bytes` are used; their
+    /// contents kept. Mapped into `domain`. The frames must be ones
+    /// `mm::init` claimed for this and that nothing else owns: dropping
+    /// the buffer frees them. None: a chunk not page-aligned, too many,
+    /// or no memory for the list (what was taken over is freed).
+    pub fn adopt(
+        chunks: impl Iterator<Item = (u64, u64)>,
+        bytes: usize,
+        max_chunks: usize,
+        domain: Option<crate::iommu::DomainRef>,
+    ) -> Option<Self> {
+        use crate::mm::heap::TryVec;
+        let mut regions = alloc::vec::Vec::new();
+        for (phys, len) in chunks {
+            if regions.len() == max_chunks {
+                return None;
+            }
+            let region = DmaRegion::adopt(phys, len, domain)?;
+            regions.try_push(region).ok()?;
+        }
+        let total: usize = regions.iter().map(DmaRegion::len).sum();
+        (total >= bytes).then_some(Self { regions, len: bytes })
     }
 
     pub fn len(&self) -> usize {

@@ -35,14 +35,22 @@
 //! through the vendored smoltcp's `restore`) and AFD endpoints with their
 //! pending requests are carried (`sockets` has the formats).
 
+pub mod assist;
 pub mod carry;
+pub mod clipboard;
 pub mod consoles;
 pub mod desktop;
 pub mod elf;
+pub mod linux;
 pub mod programs;
 pub mod record;
+pub mod registry;
+pub mod scanout;
+#[cfg(all(metal, target_arch = "x86_64"))]
+pub mod sleep;
 pub mod sockets;
 pub mod version;
+pub mod wifi;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -223,6 +231,9 @@ pub fn resume_clock(info: &BootInfo) {
         return;
     };
     let clock = record::Clock::read(&mut s);
+    // After a sleep, the clock goes on by the sleep's length.
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    let clock = sleep::clock(clock);
     crate::time::resume(&clock);
     let now = crate::time::raw_monotonic_ns();
     if now < clock.monotonic_ns() {
@@ -312,10 +323,29 @@ pub fn next_image(info: &BootInfo, cmdline: &Cmdline) -> Option<&'static [u8]> {
 /// Returns only on failure, before the point of no return; the programs
 /// then go on in this kernel.
 pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
+    go_for(info, cmdline, Purpose::Handover)
+}
+
+/// What a handover is for.
+#[derive(Clone, Copy, Debug)]
+pub enum Purpose {
+    /// A handover asked for (the updater's, a test's).
+    Handover,
+    /// A sleep (S3, `handover::sleep`): to this kernel's own file, with
+    /// the waking entry's four pages below 1 MiB (`arch::sleep`).
+    #[cfg_attr(not(all(metal, target_arch = "x86_64")), allow(dead_code))]
+    Sleep { wake: [u64; 4] },
+}
+
+/// `go` for `purpose`.
+pub fn go_for(info: &BootInfo, cmdline: &Cmdline, purpose: Purpose) -> HandoverError {
     // The next kernel: its file, checked as a kernel image, and what it
-    // reads, before anything is stopped.
+    // reads, before anything is stopped. A sleep wakes into this kernel's
+    // own file (never a staged release's).
     let hhdm = info.hhdm_offset;
-    let Some(file) = next_image(info, cmdline) else { return HandoverError::NoKernelFile };
+    let sleeping = matches!(purpose, Purpose::Sleep { .. });
+    let file = if sleeping { info.kernel_file } else { next_image(info, cmdline) };
+    let Some(file) = file else { return HandoverError::NoKernelFile };
     if let Err(m) = version::trusted(file) {
         return HandoverError::Incompatible(m);
     }
@@ -346,7 +376,7 @@ pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
     if let Err(m) = version::agree(&target, running) {
         return HandoverError::Incompatible(m);
     }
-    let programs = match carry::collect() {
+    let programs = match carry::collect(sleeping) {
         Ok(p) => p,
         Err(why) => return HandoverError::Refused(why),
     };
@@ -368,7 +398,7 @@ pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
             );
         }
     }
-    let next = Next { file, image: &image, target: &target, hhdm };
+    let next = Next { file, image: &image, target: &target, hhdm, purpose };
     let e = match prepare_and_go(info, cmdline, &next, programs.as_ref()) {
         Err(e) => e,
         Ok(never) => match never {},
@@ -376,6 +406,7 @@ pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
     if programs.is_some() {
         carry::release();
     }
+    crate::display::thaw_after_handover();
     e
 }
 
@@ -384,6 +415,22 @@ pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
 pub fn carried_lease(info: &BootInfo) -> Option<crate::net::dhcp::Carried> {
     let r = info.handover.as_ref()?;
     r.record.section(tag::LEASE).map(|mut s| sockets::read_lease(&mut s))
+}
+
+/// The virtio-gpu the previous kernel left running (its SCANOUT section),
+/// for `display::init`: taken over with its picture, or reset.
+pub fn kept_scanout(info: &BootInfo) -> Option<scanout::Kept> {
+    let r = info.handover.as_ref()?;
+    let section = r.record.section(tag::SCANOUT)?;
+    match scanout::read(section) {
+        Ok(k) => k,
+        Err(_) => {
+            // The ranges stay claimed (lost memory, never a device's
+            // memory given to others); the device is left as it is.
+            crate::warn!("handover: no memory to read SCANOUT: the kept virtio-gpu stays as it is");
+            None
+        }
+    }
 }
 
 /// After the files are there (`nt::init`, boot modules, `persist`): the
@@ -411,6 +458,7 @@ struct Next<'a> {
     image: &'a elf::KernelImage<'a>,
     target: &'a version::Reads<'a>,
     hhdm: u64,
+    purpose: Purpose,
 }
 
 fn prepare_and_go(
@@ -519,6 +567,14 @@ fn prepare_and_go(
     // scaffold aside), checked against what the next kernel reads before
     // anything is allocated for it; its size sizes the record's frames.
     let file_phys = (file.as_ptr() as u64).wrapping_sub(hhdm);
+    // A virtio-gpu showing the desktop is left running for the next
+    // kernel to take over (no dark screen through the pause), its memory
+    // kept: from here nothing draws (`display::thaw_after_handover` if
+    // this handover is given up).
+    // Never for a sleep: S3 powers the device down (`keep_for_handover`).
+    let sleeping = matches!(to.purpose, Purpose::Sleep { .. });
+    let scanout =
+        crate::display::keep_for_handover(to.target.section(tag::SCANOUT).is_some(), sleeping);
     let mut state = State {
         info,
         cmdline,
@@ -532,6 +588,11 @@ fn prepare_and_go(
         bitmap: (bitmap.phys(), bitmap.len()),
         programs,
         lease: crate::net::tcp::carry_lease(),
+        scanout,
+        sleep: match to.purpose {
+            Purpose::Sleep { wake } => Some(wake[0]),
+            Purpose::Handover => None,
+        },
     };
     if let Some(c) = &state.lease {
         let now_ns = crate::time::monotonic_ns();
@@ -552,10 +613,17 @@ fn prepare_and_go(
     let estimate = draft.len() as u64 + 4 * 24;
     drop(draft);
 
-    let prepared = machine::prepare(image, map.iter().copied(), &lapic_ids)?;
+    let wake_page = match to.purpose {
+        Purpose::Sleep { wake } => Some(wake[0]),
+        Purpose::Handover => None,
+    };
+    let prepared = machine::prepare(image, map.iter().copied(), &lapic_ids, wake_page)?;
     memmap::carve(&mut map, prepared.area.0, prepared.area.1, RegionKind::BootloaderReclaimable)?;
     memmap::carve(&mut map, prepared.image.0, prepared.image.1, RegionKind::ExecutableAndModules)?;
-    state.placed = Placed { area: prepared.area, image: prepared.image, parked: prepared.parked };
+    // After a sleep no CPU is parked: the wake leaves the others waiting
+    // for a startup IPI, and the next kernel starts them from the MADT.
+    let parked = if wake_page.is_some() { (prepared.parked.0, 0) } else { prepared.parked };
+    state.placed = Placed { area: prepared.area, image: prepared.image, parked };
 
     // The record, written for good into its own frames (which the map
     // then shows in use).
@@ -587,7 +655,22 @@ fn prepare_and_go(
     let others = &cpus[1..];
     drop(map);
     drop(bytes);
-    let e = machine::quiesce_and_jump(&prepared, record_at.0, others);
+    let e = match to.purpose {
+        Purpose::Handover => machine::quiesce_and_jump(&prepared, record_at.0, others),
+        #[cfg(all(metal, target_arch = "x86_64"))]
+        Purpose::Sleep { wake } => {
+            sleep::prepared();
+            machine::quiesce_and_sleep(
+                &prepared,
+                record_at.0,
+                others,
+                crate::arch::sleep::WakePages(wake),
+                crate::acpi::sleep::enter,
+            )
+        }
+        #[cfg(not(all(metal, target_arch = "x86_64")))]
+        Purpose::Sleep { .. } => machine::quiesce_and_jump(&prepared, record_at.0, others),
+    };
     // Abandoned with no CPU parked: nothing uses what was prepared.
     prepared.free();
     record_pages.free();
@@ -620,6 +703,10 @@ struct State<'a> {
     /// The card's DHCP lease, taken once (the draft and the record hold
     /// the same).
     lease: Option<crate::net::dhcp::Carried>,
+    /// The virtio-gpu left running and its memory.
+    scanout: Option<scanout::Kept>,
+    /// A sleep's: the waking stub's page (the SLEEP section).
+    sleep: Option<u64>,
 }
 
 impl State<'_> {
@@ -693,6 +780,10 @@ impl State<'_> {
         if let Some(c) = &self.lease {
             sockets::write_lease(&mut w, c)?;
         }
+        if let Some(k) = &self.scanout {
+            w.section(tag::SCANOUT, version::writes(tag::SCANOUT), record::REQUIRED)?;
+            scanout::write(&mut w, k)?;
+        }
         // Where the boot files came from: the next kernel serves an
         // installed disk's boot table from there too.
         if let Some(v) = info.boot_volume {
@@ -717,6 +808,12 @@ impl State<'_> {
             w.section(tag::WRITER, version::writes(tag::WRITER), 0)?;
             w.str(version::BUILD)?;
         }
+        #[cfg(all(metal, target_arch = "x86_64"))]
+        if let Some(stub) = self.sleep {
+            sleep::write_section(&mut w, stub)?;
+        }
+        #[cfg(not(all(metal, target_arch = "x86_64")))]
+        let _ = self.sleep;
         w.finish()
     }
 }

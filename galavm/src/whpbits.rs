@@ -108,6 +108,16 @@ pub fn local_apic_emulation(features: u64) -> bool {
     features & 2 != 0
 }
 
+/// A device's message (Intel SDM volume 3, "Message Signalled
+/// Interrupts": a write of `data` to `address`) as WHV_INTERRUPT_CONTROL's
+/// bits, destination and vector. The delivery modes are the interrupt
+/// types; then come the destination and trigger modes, 4 bits each.
+pub fn message(address: u64, data: u32) -> (u64, u32, u32) {
+    let (kind, logical, level) = (data >> 8 & 7, address >> 2 & 1, data >> 15 & 1);
+    let bits = u64::from(kind) | logical << 8 | u64::from(level) << 12;
+    (bits, (address >> 12) as u32 & 0xff, data & 0xff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +145,14 @@ mod tests {
         assert_eq!(name, NAME);
         assert_eq!(of(0x4000_0010), [2_904_100, 200_000, 0, 0]);
         assert_eq!(of(7), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_message_names_its_processor_and_vector() {
+        // As the kernel writes it (`arch::msi`): fixed, edge, physical.
+        assert_eq!(message(0xfee0_3000, 0x51), (0, 3, 0x51));
+        // Logical, lowest priority, level.
+        assert_eq!(message(0xfee0_f004, 0x8161), (0x1101, 0xf, 0x61));
     }
 
     /// The attributes are those of the descriptors the kernel's own GDT

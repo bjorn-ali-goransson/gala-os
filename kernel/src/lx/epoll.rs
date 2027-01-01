@@ -43,7 +43,7 @@ use super::errno::{EBADF, EEXIST, EFAULT, EINVAL, ELOOP, ENOENT, ENOMEM, EPERM};
 use super::poll::{self, Watch};
 use super::state::{Fd, Object};
 use crate::mm::heap::{AllocError, KArc, TryVec};
-use crate::nt::platform;
+
 use crate::sync::IrqMutex;
 
 pub const EPOLLIN: u32 = 0x1;
@@ -146,6 +146,45 @@ impl Epoll {
         drop(gone);
     }
 
+    /// An empty set (epoll_create; a kernel handover's, `lx::carry`).
+    pub fn empty() -> core::result::Result<KArc<Epoll>, AllocError> {
+        let waiters = KArc::try_new(crate::unix::Waiters::default())?;
+        KArc::try_new(Epoll { entries: IrqMutex::new(Vec::new()), waiters })
+    }
+
+    /// The interest list for a kernel handover (`lx::carry`): each
+    /// entry's fd, description (`Fd::id`) and state, in their order.
+    pub fn carried(&self) -> core::result::Result<Vec<(u64, usize, Interest)>, AllocError> {
+        let entries = self.entries.lock();
+        let mut v = Vec::new();
+        v.try_reserve_exact(entries.len()).map_err(|_| AllocError)?;
+        for e in entries.iter() {
+            v.try_push((e.fd, e.desc, e.interest))?;
+        }
+        Ok(v)
+    }
+
+    /// Adds a carried entry for fd `fd` on description `f` (in the order
+    /// they were carried: the order ready entries come out in).
+    pub fn adopt_entry(
+        this: &KArc<Epoll>,
+        fd: u64,
+        f: &Fd,
+        interest: Interest,
+    ) -> core::result::Result<(), AllocError> {
+        this.entries.lock().try_push(Entry {
+            fd,
+            desc: f.id(),
+            object: f.object.clone(),
+            interest,
+        })?;
+        let mut w = f.watchers.lock();
+        if !w.iter().any(|e| KArc::ptr_eq(e, this)) {
+            w.try_push(this.clone())?;
+        }
+        Ok(())
+    }
+
     /// The epoll fd's last close: its set goes.
     pub fn close(&self) {
         let entries = core::mem::take(&mut *self.entries.lock());
@@ -239,9 +278,7 @@ impl Epoll {
 }
 
 fn new_fd(call: &Call<'_>, cloexec: bool) -> Result {
-    let waiters = KArc::try_new(crate::unix::Waiters::default()).map_err(|_| ENOMEM)?;
-    let epoll =
-        KArc::try_new(Epoll { entries: IrqMutex::new(Vec::new()), waiters }).map_err(|_| ENOMEM)?;
+    let epoll = Epoll::empty().map_err(|_| ENOMEM)?;
     let fd = KArc::try_new(Fd::new(Object::Epoll(epoll), false)).map_err(|_| ENOMEM)?;
     call.lx.install_from(fd, cloexec, 0)
 }
@@ -396,7 +433,7 @@ fn wait_events(
         return Err(EINVAL);
     }
     let (_f, ep) = epoll_of(call, epfd)?;
-    let deadline = timeout.map(|ns| platform::monotonic_ns().saturating_add(ns));
+    let deadline = timeout.map(|ns| call.deadline_after(ns));
     let got = poll::wait(call, deadline, mask, |timed_out, watch| {
         let got = ep.collect(max as usize, watch)?;
         Ok((!got.is_empty() || timed_out || timeout == Some(0)).then_some(got))

@@ -685,16 +685,23 @@ bootloader and the machine at once (its options are listed at the top of
   is its device 0, then come the disks in the order of the options, the
   card last. A device has one 32-bit memory BAR, placed as a PC's
   firmware would, which stays there (a guest that moves it is logged),
-  and no interrupt, neither a pin nor MSI; the MADT names no I/O APIC.
-  Without either the kernel's drivers poll ("MsiError").
+  and MSI-X, no pin; the MADT names no I/O APIC. The MSI-X table (two
+  entries, one a queue) and its pending bits are in the BAR, at 0x3000
+  and 0x3800. A device that gave buffers back signals the queue's entry
+  once for the batch, unless the driver's NO_INTERRUPT asks for none; a
+  masked entry's message waits in the pending bits. The message goes to
+  the processor's own APIC through the hypervisor (`KVM_SIGNAL_MSI`,
+  `WHvRequestInterrupt`; `pci::Interrupts`).
 - **A device's registers** (`mmio.rs`): host memory mapped read-only
   into the guest (`KVM_MEM_READONLY`, `WHvMapGpaRangeFlagRead`), so a
   driver that polls reads them without an exit. A write comes out, and
   the device then changes what is read. KVM hands over the bytes
   written. WHP gives the address and the instruction's bytes (or none:
   they are then read at RIP through the guest's page tables), and
-  `mmio::store` decodes a MOV of a register or an immediate (88, 89, C6,
-  C7 and their prefixes), which is what a volatile write is compiled to.
+  `mmio::store` decodes a MOV, an OR or an AND of a register or an
+  immediate (88, 89, C6, C7; 08, 09, 20, 21, 80, 81, 83; their prefixes),
+  which is what a volatile write is compiled to: a register read, a bit
+  of it changed and written back becomes one OR or AND.
   Any other instruction that writes there ends the machine.
 - **Virtio devices** (`virtio.rs`): the modern PCI interface alone
   (virtio 1.2), which the kernel's `arch::virtio` drives: the registers
@@ -703,8 +710,8 @@ bootloader and the machine at once (its options are listed at the top of
   thread of the device's serves its queues, so the processor that asked
   goes on at once; after the last request the thread looks for another
   for 50 us (`LINGER`) before it sleeps. Meanwhile the used ring says
-  that no notification is needed, but gala's drivers do not read that:
-  each of their notifications is an exit. A driver that accepts features
+  that no notification is needed, which spares the guest an exit each
+  (`ModernDevice::notify`). A driver that accepts features
   that were not offered, or not VIRTIO_F_VERSION_1, is refused and
   logged. Invariant: once `Backend::stop` has returned (the driver reset
   the device, or the machine ended), nothing of the device touches guest
@@ -3447,8 +3454,8 @@ asks for one before (xtask's `FB_SHAPES`).
   1920x1080; Limine keeps it); on BIOS Limine reads the EDID (VBE/DDC)
   and sets its preferred mode. So with no `resolution:` the screen is
   at the firmware's choice, which on a laptop is the panel's native
-  mode. DPI stays 96 whatever the panel (ROADMAP HW step 4's open
-  question).
+  mode. The DPI is chosen from the EDID's size ("Display scaling
+  (DPI)").
 - **Limits**: a kernel handover's record carries the mode alone
   (`FRAMEBUFFER`), so a later generation logs `framebuffer: modes and
   EDID not carried over a kernel handover` and its report says the
@@ -3725,7 +3732,10 @@ does and chapter 20 for the encoding.
   operators, conversions and references), `regions` (fields of every
   kind against the model), `devices` (the `_STA`/`_INI` order), `prt` (a
   `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
-  machine has). QEMU's own generated tables are not stored (see
+  machine has), `power` (the battery, AC adapter and lid of the power
+  scenarios), `ged` (a Generic Event Device's `_CRS` and `_EVT`), `ec`
+  (a laptop's EC and the battery, AC adapter, lid and panel behind it;
+  with `ecdt`, its ECDT, a data table). QEMU's own generated tables are not stored (see
   THIRD_PARTY.md): the boot scenarios run the interpreter on them.
 
 ### ACPI in the kernel
@@ -3822,15 +3832,198 @@ routing (`acpi` boot phase).
   its enable, cleared what fired (an edge GPE before its `_Exx`, a level
   one after its `_Lxx`), logged each (`acpi: SCI: ...`), and handled the
   Notify operations they made. A hardware-reduced machine (aarch64
-  virt) has no PM1 or GPE0 blocks: the devices are found and read, no
-  SCI is routed.
+  virt) has no PM1 or GPE0 blocks and no SCI: its events come through
+  its Generic Event Devices (below).
+- **The embedded controller** (ACPI 6.5 chapter 12; ROADMAP HW step 5
+  (g)): the protocol is `aml::ec` (host-tested): RD_EC (0x80), WR_EC
+  (0x81) and QR_EC (0x84) through the command/status and data ports,
+  each byte waiting for IBF clear or OBF set (polled, at most 100 ms,
+  `aml::ec::WAIT_US`, the specification giving no bound; else a timeout
+  naming the command, what it waited for, the step and the status it
+  saw, which fails the field's access and is logged), a stale output
+  byte read and counted before a command; an EmbeddedControl field of any width is byte
+  accesses in order. The ECDT (5.2.16, `boot::acpi::read_ecdt`) puts
+  the driver behind the platform's region handler before any table is
+  loaded (`acpi: EC: the ECDT names \_SB.EC0 (UID 1): data port 0x62,
+  command/status port 0x66, GPE 0x17`); after the load the PNP0C09
+  device is found (`_STA`, `_CRS`'s two I/O ports, data first, `_GPE`;
+  with an ECDT, its ports are kept and a differing `_CRS` or `_GPE`
+  logged, `_GPE` taken), and its `_REG(3, 1)` run
+  before any `_INI`, since the firmware reads the EC only once `_REG`
+  told it the region is there (`acpi: EC \_SB_.EC0_: _REG(3, 1)
+  evaluated`). Its GPE is enabled with the others (`... 0x17 (the
+  embedded controller's)`); when it fires, its status is cleared
+  first, then the EC is asked (QR_EC) and each query's `_Qxx` run
+  until SCI_EVT clears (at most 16 a GPE, `aml::ec::MAX_QUERIES`; `acpi: EC: query 0x50:
+  \_SB_.EC0_._Q50 evaluated in N us`), their Notify handled as any.
+  Without an EC, the region is refused as before (`no embedded
+  controller found`), each failure logged up to 8 times. `ec=sim`
+  (QEMU has none) puts gala's model of an EC's firmware
+  (`aml::ec::model`: IBF/OBF, the three commands, SCI_EVT and a query
+  queue, a 256-byte space, and counts of every protocol error it sees)
+  behind the ports the ECDT or `_CRS` names, with a laptop in its space
+  (`acpi::ec`'s `space`: on battery, 75 percent of 40000 mWh, 10000 mW
+  out, the lid open); the host's events reach it through QEMU's
+  pc-testdev, whose port 0xe0 is a byte the monitor writes (`o /b 0xe0
+  1`: the AC adapter in; 2 out, 3 and 4 the lid, 5 and 6 the brightness
+  keys), read every 50 ms by the `ecsim` thread, which changes the
+  model's space, queues the query and raises the EC's GPE
+  (`events::raise_gpe`, taken as the GPE0 block's at the next service:
+  `acpi: SCI: GPE 0x17: the embedded controller's (raised by ec=sim's
+  model)`). A model rather than a device of QEMU's: QEMU has no EC, and
+  the alternatives fall short of the protocol (a shared-memory model in
+  the host cannot clear IBF as the byte is taken, isa-debugcon keeps no
+  state); the same model tests the driver in the host tests, so the
+  kernel and the tests meet one firmware. The dump: `statedump: acpi:
+  EC: R reads, W writes, Q queries, T timeouts, ...`.
+- **The panel's backlight** (appendix B, "Video Extensions"; ROADMAP
+  HW step 5 (h); `acpi::backlight`): the first display output device
+  with `_BCL` (`aml::power::brightness_levels`: its level on full power
+  and on battery, then the levels in percent, kept ascending and each
+  once, as firmware lists them in any order; `acpi: panel
+  \_SB_.GFX0.DD1F: brightness levels [0, 10, ...] (on full power 80,
+  on battery 40); now 50 (_BQC)`). Two levels are kept, as Windows'
+  power plan has them, one for AC power and one for battery, starting
+  at `_BCL`'s two; the panel is set to the power source's at boot and
+  whenever the source changes (`_BCM`, read back with `_BQC`; `acpi:
+  panel ...: on battery at boot: 50 -> 40 percent (_BCM in N us; _BQC
+  says 40)`). A brightness key's Notify on the panel (0x86 up, 0x87
+  down, B.7) moves it to the next level that way and keeps it for the
+  power source now; 0x85, 0x88 and 0x89 (cycle, zero, display off) are
+  logged, not acted on. Programs see it as Windows offers it
+  (`nt::lcd`): `\\.\LCD` (gala's NT device `\Device\LCD`; an open
+  without a panel is STATUS_OBJECT_NAME_NOT_FOUND) and ntddvdeo.h's
+  IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS (the levels, a byte each, the
+  returned length their count), IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS
+  (DISPLAY_BRIGHTNESS: the power source's policy, DISPLAYPOLICY_AC or
+  _DC, and the two levels) and IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS (the
+  policy's bits say which levels change; a level goes to the nearest
+  supported, the lower of two as near), run on the acpi thread
+  (`Request::Brightness`). Each set is logged (`lcd: pid P sets the
+  brightness: on AC power 70 percent, on battery unchanged`), a boot's
+  first 8 queries, every refusal, and the dump has the counts
+  (`statedump: lcd: ...`, `statedump: acpi: panel: ...`).
+- **The Generic Event Device** (ACPI0013, 5.6.9 "Interrupt-signaled
+  Events"; ROADMAP HW step 5 (f)): each one's `_CRS` read at boot
+  (`aml::power::event_interrupts`: every Interrupt descriptor, in
+  order; one `acpi: Generic Event Device <path>: interrupt [n] (edge,
+  active high)` line each), and on aarch64 each interrupt routed as a
+  GIC SPI (ACPI's GSIV is the GIC's INTID; `arch::gic::route_spi`,
+  group 1 at the ordinary priority, to the boot CPU, edge or level as
+  the descriptor says; `... interrupt 41 routed (GIC SPI, edge)`). Its
+  interrupt only marks the entry pending and wakes the acpi thread, as
+  the SCI does (a level one is masked until serviced,
+  `gic::spi_serviced`); the thread runs `_EVT(<GSIV>)`
+  (`aml::power::generic_event`; `acpi: Generic Event Device <path>:
+  interrupt 41: _EVT(41) evaluated in N us`), then the Notify
+  operations it made. QEMU virt's GED reads its event selector in
+  `_EVT` and notifies its power button device (PNP0C0C) 0x80 for
+  `system_powerdown`, which shuts the machine down below
+  (`arm_power_button`). On x86-64 a GED's interrupts are not routed
+  (logged): no machine gala runs on has one there.
 - **Notify** (`events::notifications`, after the boot's `_INI`s, each
   SCI and each power request): each one logged with its device and what
   the value means for it (`acpi: Notify(\_SB_.LID0, 0x80): the lid's
   status changed`). A battery's or AC adapter's re-reads the power
   status; a lid's reads `_LID` (closed: Windows' default is to sleep,
-  which gala cannot yet, S3: logged, nothing done); a control-method
-  power button's 0x80 is a press.
+  below); a control-method power button's 0x80 is a press, a sleep
+  button's asks to sleep.
+- **Sleep (S3)** (chapter 16 and chapter 4's FACS; `acpi::sleep`,
+  `handover::sleep`, `arch::x86_64::sleep`; ROADMAP HW step 5 (i)): a
+  sleep is a kernel handover to this kernel's own file (Kernel
+  handover), entered through the firmware instead of a jump. The lid's
+  close and the sleep button (Windows' default action) and a program's
+  SetSuspendState (powrprof, NtInitiatePowerAction(PowerActionSleep),
+  gala's number 0x7f7b until verified; SeShutdownPrivilege enabled,
+  else STATUS_PRIVILEGE_NOT_HELD) ask the boot thread through the
+  handover request event (`acpi::sleep::request`; a boot with
+  `handover=0` takes none and refuses). Its steps, each logged with
+  its time since the request:
+  - On the acpi thread (`begin`): the FADT's PM1 or sleep control
+    registers, `\_S3`'s sleep types, the FACS, then each PCI function
+    a driver holds, asked whether it comes back (`cannot_come_back`):
+    every driver of a device the wake resets and the woken kernel sets
+    up afresh (virtio net, block, GPU, input, sound and console, AHCI,
+    NVMe, xHCI, the AMD IOMMU), and the standard VGA (1234:1111) when it
+    holds the screen (its mode set again through its DISPI registers).
+    Any other driver (a test device's, a display gala cannot set up
+    again) refuses the sleep with its reason while it is in use; an
+    unclaimed function is not in use. Then `\_TTS(3)`.
+  - On the boot thread (`handover::sleep::sleep`): 5-level paging
+    refuses (the waking entry builds 4-level tables), so do fewer than 8
+    usable pages below 1 MiB (the entry takes the highest 4, the
+    processors' trampoline the lowest 4); PBT_APMSUSPEND posted to every
+    top-level window of every session (`desktop::power_broadcast`, not
+    the message-only ones), the programs given up to 2 s to take it, as
+    Windows gives them; then the handover as any (`go_for`,
+    `Purpose::Sleep`): the programs and their waits carried (a thread
+    waiting in NtInitiatePowerAction is carried as returning
+    STATUS_SUCCESS: its call returns TRUE after the wake), the new
+    tables mapping the waking entry's page at its own address, no CPU
+    parked (the woken kernel starts them all from the MADT), and the
+    SLEEP section written. Then `\_PTS(3)` (`prepared`): past it a
+    failure still returns (`\_WAK(3)`, `\_TTS(0)`, the reason logged,
+    STATUS_NOT_SUPPORTED to a waiting program, PBT_APMRESUMEAUTOMATIC).
+  - The point of no return (`arch::handover::quiesce_and_sleep`): the
+    other CPUs stopped, the devices quiesced as for a handover, bus
+    mastering off on every PCI function, the waking entry written into
+    its 4 low pages (its GDT, the new kernel's page tables, the
+    trampoline's entry, stack, record and HHDM), the FACS's
+    FIRMWARE_WAKING_VECTOR set to it (the 64-bit X_ vector cleared, so
+    the firmware enters it in real mode), WAK_STS cleared, the TSC, the
+    monotonic clock and the RTC noted in the entry's page, the caches
+    written back (wbinvd), SLP_TYP then SLP_TYP | SLP_EN into PM1a/b_CNT
+    (or the sleep control register). A machine still running 1 s later
+    did not sleep: the new kernel is entered directly (the entry's
+    `reached` is 0 and it says so).
+  - The wake: the firmware (SeaBIOS, OVMF) jumps to the waking vector
+    in real mode (CS = vector >> 4); the entry prints `gala: wake: real
+    mode`, `protected mode` and `long mode, into the kernel` to COM1
+    (with a bounded wait on the UART: a failed wake leaves on the
+    serial port how far it got), goes to protected mode on its own GDT,
+    to long mode on its own identity tables (PAE, EFER.LME|NXE,
+    CR0.PG|WP), loads the new kernel's CR3 and enters the handover's
+    trampoline as a handover does. The kernel that starts sets up its
+    own GDT, IDT, TSS, MSRs, local APICs, I/O APIC, HPET and drivers as
+    after any handover (nothing of them is saved); before anything
+    draws or probes (`wake_early`) it reads the SLEEP section: how far
+    the entry got, every PCI function's header as before the sleep
+    (dwords 0x00-0x3f, a bridge's bus numbers first and the command
+    register last; a function whose ids no longer answer is logged and
+    left), the standard VGA's DISPI mode and the chipset registers the
+    firmware's resume leaves reset (`CHIPSET_REGISTERS`: q35's PCIEXBAR,
+    the ECAM window, which SeaBIOS's resume does not set again). Its
+    clock goes on by the sleep (`handover::sleep::clock`): the TSC's
+    count when it went on through the sleep and agrees with the RTC's
+    within 2 s, else the RTC's whole seconds; the monotonic clock, and
+    so GetTickCount and a program's timers, count the time asleep, as
+    Windows' interrupt time does. After the AML is loaded, `\_WAK(3)`
+    and `\_TTS(0)`; after the programs resume, PBT_APMRESUMEAUTOMATIC
+    to every top-level window and a `woke` event (`sleep`, `sleep
+    refused` and `woke` in the event stream).
+  - What a handover carries of a desktop comes across a sleep the
+    same way (the record is a handover's): remote assistance (ASSIST,
+    its RDP connection carried as any TCP connection), composition
+    layers (LAYERS: memory), the network icon and wlanapi sessions
+    (WIFI: the woken kernel joins the network again) and what refuses
+    a handover refuses the sleep, with its reason. A virtio-gpu's
+    picture is never kept (no SCANOUT: the machine powers the device
+    down): `display::keep_for_handover` says `the virtio-gpu at ... is
+    reset with the other devices: the machine sleeps ...`, and the woken
+    kernel sets it up as at boot.
+  - The kernel's own file, which a sleep needs, is kept from the
+    bootloader's memory on every boot that takes handover requests,
+    and freed once the AML says the machine offers no S3 (`sleep: the
+    machine offers no S3 (...): the kernel's file freed`).
+  Tested on q35 with `-global ICH9-LPC.disable_s3=0` and the monitor's
+  `system_wakeup` (xtask's `SYSTEM_WAKEUP` step): `acpi_sleep` (the
+  lid; power_test's 100 ms wait across the sleep takes over a second),
+  `shutdown_sleep` and `shutdown_sleep_refused` (SetSuspendState, the
+  broadcasts, a machine without `\_S3`), `handover_net_sleep` (TCP
+  connections, the listener's backlog and a UDP port across the sleep)
+  and `desktop_sleep` (OVMF's resume; the desktop drawn again and the
+  start menu answering a key), `desktop_sleep_virtio` (the same on a
+  virtio-gpu, reset at the sleep and set up again at the wake).
 - **The power button**: the fixed event's PWRBTN_STS or the device's
   Notify takes Windows' default action, shutting down
   (`nt::power::power_button`): on a `shutdown` kernel thread (the acpi
@@ -3855,18 +4048,29 @@ routing (`acpi` boot phase).
   (the percent of the last full charge; BatteryFlag high above 66, low
   below 33, low and critical below 5, charging; 128 with no battery; the
   life times while discharging on battery, the full one scaled from the
-  remaining, -1 otherwise). The desktop's taskbar shows no battery yet.
+  remaining, -1 otherwise). The desktop's taskbar shows it ("The
+  taskbar's battery icon"), from `power_status_known` (the status last
+  read, without running AML) each second.
 - **Limits**: one interpreter, loaded once (no Load/LoadTable, no
   tables added later); devices behind PCI-to-PCI bridges are not routed
   (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
   bridge swizzle); a PCI segment other than 0 is refused; aarch64's
-  routes are read but no driver takes a GIC line from them; no
-  embedded controller (an EC's region is refused, so a laptop's
-  battery, whose `_BST` reads the EC, answers with an error); a GPE
-  block 1 is not read; no sleep (S3) for the lid or the sleep button;
-  a hardware-reduced machine's events come through its Generic Event
-  Device (ACPI0013: `_CRS`'s interrupts, `_EVT`), which is not wired, so
-  aarch64 virt's power button (PNP0C0C, found) does nothing.
+  routes are read but no driver takes a GIC line from them; one
+  embedded controller (a second PNP0C09 is logged and not used), on
+  I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
+  its burst mode not used, and its region's accesses answered from the
+  acpi thread only (by polling IBF/OBF); a GPE
+  block 1 is not read; sleep (S3) is x86-64's only (aarch64's PSCI
+  SYSTEM_SUSPEND is not used: refused, logged), PBT_APMRESUMESUSPEND
+  (sent once a person is at the machine again) is not sent, the wake
+  sources (`_PRW`, `_PSW`, the GPEs' wake enables) are not armed, and a
+  wake that fails past the serial lines leaves no record on disk;
+  neither hibernation (S4) nor modern standby exists;
+  a Generic Event Device's interrupts are taken on aarch64 only, at
+  most 64 of them; one panel (the first display output device with
+  `_BCL`), `_DOS` not called (so firmware that changes the brightness
+  itself on its keys does, besides gala's step), no WMI brightness
+  classes (WmiMonitorBrightness) and no Settings slider for it yet.
 
 ## UEFI runtime services
 
@@ -4579,8 +4783,11 @@ or a GICv2m frame, which gala has no driver for): `allocate` fails with
 virtio queues ask for no interrupts by default; `ModernDevice::route_queue`
 points a queue at an MSI-X entry (queue_msix_vector, read back: a
 device that cannot use it answers NO_VECTOR, `InitError::VectorRefused`)
-and clears the queue's NO_INTERRUPT hint. No virtio driver of gala's
-uses it yet (they still poll); `pcitest=msix` does, on a virtio-rng (the
+and clears the queue's NO_INTERRUPT hint. The virtio-net driver uses it
+("The stack": the `net` thread), the other virtio drivers still poll.
+`ModernDevice::notify` does not tell a device that says it is looking
+(the used ring's NO_NOTIFY): under a hypervisor each telling is an exit
+from the machine. `pcitest=msix` routes a virtio-rng's queue (the
 scenarios `msix_test` on q35 and `pci_ports` on i440fx). The NVMe
 driver routes its completion queues' entries through `Msix` and the
 AHCI driver its MSI through `Msi` ("Disk"); the xHCI driver takes its
@@ -8420,7 +8627,10 @@ The configuration manager (`nt::registry`, the services in
 memory: one tree rooted at `\REGISTRY` with `MACHINE` and `USER` below
 it, nodes in an arena under one `IrqMutex`. With `persist` its changes are
 kept on the disk ("The registry kept"); without it writes last until
-shutdown.
+shutdown. A kernel handover carries them, volatile keys and the keys
+programs hold included ("Registry keys across a handover"): from the end
+of the boot's own keys (`registry::mark_boot_done`) the registry notes
+what is made, changed and deleted, with or without the log.
 
 - **Names**: the registry is not part of the object manager's directory
   tree: NtOpenKey/NtCreateKey take an absolute `\Registry\...` name (first
@@ -14590,10 +14800,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   finishing on another card are dropped. The next kernel finds a USB
   adapter again by enumeration. Not followed: a virtio-net card's
   removal.
-- A `net` kernel thread polls them all: every millisecond while a card
-  exists (no device interrupts yet), otherwise only when smoltcp's
-  timers ask or when kicked (`net::kick`, after every socket call that
-  queued something). After each poll it compares every socket's
+- A `net` kernel thread polls them all: when kicked (`net::kick`: after
+  every socket call that queued something, and by the virtio-net card's
+  interrupt), when smoltcp's timers ask, and every 100 ms while a card
+  is there (its link, which does not interrupt). A card without an
+  interrupt (a USB adapter; a virtio-net card on aarch64 or one that was
+  refused a vector, which is logged) is polled every millisecond. The
+  interrupt is off while the thread works: **invariant** (`VirtioNet::
+  watch`): it is turned on before the thread sleeps and the used ring
+  looked at once more after that, so a frame that came in between is
+  polled for, not slept on. The transmit queue interrupts only if a
+  frame found it full. After each poll it compares every socket's
   readiness with the previous poll and calls the notify hook with the
   socket's token for each change; `nt::afd` uses it to signal the
   endpoint (so blocked callers re-check).
@@ -15507,7 +15724,7 @@ TRIAL_STATUS answers the last one's state, which `gala wifi` polls.
 "Reachable" is, for now, an echo reply carried by the simulated air;
 on a real card it is the IP stack's. Each step is a `wifi: trial <n>:`
 line and a `trial` event; a pending trial is in the state dump and
-refuses a kernel handover (as an open session does).
+refuses a kernel handover ("The Wi-Fi agent across a handover").
 
 **Profiles.** A profile is the WLANProfile schema's XML, parsed by the
 kernel's own small UTF-16 XML reader (`wlan/xml.rs`: elements, text,
@@ -15569,8 +15786,8 @@ modes, per-user profiles' own store, an all-user profile's own security
 descriptor (strAllUserProfileSecurity is recorded, the store's
 descriptor kept), 802.1X profiles, WlanSetInterface and the
 auto-configuration parameters, WlanRenameProfile, the x86 build
-(SysWOW64), a session carried across a kernel handover (refused while
-one is open, as a shared GPU resource is). Each of those that is
+(SysWOW64). Sessions and the connection come across a kernel handover
+("The Wi-Fi agent across a handover"). Each of those that is
 exported is a stub that records itself
 (`user/wlanapi/src/unimplemented.rs`).
 
@@ -18696,7 +18913,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   (160 px) over the wordmark (220 px) on a dark gradient, with a
   progress bar each log line advances (toward 90%, by an estimate of 60
   lines); the log goes to the serial port only. The boot option
-  `bootlog` shows the text console instead, and a panic switches to it
+  `bootlog` shows the text console instead, `profile=server` the fort in
+  characters over the text console, and a panic switches to the text
   (`emergency_println`). Limine runs with `quiet: yes`, so the
   firmware's screen goes straight to the splash.
 
@@ -19167,6 +19385,42 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   most ten networks; no wired adapter's icon; no hidden networks (an
   SSID typed by hand), 802.1X or WEP profiles from the flyout.
 
+#### The taskbar's battery icon
+
+Code: `desktop/battery.rs` (what the icon shows, its pixels, its tip;
+host tests in `desktop/tests.rs`), its wiring in `desktop/mod.rs` (the
+slot, the hit, the tip's card, `tick`). Test: `battery_ui` (gala's
+battery SSDT, BATTERY_UI_SCREEN); ROADMAP HW step 5 (e).
+
+- **What it shows** is the machine's power status
+  (`nt::platform::PowerStatus`, "ACPI in the kernel"), the same the
+  programs read through GetSystemPowerStatus: the desktop's clock takes
+  it each second, the status the acpi thread last read
+  (`power_status_known`: at boot, and again on every battery's or AC
+  adapter's Notify) and every `POLL_TICKS` (60) a fresh read
+  (`power_status`, the batteries' `_BST` run again), for batteries
+  whose charge changes without a Notify. A change is on the taskbar
+  within a second of its Notify.
+- **The icon**: in the slot next to the clock (the network icon and
+  the programs' icons left of it), only while a battery is present: a
+  battery on its side, its inside filled from the left as far as the
+  charge goes (the percent rounded down, as GetSystemPowerStatus'),
+  red at 10 percent and below while not charging (Windows' default
+  low-battery level), a green bolt over it while charging, a small plug
+  below it on AC power and not charging; the inside dim when the
+  batteries give no capacity.
+- **Its tip** under the pointer, in Windows' words: `Battery status: 3
+  hr 00 min (75%) remaining` (discharging with a time), `... 75%
+  remaining` (without one), `... 75% available (plugged in, charging)`
+  or `(plugged in, not charging)`, `... fully charged (100%)`.
+- **Observability**: `desktop: battery icon: 75%, on battery, 3 hr 00
+  min left` (`charging`, `plugged in`, `low`; `none (no battery)`) each
+  time what it shows changes, and a `window` event `battery icon` with
+  the words and the tip.
+- **Limits**: no flyout (a click does nothing); no battery saver; one
+  icon for all batteries (the status sums them, as SYSTEM_BATTERY_STATE
+  does).
+
 #### Window behaviour
 
 Every action on a window (taskbar, caption buttons, Snap keys, the
@@ -19376,6 +19630,102 @@ registry ("Plan: windows across processes").
   GalaDesktopAction's Windows (the registry has them:
   FindWindow/EnumWindows).
 
+### Display scaling (DPI)
+
+What DPI the screen is at, what each program is told and how the
+desktop shows a program that does not draw at it. The design is
+Windows' own ("High DPI Desktop Application Development on Windows",
+"DPI-related APIs and registry settings", the display guidelines for
+Windows 8.1 and the functions' reference pages).
+
+- **The recommended scale** (`display::dpi`, host-tested): from the
+  EDID's physical size and the panel's native mode, the pixels an inch
+  pick the largest of 100, 125, 150, 175 and 200% whose DPI the density
+  reaches (within half a percent: Windows' own table rounds its panels
+  so, and a 23" 4K panel at 191.6 is 200%), then lowered while fewer
+  than 720 effective lines would be left (Table 5's minimum). That is
+  Windows 8.1's rule, and it reproduces every row of the display
+  guidelines' Table 1 (`windows_81_table`). No EDID, or no size in it:
+  100%. A UEFI boot's framebuffer has no EDID (OVMF passes none to
+  Limine), so only a BIOS boot's VBE EDID or virtio-gpu's is read
+  (`display::panel`).
+- **The choice** (`nt::desktop::dpi`): once at boot, after the kept
+  registry is replayed and before the desktop goes live. The user's
+  choice is where Windows keeps it, `HKCU\Control Panel\Desktop`
+  `LogPixels` applied with `Win8DpiScaling` 1 (Table 6); a LogPixels
+  outside 96-192 is logged and left. Else the recommended scale. The
+  log says which and why: `display: DPI 192 (200%), recommended for the
+  panel RHT 286x179 mm: 200% (227.3 pixels an inch)`, or `... the
+  user's (HKCU\Control Panel\Desktop\LogPixels 144, Win8DpiScaling 1);
+  recommended for ...`, with a `display` event `dpi`. The console
+  session's desktop shows at it; another session's desktop (a remote
+  one) is at 96. **Across a handover or a sleep** (both start the
+  kernel again): the boot's choice sees only the registry a boot makes,
+  and a choice `gala display scale` wrote is among what the handover
+  carries (REGISTRY) without `persist`; so once the carried changes are
+  replayed, before the desktops are adopted at it, the DPI is chosen
+  again (`dpi::choose_with_carried_registry`, logged `display: the DPI
+  chosen again, with the registry the handover carried` and the usual
+  line). The windows come across at their own DPI and program size
+  (DESKTOPS). Scenario `dpi_handover`.
+- **GalaDisplayDpi(*info, set)** answers [the screen's DPI, the system
+  DPI, the recommended one, the panel's density in tenths of a pixel
+  an inch (0 unknown), the source (0 no size, 1 recommended, 2 the
+  user's)]; `set` (a DPI of 96-192, or `u32::MAX` for the recommended
+  one) changes it live, logged as `display: DPI 96 (100%, was 192),
+  the user's, set by pid N: 1 window(s) stretched anew, 1
+  per-monitor-aware window(s) told`. `gala display` shows it, `gala
+  display scale <100..200|recommended>` writes the registry (LogPixels
+  and Win8DpiScaling 1, or LogPixels removed and Win8DpiScaling 0) and
+  sets it. The system DPI stays the boot's (Windows' changes only at
+  the next sign-in).
+- **What a program is told** (user32 `dpi.rs`, gdi32, shcore), by the
+  awareness of the calling thread: the process's from
+  SetProcessDpiAwarenessContext (once, and not over the manifest's:
+  then ERROR_ACCESS_DENIED), SetProcessDPIAware, shcore's
+  SetProcessDpiAwareness, else the manifest's `<dpiAwareness>` (a list,
+  the first known wins) or `<dpiAware>`, else unaware; a thread's own
+  from SetThreadDpiAwarenessContext. A DPI-unaware thread is told 96
+  everywhere (GetDpiForSystem, LOGPIXELSX/Y, GetDpiForMonitor's
+  effective DPI) and a screen at 96 DPI's size (SM_CXSCREEN, HORZRES,
+  the monitor's rectangles); a system-aware one the system DPI; a
+  per-monitor-aware one the screen's DPI and its physical size.
+  GetScaleFactorForMonitor is the scale, MDT_RAW_DPI the panel's
+  density. The metrics of what user32 draws (scroll bars, icons,
+  menus, edges) and the fonts SystemParametersInfo gives are at the
+  thread's DPI; GetSystemMetricsForDpi and SystemParametersInfoForDpi
+  at the one asked.
+- **The windows** (`nt::winstate`): a window keeps the DPI its thread
+  drew at when it was made (GalaWindowCreate's style bits 16-31: a DPI,
+  or 0xffff per monitor; user32's `Window::dpi_context`). Its program's
+  numbers (its place, size, client pixels, the mouse's client
+  coordinates, WM_MOVE, GALA_WM_PLACE) are at that DPI; the kernel
+  keeps its place and size on the screen (`x, y, w, h`) and its
+  program's size (`lw, lh`), and maps screen points to its numbers by
+  one `down()` of the scale (screen DPI over its DPI, reduced). So a
+  window at another DPI than the screen's is stretched whole, frame and
+  client, nearest neighbour (`Window::client_at`): a DPI-unaware window
+  on a 200% screen is its pixels at 2 x 2, as Windows' bitmap
+  stretching shows it. A per-monitor-aware window is the screen's and
+  never stretched; on a change its program gets GALA_WM_DPICHANGED,
+  which user32 turns into WM_DPICHANGED (the DPI in both words of
+  wParam, a RECT of its size at the new DPI in lParam), and it draws
+  again. A stretched window is stretched anew by the new scale, keeping
+  its place in its own numbers. The handover record carries each
+  window's DPI and program size ("Desktops across a handover").
+- **Limits**: the frame's metrics are not scaled for an aware program
+  (the desktop draws its frame at one size; AdjustWindowRectExForDpi is
+  AdjustWindowRectEx); the shell (the taskbar, the start menu, the
+  captions of per-monitor-aware windows) is drawn at 100% whatever the
+  scale; a window's rectangle in the cross-process window registry
+  (`nt/window.rs`: another process's GetWindowRect, WindowFromPoint) is
+  in its owner's numbers, not converted for an asking thread of another
+  awareness; a manifest's awareness is read from the executable's
+  embedded manifest (RT_MANIFEST 1), not from a `<name>.exe.manifest`
+  beside it; a kernel from before these fields reads a stretched
+  window's pixels as damage and refuses the handover (a window at the
+  screen's DPI reads as it did); one monitor.
+
 ### Server and desktop workloads
 
 Servers and console programs (nginx, PostgreSQL, Elasticsearch, Go and
@@ -19430,7 +19780,13 @@ draws nothing; user32 loads gdi32 lazily).
   windows (1280x800), shown by none (server profile)`), the PS/2
   keyboard and mouse reach none, `console=` starts no conhost.exe, and
   `gala`'s window commands are not supported (gala_cli_test's `server`
-  mode). The screen keeps the text console.
+  mode). The screen has gala's fort in characters under the header, for
+  good, and the log below it (`console::Show::Fort`; scenario
+  `server_profile_screen`): the splash waits for a desktop to take the
+  screen, and none comes. Asking for the screen's size (the monitor's
+  EDID, `platform::screen_size`) leaves the screen to the console there,
+  and takes it for the desktop elsewhere. `bootlog` gives the log every row, without the
+  fort; so does a screen with fewer than 26 rows of text.
 
 #### CLI parity: named actions
 
@@ -20867,9 +21223,12 @@ then riched20.dll).
   20 reserved palette entries, ICM in the device, no blending in the
   device itself (SHADEBLENDCAPS 0, as a Windows display answers) and a
   blit aligned to a byte. This machine's numbers are the screen's
-  resolution (GalaScreenInfo, the desktop's the same), 96 dpi, 32 bpp,
-  60 Hz and the panel's millimetres derived from the dpi, as a machine
-  whose monitor reports no size does. A memory DC created from the
+  resolution (GalaScreenInfo, the desktop's the same), the DPI, 32 bpp,
+  60 Hz and the panel's millimetres derived from the DPI, as a machine
+  whose monitor reports no size does -- each as the calling thread is
+  told it ("Display scaling (DPI)": LOGPIXELSX/Y the system DPI, 96 and
+  a screen at 96 DPI's size to a DPI-unaware thread; DESKTOPHORZRES and
+  DESKTOPVERTRES the screen's own). A memory DC created from the
   screen answers what the screen answers -- the caps are the device's,
   not the selected bitmap's -- and a handle that is not a DC answers 0
   for every index, with no error.
@@ -22219,8 +22578,9 @@ as winget runs them:
   winnls.h); user32's SetClassLongPtrW (procedure, background, icons,
   style; another index recorded, ERROR_INVALID_INDEX), CharLowerW,
   GetCursor, IsWindowUnicode (every gala window), CountClipboardFormats,
-  AdjustWindowRectExForDpi and PhysicalToLogicalPoint (96 DPI, no
-  scaling), SetGestureConfig, GetGestureInfo and CloseGestureInfoHandle
+  AdjustWindowRectExForDpi and PhysicalToLogicalPoint (gala's frame is
+  one size on the screen and a window's numbers are its program's:
+  "Display scaling (DPI)"), SetGestureConfig, GetGestureInfo and CloseGestureInfoHandle
   (no touch input: no gesture handle is valid; GetGestureInfo's NULL
   GESTUREINFO is ERROR_INVALID_PARAMETER first),
   SPI_GETMOUSEWHEELROUTING (hybrid); gdi32's GetCurrentPositionEx;
@@ -23448,7 +23808,7 @@ stations and desktops a program creates are refused until stage 3).
   GetSecurityDescriptorSacl.
 - userenv's group policy notifications; netapi32's join and DS role (a
   workgroup workstation).
-- user32: DPI awareness (96 DPI), power registrations, device lists
+- user32: power registrations, device lists
   (empty). winmm: audio and MIDI devices (none). ws2_32:
   GetAddrInfoExW (synchronous) and the name-space provider calls.
   dbghelp: MiniDumpWriteDump refused (recorded).
@@ -25241,11 +25601,10 @@ program makes; also through WOW64).
 - **Limits**: SwitchDesktop does not exist, so nothing on a made desktop
   can be seen; names have at most 256 characters; SetThreadDesktop does
   not count a thread's hooks; a console program on a made desktop has
-  its console's window on the user's; a process holding a station or
-  desktop handle, or on a desktop a program made, is refused by a kernel
-  handover (B5), and a carried process connects again from its logon
-  session; no atom table per station yet (each station has its
-  clipboard: "The clipboard").
+  its console's window on the user's; no atom table per station yet
+  (each station has its clipboard: "The clipboard"). A kernel handover
+  carries the stations and desktops, a program's included, with the
+  processes' connections to them ("Desktops across a handover").
 - **Observability**: the first call logs where the process is and why
   (`winsta: pid 4 (x.exe, session 1) is on WinSta0\Default (its logon
   session's)`, or `(STARTUPINFO.lpDesktop)`, `(the shell's: started from
@@ -25346,7 +25705,8 @@ to each other). ROADMAP LD step 3.
   processes and the bitmap and metafile synthesized formats, the viewer
   chain (SetClipboardViewer), registered formats per process
   (user32's table), CF_LOCALE's code pages (the system's), no DACL check
-  for WINSTA_ACCESSCLIPBOARD (stations have none).
+  for WINSTA_ACCESSCLIPBOARD (stations have none). A kernel handover
+  carries it ("The clipboard across a handover").
 - **Observability**: events (category `ipc`, `"ev":"clipboard"`, each
   with pid, tid, session and station): `open` (hwnd), `open denied`
   (the holder's pid, tid and window), `empty` (the previous owner),
@@ -25496,7 +25856,11 @@ alone in `winstate/tests.rs`.
     frame changed since the last call (x, y, w, h; w 0: nothing), the
     frame's width and height, its flushes (u64); the area is then
     forgotten. Attaching draws the desktop whole, so the first call
-    gives the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
+    gives the whole frame. `arg`, when not 0, is an event handle
+    (EVENT_MODIFY_STATE) set whenever the frame gets damage from then
+    on, in place of an earlier call's (attaching a presenter forgets
+    it; a handover carries it: "Desktops across a handover"), and when
+    the assistance it reads ends. STATUS_INVALID_DEVICE_STATE unless a Remote
     presenter shows the desktop or remote assistance is under way on it;
   - SESSION_ASSIST (6): remote assistance ("Remote sessions from a
     browser"): `arg` 1 begins it on the desktop the Console presenter
@@ -25570,8 +25934,9 @@ client to the state machine over a socket.
   2.2.1), so they are written out with tests from the specification's
   layouts and FreeRDP's captured bytes; IronRDP's client is the
   interoperability check on the host (and xtask's client).
-- **A service in session 0**, one thread with non-blocking sockets
-  under WSAPoll (`MAX_CONNECTIONS` 16): started as SYSTEM (scenarios:
+- **A service in session 0**, one thread with non-blocking sockets,
+  asleep in WSAWaitForMultipleEvents until a socket's event or a
+  session's damage (`MAX_CONNECTIONS` 16; "Updates" below): started as SYSTEM (scenarios:
   `run=rdpsrv.exe restart=rdpsrv.exe`; registering it with the SCM
   is ROADMAP RS's next step). Its settings are Windows' own:
   `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server`
@@ -25663,14 +26028,35 @@ client to the state machine over a socket.
   Windows does). The connection's end detaches it (None): the session
   is kept, disconnected, its programs running, until its program ends
   and the session is gone.
-- **Updates**: every frame period (33 ms) SESSION_DAMAGE gives the
-  area composed since the last call (the union, so a slow client gets
-  fewer, newer frames; none read while more than 2 MiB wait to be sent)
-  and SESSION_FRAME its pixels, sent as uncompressed bitmap updates
-  (`bitmap.rs`: 64 x 64 tiles, rows bottom-up and padded to four
-  pixels, 32-bit BGRX / 24-bit BGR / 16-bit RGB 5-6-5) as fast-path
-  updates, or slow-path Update PDUs for a client without fast-path
-  output. Refresh Rect sends the areas asked; Suppress Output stops
+- **Updates**: rdpsrv sleeps until something wakes it: a socket's
+  network event (one auto-reset event for all, WSAEventSelect: FD_ACCEPT
+  on the listener, FD_READ and FD_CLOSE on each connection, FD_WRITE
+  while its output waits) or a shown session's damage: SESSION_DAMAGE's
+  Argument is an event the kernel sets whenever the Remote frame (or an
+  assistance's frame) gets damage (`redraw`, under the desktop's lock;
+  the dispatcher's lock comes after a desktop's, never before;
+  attaching a presenter forgets it). Damage is read at most once a
+  frame period (33 ms): SESSION_DAMAGE gives the area composed since
+  the last call (the union, so a slow client gets fewer, newer frames;
+  none read while more than 2 MiB wait to be sent, the client's
+  FD_WRITE then waking the loop again) and SESSION_FRAME its pixels,
+  sent in 64 x 64 tiles (`bitmap.rs`; rows bottom-up and padded to
+  four pixels) as fast-path updates, or slow-path Update PDUs for a
+  client without fast-path output. A tile is **compressed** when the
+  client's Bitmap capability set takes compressed bitmaps
+  (bitmapCompressionFlag, which every client sets) and the result is
+  smaller than the tile uncompressed: RDP 6.0 planar at 32 bits
+  ([MS-RDPEGDI] 2.2.2.5.1: the red, green and blue planes without
+  alpha, each scanline after the first as its difference from the one
+  before, in RDP6_RLE_SEGMENTs), interleaved RLE at 24 and 16 bits
+  ([MS-RDPBCGR] 2.2.9.1.1.3.1.2.4: background runs, colour runs and
+  colour images; never two background runs in a row, whose second the
+  decoder would start with the foreground colour); TS_CD_HEADER first
+  unless the client's General set has NO_BITMAP_COMPRESSION_HDR.
+  Uncompressed tiles are 32-bit BGRX / 24-bit BGR / 16-bit RGB 5-6-5.
+  xtask/rdp_client's loopback test has IronRDP decode every form at
+  32, 24 and 16 bits pixel for pixel (the web client is the same
+  IronRDP). Refresh Rect sends the areas asked; Suppress Output stops
   updates until the client wants them again (the whole desktop then).
 - **Input** (`input.rs`, fast-path and slow-path): keys by scan code
   (SESSION_INPUT with virtual key 0: the kernel maps set 1 scan codes
@@ -25686,18 +26072,25 @@ client to the state machine over a socket.
   NTLM identity, CredSSP's version) or its refusal (the reason and
   status), the client's name, build, size, depth, keyboard layout and
   static channels, the capabilities agreed, the session made or
-  reconnected, the presenter attached, the first frame (its area and
-  bytes), the first input, inputs the desktop does not take, the
-  disconnect and the connection's totals (seconds, frames, bytes,
-  input events); keys are counted, never logged. Standard output and
+  reconnected, the presenter attached, the first frame (its area, its
+  bytes, its bitmap data as sent and uncompressed), the first input,
+  inputs the desktop does not take, the disconnect, the connection's
+  totals (seconds, frames, bytes, input events; the bitmap data as
+  sent and uncompressed, in all and a frame) and what woke the server
+  meanwhile (a session's damage, the network, the time); keys are
+  counted, never logged. The capabilities line names the bitmaps'
+  form (planar or interleaved RLE, with or without TS_CD_HEADER, or
+  uncompressed and why). Standard output and
   `%ProgramData%\gala\rdp\rdpsrv.log`. The kernel's side: the
   `presenter` events (`attach` with presenter `remote`), `logon`
   events (the NTLM check, `"how":"ntlm"`, and LogonUserW's), `net`'s
   tcp accept and close.
-- **Limits**: uncompressed bitmaps only (no planar, interleaved,
-  RemoteFX or the graphics pipeline: a full 800 x 600 frame is about
-  1.9 MB); damage is polled each frame period (no wake-up from the
-  compositor); no desktop resize during a connection
+- **Limits**: bitmap updates only (no RemoteFX, the graphics pipeline
+  or drawing orders; no bulk compression of the PDUs): a photograph's
+  tiles go uncompressed when RLE does not make them smaller; a session
+  being attached (its desktop made by a program just started) is
+  retried each frame period for 10 s, the one wait with no event;
+  no desktop resize during a connection
   (Deactivate-Reactivate, [MS-RDPEDISP]); no virtual channels
   (clipboard, audio, drives, RemoteApp); the pointer's shape is the
   client's default (no Pointer Update PDUs; gala's compositor draws no
@@ -25959,9 +26352,10 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    handles, pixel memory per desktop); a session's processes and windows
    isolated as in B2; logons audited in the event stream.
 9. **Sessions across a handover** (B5): session, desktop and window
-   state carried ("Desktops across a handover"); a handover refuses
-   while remote assistance is under way (`handover_desk_assist`); next,
-   remote clients reconnect and the assistance is carried.
+   state carried ("Desktops across a handover"), remote assistance
+   under way too (`handover_desk_assist`: the helper's frame and banner
+   made again, rdpsrv's connection going on); next, a remote session's
+   client reconnecting after it.
 
 Later: several window stations and desktops per session (CreateDesktop,
 OpenDesktop, SetThreadDesktop, SwitchDesktop, a secure desktop for
@@ -26015,7 +26409,8 @@ Design rules:
   waits; **epoll** on the readiness AFD poll uses; **fork** on the
   existing copy-on-write; **ptys** on the core terminal.
 - The handover (R9) carries core objects, so a Linux personality needs
-  only its own sections; the remote/session plan (RS) is shared.
+  only its own sections (LX_*, "Linux programs across a handover"); the
+  remote/session plan (RS) is shared.
 - WSL1's weaknesses (file-system speed through NTFS and the filter
   stack; compatibility gaps) matter less: gala owns its file system, has
   no filter stack, and tests against real Linux first.
@@ -26044,9 +26439,8 @@ Design rules:
      handler) per personality, registered once at start and read without
      a lock on every system call.
    - `Process::personality`, fixed at creation (`process::spawn`: a PE
-     image is NT; `lx::exec`: Linux; `adopt` after a handover: NT, the
-     PROCESSES record has no personality field: a second carried
-     personality needs a record version). Each thread gets it at
+     image is NT; `lx::exec`: Linux; `adopt` after a handover: PROCESSES'
+     personality, version 4, NT from an older record). Each thread gets it at
      `platform::spawn_user(.., personality)`. `nt::syscalls::init`
      registers NT's dispatcher (`set_syscall_handler(Personality::Nt,
      "nt::syscalls", dispatch)`); `lx::init` (from `nt::init`, after
@@ -26960,7 +27354,11 @@ The running parts (milestone 1; `lxrun=`):
   sets the clear-tid address and returns the tid; exit(2) ends the
   thread: its clear-tid address gets 0 and one futex waiter there wakes
   (pthread_join), what was pending for it alone goes, and the process
-  ends with its last thread (that thread's status); exit_group ends
+  ends with its last thread (that thread's status); the exiting thread
+  takes nothing pending for the process (its call returns through
+  delivery after its signal state is gone: `Signals::deliverable` is
+  None for a thread not known, so a signal every live thread blocks
+  stays pending for them; carry_test); exit_group ends
   every thread. musl's pthreads (create, join, mutexes, condition
   variables with FUTEX_REQUEUE, pthread_kill) and glibc's (dyn_test)
   run on these. clone3 (thread_test; glibc tries it first) reads struct
@@ -27195,9 +27593,12 @@ The running parts (milestone 1; `lxrun=`):
   a namespace asked for by uid 0, no random generator), `linux
   syscall stub` (ioctl, wait4's rusage); a page mremap could not move
   logs why (and `out of memory`).
-- **Invariants**: a Linux process is never handed over (carry refuses "a
-  personality other than NT"); its threads have no TEB; NT threads' FS
-  base is 0. Signals are delivered only on the way back from a Linux
+- **Invariants**: a Linux process is handed over only through
+  `lx::carry` (its state in the LX_* sections, or a refusal naming what
+  it holds: "Linux programs across a handover"), and every Linux wait
+  goes through `lx::wait::block`, which a handover's stop ends (a wait
+  any other way refuses the handover); its threads have no TEB; NT
+  threads' FS base is 0. Signals are delivered only on the way back from a Linux
   system call, never while the process is ending; a signal's state is
   changed only under `LxProcess::signals`, which is never held across a
   user-memory access or a wait. A child is listed and counted as
@@ -29134,6 +29535,11 @@ The first GPU driver (G1). Code: `kernel/src/arch/virtio.rs`
     driver kept, so the picture (and the cursor) comes back without a
     redraw; field order drops the transport (which resets the device)
     before the memory;
+  - `adopt` (a kernel handover): the same re-creation on a freshly reset
+    device from memory a previous kernel left it, the screen's last
+    picture shown with no redraw ("Desktops across a handover", The
+    screen during the pause); `screen` and `cursor_memory` say what the
+    running kernel must keep for it;
   - every command is counted; failures go to `stats.last_error` and
     `events=display`.
   Host tests (`virtio_gpu/tests.rs`) against a fake device that decodes
@@ -29147,7 +29553,10 @@ The first GPU driver (G1). Code: `kernel/src/arch/virtio.rs`
   chunks), the cursor queue one 64-byte slot; requests are waited for by
   spinning (the desktop flushes under its lock), bounded by 2 s.
   Options: `gputrace`, `gpureset=<n>` (reset after the n-th flush: the
-  recovery test).
+  recovery test). Across a kernel handover the device is left running
+  and taken over (`keep_for_handover`, `take_over`; SCANOUT), its
+  memory by `DmaBuffer::adopt`/`DmaRegion::adopt`, with nothing drawn
+  between the record and the jump.
 - **Seam** (`nt::platform::Display`): `screen_flush(x, y, w, h)` after
   the desktop writes a damaged rectangle's rows (nothing for a
   framebuffer); `screen_changed()`, polled by `desktop::tick` every
@@ -29215,6 +29624,8 @@ window goes, shown or not.
 - **Limits**: "over" and "under" are of the whole painted tree of the
   top-level window, not of one child in it. A painted child of another
   process's window has no picture of its own (a ledger row says so).
+- **Across a kernel handover** the layers and the painted pictures
+  under them are carried (LAYERS, "Desktops across a handover").
 
 ### Software 3D (G2)
 
@@ -32406,10 +32817,19 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
 | 40 | RELEASE | (physical address, length) of the signed manifest of the release the next kernel is (optional; kept pages, `KEPT`-style carved out of the map): written when the updater staged a release, or when this kernel itself came by an update; the next kernel verifies it with its own key, checks that its own image is listed, and runs as that release ("The updater") |
 | 41 | POLICIES | REQUIRED, written only when a program gave something up: per process its mitigation policies (a word each, by their number) and the ids of the threads that may make code all the same ("Mitigation policies"). A policy more is a new version that must be read |
+| 42 | REGISTRY | REQUIRED, written only when there is any: what the next kernel's boot would not make again of the registry, as the change log's records ("Registry keys across a handover") |
+| 43 | REGISTRY_KEYS | REQUIRED, written only when a program holds a key: the key objects by their keys' full names, with their change notifications |
+| 44 | CLIPBOARDS | REQUIRED, written only when a clipboard was used: each window station's clipboard by the station's name, formats and bytes, owner, opener, listeners and sequence numbers ("The clipboard across a handover") |
+| 45 | ASSIST | remote assistance under way: the helper, the frame's size, the frames shown (REQUIRED, written only when one is; "Desktops across a handover") |
+| 46 | LAYERS | the windows' composition layers, per session whose windows have any: each layered window's painted picture (under the blend DESKTOPS carries) and each layer's HWND, owner, level, size, place and pixels (REQUIRED, written only when a window has one; "Desktops across a handover") |
+| 47 | SCANOUT | a virtio-gpu left running through the jump: its PCI location, scanout, size, and the memory it was given (the screen's backing, adopted; the rest, freed once the next kernel resets it), which the next kernel's `mm::init` claims (REQUIRED, written only when the device is left running; "Desktops across a handover") |
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
-| 49 | WINDOW_STATIONS | window station and desktop objects by session and name (REQUIRED, written only when one is carried) |
+| 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
+| 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
+| 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
+| 54-60 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
 
 #### Memory
 
@@ -32640,7 +33060,7 @@ older entries).
   spanned the handover is due at once and may ask on another CPU before
   the boot thread logs "resumed".
 - **What is carried** (sections, all REQUIRED; version 1 except
-  PROCESSES 3 (4 in `handover_next`), THREADS 3, TIMERS 2; lists are
+  PROCESSES 4 (5 in `handover_next`), THREADS 3, TIMERS 2; lists are
   entries with a length, or tables with a stride, so items gain fields
   at their end; objects are named by ids unique in the record, one
   section per object kind, so a kernel that does not know a kind refuses
@@ -32649,7 +33069,7 @@ older entries).
 | Tag | Section | Contents |
 |---|---|---|
 | 11 | USER_FRAMES | physical ranges of the programs' own pages and of section pages: the next frame allocator claims them before anything is allocated (`mm::init`) |
-| 12 | PROCESSES | a header entry (the next NT id), then per process: id, parent, create time, image base and size, ntdll's dispatchers, threads created, priority class, name, Win32 path of the executable; v2: the digest of the executable's layout, its primary token's object id; v3: the session; v4 (`handover_next`): the handovers it came through |
+| 12 | PROCESSES | a header entry (the next NT id), then per process: id, parent, create time, image base and size, ntdll's dispatchers, threads created, priority class, name, Win32 path of the executable (a Linux process's: its Linux path); v2: the digest of the executable's layout, its primary token's object id; v3: the session; v4: the personality (NT 0, Linux 1; must_read 4 when a Linux process is carried, `programs::processes_must_read`); v5 (`handover_next`): the handovers it came through |
 | 13 | ADDRESS_SPACES | per process: the VAD (`Vad::write_to`), a table of section views (base, size, offset, section id), a table of pages (address, value, kind, flags). Kinds: OWNED (frame number, kept in place; also every written, copy-on-write-copied or privately relocated image page), IMAGE (page index: the executable laid out again from its file; the page is not mapped at adoption but comes back at its first touch from that layout, as only listed processes may map a layout's frames), SHARED_DATA (KUSER_SHARED_DATA: the new kernel's), SECTION (the view's section page), IMAGE_VIEW (page index in a DLL view: comes back at its first touch, the image section's shared frame for the view's base, unrelocated at the preferred base, relocated at the image's alternative base) |
 | 14 | THREADS | per live thread: ids, TEB, start address, create time, affinity, ordinal, priorities, object id, the system call (number, the user registers at the `syscall`), its deadline (absolute timer tick, or none), its x87/SSE state (FXSAVE); v2: how it stands (SYSCALL: make the call again; USER: go on with these registers; START: start with them once resumed, with its MXCSR), suspend count, impersonation token id, a table of queued user APCs (routine, three arguments, and whether it is special -- the record's own stride says which, so a 32-byte one from an older writer reads 0 and means a normal APC; who queued an APC is not carried, and a report of one carried says so); v3: its extended state after the APCs: the XCR0 components it covers (u64; 0 from an older writer: x87 and SSE) and a length-prefixed blob, the XSAVE area past the legacy 512 bytes (header and components, standard format, `xstate::size_of(XCR0)` - 512 bytes; empty without XSAVE) |
 | 15-23 | EVENTS, SEMAPHORES, MUTANTS, TIMERS, SECTIONS, FILES, IO_COMPLETIONS, EXITED_THREADS, PROCESS_OBJECTS | per object: id, name (re-linked in the namespace when its directory is a permanent one), state: signal, count and maximum, owner thread and count, due tick and period, size/protection/attributes and frames (pagefile-backed), volume path, rights, share access, options and position (opened again), queued packets, exit status and times, the process |
@@ -32684,7 +33104,9 @@ older entries).
   at once), then starts the threads. Ids go on from the record's
   counter, never reused. `run=`/`start=` find the carried process by
   name (`carry::resumed`) and wait for it instead of starting the
-  program.
+  program; of several with the name (a program that started copies of
+  itself), the lowest id, the one the command line started, whatever
+  an earlier `start=` took.
 - **A carried thread's first run** (`thread_entry` with a
   `thread::Resume`): SYSCALL loads its x87/SSE state, keeps the deadline
   for the call (`thread::take_restart_deadline`, taken by
@@ -32729,23 +33151,122 @@ older entries).
   windows across a handover");
 - on a desktop ("Desktops across a handover"): a mouse button held, a
   finger on a touch screen, UAC's consent prompt up, an install or a
-  launch from the start menu under way, the Wi-Fi agent's state, a Linux
-  program's windows (the Wayland server's), a window station whose
-  clipboard holds anything, a window station or desktop a program made,
-  a window's composition layers, remote assistance under way;
-- jobs; registry keys (a key the program created or changed would need
-  the registry's volatile state and, without `persist`, its unsaved
-  changes); object directories and symbolic links made by programs (and
+  launch from the start menu under way, the network flyout open or the
+  Wi-Fi agent still starting, a Linux program's windows (the Wayland
+  server's), a remote assistance that
+  has just ended whose end is not logged yet;
+- a synchronous registry change notification waiting (its thread is in
+  NtNotifyChangeKey, which is not made again; asynchronous ones are
+  carried: "Registry keys across a handover");
+- jobs; object directories and symbolic links made by programs (and
   named objects in them); the system's keyed event handle; device opens
   (NUL, the disk, the volume); the pipe device; writable views of files;
   files deleted on close or written since boot (without `persist`);
   handles to processes or threads of programs not carried; timers whose
   APC goes to a thread not carried;
-- a Linux-personality process; clock control armed.
+- in a Linux process, what "Linux programs across a handover" lists;
+  clock control armed.
 
 **Not carried and not refused**: byte-range locks; a pipe client's
 captured security context (FSCTL_PIPE_IMPERSONATE on a carried pipe
-fails); the registry's volatile keys.
+fails).
+
+#### Linux programs across a handover
+
+Linux processes (ROADMAP LX "Next" 8, layer 1) come across as NT ones
+do: their address space (every page the process's own: OWNED, the
+image's included, as `lx::exec` maps it), their threads' registers and
+their token, in PROCESSES (personality Linux), ADDRESS_SPACES and
+THREADS. A fork's copy-on-write pages are one frame listed by the
+parent's and the child's pages: the frame allocator's owner counts are
+not in the record, so the next kernel counts each OWNED frame's pages
+and gives it back its owners (`carry::share_owned_frames`, logged
+`handover: N frame(s) shared copy-on-write again`; NT programs never
+list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-60,
+`handover::linux`'s formats, host-tested), written and rebuilt by
+`lx::carry`.
+
+- **Stopping a blocked call** (Linux's freezer): after the threads
+  returning to user mode are held (`thread::hold_for_handover`),
+  `lx::carry::stop(true)` sets its flag and wakes every Linux thread in
+  a wait (each wait's sleeper; a wait begun later sees the flag,
+  `lx::wait::block`). The wait returns EINTR, and `dispatch` finds no
+  signal to deliver and rewinds the call (`lx::carry::rewind`: the
+  registers of the `syscall`/`svc` again, `machine::restart`), so the
+  thread is held on its way back to user mode and carried as in user
+  mode; it makes the call again when it goes on, in whichever kernel.
+  This is a transparent restart whatever SA_RESTART says: the program
+  never sees the EINTR. A call made again keeps its first deadline
+  (`LxThread::restart` holds the call's number and deadline, carried in
+  LX_PROCESSES; `Call::deadline_after`, where epoll_wait, poll, select,
+  futex, rt_sigtimedwait and a relative nanosleep make their deadline,
+  takes it), so a 10 ms sleep stopped after 4 ms sleeps 6 more after the
+  pause; rt_sigsuspend's mask goes back before the rewind and the call
+  sets it again. A signal that arrives during the stop is delivered as
+  Linux delivers it (EINTR, or SA_RESTART's restart), before the hold.
+  A write interrupted after it moved bytes returns their count, as on a
+  signal. A Linux thread blocked anywhere else (an NT wait through
+  `lx::ntio`, a vfork parent) refuses the handover, naming the call.
+- **What is carried**: per process the pid (the NT id) and the tids
+  (core thread ids, carried by THREADS with the same ids), parent,
+  session and group, exit signal, break, umask, limits, no_new_privs,
+  pdeathsig, auxv (and /proc/<pid>/exe made again), ITIMER_REAL's
+  deadline and interval, children running and ended-not-waited-for with
+  their statuses (so waitpid goes on), signal actions, process and
+  thread pending signals with their siginfos, masks, saved masks,
+  alternate stacks, clear-tid addresses and robust lists, names, the
+  thread pointers (FS/GS; aarch64's TPIDR_EL0, from the scheduler's
+  record of the stopped thread, `sched::user_bases_of`, set again before
+  it goes on: `thread::Adopted::bases`), stdout's and stderr's partial
+  lines. Root, cwd and program by path (re-resolved). The fd table (fd,
+  description, close-on-exec) over open file descriptions shared by id,
+  so dups, forks and descriptors passed along share again: their
+  O_NONBLOCK and what each is a view of -- the console stream, a pipe
+  end (the pipe with its bytes, capacity and change counts), a file or
+  directory (by path, with its access, offset, O_APPEND and getdents
+  place), a memfd (name, mode, seals, contents: made again anonymous),
+  /dev/null, zero, full, random and urandom, an epoll set (its entries
+  in order, each with its events, data, EPOLLET's last count and
+  EPOLLONESHOT's state), a unix socket (its options, and the socket:
+  kind, credentials, abstract name, peer's name and credentials,
+  shutdowns, a listener's backlog and the connections waiting for
+  accept, a connection's both directions with every message, how far a
+  stream's is read, its SCM_RIGHTS descriptions and the counts EPOLLET
+  reads), an eventfd (value, semaphore mode, changes) and a timerfd
+  (clock, next expiry, interval, expiries not read, changes; watched
+  again). Futex waiters are threads whose wait was stopped and is made
+  again, so nothing of the futex table is carried. The counts EPOLLET
+  compares are carried with their objects, so an edge reported before
+  is not reported again.
+- **Refused** (the handover refuses, naming the process and the thing):
+  a TCP or UDP socket, a pidfd, an inotify instance, a Windows handle
+  (an NT program's standard handle, `lx::ntio`), a pseudo-terminal or
+  /dev/tty, a serial port, the GPU's render node, seccomp state, a vfork
+  child that has not exec'd, a System V shared memory segment (the
+  segment table is not carried), a file mapped into memory (mmap of a
+  file: its section holds a Linux description the record does not
+  name), a memfd mapped shared and writable, a file or directory the
+  next kernel would not find (written since boot without `persist`, or
+  on a mounted volume), a unix socket with a path name (its socket file
+  is not carried), a process rooted in a WSL distribution (its volume
+  is not carried), a Linux program's windows (the Wayland server's
+  per-client state: layer 2, ROADMAP LX "Next" 8).
+- **Observability**: each process carried is logged with its counts
+  (`handover: carrying Linux process 4 (carry_test): 4 thread(s), 21
+  fd(s), 4 pipe(s), ...`), then the totals (`handover: carrying 2 Linux
+  process(es): ... {n} connection(s) with {m} message(s) queued and {k}
+  fd(s) in flight, ...`); a refusal names the process and what it holds
+  (`handover: refused: process 4 has an inotify instance`); the next
+  kernel logs each process that goes on and what it rebuilt
+  (`handover: rebuilt 2 Linux process(es): ...`), and `run: /lx/<path>
+  goes on from the previous kernel` for `lxrun=`'s.
+- **Test**: user/lx/carry_test sets up each kind of state, asks for a
+  handover (GalaRequestHandover 0x7f5a and GalaHandoverPause 0x7f5b, as
+  NT's numbers: ENOSYS on Linux, where the program just goes on) and
+  checks it all after; its expected.txt is real Linux's. Boot scenarios
+  `handover_lx` (and its aarch64 twin) and `handover_lx_pie`; `lx_carry`
+  (and its twin, and `lx_carry_pie`) runs it without a handover, so a
+  difference between the two is the handover's.
 
 #### Sockets across a handover
 
@@ -32881,11 +33402,16 @@ key released once) and `handover::carry` (`collect_desktops`,
 build), `handover_desk_upgrade` (to `handover_next`, DESKTOPS 1 read as
 2), `handover_desk_downgrade_refused` (back: refused, the desktop goes
 on), `handover_desk_screen` (on UEFI's framebuffer: the screen read
-before and during the pause), `handover_desk_assist` (refused while
-remote assistance is under way, handed over once it ends),
-`handover_desk_altdesk` (refused while a program holds a desktop of its
-own, handed over once it is closed), on
-`user/handover_desk_test`.
+before and during the pause), `handover_desk_virtio` (on virtio-gpu:
+the device left running, the screen's picture shown again at once),
+`handover_desk_assist` (remote assistance carried: xtask's RDP client,
+bridged to rdpsrv as galaremote bridges a browser, still gets frames and
+its click reaches the window after it), `handover_desk_altdesk` (a
+program's window station and desktops, a window on one, carried),
+`handover_desk_layers` (a window's composition layer carried: the same
+blend after it, a new picture taken, the painting back once it goes),
+on `user/handover_desk_test`; `wifi_handover` (the network icon and
+its agent, `user/wifi_test`: "The Wi-Fi agent across a handover").
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
   each, after a header: the next HWND's index, so HWNDs are never handed
@@ -32902,7 +33428,9 @@ own, handed over once it is closed), on
     hands out new surface generations, so a mapper maps it again);
   - the WinEvent hooks and the events waiting for them;
   - the window state shasha shows (`nt::winstate`): the top-level
-    windows bottom to top with their places, flags, titles, icons and
+    windows bottom to top with their places, flags, titles, icons,
+    the DPI each is drawn at and its program's size ("Display scaling
+    (DPI)"; a record without them reads as 0 and the window's size) and
     last client pixels (in the record: a 400 x 300 window is 0.4 MB),
     the active, captured, grabbed and hovered windows, the input queued
     for programs, the listeners, kiosk mode;
@@ -32910,7 +33438,34 @@ own, handed over once it is closed), on
     start menu (by name), the notification area's icons and focus, and
     what showed a session other than the console's (Test or Remote: a
     frame of the same size is attached again; the console's is the next
-    kernel's local presenter, `presenter=` or the screen).
+    kernel's local presenter, `presenter=` or the screen), and the
+    frame's reader's event (SESSION_DAMAGE's, rdpsrv's: by object id,
+    after the rest, 0 for none), given back after the attach and set,
+    so the carried RDP server reads the new frame rather than sleep on
+    an event nothing sets (`a_remote_frames_reader_is_carried_with_its_desktop`,
+    the round trip; logged `desktop: session 1: the frame's reader's
+    event (SESSION_DAMAGE) given back and set`). Under a carried remote
+    assistance the same event is the one the resumed assistance's first
+    frame sets (ASSIST, below, is restored after DESKTOPS;
+    `handover_desk_assist` expects both lines).
+  - remote assistance under way (ASSIST, `handover::assist`, beside
+    DESKTOPS: an entry per session with who helps, the helper's frame's
+    size and the frames shown so far). The frame's pixels are the
+    screen's, so the next kernel makes the frame again at that size
+    (`desktop::resume_assist`, after the desktop is live), draws the
+    screen whole into it with the banner, and counts on from there: the
+    RDP server's next SESSION_DAMAGE is the whole screen, read over the
+    same TCP connection (rdpsrv's and galaremote's sockets, its DTLS and
+    SCTP state in their memory, are any program's). galaremote's ticket
+    is a file, used up before the assistance began. When the next
+    kernel cannot go on with it (the console's screen not showing the
+    desktop, another size) the assistance ends there with the reason
+    logged (`desktop: session 1: remote assistance of galatest ended:
+    ... (at the kernel handover)`), and rdpsrv closes the connection as
+    after the owner's End. Logged: `handover: carrying session 1's
+    remote assistance: galatest sees and controls it (1280x800, 57
+    frame(s) shown; ...)`, `handover: session 1's remote assistance
+    resumed: ...`; event `assist` `op` `resume`.
   Window classes, a process's own message queue and timers, atoms and
   RegisterWindowMessage's table live in user32 and kernel32's memory
   and come across with it. Window station and desktop objects go by
@@ -32953,30 +33508,88 @@ own, handed over once it is closed), on
   the stop until the desktop is drawn again: no splash between, the
   pointer frozen where it was (`handover_desk_screen` reads the window
   on the screen at that line). A panic still shows the text console. On
-  virtio-gpu the device is reset by the next kernel: the screen is
-  blank from that reset until the desktop is drawn (not yet avoided).
+  virtio-gpu the kernel leaves the device running through the jump
+  (SCANOUT, `handover::scanout`, `display::keep_for_handover`): when
+  the next kernel reads SCANOUT and the device reaches memory by its
+  physical address (no IOMMU domain of its own), `arch::virtio::reset_all`
+  skips it, nothing draws from the record to the jump (drawing, flushes
+  and mode changes wait; a handover given up thaws them), and the record
+  lists the screen resource's backing and the rest of the memory the
+  device was given (its queues' rings and slots, the cursor's backing).
+  The next kernel's `mm::init` claims those ranges before anything is
+  allocated; `display::init` resets the device, makes the screen's
+  resource again on the same memory (`Gpu::adopt`: create, attach,
+  scanout, transfer, flush; the last picture shown again, no redraw)
+  and only then frees the rest. The screen is dark only between that
+  reset and that flush, measured and logged (`display: virtio-gpu at
+  00:03.0, 1280x800, taken over from the previous kernel: the screen
+  was dark N us ...`); `handover_desk_virtio` reads the red window at
+  the next kernel's first line and once the device is taken over, and
+  checks the dark time against the pause. Otherwise (a next kernel that
+  does not read SCANOUT, an IOMMU domain, a sleep: S3 powers the device
+  down) the device is reset with the others, logged with the reason,
+  and the screen is dark until the desktop draws.
   A Test frame is the next kernel's own (a new address, logged as at
-  boot); a Remote frame's client sees the pause and reads the new frame
-  through GalaSession as before.
+  boot); a Remote frame's client, and a remote helper, see the pause
+  and read the new frame through GalaSession as before.
 - **Refused** (the handover refuses with the reason and nothing
   changes; each is short-lived, so an updater tries again): a mouse
   button held or a window being dragged or resized, a finger on the
   touch screen, UAC's consent prompt up, an install or a launch from the
-  start menu under way, the Wi-Fi agent's state on the taskbar (not
-  carried yet), a Linux program's windows (served by the Wayland server,
-  whose connections are kernel state), a window station whose clipboard
-  holds anything (not carried yet), a window station or desktop a
-  program made (CreateWindowStation, CreateDesktop: a sandbox's, with
-  the program's descriptor; not carried yet), a window's composition
-  layers (DirectComposition's pictures, Chromium's GPU process: not
-  carried yet), remote assistance under way (the
-  helper's frame, the banner and the RDP server's use of them are not in
-  the record: carried, the next kernel would end it without a word;
-  its end not yet logged counts too), and what programs hold that the
-  programs' rules refuse (registry keys, a console window still being
-  made: "Console windows across a handover").
-- **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
-  REQUIRED and written only when there is such state (`version::present`),
+  start menu under way, the network flyout open (or the password it
+  holds for `gala wifi connect`) and a Wi-Fi agent that has not shown
+  its first state yet, a Linux program's windows (served by the Wayland
+  server, whose connections are kernel state, and a Linux program is not
+  carried: ROADMAP LX), a remote assistance that has
+  just ended and whose end is not logged yet (its line would be lost;
+  the next poll logs it), and what programs hold that the programs'
+  rules refuse (a console window still being made: "Console windows
+  across a handover"). The registry keys programs hold and the window
+  stations' clipboards are carried ("Registry keys across a handover",
+  "The clipboard across a handover"), and so are the network icon and
+  its agent ("The Wi-Fi agent across a handover").
+- **Composition layers** (LAYERS, a section of its own beside DESKTOPS,
+  per session whose windows have any; "Composition layers"): the kernel
+  holds only pictures (GalaWindowCompose's; dcomp.dll's visuals and
+  surfaces are its process's memory, carried with it), so each layer is
+  carried whole (its HWND, owner, level, size, pixels and place: the
+  top-level window's id, its origin and clip) with each layered
+  window's painted picture (`base`) beside the blended `client` DESKTOPS
+  carries. `State::adopt` puts both back as they were, so the next
+  kernel shows the same blend at once and goes on blending: a part
+  given after it lands in the same picture, painting under it changes
+  nothing it covers, and a layer that goes gives the painting back.
+  DESKTOPS' format is unchanged (a desktop without layers still goes to
+  a kernel that predates LAYERS; one with them is refused there before
+  the point of no return, LAYERS being REQUIRED). A picture of another
+  size than its window's client area, or a layer of another size than
+  its pixels, fails the rebuild at LAYERS. Logs: `handover: carrying
+  session N's composition layers: L layer(s) over W window(s) (B bytes
+  of pictures)` before, `handover: session N's composition layers
+  resumed: ...` after (`handover_desk_layers`).
+- **Window stations and desktops** (WINDOW_STATIONS, by session and
+  name, objects the handles, connections and windows name by id): the
+  system's are found or made as a session makes them; a program's
+  (CreateWindowStation, CreateDesktop: Chromium's sandbox's) are marked
+  so (with the desktop's heap size) and made again by name
+  (`winsta::find_named`: `winsta: window station X in session N made
+  again (a program's)`), stations before their desktops, empty, their
+  descriptors the SECURITY section's. Each is pinned as by a handle
+  (`NamePin`) until the handles and connections hold it, so it keeps
+  its name; a window on one keeps its desktop through DESKTOPS' `on`
+  table, a thread set there (SetThreadDesktop) and a process on one
+  (SetProcessWindowStation) through WINSTA_CONNECTIONS. Logs: `handover:
+  carrying the desktop Service-0x0-3e7$\handover-desk in session 0 a
+  program made (1 handle(s))` per one before, `handover: 1 window station(s) and
+  2 desktop(s) a program made, made again` after; one not found or made
+  is named (`handover: window station X in session N not found or
+  made: ...`) and the rebuild fails at WINDOW_STATIONS. WINDOW_STATIONS 2
+  carries the marks; a record with a program's needs a version-2 reader
+  (`desktop::stations_must_read`), so a kernel that reads only version 1
+  refuses it before the point of no return.
+- **Versions**: DESKTOPS, WINDOW_STATIONS, WINSTA_CONNECTIONS, ASSIST,
+  LAYERS and SCANOUT are REQUIRED and written only when there is such state
+  (`version::present`),
   so programs without a desktop still go to a kernel that predates them,
   and one with a desktop is refused there before the point of no return
   (`check_record`: `does not know section DESKTOPS`). The `handover_next`
@@ -32986,8 +33599,111 @@ own, handed over once it is closed), on
   version)`).
 - **Limits**: the record holds every window's client pixels and the
   programs' heap copies of them while it is written (a few megabytes per
-  full-screen window); the clipboard and the registry's open keys are
-  refused, not carried.
+  full-screen window).
+
+#### The clipboard across a handover
+
+Every window station's clipboard that anyone used comes across whole:
+its formats in their order with their bytes, serials and setters (a
+synthesized format still made from its source), the owner, the thread
+that has it open, the format listeners, the sequence number and the
+one of the last EmptyClipboard; a program's GetClipboardSequenceNumber,
+GetClipboardOwner and GetClipboardData answer the same after it, and
+the next change reaches the listeners. Code: `handover::clipboard`
+(the format; host tests: a clipboard comes back the same to every
+caller, a logon station's owner and the charges, an unused clipboard is
+not carried), `nt::clipboard` (`Clipboard::carry`, `Clipboard::adopt`),
+`handover::carry` (`collect_clipboards`, `restore_clipboards`).
+Scenario `handover_desk_clipboard` (`user/handover_desk_test`
+`clipboard`).
+
+- **By the station's name** (CLIPBOARDS, tag 44): each session's
+  stations are walked (`winsta::station_names`), not only those a
+  carried handle names, since a clipboard outlives the handles to its
+  station (a program that set it may be the only one connected, or
+  gone). The entry names the station as WINDOW_STATIONS does (session,
+  name, a logon station's owner), and the next kernel finds or makes
+  it (`winsta::find_named`) after the desktops are back, so the owner's
+  and listeners' windows are there, with the same HWNDs, and the pids
+  and thread ids are the programs' own.
+- **Charges**: bytes a program's SetClipboardData copied are charged to
+  its paged pool quota again (`clipboard::charge`); a setter not carried
+  (it ended: its bytes stay, as on Windows) or a quota that refuses
+  leaves them uncharged, logged (`handover: N format(s) on WinSta0's
+  clipboard in session 1 not charged again: ...`).
+- **Not there to carry**: the viewer chain (SetClipboardViewer is not
+  modelled, "The clipboard"); delayed rendering's and GDI handles'
+  formats are carried as they are (a handle value, or nothing), valid
+  in their setter as before.
+- **Logs**: `handover: carrying WinSta0's clipboard in session 1: 5
+  format(s) (37 bytes), sequence number 3, owner pid 32 window 0x20010,
+  1 listener(s)` (and `, open by thread T of pid P (window W)`) before,
+  `handover: WinSta0's clipboard in session 1 resumed: 5 format(s) (37
+  bytes), sequence number 3` after; a station the next kernel cannot
+  find or make is named (`handover: the clipboard's window station X in
+  session N is not in this kernel: ...`) and the programs' rebuild fails
+  at CLIPBOARDS.
+- **Versions**: CLIPBOARDS 1, REQUIRED and written only when a
+  clipboard was used (`version::present`).
+
+#### The Wi-Fi agent across a handover
+
+The taskbar's network icon is drawn by the kernel from what its agent
+(`gala wifi agent`, a program the kernel starts when the machine has a
+wireless adapter) last said; the agent watches wlanapi's notifications
+with a thread waiting in the kernel (IOCTL_WAIT on its session). All of
+it comes across: the agent is a program carried as any other, its
+session and the icon are carried in WIFI (tag 53), and the next kernel
+does not start another agent (`desktop: the network icon's agent (pid
+N) came across the handover: not started again`). Code:
+`handover::wifi` (the format; host tests: everything comes back the
+same, an unknown kind or too many networks is damage), `nt::wlan`
+(`carry`, `carry_session`, `adopt_session`, `adopt`,
+`handover_refusal`), `nt::desktop` (`carry_wifi`, `adopt_wifi`),
+`handover::carry` (`collect_wifi`). Scenario `wifi_handover`
+(`user/wifi_test` `handover`).
+
+- **Sessions** (one entry each, by the file object's id the handles
+  name): the session's id, pid, the sources it is registered for, its
+  queued notifications (due ticks: the tick count goes on across the
+  handover) and its count of dropped ones. A thread in IOCTL_WAIT makes
+  the call again (`syscalls::restart_as` lets NtDeviceIoControlFile be
+  made again only for IOCTL_WAIT on a wlanapi session: a notification
+  is taken from the queue only as the call returns, so none is lost or
+  told twice). Session ids go on from the count opened.
+- **The interface**: whether the profiles were loaded, the connection
+  (a saved profile's, by name, on the BSS it joined), the last trial
+  and the count of trials. The association is not carried: both of its
+  ends are this kernel's (the simulated air), so the next kernel loads
+  the profiles from the registry (carried or persistent) and joins the
+  same BSS with the same profile again, a new 4-way handshake, telling
+  no session (they saw no disconnection: `wlan: connected to "X"
+  (carried by the handover)`). One it cannot join again (the profile or
+  the network gone, the join failing) is told to every session as a
+  disconnection with WLAN_REASON_CODE_NETWORK_NOT_AVAILABLE, logged
+  (`wlan: the connection to "X" (profile P) the handover carried could
+  not be made again: disconnected`). `wlan=` must be the same on the
+  next kernel's command line; a record with a loaded interface on a
+  kernel without one fails the rebuild at WIFI.
+- **The icon**: per desktop, the agent's pid and the state it last
+  gave (present, bars, quality, the connected SSID, the status line and
+  the networks listed); the next kernel shows the same icon at once and
+  takes the same agent's next WifiState.
+- **Refused** (short-lived: an updater tries again): a connection
+  being made (`Link::Connecting`), a trial under way (its probes are a
+  kernel thread's), a connection on a temporary profile (its XML is not
+  kept), the network flyout open or its password held, an agent that
+  has not shown its first state yet (`the Wi-Fi agent starting`), and
+  an agent that is not among the programs carried.
+- **Logs**: `handover: carrying wlanapi session N of process P: sources
+  0x8, Q queued, D dropped`, `handover: carrying session 1's network
+  icon: agent pid P, connected to gala-wpa2 (4 bars)`, `handover:
+  carrying the wireless interface: connected with profile gala-wpa2
+  (BSS 0), ...` before; `wlan: session N (pid P) carried by the
+  handover: ...` (and an `adopt` event), `handover: session 1's network
+  icon resumed: ...` after.
+- **Versions**: WIFI 1, REQUIRED and written only when the device was
+  opened or a desktop has an agent (`version::present`).
 
 #### Console windows across a handover
 
@@ -33036,6 +33752,77 @@ the window, `exit`).
   refused before the point of no return while a console is open, and
   takes programs without one.
 
+#### Registry keys across a handover
+
+The registry and the keys programs hold come across: a handle reads the
+same key, a key deleted while open still reads STATUS_KEY_DELETED, a
+volatile key is still there (by handle and by name), a change
+notification waiting fires at the next change, and a change that came
+while none waited completes the next request at once. This is what
+Task Manager and Explorer hold on a desktop. Code: `handover::registry`
+(the formats; host tests: a round trip, volatile keys alone, a damaged
+change named by its index), `handover::carry` (`collect_registry`,
+`restore_registry`, `restore_watch`), over `nt::registry`
+(`mark_boot_done`, `Registry::carry_each`, `apply_as`, `adopt_key`;
+host tests `a_handover_carries_the_changes_and_the_volatile_keys`,
+`a_deleted_key_is_adopted_as_deleted`) and `nt::regnotify`
+(`carry`/`adopt`). Scenario `handover_desk_registry`
+(`user/handover_desk_test` `registry`).
+
+- **The registry's state** (REGISTRY): the next kernel builds its
+  registry from the seed and its boot's keys, then (`persist`) replays
+  the disk's change log. What neither gives is carried: every volatile
+  key with its descriptor and values (no log keeps one), and, when no
+  change log records the registry (no `persist`: the header's WHOLE
+  flag), every key made or changed since boot and the boot keys deleted
+  -- `snapshot_each`'s walk, parents first. To know them without a log
+  the registry notes changes from the end of the boot's own keys
+  (`registry::mark_boot_done`, called with `file::mark_boot_done`):
+  keys made after it are not boot keys, changed ones are dirty, deleted
+  boot keys are tombstones, as `persist`'s recording marks them. Each
+  change is the log's own record (`reglog::RegOp`'s encoding, CRC and
+  all) with a volatile flag; the next kernel applies them in order
+  after its own registry is made, before any program object
+  (`Registry::apply_as`: a CreateKey makes its last missing component
+  volatile when flagged). A change whose key is not there is skipped
+  and logged, as a log's replay skips it.
+- **The key objects** (REGISTRY_KEYS, with the other objects' ids): each
+  by its key's stored full name (`\REGISTRY\...`) and the name it was
+  opened by (KeyNameInformation's spelling), its handles' access in
+  HANDLES as any object's. A key deleted while open is carried as such
+  and made again as a deleted node only its object refers to
+  (`adopt_key`). A key object's watch (`nt::regnotify`): its filter,
+  subtree flag, whether a change is kept, its subordinate key object
+  (NtNotifyChangeMultipleKeys, an object carried with it) and each
+  waiting request (process, IO_STATUS_BLOCK, event, completion routine
+  with its thread and arguments, the thread it ends with, 0 for
+  REG_NOTIFY_THREAD_AGNOSTIC); each request's APC slot is reserved again
+  in the next kernel. The watch belongs to the new key object
+  (`KeyObject::owner`, its address there).
+- **Logs**: `handover: carrying the registry's changes since boot: 3
+  key(s) (1 volatile) and 4 value(s), 0 boot key(s) deleted` (with
+  `persist`: `(the volatile keys: the disk's log keeps the rest)`),
+  `handover: carrying 5 open registry key(s) (1 deleted), 2 change
+  notification(s) (1 request(s) waiting, 1 change(s) kept)` before;
+  `handover: the registry's changes since boot applied: ... 0 skipped`
+  and `handover: 5 open registry key(s) resumed, 2 change
+  notification(s)` after. A key whose name the next kernel does not
+  find is named (`handover: the open registry key \REGISTRY\... is not
+  in this kernel's registry`) and the programs' rebuild fails at
+  REGISTRY_KEYS; a change not applied is named by its index.
+- **Refused**: a synchronous change notification waiting (NtNotifyChangeKey
+  with Asynchronous FALSE: its thread's call is not made again, so the
+  thread refuses the handover first; `regnotify::carry` refuses it too).
+- **Versions**: REGISTRY 1 and REGISTRY_KEYS 1, REQUIRED and written only
+  when there is such state (`version::present`): programs without keys
+  and a registry without changes still go to a kernel that predates
+  them.
+- **Limits**: without `persist` the record holds the registry's changes
+  since boot whole (an installed program's keys are many: the record
+  grows with them). The registry's changes are carried only with
+  programs; a handover with none leaves a registry without `persist`
+  to the next kernel's boot.
+
 #### Versions and negotiation
 
 A kernel hands over to a newer build (or an older one) whose state
@@ -33070,7 +33857,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 45 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 60 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -33557,14 +34344,19 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 machinery and serves from the host: `feed::update_feeds`,
 `feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
 `update_installed`, `update_waits`, `update_waits_desktop`, `update_desktop`,
-`update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
+`update_badfile` and `update_cut_1` to `_8`, with `update_installed`'s
+aarch64 twin `arm_update_installed` (release 3 laid out on an aarch64
+disk, BOOTAA64.EFI, aarch64's whole release 4 taken, handed over to and
+switched to, a cold boot of it from the disk alone), and
+`update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
 image a local feed's release, as the downloadable image is, with nothing
 given to the updater but what the image ships: "The update feed").
 Every scenario feed's release carries both machines' trees but the
-installed-disk ones', which carry x86_64's alone (the scenarios are
-x86_64's).
+installed-disk ones', which carry their own machine's alone
+(`target/update/installed/` x86_64's, `installed-aarch64/` aarch64's,
+ARM64 builds of the programs and DLLs).
 
 - **What it trusts**: the root the image ships
   (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
@@ -33583,8 +34375,27 @@ x86_64's).
   `status` prints it.
 - **check**: `tuf::update::update` over the feed and the store (every
   rule in "The update feed": signatures, expiry, rollback, lengths and
-  hashes); a newer release's files of this machine are fetched, each
-  checked before it is kept. Nothing reaches the kernel.
+  hashes); the release's files of this machine the store lacks are
+  fetched, each checked before it is kept. Nothing reaches the kernel.
+  **The machine's own copies first** (`Store::local`): a file the
+  machine holds already is taken from there once it is the signed
+  target byte for byte (length and SHA-256, the same check a fetched
+  file passes), and fetched only when it is not: on an installed disk
+  the running release's directory (`/gala/<release>/` on the boot
+  volume, which the kernel reads for any caller: GalaUpdate
+  UPDATE_RUNNING, the file only at the length the caller expects), else
+  the image's release tree (`C:\gala\release.tar`, the tree the feed
+  published, which `gala setup` installs from: a ustar archive read
+  header by header). A machine running the feed's latest release
+  fetches none of its files on its first check (`update_release_image`:
+  `release 2: 0 of this machine's N files fetched (0 bytes)`), and one
+  taking a newer release fetches only what changed from the release it
+  runs (`update_installed`). Each file's line says why it was fetched
+  (`not held here`, `... holds another file there`) or not (`taken
+  from ...`, `kept already`), and a summary counts each and the bytes
+  fetched. A copy is no way round the checks: one that differs is
+  fetched and checked as any file (host tests in `tuf` and
+  `gala::update`).
 - **apply** (an administrator: GalaUpdate's stage, apply and commit are
   refused, STATUS_PRIVILEGE_NOT_HELD, to anyone else): a check, then
   `boot/gala.manifest` and `boot/kernel` of the machine's tree of the
@@ -33636,10 +34447,10 @@ x86_64's).
   carried ("Desktops across a handover", `update_desktop`). A boot that
   cannot take one (`wait_reason`: `handover=0`, or the desktops hold
   what a handover cannot carry yet, `nt::desktop::handover_refusal`: a
-  clipboard holding anything, a mouse button held, UAC's prompt up, a
-  console window being opened, remote assistance under way, ... R9
-  "Next" 2; `update_waits_desktop`,
-  the clipboard) leaves the
+  mouse button held, UAC's prompt up, a console window being opened,
+  the network flyout open, ... R9 "Next" 2; or a running program holds
+  what every handover refuses, `handover::carry::held_refusal`: a job
+  object, R9 "Next" 1; `update_waits_desktop`, update_test's job) leaves the
   release staged and its files on the disk, and nothing is switched: a
   cold boot runs the installed release, which a later `apply` with a
   handover replaces (the files already written are kept). Said in
@@ -33647,8 +34458,9 @@ x86_64's).
   boot volume (/gala/4, its 26 files written and checked) and waits for
   a live handover: <why>; nothing is switched: a cold boot runs release
   3, the installed one`, exit 3), and in `status` (code 2, "the desktop
-  holds what a handover cannot carry yet": the log names what). What
-  only the stopped programs tell (an open registry key) is found by the
+  holds what a handover cannot carry yet", or 3, "a program holds what
+  a handover cannot carry yet": the log names what). What
+  only the stopped programs tell (a registry key open without a volume) is found by the
   handover itself, which refuses with the reason; the release stays
   staged and the updater, seeing no new generation, says it waits.
 - **Self-check and commit**: the updater checks that the kernel that
@@ -33751,9 +34563,9 @@ x86_64's).
   removes the older releases.
 - **Limits**: nothing runs it periodically yet (the plan: a service
   running `gala system update apply` as SYSTEM every 6 hours, once the
-  handover carries what a running desktop's programs hold, registry
-  keys); a machine whose desktop holds what is not carried yet (the
-  clipboard's contents, an open registry key) waits (R9 "Next" 2); C:'s boot files
+  handover carries what a running desktop's programs hold, the
+  clipboard); a machine whose desktop holds what is not carried yet (the
+  clipboard's contents) waits (R9 "Next" 2); C:'s boot files
   of the running boot are not swapped live (the next cold boot takes
   the new release's); one release staged per boot; the staged kernel
   and manifest stay in memory until the handover; a disk installed
@@ -33769,7 +34581,7 @@ ROADMAP.
 - Registry: symbolic link keys, Vista's WOW64 reflection, hive files in
   Windows' format.
 - Files on the disk are kept in memory, not read on demand (D2).
-- Devices are polled: no interrupts for virtio-net, virtio-blk,
+- Devices are polled: no interrupts for virtio-blk,
   virtio-gpu or the serial ports' 16550 (nt::serial polls it every
   millisecond while a port is open).
 - Sockets: AcceptEx with receive data (refused, recorded in the

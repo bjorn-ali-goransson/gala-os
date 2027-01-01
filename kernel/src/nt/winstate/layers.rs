@@ -13,7 +13,7 @@
 //! a layer that goes gives back what was painted. Without layers `base`
 //! is not there and `client` is the program's.
 
-use super::{MAX_SIDE, Rect, State, Window};
+use super::{MAX_SIDE, NotCarried, Rect, State, Window, copy};
 use crate::mm::heap::TryVec;
 use crate::nt::status::NtStatus;
 use alloc::vec::Vec;
@@ -272,13 +272,128 @@ impl<X: Default> State<X> {
         } else if let Some(painted) = w.base.take() {
             w.client = painted;
         }
-        let origin = w.client_origin();
         if w.shown() {
             let (cw, ch) = w.client_size();
             if let Some(area) = area.clip(cw.into(), ch.into()) {
-                self.add_damage(area.offset(origin.0, origin.1));
+                let area = w.client_to_screen(area);
+                self.add_damage(area);
             }
         }
+    }
+}
+
+/// A layer as data (a kernel handover, ARCHITECTURE "Desktops across a
+/// handover"): the picture as the program last gave it and where it
+/// shows. Pictures are all a layer is in the kernel: dcomp.dll's visuals
+/// and surfaces are its process's memory, carried with it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedLayer {
+    pub hwnd: u64,
+    pub owner: u64,
+    pub level: Level,
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u32>,
+    pub place: Option<Place>,
+}
+
+impl Level {
+    /// The record's number for it (0 below, 1 above).
+    pub fn number(self) -> u32 {
+        match self {
+            Level::Below => 0,
+            Level::Above => 1,
+        }
+    }
+
+    pub fn from_number(n: u32) -> Option<Level> {
+        match n {
+            0 => Some(Level::Below),
+            1 => Some(Level::Above),
+            _ => None,
+        }
+    }
+}
+
+impl<X: Default> State<X> {
+    /// The layers as data, and the windows' painted pictures under them
+    /// (`base`, by window id): with the blended `client` each window
+    /// carries, what a handover needs to go on blending.
+    pub(super) fn carry_layers(&self) -> Result<CarriedLayers, NotCarried> {
+        let nomem = |_| NotCarried::NoMemory;
+        let mut bases = Vec::new();
+        for w in &self.windows {
+            if let Some(base) = &w.base {
+                bases.try_push((w.id, copy(base)?)).map_err(nomem)?;
+            }
+        }
+        let mut layers = Vec::new();
+        for l in &self.layers {
+            layers
+                .try_push(CarriedLayer {
+                    hwnd: l.hwnd,
+                    owner: l.owner,
+                    level: l.level,
+                    w: l.w,
+                    h: l.h,
+                    pixels: copy(&l.pixels)?,
+                    place: l.place,
+                })
+                .map_err(nomem)?;
+        }
+        Ok(CarriedLayers { bases, layers })
+    }
+
+    /// Takes carried layers after `adopt` took the windows: each window's
+    /// painted picture back under its (already blended) client, each
+    /// layer as it was. STATUS_INVALID_PARAMETER for one that does not
+    /// fit (a picture of another size than its window's client area or
+    /// its own sides, a base for no window); the state is then left
+    /// without layers.
+    pub(super) fn adopt_layers(&mut self, c: CarriedLayers) -> Result<(), NtStatus> {
+        let bad = NtStatus::INVALID_PARAMETER;
+        let mut layers = Vec::new();
+        for l in c.layers {
+            let fits =
+                l.w <= MAX_SIDE && l.h <= MAX_SIDE && l.pixels.len() == l.w as usize * l.h as usize;
+            if !fits {
+                return Err(bad);
+            }
+            let CarriedLayer { hwnd, owner, level, w, h, pixels, place } = l;
+            // A place in a window that is not here shows nowhere (as
+            // `place_layers` keeps it).
+            let place = place.filter(|p| self.windows.iter().any(|w| w.id == p.window));
+            layers
+                .try_push(Layer { hwnd, owner, level, w, h, pixels, place })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        for (id, base) in &c.bases {
+            let Some(w) = self.windows.iter().find(|w| w.id == *id) else { return Err(bad) };
+            if base.len() != w.client.len() {
+                return Err(bad);
+            }
+        }
+        for (id, base) in c.bases {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.base = Some(base);
+            }
+        }
+        self.layers = layers;
+        Ok(())
+    }
+}
+
+/// A desktop's composition layers as data (`State::carry_layers`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CarriedLayers {
+    /// Each layered window's painted picture (`Window::base`), by id.
+    pub bases: Vec<(u32, Vec<u32>)>,
+    pub layers: Vec<CarriedLayer>,
+}
+
+impl CarriedLayers {
+    pub fn is_empty(&self) -> bool {
+        self.bases.is_empty() && self.layers.is_empty()
     }
 }
 
@@ -361,6 +476,45 @@ mod tests {
         assert_eq!(s.layers[0].place, None, "that window is gone");
         s.destroy_owned(2);
         assert!(!s.has_layers());
+    }
+
+    /// Across a handover (`carry`, `adopt`): the next kernel's state
+    /// shows the same blend, goes on blending over what was painted, and
+    /// gives the painting back when the layer goes.
+    #[test]
+    fn layers_come_through_a_handover() {
+        let (mut s, id) = state();
+        give(&mut s, 10, 8, full(10, 8), RED);
+        let clip = Rect { x: 4, y: 3, w: 6, h: 8 };
+        s.place_layers(7, Some(Place { window: id, x: 4, y: 3, clip })).unwrap();
+        let c = s.carry().unwrap();
+        let mut next = State::<()>::new(super::super::tests::NONE);
+        next.adopt(c).unwrap();
+        assert!(next.has_layers());
+        assert_eq!((at(&next, id, 4, 3), at(&next, id, 3, 3)), (0xff_0000, 0xff));
+        // Painting under it shows only beside it.
+        let green = [0x0000_ff00; 40 * 30];
+        next.present(id, full(40, 30), &green, 40).unwrap();
+        assert_eq!((at(&next, id, 4, 3), at(&next, id, 20, 3)), (0xff_0000, 0xff00));
+        next.drop_layers(|hwnd, _, _| hwnd == 7);
+        assert_eq!(at(&next, id, 4, 3), 0xff00);
+        assert!(next.window(id).unwrap().base.is_none() && !next.has_layers());
+    }
+
+    /// A carried painted picture of another size than its window's client
+    /// area, or for no window, is refused.
+    #[test]
+    fn a_carried_picture_must_fit_its_window() {
+        let (mut s, id) = state();
+        give(&mut s, 2, 2, full(2, 2), RED);
+        let place = Place { window: id, x: 0, y: 0, clip: full(40, 30) };
+        s.place_layers(7, Some(place)).unwrap();
+        for bad in [(id, 1), (id + 5, 40 * 30)] {
+            let mut c = s.carry().unwrap();
+            c.layers.bases = alloc::vec![(bad.0, alloc::vec![0; bad.1])];
+            let mut next = State::<()>::new(super::super::tests::NONE);
+            assert_eq!(next.adopt(c), Err(NtStatus::INVALID_PARAMETER));
+        }
     }
 
     #[test]

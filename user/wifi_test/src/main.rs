@@ -44,6 +44,17 @@
 //!   with a wrong pass-phrase (connection_attempt_fail, the PSK
 //!   mismatch), then the right one (connection_complete, success), then
 //!   Disconnect (disconnected).
+//! - `handover` (scenario wifi_handover, `handover=1`): a kernel handover
+//!   under the taskbar's network icon. The program watches wlanapi's ACM
+//!   notifications (its wlanapi thread waits in the kernel for the next
+//!   one, as the agent's does) and asks for a handover until one is made
+//!   (the kernel refuses while the agent is still starting). Afterwards
+//!   the interface is still on gala-wpa2 (the next kernel joined it
+//!   again, telling no one: no notification came), and `gala wifi
+//!   disconnect` reaches the program's session through the wait its
+//!   wlanapi thread makes again (the carried agent's session hears it
+//!   too). gala's own (no Windows run); GalaRequestHandover is gala's
+//!   test-only service.
 //!
 //! Prints `wifi_test: ok` or exits with the number of the failing check.
 
@@ -98,6 +109,7 @@ unsafe extern "system" {
         info: *mut [usize; 3],
     ) -> Bool;
     fn CreateEventW(sa: *mut c_void, manual: Bool, initial: Bool, name: *const u16) -> Handle;
+    fn Sleep(ms: u32);
     fn SetEvent(h: Handle) -> Bool;
 }
 
@@ -687,23 +699,7 @@ fn ui() -> Result<(), u32> {
     let Some(w) = Wlan::open() else {
         return Err(0xff);
     };
-    // SAFETY: plain calls; the callback is ours.
-    unsafe {
-        EVENT.store(
-            CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null()) as usize,
-            Ordering::SeqCst,
-        );
-        let r = WlanRegisterNotification(
-            w.h,
-            SOURCE_ACM,
-            0,
-            Some(on_note),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
-        c.ok(r == 0, r.into())?;
-    }
+    watch(&c, &w)?;
     c.ok(connected_to(&w, b"gala-wpa2"), 1)?;
     // The taskbar is on a desktop that shows: a console program's boot
     // leaves the splash up until a program uses the screen, as this asks
@@ -726,6 +722,130 @@ fn ui() -> Result<(), u32> {
     // SAFETY: our handle.
     unsafe { WlanCloseHandle(w.h, core::ptr::null_mut()) };
     Ok(())
+}
+
+/// Registers `w` for ACM notifications (`on_note`).
+fn watch(c: &Checks, w: &Wlan) -> Result<(), u32> {
+    // SAFETY: plain calls; the callback is ours.
+    unsafe {
+        EVENT.store(
+            CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null()) as usize,
+            Ordering::SeqCst,
+        );
+        let r = WlanRegisterNotification(
+            w.h,
+            SOURCE_ACM,
+            0,
+            Some(on_note),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        c.ok(r == 0, r.into())
+    }
+}
+
+fn handover() -> Result<(), u32> {
+    let c = Checks(core::cell::Cell::new(0));
+    let Some(w) = Wlan::open() else {
+        return Err(0xff);
+    };
+    watch(&c, &w)?;
+    c.ok(connected_to(&w, b"gala-wpa2"), 1)?;
+    c.ok(screen_width() > 0, 2)?;
+    // Asked again after each refusal (the agent starting, a thread in a
+    // call that cannot be made again) until a handover is made: up to 2
+    // minutes.
+    let mut generation = 0;
+    'asked: for _ in 0..24 {
+        c.ok(request_handover() == 0, 3)?;
+        for _ in 0..50 {
+            let (st, g, _) = handover_pause();
+            c.ok(st == 0, st.into())?;
+            if g >= 1 {
+                generation = g;
+                break 'asked;
+            }
+            // SAFETY: a plain call.
+            unsafe { Sleep(100) };
+        }
+    }
+    c.ok(generation >= 1, 4)?;
+    out(b"wifi_test: handed over\r\n");
+    // The connection came across: still gala-wpa2, and nothing was said.
+    c.ok(connected_to(&w, b"gala-wpa2"), 5)?;
+    c.ok(COUNT.load(Ordering::SeqCst) == 0, COUNT.load(Ordering::SeqCst) as u64)?;
+    // The program's session and the agent's both hear of a disconnection.
+    c.run("wifi disconnect", b"", 0, b"disconnected from gala-wpa2")?;
+    c.ok(wait_note(0, ACM_DISCONNECTED, REASON_SUCCESS).is_some(), 6)?;
+    c.ok(connected_to(&w, b""), 7)?;
+    out(b"wifi_test: disconnected after the handover\r\n");
+    // SAFETY: our handle.
+    unsafe { WlanCloseHandle(w.h, core::ptr::null_mut()) };
+    Ok(())
+}
+
+/// GalaRequestHandover (gala's test-only service 0x7f5a).
+fn request_handover() -> u32 {
+    let status: u32;
+    // SAFETY: a system call with no arguments; the registers it may
+    // change are declared.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall",
+            inout("eax") 0x7f5au32 => status,
+            inout("r10") 0usize => _,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        // ARM64: the number in the SVC's immediate, the result in x0.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let x0: u64;
+            core::arch::asm!("svc #0x7f5a", inlateout("x0") 0u64 => x0, clobber_abi("C"));
+            status = x0 as u32;
+        }
+    };
+    status
+}
+
+/// GalaHandoverPause (gala's test-only service 0x7f5b): (status, the
+/// kernel's generation, how long the last handover stopped the programs).
+fn handover_pause() -> (u32, u64, u64) {
+    let mut info = [0u64; 2];
+    let status: u32;
+    // SAFETY: a system call writing 16 bytes to `info`; the registers it
+    // may change are declared.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall",
+            inout("eax") 0x7f5bu32 => status,
+            inout("r10") info.as_mut_ptr() => _,
+            lateout("rcx") _,
+            lateout("rdx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        {
+            let x0: u64;
+            core::arch::asm!(
+                "svc #0x7f5b",
+                inlateout("x0") info.as_mut_ptr() as u64 => x0,
+                clobber_abi("C"),
+            );
+            status = x0 as u32;
+        }
+    };
+    (status, info[0], info[1])
 }
 
 /// The mode: the command line's last word.
@@ -788,6 +908,8 @@ pub extern "C" fn mainCRTStartup() -> ! {
         none()
     } else if mode.starts_with(b"ui\0") {
         ui()
+    } else if mode.starts_with(b"handover") {
+        handover()
     } else if mode.starts_with(b"trial\0") {
         trial()
     } else {

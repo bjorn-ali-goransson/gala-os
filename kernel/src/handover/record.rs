@@ -155,11 +155,23 @@ pub mod tag {
     /// (nt::mitigation). REQUIRED, written only when one has: a reader
     /// that skipped it would let a program do what it gave up.
     pub const POLICIES: u32 = 41;
+    // The registry (ROADMAP R9 "Next" 1 and 2; `handover::registry` has
+    // their formats). REQUIRED, written only when there is such state.
+    /// What the next kernel's boot would not make again of the registry:
+    /// the volatile keys, and without a change log (`persist`) every key
+    /// made or changed since boot and the boot keys deleted.
+    pub const REGISTRY: u32 = 42;
+    /// The key objects programs hold (by their keys' full names), with
+    /// their change notifications and the requests waiting on them.
+    pub const REGISTRY_KEYS: u32 = 43;
+    /// The window stations' clipboards anyone used, by their stations'
+    /// names (`handover::clipboard`).
+    pub const CLIPBOARDS: u32 = 44;
     // Desktops (ROADMAP R9 "Next" 2, RS B5; `handover::desktop` has their
     // formats). REQUIRED, written only when a session has a desktop with
     // windows, a window station or desktop object is carried, or a
-    // process is connected to one. 42 to 47 are left to the release
-    // sections next to RELEASE.
+    // process is connected to one. 45 to 47 are taken below (ASSIST,
+    // LAYERS, SCANOUT).
     /// Each session's window state: the window registry, the WinEvent
     /// hooks, the window state shasha shows (windows and their last
     /// pixels, input for programs) and its shell's own.
@@ -171,6 +183,55 @@ pub mod tag {
     /// Console sessions (conhost's: output not taken, keys, the line
     /// being typed, modes, the processes in each).
     pub const CONSOLE_SESSIONS: u32 = 51;
+    /// A sleep's (ARCHITECTURE "Sleep (S3)"): the waking stub's page
+    /// below 1 MiB, the PCI functions' headers and the display's mode as
+    /// they were, which the woken kernel restores. REQUIRED, written only
+    /// for a sleep: a reader that skipped it would find the devices as
+    /// the wake left them.
+    pub const SLEEP: u32 = 52;
+    // What shows a desktop beside its windows (ROADMAP R9 "Next" 2):
+    /// Remote assistance under way (the helper, the frame's size;
+    /// `handover::assist`). REQUIRED, written only when one is.
+    pub const ASSIST: u32 = 45;
+    /// The windows' composition layers (DirectComposition's pictures and
+    /// where they show) and the painted pictures under them, per session
+    /// (`handover::desktop`). REQUIRED, written only when a window has
+    /// one.
+    pub const LAYERS: u32 = 46;
+    /// A virtio-gpu left running, showing the last picture, and the
+    /// memory it was given (`handover::scanout`). REQUIRED, written only
+    /// when the device is left running.
+    pub const SCANOUT: u32 = 47;
+    /// The wireless interfaces' sessions (wlanapi's handles), the
+    /// connection and each desktop's network icon with its agent
+    /// (`handover::wifi`). REQUIRED, written only when the device was
+    /// opened or a desktop has an agent.
+    pub const WIFI: u32 = 53;
+    // The Linux processes' own state (ROADMAP LX "Next" 8;
+    // `handover::linux` has their formats). REQUIRED, written only when a
+    // Linux process is carried, each only when there is such state: a
+    // reader that skipped one would lose what the programs hold.
+    /// Per Linux process: its ids, parent and children (zombies' statuses
+    /// too), session and group, break, cwd, root and program, umask,
+    /// limits, ITIMER_REAL, signal actions and pending signals, its
+    /// threads' signal state, thread pointers and alternate stacks, and
+    /// its fd table (fd, description, close-on-exec).
+    pub const LX_PROCESSES: u32 = 54;
+    /// The open file descriptions the fds and the messages in flight name
+    /// (status flags, offsets, what each is a view of).
+    pub const LX_FILES: u32 = 55;
+    /// Pipes: their size, the bytes in them and their change counts.
+    pub const LX_PIPES: u32 = 56;
+    /// memfds: name, mode, seals and contents.
+    pub const LX_MEMFDS: u32 = 57;
+    /// AF_UNIX sockets (`crate::unix`): kind, name, peer, credentials, a
+    /// listener's backlog and waiting connections.
+    pub const LX_SOCKETS: u32 = 58;
+    /// AF_UNIX connections: both directions' queued bytes and messages
+    /// with the descriptions they pass (SCM_RIGHTS), shutdowns, counts.
+    pub const LX_CONNECTIONS: u32 = 59;
+    /// epoll instances and their interest lists.
+    pub const LX_EPOLLS: u32 = 60;
 }
 
 /// What a kept physical range is (KEPT section).

@@ -69,6 +69,8 @@ pub struct Scene {
     pub run: Run,
 }
 
+/// How long the fort stays that opens it, in milliseconds.
+pub const OPENING: u32 = 2500;
 /// How long a caption stays, in milliseconds.
 pub const CAPTION: u32 = 5000;
 /// A program for which nobody types this long, script or person, ends (ms).

@@ -192,12 +192,15 @@ fn free_run(start: Frame, pages: u64) {
 
 /// Loads `image` into fresh frames, makes the scaffold (trampoline, the
 /// parked CPUs' entries for `lapic_ids` (index = CPU index), page tables
-/// mapping the image, the HHDM of `regions` and the trampoline) and maps
-/// the trampoline in the running kernel's tables.
+/// mapping the image, the HHDM of `regions`, the trampoline, and
+/// `wake_page` at its own address: a sleep's waking stub, which switches
+/// to these tables) and maps the trampoline in the running kernel's
+/// tables.
 pub fn prepare(
     image: &KernelImage<'_>,
     regions: impl Iterator<Item = MemoryRegion>,
     lapic_ids: &[u32],
+    wake_page: Option<u64>,
 ) -> Result<Prepared, HandoverError> {
     let hhdm = crate::mm::hhdm_offset();
     if lapic_ids.len() as u64 * MP_INFO_SIZE > PAGE_SIZE {
@@ -272,6 +275,9 @@ pub fn prepare(
         paging::map_hhdm(&mut mapper, hhdm, regions, &mut alloc)?;
         mapper.map_range(image.base, image_phys, image.span, rwx, &mut alloc)?;
         mapper.map_range(area_phys, area_phys, PAGE_SIZE, rwx, &mut alloc)?;
+        if let Some(page) = wake_page {
+            mapper.map_range(page, page, PAGE_SIZE, rwx, &mut alloc)?;
+        }
         Ok(mapper.root().start())
     })();
     let root = built.map_err(fail)?;
@@ -467,7 +473,67 @@ fn enter_park_gate() -> bool {
 /// not all began to, they are lost to this kernel: it panics (they are
 /// spinning in the trampoline with the new tables; nothing can go on).
 pub fn quiesce_and_jump(p: &Prepared, record_phys: u64, others: &[(u32, u32)]) -> HandoverError {
-    let (jump, park, _, parked_count, _) = tramp_offsets();
+    if let Err(e) = quiesce(p, others) {
+        return e;
+    }
+    jump(p, record_phys)
+}
+
+/// A sleep's point of no return (ARCHITECTURE "Sleep (S3)"): as
+/// `quiesce_and_jump` up to the devices stopped, then every PCI function's
+/// bus mastering off (no device writes memory from here, whichever driver
+/// had it), the waking stub written in `wake` to go to the new kernel with
+/// `record_phys`, the caches written back, and `enter` (ACPI's SLP_EN,
+/// given the waking vector) called. After a wake the firmware runs the
+/// stub, and this kernel is never returned to. If `enter` returns (the
+/// machine did not sleep: a refusal of the registers, or still running
+/// `enter`'s wait after SLP_EN), the new kernel is entered directly, as a
+/// plain handover: it finds the stub never ran. Returns only as
+/// `quiesce_and_jump` does, before anything was stopped.
+pub fn quiesce_and_sleep(
+    p: &Prepared,
+    record_phys: u64,
+    others: &[(u32, u32)],
+    wake: super::sleep::WakePages,
+    enter: impl FnOnce(u32, &dyn Fn(&super::sleep::StubState)) -> &'static str,
+) -> HandoverError {
+    if let Err(e) = quiesce(p, others) {
+        return e;
+    }
+    let stopped = crate::arch::pci::stop_bus_mastering();
+    let (jump_at, _, _, _, _) = tramp_offsets();
+    let target = super::sleep::WakeTarget {
+        root: p.root,
+        jump: p.area.0 + jump_at,
+        entry: p.entry,
+        stack_top: p.stack_top,
+        record: record_phys,
+        hhdm: p.hhdm,
+        magic: HANDOVER_MAGIC,
+    };
+    let why = match super::sleep::prepare_stub(p.hhdm, wake, &target) {
+        Some(vector) => {
+            crate::info!(
+                "acpi: S3: waking stub at {vector:#x} (its tables at {:#x}); bus mastering off on \
+                 {stopped} PCI function(s); the caches written back",
+                wake.0[1]
+            );
+            let note = |s: &super::sleep::StubState| {
+                super::sleep::note_sleep(p.hhdm, wake, s);
+                super::sleep::flush_caches();
+            };
+            enter(vector, &note)
+        }
+        None => "the waking stub does not fit its page below 1 MiB",
+    };
+    crate::warn!("acpi: S3: the machine did not sleep: {why}; the new kernel is entered directly");
+    jump(p, record_phys)
+}
+
+/// Parks the other CPUs and stops the devices (see `quiesce_and_jump`):
+/// Err only while nothing is lost (none began to park).
+fn quiesce(p: &Prepared, others: &[(u32, u32)]) -> Result<(), HandoverError> {
+    let (_, park, _, parked_count, _) = tramp_offsets();
     let tramp = p.area.0;
     cpu::disable_interrupts();
     apic::stop_timer();
@@ -511,7 +577,7 @@ pub fn quiesce_and_jump(p: &Prepared, record_phys: u64, others: &[(u32, u32)]) -
                      handover is abandoned and this kernel goes on",
                     PARK_WAIT_NS / 1_000_000
                 );
-                return HandoverError::NotParked(parked, wanted);
+                return Err(HandoverError::NotParked(parked, wanted));
             }
             if committed != u64::from(wanted) {
                 panic!(
@@ -533,6 +599,14 @@ pub fn quiesce_and_jump(p: &Prepared, record_phys: u64, others: &[(u32, u32)]) -
     crate::disk::quiesce();
     // The IOMMUs off: the next kernel reuses their tables' memory.
     crate::iommu::shutdown();
+    Ok(())
+}
+
+/// Enters the new kernel (interrupts off, the other CPUs parked, the
+/// devices stopped).
+fn jump(p: &Prepared, record_phys: u64) -> ! {
+    let (jump, _, _, _, _) = tramp_offsets();
+    let tramp = p.area.0;
     let kernel_root = paging::kernel_root();
     // SAFETY: interrupts are off, every other CPU is parked, and the
     // devices are reset: nothing uses this kernel's memory any more. The

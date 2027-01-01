@@ -5,14 +5,18 @@
 //! `Backend`; this is the part they share: the registers a driver starts it
 //! with, and the queues it then takes requests from.
 //!
-//! No interrupts yet: the drivers look at the used ring themselves.
+//! A device interrupts through MSI-X (PCI 3.0, 6.8.2; virtio 4.1.5.1): the
+//! driver gives a queue an entry of the table in the registers, and the
+//! device sends that entry's message when it gave something back, unless
+//! the queue asks for none (`Queue::signal`). A driver that turns MSI-X
+//! not on looks at the used ring itself; there is no INTx.
 
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::memory::Ram;
 use crate::output::say;
-use crate::pci::{Device, Identity};
+use crate::pci::{Device, Identity, Interrupts, MSIX, MSIX_MASKED, MSIX_ON};
 
 const VENDOR: u16 = 0x1af4;
 /// A modern device's PCI device id: this plus its virtio device type.
@@ -31,7 +35,16 @@ const COMMON_LEN: u64 = 0x40;
 const ISR: u64 = 0x100;
 const CONFIG: u64 = 0x1000;
 const NOTIFY: u64 = 0x2000;
+/// The MSI-X table, and its pending bits.
+const TABLE: u64 = 0x3000;
+const PENDING: u64 = 0x3800;
 const REGISTERS: u64 = 0x4000;
+/// The table's entries (one for each queue of the devices there are), and
+/// an entry's length.
+const ENTRIES: u16 = 2;
+const ENTRY: u64 = 16;
+/// What a queue without an entry has in its place (4.1.4.3).
+const NO_ENTRY: u16 = u16::MAX;
 /// Queue n's notify address: this times n past `NOTIFY`.
 const NOTIFY_STEP: u32 = 4;
 
@@ -75,6 +88,53 @@ struct Setup {
     parts: [u64; 3],
 }
 
+/// A device's MSI-X, which its queues signal through.
+struct Msix {
+    registers: Arc<Ram>,
+    interrupts: Arc<Interrupts>,
+    state: Mutex<Signals>,
+}
+
+#[derive(Default)]
+struct Signals {
+    /// The capability's message control.
+    control: u16,
+    /// The entry of each queue.
+    queues: Vec<u16>,
+    /// The entries that have a message to send, but are masked.
+    pending: u8,
+}
+
+impl Msix {
+    fn lock(&self) -> MutexGuard<'_, Signals> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue `index` has something for the driver.
+    fn signal(&self, index: usize) {
+        let mut s = self.lock();
+        let entry = s.queues.get(index).copied().unwrap_or(NO_ENTRY);
+        if s.control & MSIX_ON != 0 && entry < ENTRIES {
+            s.pending |= 1 << entry;
+            self.send(&mut s);
+        }
+    }
+
+    /// Sends the messages that wait and are not masked.
+    fn send(&self, s: &mut Signals) {
+        for entry in 0..ENTRIES {
+            let at = TABLE + ENTRY * u64::from(entry);
+            let word = |i: u64| self.registers.read_u64(at + i).unwrap_or(0);
+            let masked = s.control & MSIX_MASKED != 0 || word(8) >> 32 & 1 != 0;
+            if s.pending & 1 << entry != 0 && s.control & MSIX_ON != 0 && !masked {
+                s.pending &= !(1 << entry);
+                self.interrupts.send(word(0), word(8) as u32);
+            }
+        }
+        let _ = self.registers.write(PENDING, &[s.pending]);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Which half of the features is shown, and which one is written.
@@ -90,17 +150,30 @@ pub struct Virtio {
     ram: Arc<Ram>,
     backend: Arc<dyn Backend>,
     offered: u64,
-    registers: Ram,
+    registers: Arc<Ram>,
+    msix: Arc<Msix>,
     state: Mutex<State>,
 }
 
 impl Virtio {
     /// `backend` as a PCI device that reaches the guest's memory `ram`;
     /// `registers` is where the guest reads its registers (`registers_len`
-    /// bytes, zeroed).
-    pub fn new(ram: Arc<Ram>, backend: Arc<dyn Backend>, registers: Ram) -> Virtio {
+    /// bytes, zeroed), and `interrupts` where it sends its own.
+    pub fn new(
+        ram: Arc<Ram>,
+        backend: Arc<dyn Backend>,
+        registers: Ram,
+        interrupts: Arc<Interrupts>,
+    ) -> Virtio {
         let offered = backend.features() | VERSION_1;
-        let device = Virtio { ram, backend, offered, registers, state: Mutex::default() };
+        let registers = Arc::new(registers);
+        // Every entry starts masked (6.8.2.9).
+        for entry in 0..ENTRIES {
+            let _ = registers.write(TABLE + ENTRY * u64::from(entry) + 12, &[1]);
+        }
+        let msix = Msix { registers: registers.clone(), interrupts, state: Mutex::default() };
+        let msix = Arc::new(msix);
+        let device = Virtio { ram, backend, offered, registers, msix, state: Mutex::default() };
         device.reset(&mut device.lock());
         let _ = device.registers.write(CONFIG, &device.backend.config());
         device
@@ -118,6 +191,7 @@ impl Virtio {
     fn reset(&self, state: &mut State) {
         let queue = Setup { size: QUEUE_SIZE, ..Setup::default() };
         *state = State { queues: vec![queue; self.backend.queues()], ..State::default() };
+        self.msix.lock().queues = vec![NO_ENTRY; self.backend.queues()];
         self.show(state);
     }
 
@@ -141,8 +215,9 @@ impl Virtio {
         r.extend([s.status, 0]);
         r.extend(s.selected.to_le_bytes());
         r.extend(shown.size.to_le_bytes());
-        // queue_msix_vector: none.
-        r.extend(u16::MAX.to_le_bytes());
+        // queue_msix_vector.
+        let entry = self.msix.lock().queues.get(usize::from(s.selected)).copied();
+        r.extend(entry.unwrap_or(NO_ENTRY).to_le_bytes());
         r.extend(u16::from(shown.enabled).to_le_bytes());
         // queue_notify_off.
         r.extend(s.selected.to_le_bytes());
@@ -171,6 +246,11 @@ impl Virtio {
                 let Some(q) = s.queues.get_mut(selected) else { return };
                 match offset {
                     0x18 => q.size = value as u16,
+                    // An entry there is not: refused by reading back none.
+                    0x1a => {
+                        let entry = Some(value as u16).filter(|&e| e < ENTRIES);
+                        self.msix.lock().queues[selected] = entry.unwrap_or(NO_ENTRY);
+                    }
                     0x1c => q.enabled = value & 1 != 0,
                     // A part's address, whole or a half of it.
                     0x20..0x38 => {
@@ -211,7 +291,9 @@ impl Virtio {
             s.status &= !FEATURES_OK;
         }
         if set & DRIVER_OK != 0 {
-            let queues = s.queues.iter().map(|q| Queue::new(&self.ram, q)).collect();
+            let signal = |index| Some((self.msix.clone(), index));
+            let queues = s.queues.iter().enumerate();
+            let queues = queues.map(|(i, q)| Queue::new(&self.ram, q, signal(i))).collect();
             self.backend.start(s.accepted, queues);
         }
     }
@@ -247,11 +329,18 @@ impl Device for Virtio {
             c
         };
         let notify_len = u64::from(NOTIFY_STEP) * self.backend.queues() as u64;
+        // The table's size less one, then where it and the pending bits
+        // are, both in BAR 0.
+        let mut msix = vec![MSIX, 0];
+        msix.extend((ENTRIES - 1).to_le_bytes());
+        msix.extend((TABLE as u32).to_le_bytes());
+        msix.extend((PENDING as u32).to_le_bytes());
         vec![
             capability(1, COMMON, COMMON_LEN, &[]),
             capability(2, NOTIFY, notify_len, &NOTIFY_STEP.to_le_bytes()),
             capability(3, ISR, 1, &[]),
             capability(4, CONFIG, self.backend.config().len() as u64, &[]),
+            msix,
         ]
     }
 
@@ -260,11 +349,22 @@ impl Device for Virtio {
     }
 
     fn write(&self, offset: u64, data: &[u8]) {
-        if (NOTIFY..REGISTERS).contains(&offset) {
+        if (NOTIFY..TABLE).contains(&offset) {
             self.backend.notified(((offset - NOTIFY) / u64::from(NOTIFY_STEP)) as usize);
         } else if offset < COMMON + COMMON_LEN && data.len() <= 8 {
             self.common(offset, data);
+        } else if (TABLE..TABLE + ENTRY * u64::from(ENTRIES)).contains(&offset) && data.len() <= 8 {
+            // The lock first: a message is not read while it is written.
+            let mut s = self.msix.lock();
+            let _ = self.registers.write(offset, data);
+            self.msix.send(&mut s);
         }
+    }
+
+    fn msix_control(&self, control: u16) {
+        let mut s = self.msix.lock();
+        s.control = control;
+        self.msix.send(&mut s);
     }
 }
 
@@ -273,6 +373,8 @@ const NEXT: u16 = 1;
 const DEVICE_WRITES: u16 = 2;
 /// The used ring's flag that says the driver need not notify (2.7.8).
 const NO_NOTIFY: u16 = 1;
+/// The available ring's that says the device need not interrupt (2.7.7).
+const NO_INTERRUPT: u16 = 1;
 
 /// A split virtqueue (2.7), the device's side of it.
 pub struct Queue {
@@ -284,6 +386,8 @@ pub struct Queue {
     /// How many chains have been taken, and given back.
     taken: u16,
     returned: u16,
+    /// The device's MSI-X, and which of its queues this is.
+    signal: Option<(Arc<Msix>, usize)>,
 }
 
 /// A piece of the guest's memory: where, and how long.
@@ -300,14 +404,28 @@ pub struct Chain {
 
 impl Queue {
     /// None: the driver did not turn it on, or describes none that can be.
-    fn new(ram: &Arc<Ram>, setup: &Setup) -> Option<Queue> {
+    fn new(ram: &Arc<Ram>, setup: &Setup, signal: Option<(Arc<Msix>, usize)>) -> Option<Queue> {
         let fine = setup.size.is_power_of_two() && setup.size <= QUEUE_SIZE;
         if !setup.enabled || !fine {
             return None;
         }
         let [descriptors, available, used] = setup.parts;
         let size = setup.size;
-        Some(Queue { ram: ram.clone(), size, descriptors, available, used, taken: 0, returned: 0 })
+        let ram = ram.clone();
+        Some(Queue { ram, size, descriptors, available, used, taken: 0, returned: 0, signal })
+    }
+
+    /// Interrupts the driver, unless it asks not to be: once for all that
+    /// was given back.
+    pub fn signal(&self) {
+        // The index given back before the driver's flag: it looks at the
+        // two in the other order.
+        fence(Ordering::SeqCst);
+        if let Some((msix, index)) = &self.signal
+            && self.half(self.available) & NO_INTERRUPT == 0
+        {
+            msix.signal(*index);
+        }
     }
 
     /// The guest's memory, which the pieces of a chain are in.
@@ -431,7 +549,7 @@ pub mod tests {
         /// The device's side.
         pub fn device(&self) -> Queue {
             let setup = Setup { size: self.size, enabled: true, parts: self.parts() };
-            Queue::new(&self.ram, &setup).unwrap()
+            Queue::new(&self.ram, &setup, None).unwrap()
         }
 
         /// Posts a chain of `pieces` (each: does the device write it) from
@@ -518,9 +636,9 @@ pub mod tests {
         ram.write(0x4000 + 16 + 12, &[NEXT as u8, 0, 0, 0]).unwrap();
         assert_eq!(queue.take().unwrap().reads.len(), 4);
         let nowhere = Setup { size: 4, enabled: true, parts: [1 << 40; 3] };
-        assert_eq!(Queue::new(&ram, &nowhere).unwrap().take(), None);
+        assert_eq!(Queue::new(&ram, &nowhere, None).unwrap().take(), None);
         for size in [0, 3, 512] {
-            assert!(Queue::new(&ram, &Setup { size, ..nowhere }).is_none(), "{size}");
+            assert!(Queue::new(&ram, &Setup { size, ..nowhere }, None).is_none(), "{size}");
         }
     }
 
@@ -538,6 +656,7 @@ pub mod tests {
     #[derive(Default)]
     struct Told {
         started: Option<(u64, Vec<bool>)>,
+        queues: Vec<Option<Queue>>,
         notified: Vec<usize>,
         stops: u32,
     }
@@ -563,7 +682,8 @@ pub mod tests {
         }
         fn start(&self, features: u64, queues: Vec<Option<Queue>>) {
             let on = queues.iter().map(Option::is_some).collect();
-            self.0.lock().unwrap().started = Some((features, on));
+            let mut told = self.0.lock().unwrap();
+            (told.started, told.queues) = (Some((features, on)), queues);
         }
         fn notified(&self, index: usize) {
             self.0.lock().unwrap().notified.push(index);
@@ -578,8 +698,9 @@ pub mod tests {
     fn a_driver_starts_the_device() {
         let ram = Arc::new(Ram::zeroed(1 << 20));
         let probe = Arc::new(Probe::default());
-        let device = Virtio::new(ram, probe.clone(), Ram::zeroed(Virtio::registers_len()));
-        let pci = Pci::new(vec![Arc::new(device)]);
+        let registers = Ram::zeroed(Virtio::registers_len());
+        let device = Virtio::new(ram, probe.clone(), registers, Arc::default());
+        let pci = Pci::new(vec![Arc::new(device)], Arc::default());
         let (bar, registers) = pci.registers().next().unwrap();
         let read = |at: u64| registers.read_u64(at).unwrap() as u32;
         let write = |at: u64, data: &[u8]| assert!(pci.write(bar + at, data));
@@ -625,17 +746,109 @@ pub mod tests {
         assert_eq!((read(0x14) as u8, read(0x16) as u16, read(0x18) as u16), (0, 0, 256));
     }
 
+    /// A queue's message is sent when the driver wants it, waits while its
+    /// entry is masked, and is lost without a machine.
+    #[test]
+    fn a_queue_interrupts_through_its_entry() {
+        let ram = Arc::new(Ram::zeroed(1 << 20));
+        let probe = Arc::new(Probe::default());
+        let registers = Ram::zeroed(Virtio::registers_len());
+        let interrupts = Arc::new(Interrupts::default());
+        let device = Virtio::new(ram.clone(), probe.clone(), registers, interrupts.clone());
+        let pci = Pci::new(vec![Arc::new(device)], interrupts);
+        let (bar, registers) = pci.registers().next().unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let to = sent.clone();
+        let machine = pci.interrupts().connect(Box::new(move |address, data| {
+            to.lock().unwrap().push((address, data));
+        }));
+        let write = |at: u64, data: &[u8]| assert!(pci.write(bar + at, data));
+        let control = |on: u8| {
+            // The last capability: found as a driver finds it.
+            let read = |at: usize| {
+                let mut b = [0; 1];
+                pci.config_read(1 << 31 | 1 << 11 | (at & 0xfc) as u32, at & 3, &mut b);
+                usize::from(b[0])
+            };
+            let mut at = read(0x34);
+            while read(at) != 0x11 {
+                at = read(at + 1);
+            }
+            pci.config_write(1 << 31 | 1 << 11 | (at & 0xfc) as u32, 3, &[on]);
+            assert_eq!(read(at + 3), usize::from(on));
+        };
+        // Every entry is masked from the start; both queues have none.
+        assert_eq!(registers.read_u64(TABLE + 8).unwrap() >> 32, 1);
+        assert_eq!(registers.read_u64(0x18).unwrap() >> 16 & 0xffff, 0xffff);
+        control(0x80);
+        write(TABLE + 16, &0xfee0_1000u64.to_le_bytes());
+        write(TABLE + 24, &0x51u32.to_le_bytes());
+        write(0x16, &1u16.to_le_bytes());
+        write(0x1a, &2u16.to_le_bytes());
+        assert_eq!(registers.read_u64(0x18).unwrap() >> 16 & 0xffff, 0xffff, "no third entry");
+        write(0x1a, &1u16.to_le_bytes());
+        assert_eq!(registers.read_u64(0x18).unwrap() >> 16 & 0xffff, 1);
+        let driver = Driver::new(&ram, 0x4000, 4);
+        write(0x18, &4u16.to_le_bytes());
+        for (i, part) in driver.parts().into_iter().enumerate() {
+            write(0x20 + 8 * i as u64, &part.to_le_bytes());
+        }
+        write(0x1c, &1u16.to_le_bytes());
+        write(0x08, &1u32.to_le_bytes());
+        write(0x0c, &1u32.to_le_bytes());
+        write(0x14, &[11]);
+        write(0x14, &[15]);
+        let signal = || probe.0.lock().unwrap().queues[1].as_ref().unwrap().signal();
+        let pending = || registers.read_u64(PENDING).unwrap();
+        // Masked: it waits, once however often, until the entry is not.
+        signal();
+        signal();
+        assert_eq!((sent.lock().unwrap().len(), pending()), (0, 2));
+        write(TABLE + 28, &0u32.to_le_bytes());
+        assert_eq!((sent.lock().unwrap().clone(), pending()), (vec![(0xfee0_1000, 0x51)], 0));
+        signal();
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        // All masked at once, then MSI-X off.
+        control(0xc0);
+        signal();
+        assert_eq!((sent.lock().unwrap().len(), pending()), (2, 2));
+        control(0x80);
+        assert_eq!((sent.lock().unwrap().len(), pending()), (3, 0));
+        control(0);
+        signal();
+        control(0x80);
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        // The driver asks for none; then again.
+        ram.write(driver.parts()[1], &[1, 0]).unwrap();
+        signal();
+        ram.write(driver.parts()[1], &[0, 0]).unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        signal();
+        assert_eq!(sent.lock().unwrap().len(), 4);
+        drop(machine);
+        signal();
+        assert_eq!(sent.lock().unwrap().len(), 4);
+        // Reset: the queue's entry is gone.
+        write(0x14, &[0]);
+        write(0x16, &1u16.to_le_bytes());
+        assert_eq!(registers.read_u64(0x18).unwrap() >> 16 & 0xffff, 0xffff);
+    }
+
     /// The structures' capabilities as the kernel looks for them: vendor
     /// capabilities with type, BAR 0, offset, length, and the multiplier.
     #[test]
     fn the_capabilities_say_where_the_structures_are() {
         let probe = Arc::new(Probe::default());
         let ram = Arc::new(Ram::zeroed(1 << 20));
-        let device = Virtio::new(ram, probe, Ram::zeroed(Virtio::registers_len()));
+        let registers = Ram::zeroed(Virtio::registers_len());
+        let device = Virtio::new(ram, probe, registers, Arc::default());
         let id = device.identity();
         assert_eq!((id.vendor, id.device, id.subsystem), (0x1af4, 0x1042, 0x42));
-        let found: Vec<_> = device
-            .capabilities()
+        let capabilities = device.capabilities();
+        let (msix, structures) = capabilities.split_last().unwrap();
+        // Two entries, the table and the pending bits in BAR 0.
+        assert_eq!(msix[..], [0x11, 0, 1, 0, 0, 0x30, 0, 0, 0, 0x38, 0, 0]);
+        let found: Vec<_> = structures
             .iter()
             .map(|c| {
                 let word = |i: usize| u32::from_le_bytes(c[i..i + 4].try_into().unwrap());

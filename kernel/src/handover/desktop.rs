@@ -4,7 +4,7 @@
 //! each process's connection to them. Plain data, host-tested; `carry`
 //! fills them from the running kernel and gives them back to the next.
 //!
-//! All three sections are REQUIRED and written only when there is such
+//! All four sections are REQUIRED and written only when there is such
 //! state (`version::present`): a record without a desktop still goes to
 //! a kernel that predates them.
 //!
@@ -34,10 +34,26 @@
 //!   version 2 (`handover_next` only): the handovers the desktop came
 //!                 through (u32), marked must-understand to stand in for
 //!                 such a change
+//! LAYERS         an entry per session whose windows have composition
+//!                 layers: session u32, the count of painted pictures
+//!                 (u32) and an entry each (window id u32, its painted
+//!                 pixels: the client area as the program drew it, under
+//!                 the layers; DESKTOPS' client is the blended one), the
+//!                 count of layers (u32) and an entry each: HWND u64,
+//!                 owner pid u64, level u32 (0 below the children, 1
+//!                 above), width u32, height u32, placed u32 (0: shows
+//!                 nowhere) and, placed, the top-level window's id u32,
+//!                 x, y (i64 as u64) and the clip (x, y, w, h, i64 as
+//!                 u64), then the pixels (premultiplied 0xAARRGGBB)
 //! WINDOW_STATIONS an entry per station or desktop object: id, session,
 //!                 station name, desktop name (empty: a station), 0 or 1
 //!                 and the owner's SID (68 bytes: a logon session's
-//!                 station, made for that user if the next kernel has not)
+//!                 station, made for that user if the next kernel has not);
+//!                 since version 2, flags (MADE_STATION, MADE_DESKTOP: a
+//!                 program's, made again by name) and the desktop's heap
+//!                 size (KB). Version 1 reads them as 0 (the system's:
+//!                 a writer of version 1 carried no program's); an entry
+//!                 with a flag needs a version-2 reader (`must_read`)
 //! WINSTA_CONNECTIONS an entry per process: pid, how its station was
 //!                 chosen (origin, its parent's pid), what it asked for,
 //!                 the inherited station's id and its handle's access,
@@ -332,6 +348,10 @@ fn write_shell<O>(
         w.blob(&u32s_as_bytes(&win.icon)?)?;
         w.blob(&u32s_as_bytes(&win.small_icon)?)?;
         w.blob(&u32s_as_bytes(&win.client)?)?;
+        // After the rest: a kernel from before ignores them.
+        w.u32(win.dpi)?;
+        w.u32(win.lw)?;
+        w.u32(win.lh)?;
         w.end_entry(e)?;
     }
     w.table(st.input.len() as u32, INPUT_STRIDE)?;
@@ -376,7 +396,10 @@ fn write_shell<O>(
     w.u32(fu)?;
     w.u32(s.presenter.0)?;
     w.u32(s.presenter.1)?;
-    w.u32(s.presenter.2)
+    w.u32(s.presenter.2)?;
+    // After the rest: a kernel from before ignores it (its reader then
+    // sleeps until its own timer, as with no event given).
+    w.u32(s.damage_listener.as_ref().map_or(0, id))
 }
 
 /// Reads DESKTOPS (object ids as they are): STATUS_INVALID_PARAMETER for
@@ -552,13 +575,16 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
         let icon = bytes_as_u32s(w.blob()).map_err(nomem)?;
         let small_icon = bytes_as_u32s(w.blob()).map_err(nomem)?;
         let client = bytes_as_u32s(w.blob()).map_err(nomem)?;
+        // Written after the rest (0: a kernel from before, unstretched).
+        let (dpi, lw, lh) = (w.u32(), w.u32(), w.u32());
+        let (lw, lh) = if lw == 0 && lh == 0 { (ww, wh) } else { (lw, lh) };
         let (cw, ch) = {
             let (b, top) = if bits & 0x30 != 0 {
                 (0, 0)
             } else {
                 (winstate::BORDER, winstate::BORDER + winstate::CAPTION)
             };
-            winstate::client_dims(ww, wh, b, top)
+            winstate::client_dims(lw, lh, b, top)
         };
         // A client area of another size than its pixels is damage (the
         // compositor reads it by its size).
@@ -587,6 +613,9 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
                 unsnapped: (bits & 0x80 != 0).then_some(unsnapped),
                 look,
                 text_focus: bits & 0x40 != 0,
+                dpi,
+                lw,
+                lh,
             })
             .map_err(nomem)?;
     }
@@ -642,6 +671,8 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
     let focused = e.u32() != 0;
     let focus = (e.u64(), e.u32());
     let presenter = (e.u32(), e.u32(), e.u32());
+    // Written after the rest (0: none, or a kernel from before).
+    let listener = e.u32();
     Ok(CarriedShell {
         state: winstate::Carried {
             windows,
@@ -658,13 +689,134 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
             waiting,
             kiosk,
             swallowed,
+            // LAYERS' (`read_layers`).
+            layers: Default::default(),
         },
         pointer,
         recent,
         tray,
         tray_focus: focused.then_some(focus),
         presenter,
+        damage_listener: (listener != 0).then_some(listener),
     })
+}
+
+/// Whether any session's windows have composition layers (LAYERS is
+/// written only then).
+pub fn any_layers<O>(d: &Desktops<O>) -> bool {
+    d.desks.iter().any(|k| k.shell.as_ref().is_some_and(|s| !s.state.layers.is_empty()))
+}
+
+/// Writes LAYERS for the sessions whose windows have layers (the caller
+/// opened the section).
+pub fn write_layers<O>(w: &mut Writer, d: &Desktops<O>) -> Result<(), AllocError> {
+    for desk in &d.desks {
+        let Some(s) = &desk.shell else { continue };
+        let l = &s.state.layers;
+        if l.is_empty() {
+            continue;
+        }
+        let e = w.begin_entry()?;
+        w.u32(desk.session)?;
+        w.u32(l.bases.len() as u32)?;
+        for (id, base) in &l.bases {
+            let b = w.begin_entry()?;
+            w.u32(*id)?;
+            w.blob(&u32s_as_bytes(base)?)?;
+            w.end_entry(b)?;
+        }
+        w.u32(l.layers.len() as u32)?;
+        for layer in &l.layers {
+            let b = w.begin_entry()?;
+            w.u64(layer.hwnd)?;
+            w.u64(layer.owner)?;
+            w.u32(layer.level.number())?;
+            w.u32(layer.w)?;
+            w.u32(layer.h)?;
+            match layer.place {
+                None => w.u32(0)?,
+                Some(p) => {
+                    w.u32(1)?;
+                    w.u32(p.window)?;
+                    for v in [p.x, p.y, p.clip.x, p.clip.y, p.clip.w, p.clip.h] {
+                        w.u64(v as u64)?;
+                    }
+                }
+            }
+            w.blob(&u32s_as_bytes(&layer.pixels)?)?;
+            w.end_entry(b)?;
+        }
+        w.end_entry(e)?;
+    }
+    Ok(())
+}
+
+/// Reads LAYERS into the sessions DESKTOPS gave (`d`): each entry's
+/// layers go with its session's window state. STATUS_INVALID_PARAMETER
+/// for a damaged entry or one for a session with no window state (the
+/// sizes are checked when the state takes them, `State::adopt`).
+pub fn read_layers(mut r: Reader<'_>, d: &mut Desktops<u32>) -> Result<(), NtStatus> {
+    let (nomem, bad) = (|_| NtStatus::NO_MEMORY, NtStatus::INVALID_PARAMETER);
+    while let Some(mut e) = r.entry() {
+        let session = e.u32();
+        let shell = d
+            .desks
+            .iter_mut()
+            .find(|k| k.session == session)
+            .and_then(|k| k.shell.as_mut())
+            .ok_or(bad)?;
+        let mut l = winstate::layers::CarriedLayers::default();
+        for _ in 0..e.u32() {
+            let mut b = e.entry().ok_or(bad)?;
+            let id = b.u32();
+            let pixels = bytes_as_u32s(b.blob()).map_err(nomem)?;
+            l.bases.try_push((id, pixels)).map_err(nomem)?;
+        }
+        for _ in 0..e.u32() {
+            let mut b = e.entry().ok_or(bad)?;
+            let (hwnd, owner) = (b.u64(), b.u64());
+            let level = winstate::layers::Level::from_number(b.u32()).ok_or(bad)?;
+            let (w, h) = (b.u32(), b.u32());
+            let place = match b.u32() {
+                0 => None,
+                _ => {
+                    let window = b.u32();
+                    let mut v = [0i64; 6];
+                    for x in &mut v {
+                        *x = b.u64() as i64;
+                    }
+                    let clip = winstate::Rect { x: v[2], y: v[3], w: v[4], h: v[5] };
+                    Some(winstate::layers::Place { window, x: v[0], y: v[1], clip })
+                }
+            };
+            let pixels = bytes_as_u32s(b.blob()).map_err(nomem)?;
+            l.layers
+                .try_push(winstate::layers::CarriedLayer {
+                    hwnd,
+                    owner,
+                    level,
+                    w,
+                    h,
+                    pixels,
+                    place,
+                })
+                .map_err(nomem)?;
+        }
+        shell.state.layers = l;
+    }
+    Ok(())
+}
+
+/// WINDOW_STATIONS' flags: the station, the desktop, is a program's.
+pub const MADE_STATION: u32 = 1;
+pub const MADE_DESKTOP: u32 = 2;
+
+/// WINDOW_STATIONS' `must_read`: a station or desktop a program made
+/// would be taken for the system's (or not found) by a reader older than
+/// version 2.
+pub fn stations_must_read(any_made: bool) -> u16 {
+    let k = version::kind_of(super::record::tag::WINDOW_STATIONS).map_or(0, |k| k.must_read);
+    if any_made { k.max(2) } else { k }
 }
 
 /// A window station or desktop object as WINDOW_STATIONS carries it.
@@ -682,6 +834,10 @@ pub fn write_station(w: &mut Writer, id: u32, n: &Named) -> Result<(), AllocErro
             w.bytes(&sid.to_padded())?;
         }
     }
+    let flags = if n.made_station { MADE_STATION } else { 0 }
+        | if n.made_desktop { MADE_DESKTOP } else { 0 };
+    w.u32(flags)?;
+    w.u32(n.heap)?;
     w.end_entry(e)
 }
 
@@ -693,7 +849,19 @@ pub fn read_station(e: &mut Reader<'_>) -> Result<(u32, Named), AllocError> {
         0 => None,
         _ => Sid::parse(&e.array::<68>()),
     };
-    Ok((id, Named { session, station, desktop: is_desktop.then_some(desktop), owner }))
+    let (flags, heap) = (e.u32(), e.u32());
+    Ok((
+        id,
+        Named {
+            session,
+            station,
+            desktop: is_desktop.then_some(desktop),
+            owner,
+            made_station: flags & MADE_STATION != 0,
+            made_desktop: flags & MADE_DESKTOP != 0,
+            heap,
+        },
+    ))
 }
 
 fn origin_code(o: Origin) -> (u32, u64) {

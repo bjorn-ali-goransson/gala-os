@@ -11,7 +11,10 @@
 //! 3. The release's files the store lacks, by content (SHA-256), each
 //!    checked against the signed targets before it is kept: every file,
 //!    or one machine's ([`crate::arch`]: a release with none for it is
-//!    refused before any is fetched).
+//!    refused before any is fetched). A file the machine holds a copy of
+//!    already (`Store::local`: gala's image's release tree, the running
+//!    release's directory) is taken from there when the copy is the
+//!    signed target, byte for byte, and fetched only when it is not.
 //!
 //! Nothing a check refuses is saved. Every step is an `Event` for the
 //! caller's log (gala's event stream).
@@ -44,6 +47,15 @@ pub trait Store {
     /// Whether the file whose SHA-256 is `sha256` is kept already.
     fn has_blob(&self, sha256: &[u8; 32]) -> bool;
     fn put_blob(&mut self, sha256: &[u8; 32], bytes: &[u8]) -> core::result::Result<(), String>;
+    /// A copy the machine holds of the release's file at `path` (its
+    /// path in the machine's tree: `boot/kernel`) of `length` bytes, and
+    /// where it is (for the log), if it holds one; checked against the
+    /// signed targets before it is kept, as a fetched file is. None by
+    /// default (nothing held but the store).
+    fn local(&self, path: &str, length: u64) -> Option<(Vec<u8>, String)> {
+        let _ = (path, length);
+        None
+    }
 }
 
 /// One step, for the caller's log.
@@ -56,10 +68,14 @@ pub enum Event {
     /// A metadata file the store held was not valid any more (and is
     /// fetched again).
     Dropped { role: &'static str, refusal: Refusal },
-    /// A file of the release fetched and checked.
-    Fetched { path: String, bytes: u64 },
+    /// A file of the release fetched and checked, and why it was
+    /// (`Fetched::why`).
+    Fetched { path: String, bytes: u64, why: Why },
     /// A file of the release the store holds already.
     Kept { path: String },
+    /// A file of the release taken from the copy the machine holds
+    /// (`Store::local`), checked against the signed targets: not fetched.
+    Local { path: String, bytes: u64, from: String },
     /// The machine's files of the release: how many and their size, and
     /// where they are among the targets (`<arch>/`, or at their paths in
     /// a release from before per-architecture releases).
@@ -73,10 +89,17 @@ impl fmt::Display for Event {
             Event::Role { role, version, newer: true } => write!(f, "{role} {version} taken"),
             Event::Role { role, version, newer: false } => write!(f, "{role} {version} unchanged"),
             Event::Dropped { role, refusal } => write!(f, "{role} in the store dropped: {refusal}"),
-            Event::Fetched { path, bytes } => {
-                write!(f, "{path}: {bytes} bytes fetched and checked")
+            Event::Fetched { path, bytes, why: Why::NotHeld } => {
+                write!(f, "{path}: {bytes} bytes fetched and checked (not held here)")
             }
+            Event::Fetched { path, bytes, why: Why::CopyDiffers(from) } => write!(
+                f,
+                "{path}: {bytes} bytes fetched and checked ({from} holds another file there)"
+            ),
             Event::Kept { path } => write!(f, "{path}: kept already"),
+            Event::Local { path, bytes, from } => {
+                write!(f, "{path}: {bytes} bytes taken from {from}, checked: not fetched")
+            }
             Event::Machine { arch, prefix, files, bytes, of } if prefix.is_empty() => write!(
                 f,
                 "{arch}: {files} of the release's {of} files ({bytes} bytes) are this \
@@ -89,6 +112,16 @@ impl fmt::Display for Event {
             ),
         }
     }
+}
+
+/// Why a file of the release was fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// Neither the store nor the machine holds it.
+    NotHeld,
+    /// The machine's copy (where) is not the signed target (another
+    /// release's file, a file changed).
+    CopyDiffers(String),
 }
 
 /// Why an update stopped.
@@ -123,8 +156,14 @@ pub struct Outcome {
     pub release: Release,
     /// Whether the targets were newer than the ones trusted before.
     pub newer: bool,
-    /// Files fetched this time (the rest were kept already).
+    /// Files fetched this time and their size (the rest were kept
+    /// already or taken from the machine's copies).
     pub fetched: usize,
+    pub fetched_bytes: u64,
+    /// Files taken from the copies the machine holds (`Store::local`)
+    /// this time, and their size.
+    pub local: usize,
+    pub local_bytes: u64,
     /// The release's files and their total size (the machine's, when
     /// one was asked for).
     pub files: usize,
@@ -260,20 +299,35 @@ pub fn update(
     };
     let prefix = machine.as_ref().map_or("", |(_, p)| p.as_str());
 
-    // 3. The files the store lacks.
-    let mut fetched = 0;
+    // 3. The files the store lacks: from the machine's own copy when it
+    // is the signed target, else fetched.
+    let (mut fetched, mut fetched_bytes, mut local, mut local_bytes) = (0, 0, 0, 0);
     for (file_path, target) in &wanted {
         let path = format!("{prefix}{file_path}");
         if store.has_blob(&target.sha256) {
             log(&Event::Kept { path });
             continue;
         }
+        let why = match store.local(file_path, target.length) {
+            Some((bytes, from)) => {
+                if client.check_target(&path, &bytes).is_ok() {
+                    store.put_blob(&target.sha256, &bytes).map_err(Error::Store)?;
+                    local += 1;
+                    local_bytes += target.length;
+                    log(&Event::Local { path, bytes: target.length, from });
+                    continue;
+                }
+                Why::CopyDiffers(from)
+            }
+            None => Why::NotHeld,
+        };
         let file = target.blob_path();
         let bytes = fetch(remote, &file, target.length)?;
         client.check_target(&path, &bytes).map_err(|r| refused(&file, r))?;
         store.put_blob(&target.sha256, &bytes).map_err(Error::Store)?;
         fetched += 1;
-        log(&Event::Fetched { path, bytes: target.length });
+        fetched_bytes += target.length;
+        log(&Event::Fetched { path, bytes: target.length, why });
     }
     let versions = [
         client.root.version,
@@ -286,6 +340,9 @@ pub fn update(
         release: targets.release,
         newer,
         fetched,
+        fetched_bytes,
+        local,
+        local_bytes,
         files: wanted.len(),
         bytes,
         versions,

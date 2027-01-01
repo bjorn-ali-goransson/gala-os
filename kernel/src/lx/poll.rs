@@ -225,9 +225,10 @@ impl Drop for Watch {
     }
 }
 
-/// A deadline on the monotonic clock: None waits for ever.
-fn deadline_after(ns: Option<u64>) -> Option<u64> {
-    ns.map(|ns| platform::monotonic_ns().saturating_add(ns))
+/// A deadline on the monotonic clock: None waits for ever (a call a
+/// kernel handover made again keeps its first one: `Call::deadline_after`).
+fn deadline_after(call: &Call<'_>, ns: Option<u64>) -> Option<u64> {
+    ns.map(|ns| call.deadline_after(ns))
 }
 
 fn left(deadline: Option<u64>) -> u64 {
@@ -329,7 +330,7 @@ fn poll_inner(
     raw.try_reserve_exact(n * 8).map_err(|_| ENOMEM)?;
     raw.resize(n * 8, 0);
     call.process.read(fds, &mut raw).map_err(|_| EFAULT)?;
-    let deadline = deadline_after(timeout);
+    let deadline = deadline_after(call, timeout);
     let count = wait(call, deadline, mask, |timed_out, mut watch| {
         let mut ready = 0u64;
         for e in raw.chunks_exact_mut(8) {
@@ -414,7 +415,7 @@ fn select_inner(
             return Err(EBADF);
         }
     }
-    let deadline = deadline_after(timeout);
+    let deadline = deadline_after(call, timeout);
     let mut got = [[0u64; state::MAX_FDS / 64]; 3];
     let count = wait(call, deadline, mask, |timed_out, mut watch| {
         let mut ready = 0u64;

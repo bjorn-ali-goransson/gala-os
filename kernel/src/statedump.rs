@@ -98,6 +98,8 @@ pub fn full_dump() {
     if crate::nt::wlan::any_open() {
         info!("statedump: wlan: {}", crate::nt::wlan::Summary);
     }
+    // The panel's brightness requests (\\.\LCD, ROADMAP HW step 5 (h)).
+    crate::nt::lcd::dump();
     // Console sessions and the processes in each; what `gala console
     // attach` swapped (ROADMAP CA).
     info!("statedump: consoles: {}", crate::nt::conhost::Summary);

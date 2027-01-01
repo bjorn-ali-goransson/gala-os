@@ -45,6 +45,8 @@ pub struct Options {
     /// runs it (the protocol after the security exchange is what they
     /// test).
     pub insecure_test: bool,
+    /// The colour depth asked for (32, 24, 16; None: IronRDP's, 32).
+    pub bpp: Option<u32>,
 }
 
 /// The connection's stream: TCP, or TLS over it.
@@ -223,7 +225,12 @@ fn config(o: &Options) -> ironrdp_connector::Config {
         dig_product_id: String::new(),
         desktop_size: DesktopSize { width: o.width, height: o.height },
         monitor_layout: None,
-        bitmap: None,
+        bitmap: o.bpp.map(|color_depth| ironrdp_connector::BitmapConfig {
+            lossy_compression: false,
+            color_depth,
+            codecs: ironrdp_pdu::rdp::capability_sets::BitmapCodecs(Vec::new()),
+            drawing_orders: false,
+        }),
         client_build: 0,
         client_name: "xtask-rdp".to_owned(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),

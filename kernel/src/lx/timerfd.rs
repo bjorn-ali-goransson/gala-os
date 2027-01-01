@@ -134,6 +134,28 @@ impl TimerFd {
         Some(platform::monotonic_ns().saturating_add(next.saturating_sub(now)))
     }
 
+    /// Its state for a kernel handover (`lx::carry`): (real-time clock,
+    /// clock id, setting as it stands, nothing settled: the next kernel
+    /// counts the expiries the pause held up at its first look).
+    pub fn carried(&self) -> (bool, u64, Setting) {
+        (self.realtime, self.clock, *self.state.lock())
+    }
+
+    /// A timer carried by a kernel handover, watched again if armed.
+    pub fn adopt(
+        realtime: bool,
+        clock: u64,
+        setting: Setting,
+    ) -> core::result::Result<KArc<TimerFd>, u16> {
+        let waiters = KArc::try_new(Waiters::default()).map_err(|_| ENOMEM)?;
+        let t = KArc::try_new(TimerFd { realtime, clock, state: IrqMutex::new(setting), waiters })
+            .map_err(|_| ENOMEM)?;
+        if setting.next.is_some() {
+            watch(&t)?;
+        }
+        Ok(t)
+    }
+
     /// The state dump's description: (clock, next, interval, expirations).
     pub fn describe(&self) -> (u64, Option<u64>, u64, u64) {
         let s = self.settled();

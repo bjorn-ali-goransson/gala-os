@@ -962,6 +962,13 @@ fn start_wifi(session: u32, r: desktop::wifi::Request) {
 /// WifiState is taken.
 pub fn start_wifi_agent() {
     let Some(desk) = super::session::desk(super::session::CONSOLE) else { return };
+    if let Some(pid) = desktop::wifi_agent_of(&desk.shell) {
+        crate::info!(
+            "desktop: the network icon's agent (pid {pid}) came across the handover: not started \
+             again"
+        );
+        return;
+    }
     let Some(gala) = first_existing(GALA_EXE) else {
         crate::warn!("desktop: no network icon: no gala.exe at {} to run its agent", GALA_EXE[0]);
         return;

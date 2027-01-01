@@ -27,8 +27,18 @@ const MONITORINFOF_PRIMARY: u32 = 1;
 
 pub type Rect = [i32; 4];
 
-/// The screen and the work area.
+/// The screen and the work area, as the calling thread sees them: a
+/// DPI-unaware thread's at 96 DPI (the screen's over its scale, as
+/// Windows virtualizes them), a system-aware one's at the system DPI.
 pub fn screen() -> (Rect, Rect) {
+    let (s, w) = physical();
+    let dpi = crate::dpi::thread_dpi();
+    let l = |r: Rect| r.map(|v| crate::dpi::to_logical(v, dpi));
+    (l(s), l(w))
+}
+
+/// The screen and the work area as the kernel has them.
+pub fn physical() -> (Rect, Rect) {
     let mut info = [0i32; 8];
     // SAFETY: our buffer of eight i32.
     if unsafe { GalaScreenInfo(&mut info) } == 0 {

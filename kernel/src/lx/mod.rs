@@ -56,6 +56,7 @@
 //! - [`ntio`]: Linux fds on the Windows side's pipes, consoles and files.
 
 pub mod caps;
+pub mod carry;
 pub mod dispatch;
 pub mod distro;
 pub mod drm;

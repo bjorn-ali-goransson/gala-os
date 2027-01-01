@@ -66,6 +66,17 @@ pub fn init(info: &BootInfo) -> Result<(), InitError> {
             alloc.claim(range.base / PAGE_SIZE, (range.base + range.len).div_ceil(PAGE_SIZE));
         }
     }
+    // A virtio-gpu the previous kernel left running still uses its memory
+    // (`handover::scanout`): kept until `display::init` resets it.
+    let scanout = info
+        .handover
+        .as_ref()
+        .and_then(|r| r.record.section(crate::handover::record::tag::SCANOUT));
+    if let Some(section) = scanout {
+        for range in crate::handover::scanout::ranges(section) {
+            alloc.claim(range.base / PAGE_SIZE, (range.base + range.len).div_ceil(PAGE_SIZE));
+        }
+    }
     set_frames(alloc);
     Ok(())
 }
@@ -169,6 +180,27 @@ pub fn boot_memory_taken_back(mut f: impl FnMut(u64, u64)) {
     for &(s, e) in TAKEN_BACK.lock().iter() {
         f(s, e);
     }
+}
+
+/// Frees the whole pages of `[start, end)`, bootloader memory that
+/// `take_back_boot_memory` kept (the kernel's file, kept for a sleep the
+/// machine turns out not to offer), and lists them with what it freed (a
+/// handover's map shows them usable); the pages freed, or Err when the
+/// list has no room (nothing freed).
+pub fn give_back_boot_memory(start: u64, end: u64) -> Result<u64, &'static str> {
+    let (start, end) = (start.next_multiple_of(PAGE_SIZE), end & !(PAGE_SIZE - 1));
+    if end <= start {
+        return Ok(0);
+    }
+    TAKEN_BACK
+        .lock()
+        .try_push((start, end))
+        .map_err(|_| "no memory for the list of what was freed")?;
+    let mut n = 0;
+    for f in start / PAGE_SIZE..end / PAGE_SIZE {
+        n += u64::from(free_frame(Frame::from_number(f)).is_ok());
+    }
+    Ok(n)
 }
 
 /// A host platform's frames (`host_std`): gala-um's are the pages of a

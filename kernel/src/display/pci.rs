@@ -70,6 +70,46 @@ impl VirtioGpuPci {
         Ok(gpu)
     }
 
+    /// Resets the virtio-gpu at `at` and lets it go (a device a previous
+    /// kernel left running that this one does not drive): once this
+    /// returns it uses no memory any more. False: none there.
+    pub fn reset_at(at: pci::Address) -> bool {
+        let mut found: Option<Function> = None;
+        pci::for_each(|f| {
+            if f.address == at && f.vendor == VENDOR_VIRTIO && f.device == DEVICE_GPU {
+                found = Some(*f);
+            }
+        });
+        // `new` resets the device; dropping it resets it again.
+        found.is_some_and(|f| ModernDevice::new(&f, 0).is_ok())
+    }
+
+    /// Leaves the device running across a kernel handover (`keep`), or
+    /// lets `reset_all` reset it again (a handover given up).
+    pub fn keep_running_across_handover(&self, keep: bool) {
+        self.dev.keep_running_across_handover(keep);
+    }
+
+    /// The memory the device was given for its queues.
+    pub fn queue_memory(&self, f: impl FnMut(u64, u64)) {
+        self.dev.queue_memory(f);
+    }
+
+    /// Whether the device is in an IOMMU domain of its own.
+    pub fn in_domain(&self) -> bool {
+        self.dev.dma_domain().is_some()
+    }
+
+    /// The memory a previous kernel gave the screen, taken over
+    /// (`handover::scanout`), mapped for this device.
+    pub fn adopt_memory(
+        &self,
+        chunks: impl Iterator<Item = (u64, u64)>,
+        bytes: usize,
+    ) -> Option<DmaBuffer> {
+        DmaBuffer::adopt(chunks, bytes, MAX_CHUNKS, self.dev.dma_domain())
+    }
+
     fn queues(&mut self) -> Result<(), InitError> {
         self.dev.setup_chained_queue(CONTROL, 1, CONTROL_SLOT)?;
         self.dev.setup_queue(CURSOR, 1, CURSOR_SLOT, false)?;

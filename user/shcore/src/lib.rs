@@ -1,7 +1,9 @@
 //! gala's shcore.dll: the DPI scaling functions of
 //! api-ms-win-shcore-scaling (shellscalingapi.h), which Chromium imports.
-//! gala's monitors are 96 DPI at 100% scale; the process awareness is
-//! user32's (SetProcessDpiAwarenessContext), which this DLL forwards to.
+//! gala's one monitor is at the screen's DPI (the kernel's GalaDisplayDpi:
+//! ARCHITECTURE "Display scaling (DPI)"), told to a thread by its
+//! awareness, which is user32's (SetProcessDpiAwarenessContext, this
+//! DLL's SetProcessDpiAwareness forwards to it).
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -17,6 +19,33 @@ unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn GetThreadDpiAwarenessContext() -> isize;
     fn GetAwarenessFromDpiAwarenessContext(context: isize) -> i32;
+    fn GetDpiForSystem() -> u32;
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GalaDisplayDpi(info: *mut [u32; 8], set: u32) -> u32;
+}
+
+/// The screen's DPI and the panel's density (pixels an inch; 0 unknown).
+fn screen() -> (u32, u32) {
+    let mut info = [0u32; 8];
+    // SAFETY: our buffer of eight u32.
+    if unsafe { GalaDisplayDpi(&mut info, 0) } != 0 || info[0] == 0 {
+        return (96, 0);
+    }
+    (info[0], info[3] / 10)
+}
+
+/// The DPI the calling thread is told: 96 unaware, the system DPI
+/// system-aware, the screen's per monitor.
+fn effective() -> u32 {
+    // SAFETY: plain calls.
+    match unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) } {
+        2 => screen().0,
+        1 => unsafe { GetDpiForSystem() },
+        _ => 96,
+    }
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -28,8 +57,11 @@ const S_OK: i32 = 0;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
 
-/// GetDpiForMonitor(hmonitor, dpiType, *dpiX, *dpiY): 96 x 96 for every
-/// type (effective, angular, raw).
+/// GetDpiForMonitor(hmonitor, dpiType, *dpiX, *dpiY): MDT_EFFECTIVE_DPI
+/// (0) and MDT_ANGULAR_DPI (1) the DPI the calling thread is told
+/// (`effective`: 96 to a DPI-unaware one, as Windows virtualizes it);
+/// MDT_RAW_DPI (2) the panel's own density from its EDID, or the
+/// effective DPI where the screen gives no size.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetDpiForMonitor(
     monitor: usize,
@@ -40,22 +72,32 @@ pub extern "system" fn GetDpiForMonitor(
     if monitor == 0 || kind > 2 || x.is_null() || y.is_null() {
         return E_INVALIDARG;
     }
+    let dpi = match kind {
+        2 => match screen().1 {
+            0 => effective(),
+            raw => raw,
+        },
+        _ => effective(),
+    };
     // SAFETY: the caller's outputs.
     unsafe {
-        *x = 96;
-        *y = 96;
+        *x = dpi;
+        *y = dpi;
     }
     S_OK
 }
 
-/// GetScaleFactorForMonitor(hMon, *pScale): SCALE_100_PERCENT.
+/// GetScaleFactorForMonitor(hMon, *pScale): the screen's scale in percent
+/// (DEVICE_SCALE_FACTOR: 100, 125, 150, 175, 200), whatever the caller's
+/// awareness, as Windows answers it.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetScaleFactorForMonitor(monitor: usize, scale: *mut u32) -> i32 {
     if monitor == 0 || scale.is_null() {
         return E_INVALIDARG;
     }
+    let percent = (screen().0 * 100 + 48) / 96;
     // SAFETY: the caller's output.
-    unsafe { *scale = 100 };
+    unsafe { *scale = percent };
     S_OK
 }
 

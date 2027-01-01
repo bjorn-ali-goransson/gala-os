@@ -7,8 +7,9 @@
 mod term;
 
 use gala_micro::kernel::{KERNEL32, Kernel, Platform};
-use gala_micro::mem::PAGE;
+use gala_micro::mem::{CodeCache, PAGE};
 use gala_micro::script::Script;
+use gala_micro::show::{Machine, opening};
 use gala_micro::store::Store;
 use gala_micro::vt::{HEIGHT, REPORT, Screen, Vt};
 use gala_micro::{COLUMNS, ROWS, bar::Bar, demo, linux};
@@ -260,6 +261,51 @@ fn hostile_output() {
     assert_eq!(text(&screen, 0), "well");
     assert_eq!(text(&screen, HEIGHT - 1).trim(), "x");
     assert!((1..HEIGHT - 1).all(|row| text(&screen, row).is_empty()));
+}
+
+/// Keeps what stands on the screen whenever the kernel waits.
+struct Watcher<'a>(&'a Screen, u64, Vec<Vec<String>>);
+
+impl Platform for Watcher<'_> {
+    fn now(&mut self) -> u64 {
+        self.1
+    }
+    fn write(&mut self, _: &[u8]) {}
+    fn idle(&mut self, until: Option<u64>) {
+        self.2.push((0..HEIGHT).map(|row| text(self.0, row)).collect());
+        self.1 = until.expect("the opening has an end");
+    }
+}
+
+#[test]
+fn the_fort_opens_it() {
+    let screen = Screen::new();
+    let mut watcher = Watcher(&screen, 0, Vec::new());
+    let mut pool = vec![[0u8; PAGE]; 100];
+    let mut cache = CodeCache::new();
+    let machine = Machine {
+        pool: &mut pool,
+        cache: &mut cache,
+        translator: None,
+        ntdll: None,
+        patience: None,
+        log: "",
+    };
+    assert!(opening(&machine, &mut Vt::new(&mut watcher, &screen)));
+    let (waited, shown) = (watcher.1, watcher.2);
+    assert_eq!(waited, u64::from(demo::OPENING) * 10_000);
+    let rows = shown.first().expect("it waits");
+    let fort = include_str!("../../kernel/assets/fort.txt");
+    let top = rows.iter().position(|r| !r.is_empty()).expect("a row");
+    let column = rows[top].find('/').expect("the parapet");
+    assert_eq!(column, (COLUMNS - 42) / 2);
+    for (row, line) in rows[top..].iter().zip(fort.lines()) {
+        assert_eq!(&row[column..], line);
+    }
+    assert!(rows.iter().any(|r| r.trim() == "gala micro"));
+    assert!(rows[HEIGHT - 1].contains("FREE RAM 400 KB of 520 KB"), "{}", rows[HEIGHT - 1]);
+    // And nothing of it is left for the program.
+    assert!((0..ROWS).all(|row| text(&screen, row).is_empty()));
 }
 
 const HERE: &str = env!("CARGO_MANIFEST_DIR");
