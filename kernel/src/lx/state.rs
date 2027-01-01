@@ -196,7 +196,7 @@ pub enum Object {
     File(KArc<OpenFile>),
     /// A character device (`/dev/null` and friends: `lx::file`).
     Device(super::file::Device),
-    /// A TCP socket (`lx::socket`).
+    /// A TCP or UDP socket (`lx::socket`).
     Socket(KArc<super::socket::Socket>),
     /// An epoll instance (`lx::epoll`).
     Epoll(KArc<super::epoll::Epoll>),
@@ -217,6 +217,8 @@ pub enum Object {
     Pty(super::pty::End),
     /// A serial port: `/dev/ttyS1`, `/dev/ttyUSB0` (`lx::serial`).
     Serial(KArc<super::serial::Tty>),
+    /// An open `/dev/net/tun`: a network interface's packets (`lx::tun`).
+    Tun(KArc<super::tun::Tun>),
     /// The GPU's render node, or a dma-buf, sync object or sync file
     /// made from it (`lx::drm`).
     Drm(super::drm::Drm),
@@ -255,6 +257,8 @@ impl Drop for Fd {
             Object::Unix(u) => u.release(),
             // Its termios stays for the port's next open.
             Object::Serial(t) => super::serial::closed(t),
+            // Its interface goes.
+            Object::Tun(t) => super::tun::closed(t),
             Object::Console(_)
             | Object::File(_)
             | Object::Device(_)
@@ -300,6 +304,7 @@ impl Fd {
             | Object::Inotify(_)
             | Object::Pty(_)
             | Object::Serial(_)
+            | Object::Tun(_)
             | Object::Drm(_)
             | Object::Nt(_) => {}
         }
@@ -1147,6 +1152,8 @@ pub fn dump() {
                 }
                 Object::Pty(end) => super::pty::describe(p.pid, i, end),
                 Object::Serial(t) => super::serial::describe(p.pid, i, t),
+                Object::Tun(t) => super::tun::describe(p.pid, i, t),
+                Object::Socket(s) => super::socket::describe(p.pid, i, s),
                 Object::Drm(d) => super::drm::describe(p.pid, i, d),
                 // Connected ones too (`unix::dump` lists only the named):
                 // an X or Wayland client's connection, its bytes queued

@@ -1,0 +1,37 @@
+-- lo
+flags = 0 UP LOOPBACK RUNNING
+index = 0 1
+address = 0 family 2 127.0.0.1
+mask = 0 family 2 255.0.0.0
+address, asked on a TCP socket = 0 family 2 127.0.0.1
+MTU = 0
+  at least 1500 = 1
+hardware = 0
+  its kind = 772
+the name of number 1 = 0
+  name = 2 "lo"
+the name of number 99999 = -19 (ENODEV)
+-- the list
+how long = 0
+  some = 1
+the list = 0
+  as long = 1
+  lo has 127.0.0.1
+-- refused
+no such interface: flags = -19 (ENODEV)
+no such interface: index = -19 (ENODEV)
+no such interface: address = -19 (ENODEV)
+no such interface: MTU = -19 (ENODEV)
+no structure = -14 (EFAULT)
+set an address = -1 (EPERM)
+set a mask = -1 (EPERM)
+set an MTU = -1 (EPERM)
+set flags = -1 (EPERM)
+set an address of no interface = -1 (EPERM)
+set flags of no interface = -1 (EPERM)
+-- an interface of one's own
+open = ok
+make one = -1 (EPERM)
+it is not there = -19 (ENODEV)
+netif_test: ok
+-- exit status 0

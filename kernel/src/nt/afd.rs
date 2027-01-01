@@ -140,6 +140,7 @@ impl EndpointState {
     /// Its owner for the stack: its token, quota and buffer sizes.
     fn owner(&self) -> tcp::Owner {
         tcp::Owner {
+            interface: None,
             token: self.token,
             purse: self.purse.clone(),
             rx: self.rcvbuf.load(Ordering::Acquire) as usize,

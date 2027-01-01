@@ -25,6 +25,8 @@
 pub const VIRTIO_SPEED: u64 = 1_000_000_000;
 /// A USB Ethernet adapter's: a USB 2.0 Fast Ethernet adapter's 100 Mb/s.
 pub const USB_SPEED: u64 = 100_000_000;
+/// A TUN interface's: the 10 Mbit/s Linux reports for one.
+pub const TUN_SPEED: u64 = 10_000_000;
 /// The loopback interface's (what Windows reports for it).
 pub const LOOPBACK_SPEED: u64 = 1_073_741_824;
 /// The loopback interface's metric (Windows': 75).

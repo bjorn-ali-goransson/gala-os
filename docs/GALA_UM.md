@@ -47,6 +47,8 @@ instead, the kernel's `lxrun=` ("Linux programs"). Options:
 | `--module=<directory on C:>/<name>=<host file>` | add a file as the kernel's boot modules do (gala's ntdll.dll, kernel32.dll, ... under their `test*` names; a `registry` module seeds accounts) |
 | `--dir=<directory on C:>` | the program's directory (default `C:\gala`); a Linux program's path is `/<directory>/<name>` |
 | `--lxargs=<words>`, `--lxenv=<words>` | a Linux program's whole argv (argv[0] first) and its environment, as the kernel's `lxargs=` and `lxenv=` (percent-encoded shell words); without `--lxargs=` its argv is its path and um's arguments |
+| `--as=system` | the Linux program runs as uid 0 (the kernel's `as=system`; not for Windows programs) |
+| `--serial=<host serial line>` | once per line: a terminal device of the host's (`/dev/ttyUSB0`, a pseudo-terminal) as a USB serial adapter plugged in from the start: COM3 and `/dev/ttyACM0` for the first, and so on (`hosted/serial.rs`). Raw mode; the host's ordinary rates; no breaks or line errors. A line whose far end closes is an adapter unplugged. Not with `--record`, `--replay` |
 | `--cpus=<n>` | cap the processor count |
 | `--trace` | every system call on stderr (the kernel's `trace`): NT's `trace: pid P tid T NtName(...) -> 0xSTATUS`, Linux's `trace: pid P tid T linux <name>(<six argument registers>) -> <result or -errno (ENAME)>` |
 | `--failpoint=<rules>`, `--failseed=<n>`, `--failtrace` | fault injection |
@@ -257,7 +259,7 @@ default, so there is no list of passing programs to maintain.
 **Invariant: a scenario runs in gala-um with all of its kernel flags or
 not at all.** `UM_FLAGS` lists the flags um applies (`qemu_exit`,
 `run=`, `args=`, `clock=`, `quota=`, `wlan=`, `lxrun=`, `lxargs=`,
-`lxenv=`, and `calstall`, which only touches the kernel's clock
+`lxenv=`, a Linux program's `as=`, and `calstall`, which only touches the kernel's clock
 calibration); a scenario with any other flag
 is left out, and `um_command` refuses to run it, since the program would
 run without part of its setup. `um_gap` gives the reason a scenario is
@@ -271,7 +273,8 @@ Excluded:
 | disk scenarios | no virtio-blk in a Linux process |
 | `NOT_IN_UM`: process_test, smprace_test, conpty_test, busybox, cmd_test, go_exec, logon_test, windows_across_test, uipi_test, shell32_test, winevent_test, uia_test, waitidle_test, closewin_test | child processes: one NT process per Linux process |
 | `NOT_IN_UM`: system_test, session_test | run as SYSTEM (a boot option), and child processes |
-| kernel flags um does not apply: `as=system` (lsa_test, restricted_test, profile_test), `start=` (schannel_test's Nginx), `events=`, `wallpaper=`, ... | the `UM_FLAGS` rule above |
+| kernel flags um does not apply: a Windows program's `as=system` (lsa_test, restricted_test, profile_test), `start=` (schannel_test's Nginx), `events=`, `wallpaper=`, ... | the `UM_FLAGS` rule above |
+| `NOT_IN_UM`: lx_urgent, lx_urgent_pie | urgent threads are the scheduler's, and gala-um's threads are the host's |
 | `NOT_IN_UM`: gui_test, gala_cli, console_window | need a screen (ROADMAP U5) |
 | `NOT_IN_UM`: bench | measures the platform: gala-um's numbers are the host's |
 | `NOT_IN_UM`: memstatus_test | the booted machine's memory: the firmware's SMBIOS memory devices (GetPhysicallyInstalledSystemMemory) and what the bootloader leaves; gala-um has neither |

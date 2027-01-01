@@ -293,6 +293,14 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
                 let Object::Serial(t) = &f.object else { return Err(ENOTTY) };
                 super::serial::ioctl(call, t, a(1) as u32, a(2))
             }
+            Some(f) if matches!(&f.object, Object::Tun(_)) => {
+                let Object::Tun(t) = &f.object else { return Err(ENOTTY) };
+                super::tun::ioctl(call, t, a(1) as u32, a(2))
+            }
+            Some(f) if matches!(&f.object, Object::Socket(_)) => {
+                let Object::Socket(sock) = &f.object else { return Err(ENOTTY) };
+                socket::ioctl(call, sock, a(1) as u32, a(2))
+            }
             Some(f) if matches!(&f.object, Object::Nt(n) if n.is_terminal()) => {
                 let Object::Nt(n) = &f.object else { return Err(ENOTTY) };
                 n.ioctl(
@@ -489,7 +497,7 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
         },
         nr::SENDTO => match unix::of(call, a(0)) {
             Some((f, u)) => unix::send(call, &f, &u, a(1), a(2), a(3), a(4)),
-            None => socket::sendto(call, a(0), a(1), a(2), a(3)),
+            None => socket::sendto(call, a(0), a(1), a(2), a(3), a(4), a(5)),
         },
         nr::RECVFROM => match unix::of(call, a(0)) {
             Some(_) => unix::recvfrom(call, a(0), a(1), a(2), a(3), a(4), a(5)),
@@ -643,6 +651,7 @@ fn fcntl(call: &Call<'_>, fd: u64, cmd: u64, arg: u64) -> Result {
         | Object::Inotify(_)
         | Object::Pty(_)
         | Object::Serial(_)
+        | Object::Tun(_)
         | Object::Drm(_)
         | Object::Nt(_) => None,
     };
@@ -671,6 +680,7 @@ fn fcntl(call: &Call<'_>, fd: u64, cmd: u64, arg: u64) -> Result {
                 | Object::EventFd(_)
                 | Object::PidFd(_)
                 | Object::Drm(_)
+                | Object::Tun(_)
                 | Object::Pty(_) => file::O_RDWR,
                 // O_RDONLY.
                 Object::TimerFd(_) | Object::Inotify(_) => 0,
@@ -819,6 +829,7 @@ fn lseek(call: &Call<'_>, fd: u64, offset: u64, whence: u64) -> Result {
         | Object::Epoll(_)
         | Object::Pty(_)
         | Object::Serial(_)
+        | Object::Tun(_)
         | Object::Drm(_)
         | Object::Nt(_) => Err(ESPIPE),
         Object::File(file) => file::lseek(file, offset, whence),
@@ -898,6 +909,7 @@ fn read(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
         Object::Pty(end) => super::pty::read(call, &f, end, buf, count),
         Object::Serial(t) if !t.readable => Err(EBADF),
         Object::Serial(t) => super::serial::read(call, &f, t, buf, count),
+        Object::Tun(t) => super::tun::read(call, &f, t, buf, count),
         Object::Unix(u) => unix::recv(call, fd, &f, u, buf, count, 0),
         Object::EventFd(e) => super::eventfd::read(call, &f, e, buf, count),
         Object::TimerFd(t) => super::timerfd::read(call, &f, t, buf, count),
@@ -961,6 +973,7 @@ fn write(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
         Object::Pty(end) => super::pty::write(call, &f, end, buf, count),
         Object::Serial(t) if !t.writable => Err(EBADF),
         Object::Serial(t) => super::serial::write(call, &f, t, buf, count),
+        Object::Tun(t) => super::tun::write(call, t, buf, count),
         Object::File(file) => file::write(call, file, buf, count),
         Object::Device(dev) => file::device_write(dev, count),
         Object::Socket(sock) => socket::send(call, &f, sock, count as usize, 0, |at, out| {
@@ -1120,7 +1133,13 @@ fn writev(call: &Call<'_>, fd: u64, iov: u64, count: u64) -> Result {
             break;
         }
     }
-    if data.is_empty() {
+    // (No bytes are a message of their own where there are messages.)
+    let message = call.lx.fd(fd).is_some_and(|f| match &f.object {
+        Object::Tun(_) => true,
+        Object::Socket(s) => s.datagram,
+        _ => false,
+    });
+    if data.is_empty() && !message {
         return Ok(0);
     }
     write_bytes(call, fd, &data)
@@ -1142,6 +1161,20 @@ fn readv(call: &Call<'_>, fd: u64, iov: u64, count: u64) -> Result {
         if len > 0 {
             pieces.try_push((base, len)).map_err(|_| ENOMEM)?;
         }
+    }
+    // What comes in messages: one fills the vectors, and what does not fit
+    // is cut off.
+    if let Some(f) = call.lx.fd(fd)
+        && let Some(message) = read_message(call, &f, total)
+    {
+        let message = message?;
+        let mut at = 0;
+        for (base, len) in pieces {
+            let n = (len.min(MAX_RW) as usize).min(message.len() - at);
+            call.process.write(base, &message[at..at + n]).map_err(|_| EFAULT)?;
+            at += n;
+        }
+        return Ok(at as u64);
     }
     // One vector: a plain read. Otherwise a read into the first, and on
     // into the next only while each is filled (what a reader of the
@@ -1165,6 +1198,18 @@ fn readv(call: &Call<'_>, fd: u64, iov: u64, count: u64) -> Result {
         }
     }
     Ok(done)
+}
+
+/// One message of up to `count` bytes, from what gives its bytes in
+/// messages (a datagram socket, a TUN interface); None for the rest.
+fn read_message(call: &Call<'_>, f: &Fd, count: u64) -> Option<core::result::Result<Vec<u8>, u16>> {
+    match &f.object {
+        Object::Tun(t) => Some(super::tun::take(call, f, t, count)),
+        Object::Socket(s) if s.datagram => {
+            Some(super::datagram::take(call, f, s, count, 0).map(|d| d.data))
+        }
+        _ => None,
+    }
 }
 
 /// Whether a pipe holds no bytes now (readv stops instead of blocking).
@@ -1245,6 +1290,7 @@ fn write_bytes(call: &Call<'_>, fd: u64, data: &[u8]) -> Result {
         Object::Pty(end) => super::pty::write_bytes(call, &f, end, data),
         Object::Serial(t) if !t.writable => Err(EBADF),
         Object::Serial(t) => super::serial::write_bytes(t, data),
+        Object::Tun(t) => super::tun::write_bytes(t, data),
         Object::File(file) => file::write_bytes(file, data),
         Object::Device(dev) => file::device_write(dev, data.len() as u64),
         Object::Socket(sock) => socket::send(call, &f, sock, data.len(), 0, |at, out| {

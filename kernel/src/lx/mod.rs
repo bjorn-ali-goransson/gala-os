@@ -36,7 +36,9 @@
 //!   unlink, rename, chdir/getcwd, umask; [`exec`]'s execve (with `#!`
 //!   scripts) replaces a process's image.
 //! - [`time`]: the clocks and sleeps; [`timer`]: ITIMER_REAL and alarm.
-//! - [`socket`]: TCP sockets on the kernel's stack (`net::tcp`);
+//! - [`socket`]: TCP and UDP sockets on the kernel's stack (`net::tcp`,
+//!   `net::udp`; [`datagram`]); [`netif`]: the network interfaces; [`tun`]: a program's
+//!   own;
 //!   [`poll`]: poll, ppoll, select, pselect6; [`epoll`]: epoll.
 //! - [`threads`]: clone of threads, set_tid_address, a thread's exit;
 //!   [`futex`]: futex(2); [`wait`]: wait queues and the one way a Linux
@@ -56,6 +58,7 @@
 //! - [`ntio`]: Linux fds on the Windows side's pipes, consoles and files.
 
 pub mod caps;
+pub mod datagram;
 pub mod dispatch;
 pub mod distro;
 pub mod drm;
@@ -73,6 +76,7 @@ pub mod inotify;
 pub mod machine;
 pub mod memfd;
 pub mod mm;
+pub mod netif;
 pub mod ntio;
 pub mod pidfd;
 pub mod poll;
@@ -101,6 +105,7 @@ pub mod threads;
 pub mod time;
 pub mod timer;
 pub mod timerfd;
+pub mod tun;
 pub mod turns;
 pub mod unix;
 pub mod wait;

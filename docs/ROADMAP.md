@@ -6813,9 +6813,10 @@ recordings), then the Windows side (steps 2, 3, 6, then 5); Kubernetes
 4. LX up to the engines' needs (beyond milestone 5): systemd as PID 1
    (a distribution's dockerd and Podman's machine), namespaces (mount,
    PID, UTS, IPC, network, user), cgroup v2, overlayfs, bind mounts and
-   `pivot_root`, TUN/TAP (pasta, slirp4netns), netlink, veth and
-   bridges, nftables/iptables, seccomp, `/proc` and `/sys` as these
-   programs read them. Namespaces and cgroups are core objects
+   `pivot_root`, the rest of TUN/TAP (pasta, slirp4netns; "Networks of
+   Linux programs" under LX), netlink, veth and bridges,
+   nftables/iptables, seccomp, `/proc` and `/sys` as these programs read
+   them. Namespaces and cgroups are core objects
    (ARCHITECTURE "Plan: Linux containers"), not LX-only state.
    Nesting is a requirement, not an afterthought: namespaces and
    cgroups are trees whose every level carries its own limits (a
@@ -7316,6 +7317,18 @@ the next breakthroughs).
    Ubuntu's. Linux system calls
    are traced with `events=syscall` (`lx syscall`). Open: rseq is ENOSYS
    (glibc carries on without it).
+11. **Networks of Linux programs**. Done: UDP sockets, the interfaces'
+   ioctls, a program's own interface through `/dev/net/tun`
+   (ARCHITECTURE "TUN interfaces"; `lx_udp`, `lx_netif`, `lx_tun`). Next,
+   each test first: forwarding between interfaces
+   (`net.ipv4.ip_forward`) and source NAT, so that what comes over a
+   program's interface (a VPN's peers, a mobile mast's telephones)
+   reaches the card's network; SCTP sockets (IPPROTO_SCTP: a mobile
+   mast's line to a core network is one); IP fragmentation both ways
+   (Linux takes datagrams of 65507 bytes) and ECONNREFUSED from ICMP;
+   interfaces that outlive their program (TUNSETPERSIST, -OWNER), TAP
+   and several queues; routes and addresses through netlink (`ip` asks
+   nothing else); IPv6 on them; an interface shown to Windows programs.
 
 **Done when** (each step): its test and scenario pass, and the Linux
 programs' transcripts match real Linux's.
@@ -11258,6 +11271,13 @@ Each entry: what, why it matters, the structural fix, the owning item.
   pages read-only, the first write's permission fault setting DIRTY),
   then the page file's aging made safe there and `WRITES_TRACKED` gone.
   Item AR.
+
+- **`usb_serial` can fail at check 234**: serial_test's completion port
+  part waits for the packets of a write and a read "in either order",
+  but stops at the read's. When the write's comes second, the next wait,
+  which expects the cancelled WaitCommEvent's packet, gets it instead
+  (error 0 in place of 995; seen in one boot of six). Structural fix:
+  the test takes the write's packet too. Item SER.
 
 - **USB serial adapters are polled** (nt::serial, `Usb` transport):
   the `serial` kernel thread takes an open adapter's completed bulk

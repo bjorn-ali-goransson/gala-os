@@ -1,6 +1,7 @@
 //! TCP sockets for the Linux personality (ROADMAP LX, H11; user/lx/
 //! socket_test is the spec, recorded on Linux) on the kernel's own TCP
-//! stack (`net::tcp`, which NT's AFD uses too): socket, bind, listen,
+//! stack (`net::tcp`, which NT's AFD uses too), and what UDP sockets
+//! (`lx::datagram`) share with them: socket, bind, listen,
 //! accept/accept4, connect, the data calls (read/write and readv/writev
 //! through `lx::dispatch`, send/recv/sendto/recvfrom here), shutdown,
 //! getsockname/getpeername, setsockopt/getsockopt, and readiness for
@@ -8,9 +9,8 @@
 //!
 //! - AF_INET and AF_INET6 stream sockets; an AF_INET6 one takes IPv4
 //!   peers too unless IPV6_V6ONLY is set (Linux's default: dual stack;
-//!   `net::Scope`), and sees them as IPv4-mapped addresses. Datagram,
-//!   Unix and other sockets are refused and ledgered (`linux option
-//!   missing`).
+//!   `net::Scope`), and sees them as IPv4-mapped addresses. Raw and other
+//!   sockets are refused and ledgered (`linux option missing`).
 //! - Waiting (accept, a blocking connect, recv, send while the send
 //!   buffer is full) polls every millisecond, as pipes do (no wait queue
 //!   on the stack's notify hook yet: it is AFD's); it ends with EINTR when
@@ -23,10 +23,12 @@
 //! - Options are kept and read back (SO_REUSEADDR, SO_KEEPALIVE,
 //!   SO_REUSEPORT, SO_BROADCAST, buffer sizes, SO_LINGER, the timeouts,
 //!   TCP_NODELAY, IPV6_V6ONLY) but change nothing on the stack yet except
-//!   IPV6_V6ONLY and the buffer sizes (SO_RCVBUF, SO_SNDBUF: the doubled
+//!   IPV6_V6ONLY, SO_RCVTIMEO on a datagram socket and the buffer sizes
+//!   (SO_RCVBUF, SO_SNDBUF: the doubled
 //!   value Linux reports is the size of the buffers the socket's
 //!   connections get, `tcp::Owner`, set before connect or listen); others
-//!   are ENOPROTOOPT, ledgered.
+//!   are ENOPROTOOPT, ledgered. SO_BINDTODEVICE keeps the socket to one
+//!   interface (`tcp::Owner::interface`), set before or after bind.
 //! - A socket's buffers are charged to its process's nonpaged pool quota
 //!   (`nt::quota`, as AFD's are): over it, the call that would make one
 //!   (bind, listen, connect, accept) fails with ENOBUFS.
@@ -43,7 +45,7 @@ use super::dispatch::{Call, Result};
 use super::errno::{
     EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EALREADY, EBADF, ECONNREFUSED, ECONNRESET,
     EFAULT, EINPROGRESS, EINVAL, EISCONN, ENETUNREACH, ENOBUFS, ENOMEM, ENOPROTOOPT, ENOTCONN,
-    ENOTSOCK, EPIPE, EPROTONOSUPPORT,
+    ENOTSOCK, EOPNOTSUPP, EPIPE, EPROTONOSUPPORT,
 };
 use super::sigcalls;
 use super::state::{Fd, Object};
@@ -56,9 +58,11 @@ use crate::sync::IrqMutex;
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
 const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 const IPPROTO_TCP: u64 = 6;
+const IPPROTO_UDP: u64 = 17;
 const IPPROTO_IPV6: u64 = 41;
 const SOL_SOCKET: u64 = 1;
 const SO_REUSEADDR: u64 = 2;
@@ -72,7 +76,10 @@ const SO_LINGER: u64 = 13;
 const SO_REUSEPORT: u64 = 15;
 const SO_RCVTIMEO: u64 = 20;
 const SO_SNDTIMEO: u64 = 21;
+const SO_BINDTODEVICE: u64 = 25;
 const SO_ACCEPTCONN: u64 = 30;
+/// ioctl: the bytes to read (TCP), the next datagram's length (UDP).
+const FIONREAD: u32 = 0x541b;
 const TCP_NODELAY: u64 = 1;
 const IPV6_V6ONLY: u64 = 26;
 pub const MSG_PEEK: u64 = 2;
@@ -100,7 +107,7 @@ pub enum SockState {
 }
 
 impl SockState {
-    fn id(self) -> Option<SocketId> {
+    pub fn id(self) -> Option<SocketId> {
         match self {
             SockState::Fresh => None,
             SockState::Bound(id)
@@ -125,22 +132,55 @@ struct Options {
     linger: [u8; 8],
     rcvtimeo: [u8; 16],
     sndtimeo: [u8; 16],
+    /// SO_BINDTODEVICE: an interface's number.
+    interface: Option<u32>,
 }
 
 /// A Linux socket (one open file description: dup'ed and inherited fds
 /// share it; the connection closes with the last).
 pub struct Socket {
     pub family: u16,
+    /// SOCK_DGRAM: UDP (`lx::datagram`); else SOCK_STREAM: TCP.
+    pub datagram: bool,
     pub state: IrqMutex<SockState>,
     options: IrqMutex<Options>,
     /// SO_ERROR: a non-blocking connect's failure, reported once.
     error: IrqMutex<u16>,
-    shut_read: AtomicBool,
-    shut_write: AtomicBool,
+    pub shut_read: AtomicBool,
+    pub shut_write: AtomicBool,
     /// Bytes received and taken (not peeked) from a connection,
-    /// connections accepted from a listener: with what is queued, the
+    /// datagrams taken, connections accepted from a listener: with what is
+    /// queued, the
     /// count of arrivals (`arrivals`).
-    taken: AtomicU64,
+    pub taken: AtomicU64,
+}
+
+impl Socket {
+    fn new(family: u16, datagram: bool, state: SockState, options: Options) -> Socket {
+        Socket {
+            family,
+            datagram,
+            state: IrqMutex::new(state),
+            options: IrqMutex::new(options),
+            error: IrqMutex::new(0),
+            shut_read: AtomicBool::new(false),
+            shut_write: AtomicBool::new(false),
+            taken: AtomicU64::new(0),
+        }
+    }
+
+    /// SO_RCVTIMEO in ns; None: for ever.
+    pub fn receive_timeout(&self) -> Option<u64> {
+        let t = self.options.lock().rcvtimeo;
+        let word = |at: usize| {
+            t.get(at..at + 8)
+                .and_then(|b| b.first_chunk::<8>())
+                .map_or(0, |b| u64::from_le_bytes(*b))
+        };
+        let (sec, usec) = (word(0), word(8));
+        (sec != 0 || usec != 0)
+            .then(|| sec.saturating_mul(1_000_000_000).saturating_add(usec.saturating_mul(1000)))
+    }
 }
 
 impl Drop for Socket {
@@ -152,7 +192,7 @@ impl Drop for Socket {
     }
 }
 
-fn errno_of(e: NetError) -> u16 {
+pub fn errno_of(e: NetError) -> u16 {
     match e {
         NetError::WouldBlock => EAGAIN,
         NetError::InvalidState => EINVAL,
@@ -173,13 +213,14 @@ fn errno_of(e: NetError) -> u16 {
 
 /// The socket's owner for the stack: Linux sockets' token, the process's
 /// quota, the buffer sizes set (`Options::rcvbuf`, `sndbuf`).
-fn owner(call: &Call<'_>, sock: &Socket) -> tcp::Owner {
+pub fn owner(call: &Call<'_>, sock: &Socket) -> tcp::Owner {
     let o = *sock.options.lock();
     tcp::Owner {
         token: TOKEN,
         purse: Some(call.process.quota.clone()),
         rx: o.rcvbuf.unwrap_or(0) as usize,
         tx: o.sndbuf.unwrap_or(0) as usize,
+        interface: o.interface,
         unchecked: false,
     }
 }
@@ -211,27 +252,20 @@ pub fn socket(call: &Call<'_>, domain: u64, kind: u64, protocol: u64) -> Result 
             return Err(EAFNOSUPPORT);
         }
     };
-    // SOCK_DGRAM, SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET, SOCK_DCCP, SOCK_PACKET.
-    if base != SOCK_STREAM {
-        if matches!(base, 2 | 3 | 4 | 5 | 6 | 10) {
+    // SOCK_RAW, SOCK_RDM, SOCK_SEQPACKET, SOCK_DCCP, SOCK_PACKET.
+    if base != SOCK_STREAM && base != SOCK_DGRAM {
+        if matches!(base, 3 | 4 | 5 | 6 | 10) {
             ledger::record("socket", "linux option missing", domain << 8 | base);
             return Err(EPROTONOSUPPORT);
         }
         return Err(EINVAL);
     }
-    if protocol != 0 && protocol != IPPROTO_TCP {
+    let datagram = base == SOCK_DGRAM;
+    if protocol != 0 && protocol != if datagram { IPPROTO_UDP } else { IPPROTO_TCP } {
         return Err(EPROTONOSUPPORT);
     }
-    let sock = KArc::try_new(Socket {
-        family,
-        state: IrqMutex::new(SockState::Fresh),
-        options: IrqMutex::new(Options::default()),
-        error: IrqMutex::new(0),
-        shut_read: AtomicBool::new(false),
-        shut_write: AtomicBool::new(false),
-        taken: AtomicU64::new(0),
-    })
-    .map_err(|_| ENOMEM)?;
+    let sock = Socket::new(family, datagram, SockState::Fresh, Options::default());
+    let sock = KArc::try_new(sock).map_err(|_| ENOMEM)?;
     let fd = KArc::try_new(Fd::new(Object::Socket(sock), flags & SOCK_NONBLOCK != 0))
         .map_err(|_| ENOMEM)?;
     call.lx.install_from(fd, flags & SOCK_CLOEXEC != 0, 0)
@@ -240,7 +274,12 @@ pub fn socket(call: &Call<'_>, domain: u64, kind: u64, protocol: u64) -> Result 
 /// A `sockaddr_in`/`sockaddr_in6` from user memory, for a socket of
 /// `family`: EINVAL if too short, EAFNOSUPPORT for another family (bind
 /// and connect alike; user/lx/socket_test).
-fn read_addr(call: &Call<'_>, family: u16, addr: u64, len: u64) -> core::result::Result<Addr, u16> {
+pub fn read_addr(
+    call: &Call<'_>,
+    family: u16,
+    addr: u64,
+    len: u64,
+) -> core::result::Result<Addr, u16> {
     let len = u64::from(len as u32);
     let need = if family == AF_INET { 16 } else { 24 };
     if len < need {
@@ -264,7 +303,7 @@ fn read_addr(call: &Call<'_>, family: u16, addr: u64, len: u64) -> core::result:
 
 /// Writes `a` as a `sockaddr` of `family` at `addr` (at most `*len`
 /// bytes; `*len` set to its whole size), if `addr` is not NULL.
-fn write_addr(
+pub fn write_addr(
     call: &Call<'_>,
     family: u16,
     a: Addr,
@@ -301,7 +340,7 @@ fn write_addr(
 }
 
 /// The families a socket of `family` takes.
-fn scope(sock: &Socket) -> Scope {
+pub fn scope(sock: &Socket) -> Scope {
     match sock.family {
         AF_INET => Scope::V4,
         _ if sock.options.lock().v6only != 0 => Scope::V6,
@@ -316,7 +355,13 @@ pub fn bind(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
     if *state != SockState::Fresh {
         return Err(EINVAL);
     }
-    let id = tcp::bind_scoped(local, scope(&sock), owner(call, &sock)).map_err(errno_of)?;
+    let (scope, owner) = (scope(&sock), owner(call, &sock));
+    let id = if sock.datagram {
+        crate::net::udp::bind_scoped(local, scope, owner)
+    } else {
+        tcp::bind_scoped(local, scope, owner)
+    }
+    .map_err(errno_of)?;
     *state = SockState::Bound(id);
     Ok(0)
 }
@@ -327,6 +372,9 @@ const SOMAXCONN: i32 = 4096;
 
 pub fn listen(call: &Call<'_>, fd: u64, backlog: u64) -> Result {
     let (_, sock) = socket_of(call, fd)?;
+    if sock.datagram {
+        return Err(EOPNOTSUPP);
+    }
     let mut state = sock.state.lock();
     let id = match *state {
         // Not bound yet: an ephemeral port on every address.
@@ -365,6 +413,9 @@ pub fn accept4(call: &Call<'_>, fd: u64, addr: u64, len: u64, flags: u64) -> Res
         return Err(EINVAL);
     }
     let (f, sock) = socket_of(call, fd)?;
+    if sock.datagram {
+        return Err(EOPNOTSUPP);
+    }
     let SockState::Listening(id) = *sock.state.lock() else { return Err(EINVAL) };
     let (sequence, remote) = loop {
         match tcp::pending(id) {
@@ -377,15 +428,8 @@ pub fn accept4(call: &Call<'_>, fd: u64, addr: u64, len: u64, flags: u64) -> Res
     let new = tcp::accept(id, sequence, owner(call, &sock)).map_err(errno_of)?;
     sock.taken.fetch_add(1, Ordering::Relaxed);
     let options = *sock.options.lock();
-    let accepted = KArc::try_new(Socket {
-        family: sock.family,
-        state: IrqMutex::new(SockState::Connected(new)),
-        options: IrqMutex::new(options),
-        error: IrqMutex::new(0),
-        shut_read: AtomicBool::new(false),
-        shut_write: AtomicBool::new(false),
-        taken: AtomicU64::new(0),
-    });
+    let accepted =
+        KArc::try_new(Socket::new(sock.family, false, SockState::Connected(new), options));
     let Ok(accepted) = accepted else {
         tcp::close(new, true);
         return Err(ENOMEM);
@@ -432,6 +476,9 @@ fn progress(
 
 pub fn connect(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
     let (f, sock) = socket_of(call, fd)?;
+    if sock.datagram {
+        return super::datagram::connect(call, &sock, addr, len);
+    }
     let mut remote = read_addr(call, sock.family, addr, len)?;
     if remote.ip.is_unspecified() {
         // Linux connects to the local host.
@@ -504,6 +551,9 @@ fn connection(sock: &Socket) -> core::result::Result<SocketId, u16> {
 /// Receives up to `count` bytes into user memory at `buf` (read, recv,
 /// recvfrom).
 pub fn recv(call: &Call<'_>, f: &Fd, sock: &Socket, buf: u64, count: u64, flags: u64) -> Result {
+    if sock.datagram {
+        return super::datagram::recv(call, f, sock, buf, count, flags, (0, 0));
+    }
     let data = recv_bytes(call, f, sock, count, flags)?;
     call.process.write(buf, &data).map_err(|_| EFAULT)?;
     Ok(data.len() as u64)
@@ -573,6 +623,9 @@ pub fn send(
     flags: u64,
     mut fetch: impl FnMut(usize, &mut [u8]) -> core::result::Result<(), u16>,
 ) -> Result {
+    if sock.datagram {
+        return super::datagram::send(call, f, sock, None, count, flags, fetch);
+    }
     let id = connection(sock)?;
     let nonblock = f.nonblock() || flags & MSG_DONTWAIT != 0;
     let partial = |done: usize, e: u16| if done > 0 { Ok(done as u64) } else { Err(e) };
@@ -620,12 +673,24 @@ pub fn send(
 }
 
 /// sendto (and send): the address is ignored on a connected stream.
-pub fn sendto(call: &Call<'_>, fd: u64, buf: u64, len: u64, flags: u64) -> Result {
+pub fn sendto(
+    call: &Call<'_>,
+    fd: u64,
+    buf: u64,
+    len: u64,
+    flags: u64,
+    addr: u64,
+    addrlen: u64,
+) -> Result {
     let (f, sock) = socket_of(call, fd)?;
     let len = len.min(0x7fff_f000) as usize;
-    send(call, &f, &sock, len, flags, |at, out| {
-        call.process.read(buf + at as u64, out).map_err(|_| EFAULT)
-    })
+    let fetch =
+        |at: usize, out: &mut [u8]| call.process.read(buf + at as u64, out).map_err(|_| EFAULT);
+    if sock.datagram {
+        let to = super::datagram::destination(call, &sock, addr, addrlen)?;
+        return super::datagram::send(call, &f, &sock, to, len, flags, fetch);
+    }
+    send(call, &f, &sock, len, flags, fetch)
 }
 
 /// recvfrom (and recv): the peer's address too if asked.
@@ -639,6 +704,9 @@ pub fn recvfrom(
     addrlen: u64,
 ) -> Result {
     let (f, sock) = socket_of(call, fd)?;
+    if sock.datagram {
+        return super::datagram::recv(call, &f, &sock, buf, len, flags, (addr, addrlen));
+    }
     let n = recv(call, &f, &sock, buf, len, flags)?;
     if addr != 0 {
         let id = connection(&sock)?;
@@ -653,14 +721,20 @@ pub fn shutdown(call: &Call<'_>, fd: u64, how: u64) -> Result {
     if how > 2 {
         return Err(EINVAL);
     }
-    let id = connection(&sock)?;
+    let connected = connection(&sock);
+    // A datagram socket is shut without a peer too, and says ENOTCONN.
+    let id = if sock.datagram { None } else { Some(connected?) };
     if how != 1 {
         sock.shut_read.store(true, Ordering::Relaxed);
     }
-    if how != 0 && !sock.shut_write.swap(true, Ordering::Relaxed) {
+    if how != 0
+        && !sock.shut_write.swap(true, Ordering::Relaxed)
+        && let Some(id) = id
+    {
         tcp::shutdown_send(id).map_err(errno_of)?;
         tcp::kick();
     }
+    connected?;
     Ok(0)
 }
 
@@ -668,6 +742,7 @@ pub fn getsockname(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
     let (_, sock) = socket_of(call, fd)?;
     let id = sock.state.lock().id();
     let local = match id {
+        Some(id) if sock.datagram => super::datagram::name(id)?,
         Some(id) => tcp::local(id).map_err(errno_of)?,
         None => {
             let ip = if sock.family == AF_INET { Ip::V4([0; 4]) } else { Ip::V6([0; 16]) };
@@ -689,6 +764,9 @@ pub fn getpeername(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
 pub fn setsockopt(call: &Call<'_>, fd: u64, level: u64, name: u64, val: u64, len: u64) -> Result {
     let (_, sock) = socket_of(call, fd)?;
     let len = u64::from(len as u32) as usize;
+    if (level, name) == (SOL_SOCKET, SO_BINDTODEVICE) {
+        return keep_to(call, &sock, val, len);
+    }
     let mut b = [0u8; 16];
     let int = |b: &[u8; 16]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let need = match (level, name) {
@@ -718,7 +796,9 @@ pub fn setsockopt(call: &Call<'_>, fd: u64, level: u64, name: u64, val: u64, len
             drop(o);
             // A bound or listening socket's next connections get them
             // (a connection's buffers stay: they were made whole).
-            if let Some(id) = sock.state.lock().id() {
+            if let Some(id) = sock.state.lock().id()
+                && !sock.datagram
+            {
                 let _ = tcp::set_owner(id, owner(call, &sock));
             }
             return Ok(0);
@@ -741,6 +821,76 @@ pub fn setsockopt(call: &Call<'_>, fd: u64, level: u64, name: u64, val: u64, len
     Ok(0)
 }
 
+/// SO_BINDTODEVICE: the socket keeps to the interface named in the `len`
+/// bytes at `val` (an empty name: to none).
+fn keep_to(call: &Call<'_>, sock: &Socket, val: u64, len: usize) -> Result {
+    use crate::net::tun::{self, Name};
+    let mut b = [0u8; 16];
+    let n = len.min(15);
+    call.process.read(val, &mut b[..n]).map_err(|_| EFAULT)?;
+    let interface = match b[0] {
+        0 => None,
+        _ => {
+            let found = Name::of(&b).and_then(|name| tun::named(&name));
+            Some(found.ok_or(super::errno::ENODEV)?.index)
+        }
+    };
+    sock.options.lock().interface = interface;
+    if let Some(id) = sock.state.lock().id() {
+        let owner = owner(call, sock);
+        if sock.datagram {
+            crate::net::udp::set_owner(id, owner).map_err(errno_of)?;
+        } else {
+            // A connection stays where it is.
+            let _ = tcp::set_owner(id, owner);
+        }
+    }
+    Ok(0)
+}
+
+/// ioctl on a socket: what waits to be read, and the interfaces
+/// (`lx::netif`).
+pub fn ioctl(call: &Call<'_>, sock: &Socket, request: u32, arg: u64) -> Result {
+    if request == FIONREAD {
+        let n = if sock.datagram {
+            super::datagram::next_length(sock)
+        } else {
+            match *sock.state.lock() {
+                SockState::Listening(_) => return Err(EINVAL),
+                SockState::Connected(id) | SockState::Connecting(id) => {
+                    tcp::readiness(id).map_or(0, |r| r.queued)
+                }
+                SockState::Fresh | SockState::Bound(_) => 0,
+            }
+        };
+        call.process.write(arg, &(n as i32).to_le_bytes()).map_err(|_| EFAULT)?;
+        return Ok(0);
+    }
+    super::netif::ioctl(call, request, arg).unwrap_or_else(|| {
+        ledger::record("ioctl", "linux syscall stub", u64::from(request));
+        Err(super::errno::ENOTTY)
+    })
+}
+
+/// A UDP socket's line in the state dump (TCP's are the stack's events').
+pub fn describe(pid: u64, fd: usize, sock: &Socket) {
+    if !sock.datagram {
+        return;
+    }
+    let id = sock.state.lock().id();
+    let Some(name) = id.and_then(|id| super::datagram::name(id).ok()) else {
+        crate::info!("lx: pid {pid} fd {fd}: udp socket, not bound");
+        return;
+    };
+    let waiting = id.and_then(|id| tcp::readiness(id).ok()).map_or(0, |r| r.queued);
+    let taken = sock.taken.load(Ordering::Relaxed);
+    crate::info!(
+        "lx: pid {pid} fd {fd}: udp socket at {} port {}, {waiting} datagrams to read, {taken} taken",
+        name.ip,
+        name.port
+    );
+}
+
 pub fn getsockopt(call: &Call<'_>, fd: u64, level: u64, name: u64, val: u64, len: u64) -> Result {
     let (_, sock) = socket_of(call, fd)?;
     let mut lb = [0u8; 4];
@@ -756,7 +906,13 @@ pub fn getsockopt(call: &Call<'_>, fd: u64, level: u64, name: u64, val: u64, len
         (b, 4usize)
     };
     let (bytes, size) = match (level, name) {
-        (SOL_SOCKET, SO_TYPE) => int(SOCK_STREAM as u32),
+        (SOL_SOCKET, SO_TYPE) => int(if sock.datagram { SOCK_DGRAM } else { SOCK_STREAM } as u32),
+        (SOL_SOCKET, SO_BINDTODEVICE) => match o.interface.and_then(crate::net::tun::numbered) {
+            // With the NUL at its end.
+            Some(_) if (room as usize) < 16 => return Err(EINVAL),
+            Some(i) => (i.name.padded(), i.name.as_bytes().len() + 1),
+            None => ([0; 16], 0),
+        },
         (SOL_SOCKET, SO_ERROR) => {
             {
                 let mut state = sock.state.lock();
@@ -801,6 +957,7 @@ pub fn getsockopt(call: &Call<'_>, fd: u64, level: u64, name: u64, val: u64, len
 pub fn arrivals(sock: &Socket) -> u64 {
     let taken = sock.taken.load(Ordering::Relaxed);
     let id = match *sock.state.lock() {
+        SockState::Bound(id) if sock.datagram => id,
         SockState::Listening(id) | SockState::Connected(id) | SockState::Connecting(id) => id,
         SockState::Fresh | SockState::Bound(_) => return taken,
     };
@@ -828,6 +985,13 @@ pub const POLLRDHUP: u16 = 0x2000;
 /// HUP once both directions are done; a refused connect ERR|HUP).
 pub fn readiness(sock: &Socket) -> u16 {
     let mut state = sock.state.lock();
+    if sock.datagram {
+        let readable =
+            state.id().and_then(|id| tcp::readiness(id).ok()).is_some_and(|r| r.readable)
+                || sock.shut_read.load(Ordering::Relaxed);
+        let ev = POLLOUT | POLLWRNORM;
+        return if readable { ev | POLLIN | POLLRDNORM } else { ev };
+    }
     let established = match *state {
         SockState::Connecting(_) => match progress(sock, &mut state, false) {
             Ok(done) => done,

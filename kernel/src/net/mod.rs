@@ -3,8 +3,8 @@
 //! smoltcp TCP/IP stack (0BSD, see THIRD_PARTY.md), each card with the
 //! static address QEMU's user-mode network expects (10.0.2.15/24,
 //! gateway 10.0.2.2) or, with `net=dhcp`, the one a DHCP server leases
-//! (`dhcp`); a packet leaves by the card `route` picks. `tcp` is
-//! the kernel's socket API; `nt::afd` builds Windows sockets on it.
+//! (`dhcp`), and programs' own interfaces beside them (`tun`); a packet
+//! leaves by the card `route` picks. `tcp` and `udp` are the kernel's socket API; `nt::afd` builds Windows sockets on it.
 //! Design: docs/ARCHITECTURE.md, "Networking".
 
 pub mod card;
@@ -13,6 +13,7 @@ pub mod http1;
 pub mod loopback;
 pub mod route;
 pub mod tcp;
+pub mod tun;
 pub mod udp;
 pub mod virtio_net;
 

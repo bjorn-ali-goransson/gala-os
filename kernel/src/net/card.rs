@@ -1,11 +1,14 @@
-//! An Ethernet card the stack sends on: a virtio-net card, or a USB
-//! CDC-ECM/NCM adapter (`usb::cdc`, driven by `usb::xhci`), as one smoltcp
-//! `Device` (the stack has one per card, `tcp::Nic`); and the frame
-//! counters all keep together. Neither raises an
-//! interrupt the stack waits on: the `net` thread polls every
-//! millisecond while a card is up (`tcp::Stack::poll_delay_ms`).
+//! What the stack sends on besides loopback: a virtio-net card, a USB
+//! CDC-ECM/NCM adapter (`usb::cdc`, driven by `usb::xhci`) or a program's
+//! TUN interface (`tun`), as one smoltcp `Device` (the stack has one per
+//! card, `tcp::Nic`); and the frame counters the real ones keep together.
+//! Neither of those raises an interrupt the stack waits on: the `net`
+//! thread polls every millisecond while one is there
+//! (`tcp::Stack::poll_delay_ms`).
 
+use super::tun::Tun;
 use super::virtio_net::{self, VirtioNet};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
@@ -30,23 +33,28 @@ pub enum Card {
     /// The USB adapter `usb` holds (the controller's lock is taken per
     /// frame, inside the stack's: STACK before USB, never the reverse).
     Usb(UsbNet),
+    /// A program's (no Ethernet: whole IP packets).
+    Tun(Tun),
 }
 
 impl Card {
+    /// Its MAC address (a TUN interface has none: zeros).
     pub fn mac(&self) -> [u8; 6] {
         match self {
             Card::Virtio(v) => v.mac,
             Card::Usb(u) => u.mac,
+            Card::Tun(_) => [0; 6],
         }
     }
 
     /// Whether a virtio-net card's link is up (its status). A USB
     /// adapter's link comes with its presence (`usb::net_states`, read by
-    /// the stack's poll): None here.
+    /// the stack's poll), and a TUN interface's when its program sets it up
+    /// or down (`tun::set_up`): None here.
     pub fn link_up(&self) -> Option<bool> {
         match self {
             Card::Virtio(v) => Some(v.link_up()),
-            Card::Usb(_) => None,
+            Card::Usb(_) | Card::Tun(_) => None,
         }
     }
 
@@ -56,6 +64,7 @@ impl Card {
         match self {
             Card::Virtio(_) => super::route::VIRTIO_SPEED,
             Card::Usb(_) => super::route::USB_SPEED,
+            Card::Tun(_) => super::route::TUN_SPEED,
         }
     }
 
@@ -64,6 +73,7 @@ impl Card {
         match self {
             Card::Virtio(_) => "virtio-net",
             Card::Usb(_) => "usb adapter",
+            Card::Tun(_) => "tun",
         }
     }
 }
@@ -79,12 +89,15 @@ pub struct UsbNet {
 pub enum RxToken {
     Virtio(virtio_net::RxToken),
     Usb(UsbRx),
+    Tun(Vec<u8>),
 }
 
 pub enum TxToken<'a> {
     Virtio(virtio_net::TxToken<'a>),
     /// The adapter's id.
     Usb(u32),
+    /// The interface, and room for the packet.
+    Tun(&'a mut Tun, Vec<u8>),
 }
 
 pub struct UsbRx {
@@ -97,6 +110,7 @@ impl phy::RxToken for RxToken {
         match self {
             RxToken::Virtio(t) => t.consume(f),
             RxToken::Usb(t) => f(&t.frame[..t.len]),
+            RxToken::Tun(packet) => f(&packet),
         }
     }
 }
@@ -105,6 +119,7 @@ impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         match self {
             TxToken::Virtio(t) => t.consume(len, f),
+            TxToken::Tun(tun, room) => tun.send(room, len, f),
             TxToken::Usb(id) => {
                 let mut frame = [0u8; MTU];
                 let len = len.min(MTU);
@@ -140,6 +155,10 @@ impl phy::Device for Card {
                 RX_BYTES.fetch_add(t.len as u64, Ordering::Relaxed);
                 Some((RxToken::Usb(t), TxToken::Usb(u.id)))
             }
+            Card::Tun(t) => {
+                let (packet, room) = t.receive()?;
+                Some((RxToken::Tun(packet), TxToken::Tun(t, room)))
+            }
         }
     }
 
@@ -149,10 +168,17 @@ impl phy::Device for Card {
             // Whether a slot is free is known once the frame is handed
             // over (`usb::net_send`); a full adapter drops it there.
             Card::Usb(u) => Some(TxToken::Usb(u.id)),
+            Card::Tun(t) => {
+                let room = t.room()?;
+                Some(TxToken::Tun(t, room))
+            }
         }
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
+        if let Card::Tun(t) = self {
+            return t.capabilities();
+        }
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = MTU;

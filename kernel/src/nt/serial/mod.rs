@@ -201,6 +201,9 @@ const QUEUE_MAX: usize = 1 << 20;
 /// saying it has data, as an absent one reading 0xff would, cannot hold
 /// the poll).
 const POLL_BYTES: usize = 256;
+/// How often one pass repeats the poll of a USB adapter that has more: 4 KiB
+/// a millisecond, which is more than full speed USB carries.
+const POLL_ROUNDS: usize = 16;
 /// Threads blocked in one port's requests at once, at most.
 const WAITERS: usize = 8;
 /// Requests pending on one port at once (an overlapped handle's), at
@@ -2243,8 +2246,16 @@ fn poll_thread(seen: usize) {
                 port.dirty = false;
                 if !port.gone && !port.tr().interrupt_driven() {
                     polling = true;
-                    let polled = port.poll();
-                    port.unreported.merge(&polled);
+                    // A fast adapter has more than one poll takes. Again
+                    // only while the queue has room: what the adapter
+                    // still holds is not lost, what a full queue gets is.
+                    for _ in 0..POLL_ROUNDS {
+                        let polled = port.poll();
+                        port.unreported.merge(&polled);
+                        if (polled.received as usize) < POLL_BYTES || port.rx.free() < POLL_BYTES {
+                            break;
+                        }
+                    }
                 }
                 let mut done = Done::new(index, port.name);
                 if let Some(at) = port.service_pending(platform::ticks(), &mut done) {

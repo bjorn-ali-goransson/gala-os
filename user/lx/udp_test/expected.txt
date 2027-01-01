@@ -1,0 +1,88 @@
+-- a new socket
+protocol 6 = -93 (EPROTONOSUPPORT)
+protocol 17 = ok
+  SO_TYPE = 2
+  its port = 0
+  poll = 1, revents OUT WRNORM
+  recv = -11 (EAGAIN)
+  send = -89 (EDESTADDRREQ)
+  write = -89 (EDESTADDRREQ)
+  getpeername = -107 (ENOTCONN)
+  listen = -95 (EOPNOTSUPP)
+  accept = -95 (EOPNOTSUPP)
+  send from nowhere = -14 (EFAULT)
+  shutdown = -107 (ENOTCONN)
+  send to port 0 = -22 (EINVAL)
+  send to a short name = -22 (EINVAL)
+  send to family 77 = -97 (EAFNOSUPPORT)
+  send after it = -32 (EPIPE)
+-- datagrams
+bind = 0
+bind another = 0
+they have ports of their own = 1
+bind twice = -22 (EINVAL)
+bind a port in use = -98 (EADDRINUSE)
+bind an address of nobody here = -99 (EADDRNOTAVAIL)
+poll with nothing there = 1, revents OUT WRNORM
+send 3 = 3
+send 4 = 4
+send 0 = 0
+send 5 = 5
+it can be read = 1
+poll = 1, revents IN OUT RDNORM WRNORM
+FIONREAD = 0
+  the next one's length = 3
+look = 3 "one", from its sender, name of 16
+take = 3 "one", from its sender, name of 16
+take 2 bytes of the next = 2 "tw", from its sender, name of 16
+take the empty one = 0 "", from its sender, name of 16
+take 2 bytes with MSG_TRUNC = 5 "th", from its sender, name of 16
+nothing left = -11 (EAGAIN)
+too long = -90 (EMSGSIZE)
+-- in pieces
+sendmsg = 5
+sendmsg again = 5
+recvmsg = 5 "abcde"
+  from its sender = 1
+  name of = 16
+  flags = 0
+recvmsg with too little room = 3 "abc"
+  flags = 32
+-- connected
+connect = 0
+write = 8
+writev = 9
+read = 8 "by write"
+readv = 9 "by writev"
+connect back = 0
+a stranger sends = 8
+the peer sends = 4
+only the peer's comes = 4 "peer", from its sender, name of 16
+nothing more = -11 (EAGAIN)
+getpeername = 0
+  is the peer = 1
+connect to nobody = 0
+getpeername = -107 (ENOTCONN)
+write = -89 (EDESTADDRREQ)
+connect without bind = 0
+  its address = 127.0.0.1, with a port
+shutdown for writing = 0
+write = -32 (EPIPE)
+shutdown for reading = 0
+read = 0
+-- waiting
+SO_RCVTIMEO = 0
+read for 30 ms = -11 (EAGAIN)
+read until it comes = 4 "late"
+poll until it comes = 1
+read, and a signal = -4 (EINTR)
+-- kept to an interface
+no such interface = -19 (ENODEV)
+lo = 0
+asked = 0
+  its name = 3 "lo\x00"
+send = 5
+it can be read = 1
+take = 5 "on lo", from its sender, name of 16
+udp_test: ok
+-- exit status 0

@@ -4,9 +4,9 @@
 //!
 //! Interfaces, each with its own socket set: `lo` (127.0.0.1/8, always)
 //! and one per network card (`Nic`, up to MAX_CARDS at once: a virtio-net
-//! card, USB adapters as they come and go), each with its own address,
-//! DHCP client and lease, link and default route; a packet leaves by the
-//! card `route::choose` picks. The sets grow fallibly while
+//! card, USB adapters as they come and go, a program's TUN interfaces:
+//! `net::tun`), each with its own address, DHCP client and lease, link and
+//! default route; a packet leaves by the card `route::choose` picks. The sets grow fallibly while
 //! the sockets' buffers stay within the stack's budget (a share of
 //! memory, `buffer_budget`). Our own table of entries maps `SocketId`s to
 //! smoltcp sockets: a bound address, a listener (one listening socket per
@@ -40,11 +40,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use smoltcp::iface::{
     Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet, SocketStorage,
 };
-use smoltcp::phy::Device;
+use smoltcp::phy::{Device, Medium};
 use smoltcp::socket::dhcpv4;
 use smoltcp::socket::tcp::{self, State};
 use smoltcp::wire::{
-    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address,
+    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address,
 };
 
 /// A log line from the cards' paths, which the host tests drive: the
@@ -300,6 +300,9 @@ pub struct Owner {
     pub purse: Option<KArc<Block>>,
     pub rx: usize,
     pub tx: usize,
+    /// The number of the one interface it is kept to (Linux's
+    /// SO_BINDTODEVICE); None: any.
+    pub interface: Option<u32>,
     /// Charged whatever the limit (a socket a kernel handover carried:
     /// its process held it already).
     pub unchecked: bool,
@@ -329,6 +332,11 @@ impl Owner {
     /// The receive and send buffers' sizes its sockets get.
     pub fn buffers(&self) -> (usize, usize) {
         (self.rx.clamp(BUFFER, MAX_BUFFER), self.tx.clamp(BUFFER, MAX_BUFFER))
+    }
+
+    /// Whether its sockets may use `side`.
+    pub(super) fn may_use(&self, side: Side) -> bool {
+        self.interface.is_none_or(|n| n == side.number())
     }
 
     /// Its TCP socket's cost: both buffers.
@@ -466,6 +474,25 @@ impl<D: Device> Iface<D> {
         Some(Self { dev, iface, sockets: SocketSet::new(storage), count: 0 })
     }
 
+    /// Puts `dev` in the old one's place: a new interface without an
+    /// address, the sockets as they were.
+    pub(super) fn renew(&mut self, dev: D) {
+        self.dev = dev;
+        self.remake();
+    }
+
+    /// A new smoltcp interface on the same device (which has another MTU or
+    /// medium: smoltcp reads them when it makes one), without an address.
+    pub(super) fn remake(&mut self) {
+        let mut config = Config::new(match self.dev.capabilities().medium {
+            Medium::Ip => HardwareAddress::Ip,
+            // Its owner sets it.
+            _ => HardwareAddress::Ethernet(EthernetAddress([2, 0, 0, 0, 0, 0])),
+        });
+        config.random_seed = time::monotonic_ns() ^ 0x9e37_79b9_7f4a_7c15;
+        self.iface = Interface::new(config, &mut self.dev, now());
+    }
+
     /// Takes one received packet; false when there was none.
     fn ingress_one(&mut self, now: smoltcp::time::Instant) -> bool {
         self.iface.poll_ingress_single(now, &mut self.dev, &mut self.sockets)
@@ -499,16 +526,17 @@ pub(super) const SIDES: usize = 1 + MAX_CARDS;
 /// its own address configuration. A USB adapter's stays while it is
 /// unplugged (absent: no address, no DHCP client, nothing in the
 /// interface records), so that it comes back to it and its sockets'
-/// handles stay valid.
+/// handles stay valid; a TUN interface's stays so after its last close.
 pub(super) struct Nic {
     pub(super) iface: Iface<Card>,
-    /// Its MAC address (the slot's: a card with it comes back here).
-    mac: [u8; 6],
+    /// Its MAC address (the slot's: a card with it comes back here; a TUN
+    /// interface's is zeros).
+    pub(super) mac: [u8; 6],
     /// Its IPv4 address and prefix (None: absent, or none yet from DHCP).
     pub(super) ip: Option<[u8; 4]>,
-    prefix: u8,
+    pub(super) prefix: u8,
     /// Its default gateway (None: none).
-    gateway: Option<[u8; 4]>,
+    pub(super) gateway: Option<[u8; 4]>,
     /// Its DHCP client (`net=dhcp`; None: the static address, or absent).
     dhcp: Option<SocketHandle>,
     /// The client while the card is absent (its buffer was allocated
@@ -516,24 +544,59 @@ pub(super) struct Nic {
     parked: Option<dhcpv4::Socket<'static>>,
     /// The lease its client holds.
     lease: Option<super::dhcp::Lease>,
-    /// Whether its link was up at the last poll (`tend_link`).
-    link: bool,
+    /// Whether its link was up at the last poll (`tend_link`); a TUN
+    /// interface: whether it is set up (`tun::set_up`).
+    pub(super) link: bool,
     /// Its static address, prefix and gateway, taken off while its link
     /// is down and put back when it returns (`tend_link`: Windows' media
     /// sense); None with the address on, or with DHCP.
-    held: Option<([u8; 4], u8, Option<[u8; 4]>)>,
+    pub(super) held: Option<([u8; 4], u8, Option<[u8; 4]>)>,
     /// The USB adapter it drives (`usb::net_states`' id; None: a
-    /// virtio-net card, or an adapter unplugged).
+    /// virtio-net card, a TUN interface, or an adapter unplugged).
     usb: Option<u32>,
     /// Its interface metric (`route::interface_metric` of its speed).
-    metric: u32,
+    pub(super) metric: u32,
 }
 
 impl Nic {
+    /// A card in a new slot, with nothing set yet.
+    fn new(card: Card, hw: HardwareAddress) -> Option<alloc::boxed::Box<Nic>> {
+        let (mac, metric) = (card.mac(), super::route::interface_metric(card.speed()));
+        let iface = Iface::new(card, hw, None)?;
+        crate::mm::heap::try_box(Nic {
+            iface,
+            mac,
+            ip: None,
+            prefix: 0,
+            gateway: None,
+            dhcp: None,
+            parked: None,
+            lease: None,
+            link: false,
+            held: None,
+            usb: None,
+            metric,
+        })
+        .ok()
+    }
+
+    /// A TUN interface in a new slot, down.
+    pub(super) fn tun(card: Card) -> Option<alloc::boxed::Box<Nic>> {
+        Nic::new(card, HardwareAddress::Ip)
+    }
+
     /// Whether it is there: a virtio-net card always, a USB adapter while
-    /// it is plugged in.
-    fn present(&self) -> bool {
-        matches!(self.iface.dev, Card::Virtio(_)) || self.usb.is_some()
+    /// it is plugged in, a TUN interface until its last close.
+    pub(super) fn present(&self) -> bool {
+        match &self.iface.dev {
+            Card::Virtio(_) => true,
+            Card::Usb(_) => self.usb.is_some(),
+            Card::Tun(t) => t.present(),
+        }
+    }
+
+    pub(super) fn is_tun(&self) -> bool {
+        matches!(self.iface.dev, Card::Tun(_))
     }
 
     /// What the route choice sees of it (`route::choose`).
@@ -550,7 +613,7 @@ impl Nic {
 
     /// Puts an address, prefix and gateway on it (None: none), the old
     /// ones gone.
-    fn configure(&mut self, ip: Option<[u8; 4]>, prefix: u8, gateway: Option<[u8; 4]>) {
+    pub(super) fn configure(&mut self, ip: Option<[u8; 4]>, prefix: u8, gateway: Option<[u8; 4]>) {
         let iface = &mut self.iface.iface;
         iface.routes_mut().remove_default_ipv4_route();
         iface.update_ip_addrs(|addrs| {
@@ -562,6 +625,9 @@ impl Nic {
         let gateway = gateway.filter(|g| *g != [0; 4] && ip.is_some());
         if let Some(g) = gateway {
             let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(g));
+        }
+        if let Card::Tun(t) = &mut self.iface.dev {
+            t.set_own(ip);
         }
         self.ip = ip;
         self.prefix = if ip.is_some() { prefix } else { 0 };
@@ -720,7 +786,7 @@ impl Stack {
         self.cards.get(n)?.as_deref()
     }
 
-    fn card_mut(&mut self, n: usize) -> Option<&mut Nic> {
+    pub(super) fn card_mut(&mut self, n: usize) -> Option<&mut Nic> {
         self.cards.get_mut(n)?.as_deref_mut()
     }
 
@@ -745,19 +811,21 @@ impl Stack {
         self.cards.iter().flatten().map(|c| c.iface.count).sum()
     }
 
-    /// Whether any card is there (`net::has_card`).
+    /// Whether any real card is there (`net::has_card`).
     fn any_card(&self) -> bool {
-        self.cards.iter().flatten().any(|c| c.present())
+        self.cards.iter().flatten().any(|c| c.present() && !c.is_tun())
     }
 
     /// The slot of the card a kernel handover carries (its address, lease
     /// and connections; the next kernel's `net::init` finds it first): a
-    /// virtio-net card, else the first card there.
+    /// virtio-net card, else the first card there, never a TUN interface.
     fn boot_card(&self) -> Option<usize> {
         let first = |virtio: bool| {
             (0..MAX_CARDS).find(|&n| {
                 self.card(n).is_some_and(|c| {
-                    c.present() && (!virtio || matches!(c.iface.dev, Card::Virtio(_)))
+                    c.present()
+                        && !c.is_tun()
+                        && (!virtio || matches!(c.iface.dev, Card::Virtio(_)))
                 })
             })
         };
@@ -986,16 +1054,19 @@ impl Stack {
     /// The interfaces a local address listens on: loopback's, a card's
     /// own (the card that has it), or for an unspecified one loopback and
     /// every card there now (one adopted later is added as it comes:
-    /// `tend`, `udp::extend`).
-    pub(super) fn sides_for(&self, ip: Ip) -> Sides {
+    /// `tend`, `udp::extend`), of those `owner` is kept to.
+    pub(super) fn sides_for(&self, ip: Ip, owner: &Owner) -> Sides {
         let mut sides = Sides::new();
-        if ip.is_loopback() || ip.is_unspecified() {
+        if (ip.is_loopback() || ip.is_unspecified()) && owner.may_use(Side::Lo) {
             sides.push(Side::Lo);
         }
         for n in 0..MAX_CARDS {
             let Some(c) = self.card(n).filter(|c| c.present()) else { continue };
-            if ip.is_unspecified() || matches!(ip, Ip::V4(a) if Some(a) == c.ip) {
-                sides.push(Side::Card(n as u8));
+            let side = Side::Card(n as u8);
+            if owner.may_use(side)
+                && (ip.is_unspecified() || matches!(ip, Ip::V4(a) if Some(a) == c.ip))
+            {
+                sides.push(side);
             }
         }
         sides
@@ -1034,18 +1105,20 @@ impl Stack {
 
     /// The interface a socket bound to `local` sends to `remote` by: its
     /// own card's for an address of a card (the strong host model,
-    /// Windows' default), else `side_to`'s.
-    pub(super) fn side_from(&self, local: Ip, remote: Ip) -> Result<Side, NetError> {
-        match local {
+    /// Windows' default), else `side_to`'s; Unreachable if `owner` is
+    /// kept to another.
+    pub(super) fn side_from(&self, local: Ip, remote: Ip, owner: &Owner) -> Result<Side, NetError> {
+        let side = match local {
             Ip::V4(a) if !local.is_unspecified() && !local.is_loopback() => {
                 if remote.is_loopback() {
                     return Err(NetError::Unreachable);
                 }
                 let n = self.card_with(a).ok_or(NetError::AddressNotAvailable)?;
-                Ok(Side::Card(n as u8))
+                Side::Card(n as u8)
             }
-            _ => self.side_to(remote),
-        }
+            _ => self.side_to(remote)?,
+        };
+        if owner.may_use(side) { Ok(side) } else { Err(NetError::Unreachable) }
     }
 
     /// Whether a socket may bind to `ip`: unspecified, loopback or the
@@ -1170,7 +1243,7 @@ impl Stack {
         }
         // Listening sockets where there is room.
         let room = l.waiting() < l.backlog || l.when_full == WhenFull::Ignore;
-        let sides = self.sides_for(local.ip);
+        let sides = self.sides_for(local.ip, &owner);
         for &side in sides.as_slice() {
             let slot = side.index();
             match l.catchers[slot] {
@@ -1407,7 +1480,7 @@ impl Stack {
     /// listeners' `tend` (so a SYN that a listening socket took is
     /// replaced before the next packet), then what the sockets send.
     /// Whether anything happened.
-    fn poll_side(&mut self, side: Side) -> bool {
+    pub(super) fn poll_side(&mut self, side: Side) -> bool {
         let now = now();
         let mut busy = false;
         loop {
@@ -1647,42 +1720,28 @@ impl Stack {
         let metric = super::route::interface_metric(usb.speed());
         match self.card_mut(n) {
             Some(c) => {
+                if c.is_tun() {
+                    // The slot of an interface without an Ethernet.
+                    c.iface.renew(usb);
+                } else {
+                    c.iface.dev = usb;
+                }
                 c.iface.iface.set_hardware_addr(hw.into());
-                c.iface.dev = usb;
                 c.mac = m;
                 c.metric = metric;
             }
-            None => {
-                let made = Iface::new(usb, hw.into(), None).and_then(|iface| {
-                    crate::mm::heap::try_box(Nic {
-                        iface,
-                        mac: m,
-                        ip: None,
-                        prefix: 0,
-                        gateway: None,
-                        dhcp: None,
-                        parked: None,
-                        lease: None,
-                        link: false,
-                        held: None,
-                        usb: None,
-                        metric,
-                    })
-                    .ok()
-                });
-                match made {
-                    Some(nic) => self.cards[n] = Some(nic),
-                    None if told => return,
-                    None => {
-                        log!(
-                            warn,
-                            "net: the usb adapter on port {} is not adopted: no memory for its interface",
-                            a.port
-                        );
-                        return;
-                    }
+            None => match Nic::new(usb, hw.into()) {
+                Some(nic) => self.cards[n] = Some(nic),
+                None if told => return,
+                None => {
+                    log!(
+                        warn,
+                        "net: the usb adapter on port {} is not adopted: no memory for its interface",
+                        a.port
+                    );
+                    return;
                 }
-            }
+            },
         }
         // Another card there with the static address, on it or held
         // while its link is down: this one does without (two cards
@@ -1880,8 +1939,15 @@ impl Stack {
     fn poll_delay_ms(&mut self) -> Option<u64> {
         let now = now();
         let lo = self.lo.iface.poll_delay(now, &self.lo.sockets);
-        // The cards have no interrupts: poll them every millisecond.
-        let cards = self.any_card().then(|| smoltcp::time::Duration::from_millis(1));
+        // The cards have no interrupts: poll them every millisecond. A TUN
+        // interface's packets come with their program's write (`tun::write`);
+        // only its sockets' timers are waited for.
+        let cards = if self.any_card() {
+            Some(smoltcp::time::Duration::from_millis(1))
+        } else {
+            let cards = self.cards.iter_mut().flatten().filter(|c| c.present());
+            cards.filter_map(|c| c.iface.iface.poll_delay(now, &c.iface.sockets)).min()
+        };
         let smoltcp = match (lo, cards) {
             (Some(a), Some(b)) => Some(a.min(b).total_millis()),
             (a, b) => a.or(b).map(|d| d.total_millis()),
@@ -2030,14 +2096,15 @@ pub struct Ethernet {
     pub metric: u32,
 }
 
-/// The cards there now, in interface order, into `out`; how many (a USB
-/// adapter's while it is plugged in).
+/// The real cards there now, in interface order, into `out`; how many (a
+/// USB adapter's while it is plugged in). TUN interfaces are not among
+/// Windows' interface records.
 pub fn ethernets(out: &mut [Ethernet; MAX_CARDS]) -> usize {
     let stack = STACK.lock();
     let Some(s) = stack.as_ref() else { return 0 };
     let mut len = 0;
     for n in 0..MAX_CARDS {
-        let Some(c) = s.card(n).filter(|c| c.present()) else { continue };
+        let Some(c) = s.card(n).filter(|c| c.present() && !c.is_tun()) else { continue };
         let dhcp = c.dhcp.is_some();
         let mut e = Ethernet {
             ip: c.ip.unwrap_or([0; 4]),
@@ -2098,6 +2165,22 @@ pub fn dump() {
     for n in 0..MAX_CARDS {
         let Some(c) = s.card(n) else { continue };
         let m = c.mac;
+        if let Card::Tun(t) = &c.iface.dev {
+            if t.present() {
+                info!(
+                    "statedump: net: interface {}: tun {}, {}, address {}/{}{}, MTU {}, metric {}: {t}",
+                    n + 2,
+                    t.name,
+                    if c.link { "up" } else { "down" },
+                    Dotted(c.ip.unwrap_or([0; 4])),
+                    c.prefix,
+                    if c.ip.is_none() { " (none)" } else { "" },
+                    t.mtu(),
+                    c.metric,
+                );
+            }
+            continue;
+        }
         if !c.present() {
             info!(
                 "statedump: net: interface {}: absent (its usb adapter unplugged; mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
@@ -2173,25 +2256,10 @@ pub fn start(
     };
     let mut cards: [Option<alloc::boxed::Box<Nic>>; MAX_CARDS] = Default::default();
     if let Some(card) = card {
-        let mac = card.mac();
-        let metric = super::route::interface_metric(card.speed());
-        let hw = smoltcp::wire::EthernetAddress(mac);
-        let iface = Iface::new(card, hw.into(), None).ok_or(NetError::NoMemory)?;
-        let mut nic = crate::mm::heap::try_box(Nic {
-            iface,
-            mac,
-            ip: None,
-            prefix: 0,
-            gateway: None,
-            dhcp: None,
-            parked: None,
-            lease: None,
-            link: true,
-            held: None,
-            usb: usb_id,
-            metric,
-        })
-        .map_err(|_| NetError::NoMemory)?;
+        let hw = EthernetAddress(card.mac());
+        let mut nic = Nic::new(card, hw.into()).ok_or(NetError::NoMemory)?;
+        nic.link = true;
+        nic.usb = usb_id;
         if let Some(settings) = dhcp {
             // No address until the DHCP client has a lease (`tend_dhcp`).
             let socket = super::dhcp::client(settings).ok_or(NetError::NoMemory)?;
@@ -2314,8 +2382,23 @@ pub fn set_owner(id: SocketId, owner: impl Into<Owner>) -> Result<(), NetError> 
     with_stack_quiet(|s| {
         let entry = s.entry(id)?;
         match entry.kind {
-            Kind::Bound | Kind::Listener(_) => {
+            Kind::Bound => {
                 entry.owner = owner;
+                Ok(())
+            }
+            Kind::Listener(ref mut l) => {
+                // Kept to one interface from now on: it listens there only.
+                let mut left = [None; SIDES];
+                for (catcher, left) in l.catchers.iter_mut().zip(&mut left) {
+                    if catcher.is_some_and(|(side, _)| !owner.may_use(side)) {
+                        *left = catcher.take();
+                    }
+                }
+                entry.owner = owner;
+                for sock in left.into_iter().flatten() {
+                    s.remove(sock);
+                }
+                s.tend(id.index as usize);
                 Ok(())
             }
             Kind::Conn { .. } | Kind::Udp(_) => Err(NetError::InvalidState),
@@ -2424,7 +2507,7 @@ pub fn connect(
     };
     let r = with_stack(|s| {
         let bound = s.entry(id)?.local.ip;
-        let side = s.side_from(bound, remote.ip)?;
+        let side = s.side_from(bound, remote.ip, &owner)?;
         let card_ip = s.card_at(side).and_then(|c| c.ip);
         let entry = s.entry(id)?;
         if !matches!(entry.kind, Kind::Bound) {
@@ -2660,8 +2743,8 @@ pub struct Readiness {
     /// The stack gave up on the peer (`NetError::TimedOut`): a connection
     /// attempt that failed so, or a connection reset so.
     pub timed_out: bool,
-    /// Bytes buffered to receive (a connection), connections waiting to
-    /// be accepted (a listener): Linux's epoll tells new arrivals by them
+    /// Bytes buffered to receive (a connection), datagrams, connections
+    /// waiting to be accepted (a listener): Linux's epoll tells new arrivals by them
     /// (EPOLLET, `lx::socket::arrivals`).
     pub queued: usize,
 }
@@ -2695,9 +2778,12 @@ pub fn readiness(id: SocketId) -> Result<Readiness, NetError> {
             }
             // Datagrams: readable while one is queued; always writable (a
             // send that finds the queue full waits, as on Windows).
-            Kind::Udp(ref u) => {
-                Readiness { readable: !u.queue.is_empty(), writable: true, ..Readiness::default() }
-            }
+            Kind::Udp(ref u) => Readiness {
+                readable: !u.queue.is_empty(),
+                writable: true,
+                queued: u.queue.len(),
+                ..Readiness::default()
+            },
         })
     })
 }
@@ -3552,7 +3638,9 @@ mod tests {
         assert_eq!(side([8, 8, 8, 8]), Ok(Side::Card(0)));
         assert_eq!(side([127, 0, 0, 1]), Ok(Side::Lo));
         // A socket bound to a card's address sends by that card.
-        let from = with_stack_quiet(|s| s.side_from(Ip::V4([10, 0, 4, 15]), Ip::V4([8, 8, 8, 8])));
+        let from = with_stack_quiet(|s| {
+            s.side_from(Ip::V4([10, 0, 4, 15]), Ip::V4([8, 8, 8, 8]), &Owner::default())
+        });
         assert_eq!(from, Ok(Side::Card(1)));
         plugged(&[]);
         testing::end();
@@ -3675,6 +3763,7 @@ mod tests {
         let server = Block::with_limits(1, "server.exe", 0, 3 * cost, 0).unwrap();
         let client = Block::with_limits(2, "client.exe", 0, cost, 0).unwrap();
         let owner = |token, purse: &KArc<Block>| Owner {
+            interface: None,
             token,
             purse: Some(purse.clone()),
             rx: big,

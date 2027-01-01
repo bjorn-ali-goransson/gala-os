@@ -2,7 +2,7 @@
 //! gala's NT layer (the kernel library built with `--features hosted`) as
 //! its "kernel". The platform is `kernel::hosted` (docs/GALA_UM.md).
 //!
-//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]
+//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--as=system] [--serial=<host serial line>]... [--module=<directory on C:>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]
 //!
 //! `--failpoint`, `--failseed`: fault injection while the program runs,
 //! as the kernel's `failpoint=` and `failseed=` (kernel/src/failpoint.rs).
@@ -62,7 +62,7 @@ use std::process::ExitCode;
 static ALLOCATOR: kernel::hosted::memory::Allocator = kernel::hosted::memory::Allocator;
 
 const USAGE: &str = "usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
-    [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] \
+    [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--as=system] [--serial=<host serial line>]... \
     [--module=<dir>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]";
 
 /// The settings a recording keeps (`--record`) and a replay restores.
@@ -75,6 +75,7 @@ struct Settings {
     failseed: Option<String>,
     quota: Option<String>,
     wlan: Option<String>,
+    user: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -93,6 +94,7 @@ fn main() -> ExitCode {
     let (mut lxargs, mut lxenv) = (None, None);
     let mut settings = Settings::default();
     let (mut record, mut replay) = (None, None);
+    let mut serial = Vec::new();
     while let Some(option) = args.next_if(|a| a.starts_with("--")) {
         let value = |prefix: &str| option.strip_prefix(prefix).map(str::to_string);
         if let Some(spec) = value("--failpoint=") {
@@ -111,6 +113,12 @@ fn main() -> ExitCode {
         } else if let Some(mode) = value("--wlan=") {
             // The wireless interfaces, as the kernel's `wlan=`.
             settings.wlan = Some(mode);
+        } else if let Some(who) = value("--as=") {
+            // Who a Linux program runs as, as the kernel's `as=`.
+            settings.user = Some(who);
+        } else if let Some(path) = value("--serial=") {
+            // A serial line of the host's, as a USB serial adapter.
+            serial.push(path);
         } else if let Some(spec) = value("--clock=") {
             // Clock control, as the kernel's `clock=`.
             settings.clock = Some(spec);
@@ -198,6 +206,7 @@ fn main() -> ExitCode {
             ("failseed", &mut settings.failseed),
             ("quota", &mut settings.quota),
             ("wlan", &mut settings.wlan),
+            ("as", &mut settings.user),
         ] {
             if slot.is_none() {
                 *slot = recorded(key);
@@ -273,6 +282,17 @@ fn main() -> ExitCode {
         eprintln!("um: {e}");
         return ExitCode::from(2);
     }
+    if !serial.is_empty() {
+        // What comes over a host's line is not in a recording.
+        if record.is_some() || replay.is_some() {
+            eprintln!("um: --serial runs without --record and --replay");
+            return ExitCode::from(2);
+        }
+        if let Err(e) = kernel::hosted::serial::configure(&serial) {
+            eprintln!("um: {e}");
+            return ExitCode::from(2);
+        }
+    }
     if let Some(spec) = &settings.failpoint
         && let Err(e) = kernel::hosted::configure_failpoints(spec, settings.failseed.as_deref())
     {
@@ -308,6 +328,7 @@ fn main() -> ExitCode {
             ("failseed", &settings.failseed),
             ("quota", &settings.quota),
             ("wlan", &settings.wlan),
+            ("as", &settings.user),
         ] {
             if let Some(value) = value {
                 kernel::replay::info(key, value);
@@ -317,6 +338,12 @@ fn main() -> ExitCode {
     // A Linux program (ELF): argv[0] its path in the shared tree unless
     // `--lxargs=` gives the whole argv, as the kernel's `lxrun=`.
     let run = if kernel::hosted::is_elf(&image) {
+        if let Some(who) = &settings.user
+            && let Err(e) = kernel::hosted::configure_as(who)
+        {
+            eprintln!("um: {e}");
+            return ExitCode::from(2);
+        }
         let words_of = |encoded: &Option<String>| match encoded {
             Some(e) => kernel::hosted::linux_words(e),
             None => Ok(Vec::new()),
@@ -336,8 +363,10 @@ fn main() -> ExitCode {
         };
         kernel::hosted::run_linux(&name, &directory, image, &argv, &envp, modules)
     } else {
-        if lxargs.is_some() || lxenv.is_some() {
-            eprintln!("um: --lxargs and --lxenv are for a Linux (ELF) program; {path} is not one");
+        if lxargs.is_some() || lxenv.is_some() || settings.user.is_some() {
+            eprintln!(
+                "um: --lxargs, --lxenv and --as are for a Linux (ELF) program; {path} is not one"
+            );
             return ExitCode::from(2);
         }
         kernel::hosted::run(&name, &directory, image, &arguments, modules)

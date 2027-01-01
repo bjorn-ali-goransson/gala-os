@@ -927,9 +927,12 @@ pub fn sendmsg(call: &Call<'_>, fd: u64, msg: u64, flags: u64) -> Result {
                 ledger::record("sendmsg", "linux option missing", 2);
                 return Err(EINVAL);
             }
-            super::socket::send(call, &f, sock, total as usize, flags, |at, out| {
-                pieces.fetch(call, at as u64, out)
-            })
+            let fetch = |at: usize, out: &mut [u8]| pieces.fetch(call, at as u64, out);
+            if sock.datagram {
+                let to = super::datagram::destination(call, sock, m.name, u64::from(m.namelen))?;
+                return super::datagram::send(call, &f, sock, to, total as usize, flags, fetch);
+            }
+            super::socket::send(call, &f, sock, total as usize, flags, fetch)
         }
         _ => Err(super::errno::ENOTSOCK),
     }
@@ -945,6 +948,21 @@ pub fn recvmsg(call: &Call<'_>, fd: u64, msg: u64, flags: u64) -> Result {
             let got = recv_got(call, &f, u, total as usize, flags)?;
             let peer = u.core.peer_address().ok().flatten();
             (got, peer, u.core.kind != Kind::Stream)
+        }
+        Object::Socket(sock) if sock.datagram => {
+            let t = super::datagram::take(call, &f, sock, total, flags)?;
+            pieces.scatter(call, &t.data)?;
+            match t.from {
+                // msg_namelen is an int at 8, as recvfrom's is at its pointer.
+                Some(from) if m.name != 0 => {
+                    super::socket::write_addr(call, sock.family, from, m.name, msg + 8)?;
+                }
+                _ => call.process.write(msg + 8, &[0; 4]).map_err(|_| EFAULT)?,
+            }
+            let cut = if t.length > t.data.len() { MSG_TRUNC } else { 0 };
+            call.process.write(msg + 40, &[0; 8]).map_err(|_| EFAULT)?;
+            call.process.write(msg + 48, &(cut as u32).to_le_bytes()).map_err(|_| EFAULT)?;
+            return Ok(if flags & MSG_TRUNC != 0 { t.length } else { t.data.len() } as u64);
         }
         Object::Socket(sock) => {
             let data = super::socket::recv_bytes(call, &f, sock, total, flags)?;

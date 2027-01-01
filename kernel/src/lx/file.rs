@@ -433,6 +433,8 @@ pub enum DeviceKind {
     /// The GPU's render node by its minor (226:128 renderD128,
     /// `lx::drm`): opened as `Object::Drm`.
     Drm(u32),
+    /// /dev/net/tun (`lx::tun`): opened as `Object::Tun`.
+    Tun,
 }
 
 /// An open character device and the access it was opened with.
@@ -455,6 +457,7 @@ fn device_at(path: &[u8]) -> Option<DeviceKind> {
     match path {
         b"/dev/ptmx" | b"/dev/pts/ptmx" => return Some(DeviceKind::Ptmx),
         b"/dev/tty" => return Some(DeviceKind::Tty),
+        b"/dev/net/tun" => return Some(DeviceKind::Tun),
         _ => {}
     }
     if let Some(n) = super::pty::pts_number(path) {
@@ -482,6 +485,7 @@ impl DeviceKind {
             DeviceKind::Random => (1, 8),
             DeviceKind::Urandom => (1, 9),
             DeviceKind::Tty => (5, 0),
+            DeviceKind::Tun => (10, 200),
             DeviceKind::Ptmx => (5, 2),
             DeviceKind::Pts(n) => (136, u64::from(n)),
             DeviceKind::Serial(major, minor) => (u64::from(major), u64::from(minor)),
@@ -1096,6 +1100,7 @@ fn stat_other(object: &Object, me: (u32, u32)) -> Stat {
             return DeviceKind::Serial(major, minor).stat();
         }
         Object::Drm(super::drm::Drm::Render(f)) => return DeviceKind::Drm(f.device.minor).stat(),
+        Object::Tun(_) => return DeviceKind::Tun.stat(),
         Object::Drm(_) => (0o600, 0),
         _ => (abi::S_IFCHR | 0o620, 136 << 8),
     };
@@ -1162,6 +1167,7 @@ pub fn fstatfs(call: &Call<'_>, fd: u64, buf: u64) -> Result {
         | Object::Console(_)
         | Object::Nt(_)
         | Object::Pty(_)
+        | Object::Tun(_)
         | Object::Serial(_) => TMPFS_MAGIC,
         Object::PipeRead(_) | Object::PipeWrite(_) => PIPEFS_MAGIC,
         Object::Socket(_) | Object::Unix(_) => SOCKFS_MAGIC,
@@ -1348,6 +1354,9 @@ pub fn openat(call: &Call<'_>, dirfd: u64, path: u64, flags: u64, mode: u64) -> 
         }
         Some(DeviceKind::Drm(_)) if !path_only => {
             return super::drm::open(call, nonblock, cloexec);
+        }
+        Some(DeviceKind::Tun) if !path_only => {
+            return super::tun::open(call, nonblock, cloexec);
         }
         _ => {}
     }
@@ -2184,6 +2193,7 @@ fn fd_link(call: &Call<'_>, pid: u64, n: u64) -> core::result::Result<Vec<u8>, u
         Object::Device(d) => match d.kind {
             DeviceKind::Ptmx => b"/dev/ptmx",
             DeviceKind::Tty => b"/dev/tty",
+            DeviceKind::Tun => b"/dev/net/tun",
             kind => DEVICES.iter().find(|(_, k)| *k == kind).map_or(b"/dev/null", |(p, _)| *p),
         },
         Object::Serial(t) => {
@@ -2192,6 +2202,7 @@ fn fd_link(call: &Call<'_>, pid: u64, n: u64) -> core::result::Result<Vec<u8>, u
             v.try_extend_from_slice(t.linux.as_str().as_bytes()).map_err(|_| ENOMEM)?;
             return Ok(v);
         }
+        Object::Tun(_) => b"/dev/net/tun",
         Object::Pty(end) if end.master => b"/dev/ptmx",
         Object::Pty(end) => {
             let mut v = Vec::new();

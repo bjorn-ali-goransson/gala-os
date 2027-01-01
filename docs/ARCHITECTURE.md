@@ -13443,6 +13443,8 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   transmitted packets come back as received ones, from a fixed ring of
   buffers. 127.0.0.1/8 lives on its own interface: smoltcp has no
   internal loopback, and a system without a card still needs it.
+- `net::tun`: an interface whose packets a program reads and writes
+  ("TUN interfaces" below).
 
 ### The stack
 
@@ -13484,7 +13486,36 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   75, as Windows does. A socket bound to one card's address sends by
   that card whatever the routes say (`side_from`, the strong host
   model Windows uses); one bound to 0.0.0.0 by the route's card
-  (`side_to`). A connection's local address is its card's.
+  (`side_to`). A connection's local address is its card's. A socket
+  kept to one interface (`tcp::Owner::interface`, Linux's
+  SO_BINDTODEVICE) has smoltcp sockets on that one alone, and what the
+  routes send elsewhere is NetError::Unreachable.
+- **TUN interfaces** (`net::tun`, `card::Card::Tun`; the Linux
+  personality's `/dev/net/tun`, `lx::tun`, `lx::netif`; host tests in
+  the module, `lx_tun`): a card without an Ethernet (smoltcp medium IP)
+  in a slot of `Stack::cards`. What the stack sends on it goes to the
+  program's queue (`Link`): 500 packets, then the newest is dropped and
+  counted, as on Linux. What the program writes is given to the stack
+  and dealt with before the write returns (`tun::write` polls the
+  interface itself), so a ping's reply is there to read at once; a UDP
+  send on it leaves at once too. A packet to the interface's own address
+  (a program's own, to itself) comes back in and never reaches the
+  program. It has an address, a prefix, an MTU (1500; 68 to 65535) and
+  is up or down (down: no routes, a write is EIO; the address stays),
+  each set by its name; its metric is that of 10 Mb/s, 55. It is made
+  down and without an address, and gone when the program's last
+  descriptor of it closes: its slot stays, absent, so socket handles on
+  it stay valid, and is the first the next one takes. It raises no
+  1 ms poll: the net thread wakes for its sockets' timers only
+  (`poll_delay_ms`). It is not among Windows' interface records
+  (`tcp::ethernets`), and a kernel handover does not carry it. Limits:
+  IPv4 only; nothing is forwarded between interfaces; no fragmentation,
+  so a packet longer than the MTU is not sent. Logged `net: tun0 made by
+  pid P (a TUN interface, interface N): down, no address`, `net: tun0:
+  address A/P`, `: MTU M`, `: up`, `: down`, `net: tun0 is gone
+  (interface N): <packets each way, dropped>`, with `tun made`, `tun
+  address`, `link up`, `link down`, `tun gone` events (`name`, `index`);
+  the state dump has a `statedump: net: interface N: tun ...` line.
 - **DHCP** (`net::dhcp`, `net=dhcp`; ROADMAP WF layer 1): the card
   starts with no address and smoltcp's DHCP client in its socket set
   (the stack's own socket: no entry, no bill, not counted). After each
@@ -15782,8 +15813,9 @@ stop bits; a setting the adapter cannot take is STATUS_INVALID_PARAMETER
 before anything is sent, and a setting that fails to be sent leaves the
 port's settings as they were. The UART-only requests' effects (the
 FIFO's trigger level, MCR bits other than DTR and RTS) have nothing to
-set. Bytes in come from the adapter's completed bulk transfers, up to
-256 at a time per poll; a line error (an FTDI's status bytes, ACM's
+set. Bytes in come from the adapter's completed bulk transfers, 256 at
+a time; a poll takes more, up to 4 KiB, while the adapter has more and
+the port's queue has room for it; a line error (an FTDI's status bytes, ACM's
 SERIAL_STATE) is counted as the UART's are, but is not tied to a byte,
 so ErrorChar is not put in for it. ACM's CTS is taken as on (SERIAL_STATE
 has none); a SERIAL_STATE with the ring bit is the end of a ring
@@ -25591,8 +25623,9 @@ The running parts (milestone 1; `lxrun=`):
 - **Sockets** (`lx::socket`; socket_test): AF_INET and AF_INET6 (dual
   stack unless IPV6_V6ONLY) stream sockets on `net::tcp`, the stack NT's
   AFD uses, with a token AFD does not know (Linux sockets poll, the
-  notify hook is AFD's): socket (SOCK_NONBLOCK, SOCK_CLOEXEC; datagram
-  and netlink sockets ledgered, refused; AF_UNIX is `lx::unix`), bind,
+  notify hook is AFD's): socket (SOCK_NONBLOCK, SOCK_CLOEXEC; SOCK_DGRAM
+  is below; raw and netlink sockets ledgered, refused; AF_UNIX is
+  `lx::unix`), bind,
   listen (binds an
   ephemeral port first if needed), accept/accept4, connect (blocking;
   non-blocking always EINPROGRESS, the next connect after it finished
@@ -25604,10 +25637,47 @@ The running parts (milestone 1; `lxrun=`):
   addresses), setsockopt/getsockopt (SO_TYPE, SO_ERROR, SO_ACCEPTCONN;
   SO_REUSEADDR, SO_KEEPALIVE, SO_REUSEPORT, SO_BROADCAST, buffer sizes
   (doubled, as Linux reports them), SO_LINGER, timeouts, TCP_NODELAY
-  kept and read back without effect on the stack; others ENOPROTOOPT,
-  ledgered), sendmsg/recvmsg (`lx::unix`'s: the iovecs gathered and
+  kept and read back without effect on the stack; SO_BINDTODEVICE, before
+  or after bind, keeps the socket to one interface; others ENOPROTOOPT,
+  ledgered), FIONREAD, sendmsg/recvmsg (`lx::unix`'s: the iovecs gathered and
   scattered; control data on TCP EINVAL, ledgered). A socket closes
   with its last description.
+- **UDP sockets** (`lx::datagram` on `net::udp`; udp_test, `lx_udp`):
+  SOCK_DGRAM of AF_INET and AF_INET6 (dual stack): bind, or an ephemeral
+  port at the first send; connect (a default peer, whose datagrams alone
+  come then; the local address is the one towards it; AF_UNSPEC takes
+  the peer away); send, sendto, sendmsg and write send one datagram (no
+  peer EDESTADDRREQ, over 65507 bytes EMSGSIZE), recv, recvfrom,
+  recvmsg, read and readv take one, cut off at the buffer's end
+  (MSG_TRUNC in the flags; MSG_PEEK, MSG_TRUNC's whole length,
+  MSG_DONTWAIT); SO_RCVTIMEO; shutdown; listen and accept EOPNOTSUPP;
+  poll: readable with a datagram queued, always writable. Not as on
+  Linux: a datagram over the interface's MTU (16356 bytes on loopback)
+  is EMSGSIZE, one to a port nobody has is lost silently (no
+  ECONNREFUSED), no port is shared (SO_REUSEADDR), and control data is
+  not given. A datagram over loopback is in the receiver's queue when
+  the send returns, as on Linux. udp_test covers IPv4 only: its recording machine has no
+  IPv6. A bound one is in the state dump (`lx: pid P fd N: udp
+  socket at A port N, ...`).
+- **Network interfaces** (`lx::netif`; netif_test, tun_test, `lx_netif`,
+  `lx_tun`): netdevice(7)'s ioctls on any IPv4 or IPv6 socket:
+  SIOCGIFCONF, -NAME, -INDEX, -FLAGS, -ADDR, -DSTADDR, -BRDADDR,
+  -NETMASK, -METRIC, -MTU, -HWADDR, -TXQLEN. `lo` is 1, a card `eth<n>`
+  2 + n, a TUN interface its own name and its slot's number. SIOCSIFADDR,
+  -NETMASK, -MTU and -FLAGS (IFF_UP) set a TUN interface (uid 0; EPERM
+  for others); a real card's come from the boot options or DHCP:
+  EOPNOTSUPP, ledgered, as is every other request of theirs.
+- **`/dev/net/tun`** (`lx::tun` on `net::tun`, "TUN interfaces" above;
+  tun_test, `lx_tun`): (10, 200), mode 0666; open gives a descriptor
+  that TUNSETIFF (IFF_TUN; IFF_NO_PI or the four bytes before each
+  packet; uid 0, else EPERM) ties to a new interface, named or numbered
+  by `%d`. A read or readv takes one packet, cut off at the buffer's
+  end, and waits or is EAGAIN; a write or writev is one. poll and epoll
+  (a packet waits: readable; up: writable). The last close ends the
+  interface. TUNGETIFF, TUNGETFEATURES. TAP, several queues, the virtio
+  header, offloads, TUNSETPERSIST and -OWNER are EINVAL, ledgered. The
+  state dump has each descriptor (`lx: pid P fd N: /dev/net/tun as
+  tun0, ...`).
 - **AF_UNIX sockets** (`lx::unix` on the core's `unix`, "AF_UNIX
   sockets" above; unix_test, `lx_unix`): socket (SOCK_STREAM,
   SOCK_SEQPACKET, SOCK_DGRAM, SOCK_RAW as datagram as Linux takes it,
@@ -25994,8 +26064,8 @@ The running parts (milestone 1; `lxrun=`):
   ITIMER_VIRTUAL/PROF, rusage); a file's owner from its security
   descriptor (seam 4's rest: the caller's today; the device is per file
   system: the shared one's and `/run`'s); a /dev
-  directory and /proc; datagram sockets (AF_INET; AF_UNIX ones by
-  name), SCM_CREDENTIALS; process groups
+  directory and /proc; AF_UNIX datagram sockets by
+  name, SCM_CREDENTIALS; process groups
   and sessions; a vDSO; a fork in gala-um (one process per host
   process: ROADMAP U4); the
   system-call numbers 462..=469 (Linux 6.18 has them; our sources do not

@@ -1,0 +1,167 @@
+open = ok
+-- open, and no interface yet
+read = -77
+write = -77
+poll = 1, revents ERR
+TUNGETIFF = -77
+TUNGETFEATURES = 0
+  has IFF_TUN and IFF_NO_PI = 1
+lseek = -29 (ESPIPE)
+TUNSETIFF, no structure = -14 (EFAULT)
+TUNSETIFF, neither TUN nor TAP = -22 (EINVAL)
+TUNSETIFF, a name with a slash = -22 (EINVAL)
+TUNSETIFF, the name of another kind = -22 (EINVAL)
+-- made
+TUNSETIFF gala%d = 0
+  name = 5 "gala0"
+TUNSETIFF again = -17 (EEXIST)
+another takes the same = -16 (EBUSY)
+another takes gala%d = 0
+  name = 5 "gala1"
+closed, it is gone = -19 (ENODEV)
+TUNGETIFF = 0
+  name = 5 "gala0"
+  flags = 0x1001
+flags = 0 POINTOPOINT NOARP MULTICAST
+address = -99 (EADDRNOTAVAIL)
+mask = -99 (EADDRNOTAVAIL)
+MTU = 0 1500
+queue = 0 500
+hardware's kind = 65534
+number = 0
+  after lo's = 1
+poll = 0, revents none
+read = -11 (EAGAIN)
+write while it is down = -5 (EIO)
+-- its address
+mask before an address = -99 (EADDRNOTAVAIL)
+address = 0
+  address = 0 family 2 10.77.0.1
+  mask = 0 family 2 255.255.255.255
+mask with a hole = -22 (EINVAL)
+mask = 0
+  mask = 0 family 2 255.255.255.0
+MTU 20 = -22 (EINVAL)
+MTU 70000 = -22 (EINVAL)
+MTU 1400 = 0
+  MTU = 0 1400
+send while it is down = -101
+up = 0
+  flags = 0 UP POINTOPOINT RUNNING
+poll = 1, revents OUT WRNORM
+read = -11 (EAGAIN)
+-- datagrams
+send = 5
+the packet = 33 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, UDP to 4000 "hello"
+  from the socket's port = 1
+the answer = 42
+it can be read = 1
+recvfrom = 14 "hello yourself"
+  from 10.77.0.2 4000
+as long as the MTU = 1372
+  read = 1400
+read 30 bytes of a packet = 30
+the next is whole = 38 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, UDP to 4000 "the second"
+readv takes one = 37
+  its data = 9 "in pieces"
+the next = 35 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, UDP to 4000 "another"
+writev = 36
+recv = 8 "gathered"
+read with nothing there = -11 (EAGAIN)
+-- to itself
+bind its address = 0
+send to it = 9
+it can be read = 1
+recv = 9 "to myself"
+no packet for it = -11 (EAGAIN)
+-- the system's answers
+a ping = 36
+  the answer is there at once = 36 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, ICMP type 0 code 0
+  for the same ping = 1
+  its data = 8 "abcdefgh"
+a port nobody has = 35
+  the answer = 63 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, ICMP type 3 code 3
+a connection nobody takes = 40
+  the answer = 40 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, TCP to 4000 RST ACK
+a packet for somebody else = 35
+  no answer = -11 (EAGAIN)
+a packet with a bad sum = 34
+  no answer = -11 (EAGAIN)
+no packet = -22 (EINVAL)
+neither IPv4 nor IPv6 = -22 (EINVAL)
+one byte of IPv4 = 1
+from nowhere = -14 (EFAULT)
+-- a connection
+bind = 0
+listen = 0
+SYN = 40
+  answered = 44 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, TCP to 4000 SYN ACK
+  acknowledges = 101
+  largest segment = 1360
+accept = ok
+  read = 8 "question"
+  write = 6
+  the packet's data = 6 "answer"
+RST = 40
+-- nobody reads
+sent = 600
+  485 to 500 of them wait = 1
+  the first ones, in order = 1
+then it goes on = 33 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, UDP to 4000 "after"
+-- waiting
+read until one comes = 32
+  its data = 4 "late"
+poll until one comes = 1
+epoll = 0
+  nothing yet = 0
+  one came = 1
+  nothing new = 0
+  another came = 1
+read, and a signal = -4 (EINTR)
+-- down and up
+down = 0
+  flags = 0 POINTOPOINT
+  address = 0 family 2 10.77.0.1
+  send = -101
+  write = -5 (EIO)
+up = 0
+  send = 5
+-- another address
+address = 0
+  address = 0 family 2 10.78.0.1
+  mask = 0 family 2 255.255.255.255
+send to the old net = -101
+send to the new one = 3
+  the packet = 31 IPv4 10.78.0.1 > 10.78.0.2, ttl 64, UDP to 4000 "new"
+no address = 0
+  address = -99 (EADDRNOTAVAIL)
+send = -101
+-- its end
+bind its address = 0
+one of two closed, send = 5
+  the packet = 33 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, UDP to 4000 "still"
+the last closed: flags = -19 (ENODEV)
+  send = -101
+made anew = 0
+  address = -99 (EADDRNOTAVAIL)
+  MTU = 0 1500
+-- four bytes before each packet
+TUNSETIFF = 0
+read = 38
+  the four bytes = 0x800
+  then IPv4 = 0x45
+read 20 bytes of one = 20
+  the four bytes = 0x1000800
+read 3 bytes of one = -22 (EINVAL)
+write 3 bytes = -22 (EINVAL)
+write = 42
+recv = 10 "headed too"
+-- two
+the first's = 33 IPv4 10.77.0.1 > 10.77.0.2, ttl 64, UDP to 4000 "for 0"
+the second's = 33 IPv4 10.78.0.1 > 10.78.0.2, ttl 64, UDP to 4000 "for 1"
+nothing more = -11 (EAGAIN)
+SO_BINDTODEVICE gala0 = 0
+only the first's comes = 12 "by the first"
+  nothing more = -11 (EAGAIN)
+tun_test: ok
+-- exit status 0

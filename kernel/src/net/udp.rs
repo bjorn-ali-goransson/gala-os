@@ -153,7 +153,7 @@ fn open(
 ) -> Result<[Option<Sock>; SIDES], NetError> {
     let mut socks = [None; SIDES];
     let mut queue = queue_cost(recv_limit(owner));
-    let sides = s.sides_for(local.ip);
+    let sides = s.sides_for(local.ip, owner);
     for &side in sides.as_slice() {
         // The side's address of the socket's family (none: not on it).
         let Some(made) = open_on(s, side, local, scope, owner, queue) else { continue };
@@ -257,6 +257,9 @@ pub(super) fn extend(s: &mut Stack, side: Side) {
             continue;
         }
         let (local, scope, owner) = (e.local, e.scope, e.owner.clone());
+        if !owner.may_use(side) {
+            continue;
+        }
         let Some(Ok(sock)) = open_on(s, side, local, scope, &owner, 0) else { continue };
         if let Some(Some(Entry { kind: Kind::Udp(u), .. })) = s.entries.get_mut(i) {
             u.socks[side.index()] = Some(sock);
@@ -271,14 +274,15 @@ pub fn send_to(id: SocketId, to: Option<Addr>, data: &[u8]) -> Result<usize, Net
     with_stack(|s| {
         let entry = s.entry(id)?;
         entry.last = STALE;
-        let local = entry.local;
+        // (A reference count, not an allocation.)
+        let (local, owner) = (entry.local, entry.owner.clone());
         let u = udp_of(entry)?;
         let to = to.or(u.peer).ok_or(NetError::NotConnected)?;
         let socks = u.socks;
         if to.ip.is_unspecified() || to.port == 0 {
             return Err(NetError::AddressNotAvailable);
         }
-        let side = s.side_from(local.ip, to.ip)?;
+        let side = s.side_from(local.ip, to.ip, &owner)?;
         let sock = socks[side.index()].ok_or(if local.ip.is_loopback() {
             NetError::Unreachable
         } else {
@@ -293,10 +297,78 @@ pub fn send_to(id: SocketId, to: Option<Addr>, data: &[u8]) -> Result<usize, Net
             return Err(NetError::TooLarge);
         }
         match socket.send_slice(data, endpoint(to)) {
-            Ok(()) => Ok(data.len()),
-            Err(udp::SendError::BufferFull) => Err(NetError::WouldBlock),
-            Err(udp::SendError::Unaddressable) => Err(NetError::AddressNotAvailable),
+            Ok(()) => {}
+            Err(udp::SendError::BufferFull) => return Err(NetError::WouldBlock),
+            Err(udp::SendError::Unaddressable) => return Err(NetError::AddressNotAvailable),
         }
+        // A TUN interface takes it now (or drops it, its queue full): no
+        // hardware to wait for.
+        if s.card_at(side).is_some_and(|c| c.is_tun()) {
+            s.poll_side(side);
+        }
+        // On loopback it is in the receiver's queue when this returns, as
+        // on Linux: out in the first turn, in with the second.
+        if side == Side::Lo {
+            s.poll_side(side);
+            s.poll_side(side);
+            drain(s);
+        }
+        Ok(data.len())
+    })
+}
+
+/// The address socket `id` has towards `peer` (None: towards nobody yet):
+/// its own, or for one bound to every address that of the interface a
+/// datagram to `peer` leaves by. Fails as sending there would.
+pub fn name_towards(id: SocketId, peer: Option<Addr>) -> Result<Addr, NetError> {
+    with_stack_quiet(|s| {
+        let entry = s.entry(id)?;
+        let (local, owner) = (entry.local, entry.owner.clone());
+        let Some(peer) = peer else { return Ok(local) };
+        let side = s.side_from(local.ip, peer.ip, &owner)?;
+        if !local.ip.is_unspecified() {
+            return Ok(local);
+        }
+        let ip = match side {
+            Side::Lo => peer.ip.loopback_like(),
+            Side::Card(_) => {
+                let ip = s.card_at(side).and_then(|c| c.ip).ok_or(NetError::Unreachable)?;
+                super::Ip::V4(ip)
+            }
+        };
+        Ok(Addr { ip, port: local.port })
+    })
+}
+
+/// Keeps socket `id` to the interfaces `owner` may use (SO_BINDTODEVICE
+/// after bind): its sockets on others go, and it gets one where it had
+/// none. What it had received stays.
+pub fn set_owner(id: SocketId, owner: Owner) -> Result<(), NetError> {
+    with_stack(|s| {
+        // What came before the change stays.
+        drain_one(s, id.index as usize);
+        let entry = s.entry(id)?;
+        let (local, scope) = (entry.local, entry.scope);
+        let mut socks = udp_of(entry)?.socks;
+        for sock in &mut socks {
+            if sock.is_some_and(|(side, _)| !owner.may_use(side))
+                && let Some(sock) = sock.take()
+            {
+                s.remove(sock);
+            }
+        }
+        let sides = s.sides_for(local.ip, &owner);
+        for &side in sides.as_slice() {
+            if socks[side.index()].is_none()
+                && let Some(Ok(sock)) = open_on(s, side, local, scope, &owner, 0)
+            {
+                socks[side.index()] = Some(sock);
+            }
+        }
+        let entry = s.entry(id)?;
+        entry.owner = owner;
+        udp_of(entry)?.socks = socks;
+        Ok(())
     })
 }
 
@@ -430,6 +502,30 @@ mod tests {
             }
         }
         panic!("no datagram")
+    }
+
+    /// On loopback a datagram is there once the send returns: nothing
+    /// waits for the net thread's poll.
+    #[test]
+    fn a_loopback_send_delivers_before_it_returns() {
+        let _turn = testing::turn();
+        testing::loopback_stack();
+        let a = bind(Addr { ip: LO.into(), port: 0 }, 1).unwrap();
+        let b = bind(Addr { ip: LO.into(), port: 0 }, 2).unwrap();
+        let lb = tcp::local(b).unwrap();
+        let mut buf = [0u8; 16];
+        for _ in 0..3 {
+            assert_eq!(send_to(a, Some(lb), b"one"), Ok(3));
+            assert_eq!(send_to(a, Some(lb), b"two!"), Ok(4));
+            assert!(tcp::readiness(b).unwrap().readable);
+            assert_eq!(recv_from(b, &mut buf, false).unwrap().length, 3);
+            assert_eq!(recv_from(b, &mut buf, false).unwrap().length, 4);
+            assert_eq!(recv_from(b, &mut buf, false).err(), Some(NetError::WouldBlock));
+        }
+        // The receiver's waiter still hears of one it has not read.
+        assert_eq!(send_to(a, Some(lb), b"one"), Ok(3));
+        assert!(testing::poll().contains(&2));
+        testing::end();
     }
 
     #[test]

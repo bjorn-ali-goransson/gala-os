@@ -91,6 +91,10 @@ const NOT_RECORDED: &[(&str, &str)] = &[
         "urgent_test",
         "needs the real uid 0 (CAP_SYS_NICE); its expected.txt was recorded as root (lx_urgent)",
     ),
+    (
+        "tun_test",
+        "needs the real uid 0 (CAP_NET_ADMIN); its expected.txt was recorded as root in a network namespace of its own (lx_tun)",
+    ),
 ];
 
 /// The programs that run against Linux roots of pinned Ubuntu packages

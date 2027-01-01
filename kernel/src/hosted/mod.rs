@@ -18,6 +18,7 @@
 mod check;
 pub mod entry;
 pub mod memory;
+pub mod serial;
 pub mod sim;
 pub mod threads;
 
@@ -190,6 +191,16 @@ pub fn configure_clock(spec: &str) -> Result<(), String> {
         .map_err(|item| alloc::format!("--clock={spec}: cannot use {item:?}"))
 }
 
+/// `as=` as on the kernel command line (um's `--as=`): who a Linux
+/// program runs as, the boot user or the system (uid 0).
+pub fn configure_as(who: &str) -> Result<(), String> {
+    if who != "system" {
+        return Err(alloc::format!("--as={who}: not \"system\""));
+    }
+    crate::nt::token::set_boot_system(true);
+    Ok(())
+}
+
 /// `wlan=` as on the kernel command line (um's `--wlan=`).
 pub fn configure_wlan(mode: &str) -> Result<(), String> {
     if crate::nt::wlan::configure(mode) {
@@ -250,9 +261,6 @@ impl crate::nt::platform::Firmware for Um {}
 /// gala-um's network is its host's sockets (AFD): no host carries
 /// requests.
 impl crate::nt::platform::Network for Um {}
-/// gala-um has no serial ports (the host's are not passed through).
-impl crate::nt::platform::SerialPorts for Um {}
-
 /// gala-um has no screen.
 impl Display for Um {
     fn screen_size() -> Option<(u32, u32)> {

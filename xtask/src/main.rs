@@ -1949,6 +1949,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_flock_pie", "user/lx/bin/flock_test-pie", "lx"),
     ("lx_urgent", "user/lx/bin/urgent_test", "lx"),
     ("lx_urgent_pie", "user/lx/bin/urgent_test-pie", "lx"),
+    ("lx_udp", "user/lx/bin/udp_test", "lx"),
+    ("lx_udp_pie", "user/lx/bin/udp_test-pie", "lx"),
+    ("lx_netif", "user/lx/bin/netif_test", "lx"),
+    ("lx_netif_pie", "user/lx/bin/netif_test-pie", "lx"),
+    ("lx_tun", "user/lx/bin/tun_test", "lx"),
+    ("lx_tun_pie", "user/lx/bin/tun_test-pie", "lx"),
     ("lx_timerfd", "user/lx/bin/timerfd_test", "lx"),
     ("lx_timerfd_pie", "user/lx/bin/timerfd_test-pie", "lx"),
     ("lx_caps", "user/lx/bin/caps_test", "lx"),
@@ -8553,6 +8559,9 @@ const ARM64_TWINS: &[&str] = &[
     "lx_sched",
     "lx_flock",
     "lx_urgent",
+    "lx_udp",
+    "lx_netif",
+    "lx_tun",
     "lx_timerfd",
     "lx_caps",
     "lx_fdioctl",
@@ -20366,6 +20375,55 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/urgent_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/udp_test: UDP sockets over loopback: datagrams whole and
+        // cut off, peers, waiting, one interface, both families; its
+        // transcript must be its expected.txt (real Linux's).
+        name: "lx_udp",
+        cmdline: "qemu_exit lxrun=/lx/udp_test lxargs=./udp_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/udp_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/udp_test as a static-pie.
+        name: "lx_udp_pie",
+        cmdline: "qemu_exit lxrun=/lx/udp_test-pie lxargs=./udp_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/udp_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/netif_test: what an ordinary user's program is told about
+        // the network interfaces, and that it may make and change none; its
+        // transcript must be its expected.txt (real Linux's).
+        name: "lx_netif",
+        cmdline: "qemu_exit lxrun=/lx/netif_test lxargs=./netif_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/netif_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/netif_test as a static-pie.
+        name: "lx_netif_pie",
+        cmdline: "qemu_exit lxrun=/lx/netif_test-pie lxargs=./netif_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/netif_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/tun_test as uid 0: network interfaces whose packets the
+        // program reads and writes: addresses, pings, datagrams, a TCP
+        // connection, a full queue, poll and epoll, the last close; its
+        // transcript must be its expected.txt (real Linux's).
+        name: "lx_tun",
+        cmdline: "qemu_exit as=system lxrun=/lx/tun_test lxargs=./tun_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/tun_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/tun_test as a static-pie.
+        name: "lx_tun_pie",
+        cmdline: "qemu_exit as=system lxrun=/lx/tun_test-pie lxargs=./tun_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/tun_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/timerfd_test (LD: Ubuntu 26.04's glycin waits with one in
         // epoll): timerfds on the monotonic, real-time and boot clocks, a
         // blocking read, poll, epoll, interval and absolute timers and the
@@ -23202,6 +23260,14 @@ fn run_parallel_on<J: Sync, T: Send>(
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
     (
+        "lx_urgent",
+        "its urgent threads are the scheduler's, and gala-um's threads are the host's, which schedules them as its own",
+    ),
+    (
+        "lx_urgent_pie",
+        "its urgent threads are the scheduler's, and gala-um's threads are the host's, which schedules them as its own",
+    ),
+    (
         "memstatus_test",
         "the booted machine's memory: the firmware's SMBIOS memory devices and what the bootloader leaves; gala-um has neither",
     ),
@@ -23419,6 +23485,8 @@ const LX_FORKS: &[&str] = &[
     "lx_eventfd_pie",
     "lx_exec",
     "lx_exec_pie",
+    "lx_flock",
+    "lx_flock_pie",
     "lx_forkmem",
     "lx_forkmem_pie",
     "lx_jobserver",
@@ -23439,6 +23507,8 @@ const LX_FORKS: &[&str] = &[
     "lx_prctl_pie",
     "lx_pty",
     "lx_pty_pie",
+    "lx_sched",
+    "lx_sched_pie",
     "lx_seccomp",
     "lx_seccomp_pie",
     "lx_shm",
@@ -23453,9 +23523,10 @@ const LX_FORKS: &[&str] = &[
 ];
 
 /// The kernel flags gala-um applies to a scenario's run (`um_command`),
-/// and how. A scenario with any other flag (`start=`, `as=`, `events=`,
-/// `wallpaper=`, ...) does not run in gala-um: `um_command` would drop
-/// the flag and run a different test (GALA_UM "What runs in gala-um").
+/// and how. A scenario with any other flag (`start=`, `events=`,
+/// `wallpaper=`, a Windows program's `as=`, ...) does not run in gala-um:
+/// `um_command` would drop the flag and run a different test (GALA_UM
+/// "What runs in gala-um").
 const UM_FLAGS: &[(&str, &str)] = &[
     ("qemu_exit", "the run ends with the program"),
     ("run", "the program (um's program argument)"),
@@ -23467,13 +23538,14 @@ const UM_FLAGS: &[(&str, &str)] = &[
     ("lxrun", "the Linux program (um's program argument, in --dir=)"),
     ("lxargs", "its argv, um --lxargs="),
     ("lxenv", "its environment, um --lxenv="),
+    ("as", "a Linux program's user, um --as="),
 ];
 
 /// The first kernel flag of `s` that gala-um does not apply (UM_FLAGS).
 fn um_unapplied_flag(s: &Scenario) -> Option<&'static str> {
     s.cmdline.split_whitespace().find(|w| {
         let key = w.split_once('=').map_or(*w, |(k, _)| k);
-        !UM_FLAGS.iter().any(|(f, _)| *f == key)
+        !UM_FLAGS.iter().any(|(f, _)| *f == key) || (key == "as" && lx_program(s).is_none())
     })
 }
 
@@ -23827,10 +23899,10 @@ const INTERP_PROGRAMS: &[&str] = &[
     "lx_fdbits_pie",
     "lx_alarm",
     "lx_alarm_pie",
-    "lx_sched",
-    "lx_sched_pie",
-    "lx_flock",
-    "lx_flock_pie",
+    "lx_udp",
+    "lx_udp_pie",
+    "lx_netif",
+    "lx_netif_pie",
     "lx_timerfd",
     "lx_timerfd_pie",
     "lx_caps",
@@ -24168,7 +24240,7 @@ fn um_linux_command(um: &Path, s: &Scenario, path: &str, options: &[String]) -> 
     let files = lx_files(s, path)?;
     let mut cmd = Command::new(um);
     cmd.arg("--cpus=2").args(options).arg(format!("--dir={}", files.directory));
-    for key in ["lxargs", "lxenv"] {
+    for key in ["lxargs", "lxenv", "as"] {
         let prefix = format!("{key}=");
         if let Some(words) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix(&prefix)) {
             cmd.arg(format!("--{key}={words}"));
