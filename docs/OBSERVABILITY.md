@@ -824,7 +824,18 @@ Lines that tools and agents rely on:
   [41] (edge, active high)`, `... interrupt 41 routed (GIC SPI, edge)`
   or a warning that it is not), and each of their interrupts (`...
   interrupt 41: _EVT(41) evaluated in N us`, or the failure with its
-  place); each Notify, `acpi: Notify(\_SB_.LID0,
+  place); the embedded controller (`acpi: EC: the ECDT names \_SB.EC0
+  (UID 1): data port 0x62, command/status port 0x66, GPE 0x17`, `acpi:
+  EC \_SB_.EC0_: _REG(3, 1) evaluated`, or `acpi: no embedded
+  controller ...`; with `ec=sim` the words saying it is gala's model,
+  and each host event, `acpi: EC: ec=sim: the AC adapter plugged in
+  (charging at 20000 mW): query 0x50 raised`), each of its GPEs (`acpi:
+  SCI: GPE 0x17: the embedded controller's`) and queries (`acpi: EC:
+  query 0x50: \_SB_.EC0_._Q50 evaluated in N us`, a failed query with
+  the command, what it waited for and the status), its region's failed
+  accesses (the first 8), and in the dump its reads, writes, queries,
+  timeouts, stale bytes and longest wait (`statedump: acpi: EC: ...`)
+  with the last timeout; each Notify, `acpi: Notify(\_SB_.LID0,
   0x80): the lid's status changed`. The power button: `power: the power
   button: shutting down (Windows' default action)`, then the `shutdown`
   event (`"by":"power button"`) and `power: the power button asks to

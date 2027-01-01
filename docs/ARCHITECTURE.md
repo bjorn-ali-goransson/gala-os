@@ -3726,7 +3726,9 @@ does and chapter 20 for the encoding.
   kind against the model), `devices` (the `_STA`/`_INI` order), `prt` (a
   `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
   machine has), `power` (the battery, AC adapter and lid of the power
-  scenarios), `ged` (a Generic Event Device's `_CRS` and `_EVT`). QEMU's own generated tables are not stored (see
+  scenarios), `ged` (a Generic Event Device's `_CRS` and `_EVT`), `ec`
+  (a laptop's EC and the battery, AC adapter and lid behind it; with
+  `ecdt`, its ECDT, a data table). QEMU's own generated tables are not stored (see
   THIRD_PARTY.md): the boot scenarios run the interpreter on them.
 
 ### ACPI in the kernel
@@ -3825,6 +3827,48 @@ routing (`acpi` boot phase).
   Notify operations they made. A hardware-reduced machine (aarch64
   virt) has no PM1 or GPE0 blocks and no SCI: its events come through
   its Generic Event Devices (below).
+- **The embedded controller** (ACPI 6.5 chapter 12; ROADMAP HW step 5
+  (g)): the protocol is `aml::ec` (host-tested): RD_EC (0x80), WR_EC
+  (0x81) and QR_EC (0x84) through the command/status and data ports,
+  each byte waiting for IBF clear or OBF set (polled, at most 100 ms,
+  `aml::ec::WAIT_US`, the specification giving no bound; else a timeout
+  naming the command, what it waited for, the step and the status it
+  saw, which fails the field's access and is logged), a stale output
+  byte read and counted before a command; an EmbeddedControl field of any width is byte
+  accesses in order. The ECDT (5.2.16, `boot::acpi::read_ecdt`) puts
+  the driver behind the platform's region handler before any table is
+  loaded (`acpi: EC: the ECDT names \_SB.EC0 (UID 1): data port 0x62,
+  command/status port 0x66, GPE 0x17`); after the load the PNP0C09
+  device is found (`_STA`, `_CRS`'s two I/O ports, data first, `_GPE`;
+  with an ECDT, its ports are kept and a differing `_CRS` or `_GPE`
+  logged, `_GPE` taken), and its `_REG(3, 1)` run
+  before any `_INI`, since the firmware reads the EC only once `_REG`
+  told it the region is there (`acpi: EC \_SB_.EC0_: _REG(3, 1)
+  evaluated`). Its GPE is enabled with the others (`... 0x17 (the
+  embedded controller's)`); when it fires, its status is cleared
+  first, then the EC is asked (QR_EC) and each query's `_Qxx` run
+  until SCI_EVT clears (at most 16 a GPE, `aml::ec::MAX_QUERIES`; `acpi: EC: query 0x50:
+  \_SB_.EC0_._Q50 evaluated in N us`), their Notify handled as any.
+  Without an EC, the region is refused as before (`no embedded
+  controller found`), each failure logged up to 8 times. `ec=sim`
+  (QEMU has none) puts gala's model of an EC's firmware
+  (`aml::ec::model`: IBF/OBF, the three commands, SCI_EVT and a query
+  queue, a 256-byte space, and counts of every protocol error it sees)
+  behind the ports the ECDT or `_CRS` names, with a laptop in its space
+  (`acpi::ec`'s `space`: on battery, 75 percent of 40000 mWh, 10000 mW
+  out, the lid open); the host's events reach it through QEMU's
+  pc-testdev, whose port 0xe0 is a byte the monitor writes (`o /b 0xe0
+  1`: the AC adapter in; 2 out, 3 and 4 the lid, 5 and 6 the brightness
+  keys), read every 50 ms by the `ecsim` thread, which changes the
+  model's space, queues the query and raises the EC's GPE
+  (`events::raise_gpe`, taken as the GPE0 block's at the next service:
+  `acpi: SCI: GPE 0x17: the embedded controller's (raised by ec=sim's
+  model)`). A model rather than a device of QEMU's: QEMU has no EC, and
+  the alternatives fall short of the protocol (a shared-memory model in
+  the host cannot clear IBF as the byte is taken, isa-debugcon keeps no
+  state); the same model tests the driver in the host tests, so the
+  kernel and the tests meet one firmware. The dump: `statedump: acpi:
+  EC: R reads, W writes, Q queries, T timeouts, ...`.
 - **The Generic Event Device** (ACPI0013, 5.6.9 "Interrupt-signaled
   Events"; ROADMAP HW step 5 (f)): each one's `_CRS` read at boot
   (`aml::power::event_interrupts`: every Interrupt descriptor, in
@@ -3881,9 +3925,11 @@ routing (`acpi` boot phase).
   tables added later); devices behind PCI-to-PCI bridges are not routed
   (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
   bridge swizzle); a PCI segment other than 0 is refused; aarch64's
-  routes are read but no driver takes a GIC line from them; no
-  embedded controller (an EC's region is refused, so a laptop's
-  battery, whose `_BST` reads the EC, answers with an error); a GPE
+  routes are read but no driver takes a GIC line from them; one
+  embedded controller (a second PNP0C09 is logged and not used), on
+  I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
+  its burst mode not used, and its region's accesses answered from the
+  acpi thread only (by polling IBF/OBF); a GPE
   block 1 is not read; no sleep (S3) for the lid or the sleep button;
   a Generic Event Device's interrupts are taken on aarch64 only, at
   most 64 of them.

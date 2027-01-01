@@ -13,6 +13,7 @@
 //! routing found. The state dump's `acpi:` lines: the namespace's size,
 //! the error count and the last errors, the accesses refused.
 
+mod ec;
 mod events;
 mod platform;
 mod power;
@@ -77,6 +78,10 @@ static ROUTES: IrqMutex<Vec<PciInterrupt>> = IrqMutex::named("acpi.routes", Vec:
 /// The FADT's power fields (None without a FADT).
 static FADT: IrqMutex<Option<Fadt>> = IrqMutex::named("acpi.fadt", None);
 
+/// The ECDT (None without one): the embedded controller before the
+/// namespace is loaded.
+static ECDT: IrqMutex<Option<crate::boot::acpi::Ecdt>> = IrqMutex::named("acpi.ecdt", None);
+
 /// Whether the interpreter is up (loaded and initialized).
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -106,6 +111,8 @@ struct Stats {
     methods_run: u64,
     max_steps: u64,
     refused: u64,
+    ec: Option<aml::ec::Stats>,
+    ec_failed: u64,
 }
 
 static STATS: IrqMutex<Option<Stats>> = IrqMutex::named("acpi.stats", None);
@@ -172,7 +179,7 @@ pub fn call(request: Request) -> Option<Answer> {
 /// Reads the FADT, copies the DSDT and the SSDTs, starts the acpi thread
 /// and has it load them (the boot waits: the drivers that follow read
 /// the routing). `acpi=off` stops before the interpreter.
-pub fn init(info: &crate::boot::BootInfo, off: bool) {
+pub fn init(info: &crate::boot::BootInfo, off: bool, ec_sim: bool) {
     let hhdm = info.hhdm_offset;
     if info.rsdp == 0 {
         info!("acpi: no RSDP: no AML read (no PCI routing, no ACPI power)");
@@ -185,6 +192,12 @@ pub fn init(info: &crate::boot::BootInfo, off: bool) {
         None => warn!("acpi: no FADT (or one whose checksum fails): no DSDT, no ACPI power"),
     }
     *FADT.lock() = fadt;
+    let ecdt = crate::boot::acpi::read_ecdt(hhdm, info.rsdp);
+    *ECDT.lock() = ecdt;
+    ec::set_simulated(ec_sim);
+    if ec_sim {
+        info!("acpi: ec=sim: the embedded controller is gala's model, not the machine's ports");
+    }
     if !crate::arch::firmware_io::init(&info.memory_map, hhdm) {
         warn!("acpi: no memory for the memory map's ranges: AML's SystemMemory accesses refused");
     }
@@ -357,6 +370,9 @@ pub fn reset() {
 /// Loads, initializes, routes.
 fn boot(it: &mut Aml) {
     let Some(tables) = BOOT.lock().take() else { return };
+    // The ECDT's EC reaches its region before any table is loaded.
+    let ecdt = *ECDT.lock();
+    let ecdt_found = ecdt.and_then(|e| ec::from_ecdt(it, &e));
     let mut loaded = 0u32;
     for t in &tables {
         let before = it.error_count;
@@ -393,6 +409,8 @@ fn boot(it: &mut Aml) {
         Err(e) => warn!("acpi: \\_PIC({model}) failed: {}", ErrorLine(it, &e)),
     }
     log_errors(it, before);
+    // The EC device, its _REG, before the _INI methods that may read it.
+    let ec = ec::discover(it, ecdt_found);
     let before = it.error_count;
     let init = it.initialize();
     log_errors(it, before);
@@ -415,7 +433,10 @@ fn boot(it: &mut Aml) {
     );
     log_osi(it);
     route_pci(it);
-    events::arm(it, fadt());
+    events::arm(it, fadt(), ec);
+    if ec::simulated() {
+        ec::start_sim(ec.and_then(|e| e.gpe));
+    }
     events::notifications(it);
     READY.store(true, Ordering::Release);
 }
@@ -586,6 +607,8 @@ fn note_stats(it: &mut Aml) {
         methods_run: it.methods_run,
         max_steps: it.max_steps,
         refused: it.platform.refused,
+        ec: ec::stats(it),
+        ec_failed: it.platform.ec_failed,
     });
 }
 
@@ -619,6 +642,22 @@ pub fn dump() {
         events::EVENTS.load(Ordering::Relaxed),
         events::NOTIFIES.load(Ordering::Relaxed)
     );
+    if let Some(e) = s.ec {
+        info!(
+            "statedump: acpi: EC: {} reads, {} writes, {} queries, {} timeouts, {} stale bytes dropped, {} us the longest wait; {} region accesses failed{}",
+            e.reads,
+            e.writes,
+            e.queries,
+            e.timeouts,
+            e.stale,
+            e.max_wait_us,
+            s.ec_failed,
+            if ec::simulated() { " (ec=sim)" } else { "" }
+        );
+        if let Some(t) = e.last_timeout {
+            info!("statedump: acpi: EC: the last timeout: {t}");
+        }
+    }
     for l in &s.last[..s.last_count] {
         info!("statedump: acpi: error {}", l.as_str());
     }

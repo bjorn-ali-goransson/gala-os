@@ -21,6 +21,9 @@ struct Model {
     log: Vec<(bool, u8, u64, u8, u64)>,
     debug: Vec<Vec<u8>>,
     slept_ms: u64,
+    /// The EmbeddedControl space: the EC driver over gala's model of an
+    /// EC's firmware (crate::ec), when a test gives one.
+    ec: Option<crate::ec::Ec<crate::ec::model::Model>>,
 }
 
 fn key(space: u8, address: u64, pci: Option<PciAddress>) -> u64 {
@@ -43,6 +46,10 @@ impl Platform for Model {
         width: u8,
     ) -> Result<u64, Refused> {
         let k = key(space, address, pci);
+        if space == space::EMBEDDED_CONTROL {
+            let ec = self.ec.as_mut().ok_or(Refused)?;
+            return ec.read_bits(address, width).map_err(|_| Refused);
+        }
         if space == space::SYSTEM_IO && address == 0x10d {
             let v = u64::from(*self.indexed.get(&self.index).unwrap_or(&0));
             self.log.push((false, space, k, width, v));
@@ -66,7 +73,8 @@ impl Platform for Model {
     ) -> Result<(), Refused> {
         let k = key(space, address, pci);
         if space == space::EMBEDDED_CONTROL {
-            return Err(Refused);
+            let ec = self.ec.as_mut().ok_or(Refused)?;
+            return ec.write_bits(address, width, value).map_err(|_| Refused);
         }
         if space == space::SYSTEM_IO && address == 0x10c {
             self.index = value;
@@ -398,6 +406,58 @@ fn generic_event_device() {
     assert!(it.event_interrupts(pwrb).unwrap().is_empty());
 }
 
+/// A laptop's battery, AC adapter and lid behind an embedded controller
+/// (fixtures/ec.asl, whose space the kernel's `ec=sim` fills the same
+/// way): nothing read from the EC before `_REG(3, 1)`; then `_BST`,
+/// `_PSR`, `_LID` and `_BIX` through RD_EC on the model, without a byte
+/// the EC would lose; a query's `_Qxx` notifies the devices.
+#[test]
+fn a_battery_behind_an_embedded_controller() {
+    use crate::ec::Ec;
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    let mut ec = Ec::new(crate::ec::model::Model::new(3));
+    ec.port.ram[0] = 0b110; // a battery, the lid open, off line
+    ec.port.ram[1] = 1; // discharging
+    ec.port.ram[2..4].copy_from_slice(&1000u16.to_le_bytes());
+    ec.port.ram[4..6].copy_from_slice(&3000u16.to_le_bytes());
+    ec.port.ram[6..8].copy_from_slice(&11100u16.to_le_bytes());
+    ec.port.ram[8..10].copy_from_slice(&4000u16.to_le_bytes());
+    ec.port.ram[10..12].copy_from_slice(&5000u16.to_le_bytes());
+    it.platform.ec = Some(ec);
+    let s = it.load_table(&fixture("ec")).unwrap();
+    assert_eq!(s.errors, 0);
+    let ecdev = it.find_devices(b"PNP0C09").unwrap()[0];
+    let bat = it.find_devices(b"PNP0C0A").unwrap()[0];
+    let adp = it.find_devices(b"ACPI0003").unwrap()[0];
+    let lid = it.find_devices(b"PNP0C0D").unwrap()[0];
+    // Before _REG: the firmware does not touch the EC.
+    assert_eq!(it.status(bat).unwrap() & crate::sta::BATTERY, 0);
+    assert_eq!(it.platform.ec.as_ref().unwrap().stats.reads, 0);
+    it.call(ecdev, *b"_REG", &mut [Value::Integer(3), Value::Integer(1)]).unwrap();
+    assert_eq!(it.status(bat).unwrap() & crate::sta::BATTERY, crate::sta::BATTERY);
+    let st = it.battery_status(bat).unwrap().unwrap();
+    assert_eq!((st.state, st.rate, st.remaining, st.voltage), (1, 10000, 30000, 11100));
+    let info = it.battery_info(bat).unwrap().unwrap();
+    assert_eq!((info.design, info.last_full), (50000, 40000));
+    assert_eq!(it.power_source(adp).unwrap(), Some(false));
+    assert_eq!(it.lid_open(lid).unwrap(), Some(true));
+    // Every access went through the protocol without a lost byte.
+    let e = it.platform.ec.as_ref().unwrap();
+    assert!(e.stats.reads > 10);
+    assert_eq!((e.port.overruns, e.port.underruns, e.port.strays, e.port.unknown), (0, 0, 0, 0));
+    // The AC adapter plugged in: query 0x50, its _Q50.
+    let ec = it.platform.ec.as_mut().unwrap();
+    ec.port.ram[0] |= 1;
+    ec.port.raise(0x50);
+    assert!(ec.event_pending());
+    assert_eq!(ec.query(), Ok(0x50));
+    assert!(!ec.event_pending());
+    it.call(ecdev, *b"_Q50", &mut []).unwrap().unwrap();
+    let n = it.take_notifications();
+    assert_eq!(n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(), [(adp, 0x80), (bat, 0x80)]);
+    assert_eq!(it.power_source(adp).unwrap(), Some(true));
+}
+
 // ---- Hand-assembled AML ------------------------------------------------
 
 /// A DSDT around `body` (revision 2), its checksum right.
@@ -522,7 +582,7 @@ fn mutated_tables_never_panic() {
         seed ^= seed << 17;
         seed
     };
-    for name in ["ops", "regions", "devices", "prt", "power", "ged"] {
+    for name in ["ops", "regions", "devices", "prt", "power", "ged", "ec"] {
         let original = fixture(name);
         for _ in 0..150 {
             let mut t = original.clone();

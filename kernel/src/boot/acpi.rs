@@ -1089,6 +1089,51 @@ pub fn read_headers(
     Ok(&header[..4])
 }
 
+/// The ECDT (ACPI 6.5 5.2.16, Table 5.30): the embedded controller's
+/// command/status and data registers, its UID, its GPE and its path in
+/// the namespace (EC_ID), so the EC works before the tables are loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ecdt {
+    pub command: Register,
+    pub data: Register,
+    pub uid: u32,
+    pub gpe: u8,
+    /// EC_ID without its NUL (at most 64 bytes kept).
+    pub id: [u8; 64],
+    pub id_len: usize,
+}
+
+impl Ecdt {
+    pub fn path(&self) -> &[u8] {
+        &self.id[..self.id_len]
+    }
+}
+
+/// The ECDT's fields; None when it is not one, its checksum fails or a
+/// register is missing.
+pub fn parse_ecdt(t: &[u8]) -> Option<Ecdt> {
+    if t.get(..4) != Some(b"ECDT") || !checksum_ok(t) {
+        return None;
+    }
+    let mut id = [0u8; 64];
+    let name = t.get(65..).unwrap_or(&[]);
+    let id_len = name.iter().position(|&b| b == 0).unwrap_or(name.len()).min(64);
+    id[..id_len].copy_from_slice(&name[..id_len]);
+    Some(Ecdt {
+        command: gas(t, 36)?,
+        data: gas(t, 48)?,
+        uid: u32_at(t, 60)?,
+        gpe: *t.get(64)?,
+        id,
+        id_len,
+    })
+}
+
+/// The ECDT, from the RSDP at virtual `rsdp` (HHDM); None without one.
+pub fn read_ecdt(hhdm_offset: u64, rsdp_virt: u64) -> Option<Ecdt> {
+    read_table(hhdm_offset, rsdp_virt, b"ECDT").ok().flatten().and_then(parse_ecdt)
+}
+
 /// The first table with signature `sig` the root table lists.
 fn read_table(
     hhdm_offset: u64,
@@ -1122,6 +1167,21 @@ fn read_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gala's own ECDT (kernel/aml/fixtures/ecdt.asl, compiled by iasl).
+    #[test]
+    fn the_ecdt_names_the_ec_and_its_gpe() {
+        let t = include_bytes!("../../aml/fixtures/ecdt.aml");
+        let e = parse_ecdt(t).unwrap();
+        assert_eq!(e.command, Register { space: Register::IO, address: 0x66, bits: 8 });
+        assert_eq!(e.data, Register { space: Register::IO, address: 0x62, bits: 8 });
+        assert_eq!((e.uid, e.gpe), (1, 0x17));
+        assert_eq!(e.path(), b"\\_SB.EC0");
+        let mut bad = t.to_vec();
+        bad[40] ^= 1;
+        assert_eq!(parse_ecdt(&bad), None, "a checksum that fails");
+        assert_eq!(parse_ecdt(&t[..60]), None, "cut short");
+    }
 
     fn fix_checksum(b: &mut [u8], at: usize, range: core::ops::Range<usize>) {
         b[at] = 0;

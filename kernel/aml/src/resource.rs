@@ -11,6 +11,8 @@ use crate::mem::{MemResult, TryPush};
 use alloc::vec::Vec;
 
 pub const SMALL_IRQ: u8 = 0x04;
+pub const SMALL_IO: u8 = 0x08;
+pub const SMALL_FIXED_IO: u8 = 0x09;
 pub const SMALL_END: u8 = 0x0f;
 pub const LARGE_EXTENDED_IRQ: u8 = 0x09;
 
@@ -105,6 +107,21 @@ fn interrupts(kind: u8, data: &[u8]) -> Option<Interrupts> {
     }
 }
 
+/// The I/O ports of the template, in its order: each I/O Port
+/// descriptor's minimum base (6.4.2.5: a device's fixed ports have their
+/// minimum and maximum equal) and each Fixed Location I/O descriptor's
+/// base (6.4.2.6), with their lengths. An embedded controller's `_CRS`
+/// is its data port, then its command/status port (12.11).
+pub fn io_ports(buf: &[u8]) -> impl Iterator<Item = (u16, u8)> + '_ {
+    items(buf).filter_map(|(kind, data)| match kind {
+        SMALL_IO if data.len() >= 7 => Some((u16::from_le_bytes([data[1], data[2]]), data[6])),
+        SMALL_FIXED_IO if data.len() >= 3 => {
+            Some((u16::from_le_bytes([data[0], data[1]]) & 0x3ff, data[2]))
+        }
+        _ => None,
+    })
+}
+
 /// The template _SRS is given to choose `irq` of the possible ones `like`
 /// describes (a descriptor of the same kind and flags, then the end tag
 /// with checksum 0, "the checksum is ignored").
@@ -165,5 +182,9 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!((all[0].list(), all[0].edge), (&[5][..], true));
         assert_eq!((all[1].list(), all[1].edge, all[1].extended), (&[41][..], true, true));
+        // IO (Decode16, 0x62, 0x62, 0, 1), FixedIO (0x66, 1).
+        let io = [0x47, 0x01, 0x62, 0x00, 0x62, 0x00, 0x00, 0x01, 0x4b, 0x66, 0x00, 0x01, 0x79, 0];
+        assert_eq!(io_ports(&io).collect::<Vec<_>>(), [(0x62, 1), (0x66, 1)]);
+        assert_eq!(io_ports(&two).count(), 0);
     }
 }

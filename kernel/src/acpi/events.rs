@@ -61,6 +61,23 @@ struct Devices {
     /// The Generic Event Devices' interrupts (ACPI0013, 5.6.9): the GSIV
     /// and its device, in `GED_PENDING`'s bit order.
     ged: Vec<(u32, NodeId)>,
+    /// The embedded controller's GPE and its device (`ec::discover`).
+    ec_gpe: Option<(u16, Option<NodeId>)>,
+}
+
+/// GPEs raised by gala's model of an EC (`ec=sim`; `raise_gpe`), which
+/// the GPE0 block never shows: a bit per GPE below 64.
+static SIMULATED_GPES: AtomicU64 = AtomicU64::new(0);
+
+/// `ec=sim`: the model's GPE line rose. Taken as GPE `n` firing (if it
+/// is enabled) at the next service. (x86-64's: the host's events come
+/// through pc-testdev.)
+#[cfg(target_arch = "x86_64")]
+pub(super) fn raise_gpe(n: u16) {
+    if n < 64 {
+        SIMULATED_GPES.fetch_or(1 << n, Ordering::AcqRel);
+        wake_for_event();
+    }
 }
 
 /// The most Generic Event Device interrupts taken (a bit each in
@@ -132,9 +149,10 @@ fn write(r: Register, offset: u64, bits: u8, value: u64) {
 
 /// Finds the power devices and the GPE methods, logs them, computes the
 /// power status, enables the events and routes the SCI.
-pub(super) fn arm(it: &mut Aml, fadt: Option<Fadt>) {
+pub(super) fn arm(it: &mut Aml, fadt: Option<Fadt>, ec: Option<super::ec::Found>) {
     let before = it.error_count;
-    let mut d = Devices::default();
+    let mut d =
+        Devices { ec_gpe: ec.and_then(|e| e.gpe.map(|g| (g, e.device))), ..Devices::default() };
     let find = |it: &mut Aml, id: &[u8], into: &mut Vec<NodeId>| {
         if let Ok(found) = it.find_devices(id) {
             *into = found;
@@ -345,6 +363,20 @@ fn enable_events(it: &Aml, f: &Fadt) {
                 if level { "level" } else { "edge" }
             );
         }
+        if let Some((n, _)) = guard.as_ref().and_then(|d| d.ec_gpe) {
+            let (byte, bit) = (u64::from(n / 8), n % 8);
+            if byte < half {
+                let en = read(g, half + byte, 8).unwrap_or(0);
+                write(g, half + byte, 8, en | 1 << bit);
+                let _ = write!(
+                    line,
+                    "{}{n:#04x} (the embedded controller's)",
+                    if line.len == 0 { "" } else { ", " }
+                );
+            } else {
+                warn!("acpi: the EC's GPE {n:#04x} is beyond GPE0 ({half} bytes): not enabled");
+            }
+        }
         if line.len == 0 {
             info!("acpi: no GPE has a method: none enabled");
         } else {
@@ -447,11 +479,25 @@ fn fixed_and_gpes(it: &mut Aml, f: &Fadt) -> bool {
             }
             v
         };
+        let ec_gpe = DEVICES.lock().as_ref().and_then(|d| d.ec_gpe);
+        let simulated = SIMULATED_GPES.swap(0, Ordering::AcqRel);
         for i in 0..half {
-            let fired = read(g, i, 8).unwrap_or(0) & read(g, half + i, 8).unwrap_or(0);
+            let enabled = read(g, half + i, 8).unwrap_or(0);
+            let sim = if i < 8 { (simulated >> (8 * i)) & 0xff } else { 0 };
+            let fired = (read(g, i, 8).unwrap_or(0) | sim) & enabled;
             for bit in (0..8).filter(|b| fired & 1 << b != 0) {
                 let n = (i * 8 + bit) as u16;
                 EVENTS.fetch_add(1, Ordering::Relaxed);
+                if let Some((_, device)) = ec_gpe.filter(|e| e.0 == n) {
+                    info!(
+                        "acpi: SCI: GPE {n:#04x}: the embedded controller's{}",
+                        if sim & 1 << bit != 0 { " (raised by ec=sim's model)" } else { "" }
+                    );
+                    // Cleared first: a query that follows may raise it again.
+                    write(g, i, 8, 1 << bit);
+                    super::ec::service(it, device);
+                    continue;
+                }
                 let Some(&(_, node, level)) = gpes.iter().find(|g| g.0 == n) else {
                     warn!("acpi: SCI: GPE {n:#04x} enabled with no method: cleared");
                     write(g, i, 8, 1 << bit);

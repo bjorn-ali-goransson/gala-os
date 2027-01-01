@@ -4405,6 +4405,18 @@ scenarios' expected lines change with them. The power button is QEMU's
 waits (`LINK_STEPS`); before ACPI mode and PWRBTN_EN it does nothing,
 so a step sent too early is lost, not queued.
 
+A laptop's embedded controller (`EC_SCENARIOS`: `acpi_ec`,
+`battery_ui_ec`) is gala's EC SSDT and its ECDT
+(`kernel/aml/fixtures/ec.aml`, `ecdt.aml`; the ECDT is a data table,
+`iasl ecdt.asl`) with `-acpitable`, the kernel's `ec=sim` (gala's model
+of an EC's firmware behind the ports) and QEMU's `-device pc-testdev`,
+whose port 0xe0 carries the host's events: `o /b 0xe0 0x01` in the
+monitor plugs the AC adapter in (the codes are `acpi::ec::event`). The
+monitor's `o` and `i` take `/b` or `/w`, not `/l`; without pc-testdev
+the port reads 0xff, which the model ignores. The battery's numbers
+live in `acpi::ec`'s `sim_world_init`, in ec.asl's units (10 mWh):
+change them, power_test's `ec` checks and the expected lines together.
+
 ### Reproducible user binaries
 
 `cargo xtask export-tests` output must be the same on every machine (CI

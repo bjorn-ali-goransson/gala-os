@@ -1074,6 +1074,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wifi_cli", "wlanapi.dll", "Windows/System32"),
     ("wifi_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("battery_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("battery_ui_ec", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("wifi_ui", "user32.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
@@ -8468,6 +8469,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "d2d1_window",
     "wifi_ui",
     "battery_ui",
+    "battery_ui_ec",
 ];
 
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
@@ -10053,6 +10055,12 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     }
     if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
+    }
+    if EC_SCENARIOS.contains(&iso_scenario(iso)) {
+        for table in [EC_SSDT, EC_ECDT] {
+            cmd.arg("-acpitable").arg(format!("file={}", root().join(table).display()));
+        }
+        cmd.args(["-device", "pc-testdev"]);
     }
     // A framebuffer of its own shape: the display device in place of
     // q35's `-vga std` (FB_SHAPES).
@@ -11805,6 +11813,57 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "power_test: ok",
             "desktop: session 1 is live",
             "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (g): a laptop's battery, AC adapter and lid
+        // behind an embedded controller (EC_SCENARIOS: gala's EC SSDT
+        // and ECDT; ec=sim, gala's model of an EC's firmware behind its
+        // ports). The ECDT's EC reaches its region before the tables
+        // load, the EC device's _REG(3, 1) lets the firmware read it,
+        // power_test reads the battery through it (RD_EC for every
+        // field), then the host plugs the AC adapter in (EC_AC_STEPS):
+        // the model raises SCI_EVT and its GPE, the acpi thread asks it
+        // (QR_EC) and runs _Q50, whose Notify reads the status again.
+        name: "acpi_ec",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=ec",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: EC: the ECDT names \\_SB.EC0 (UID 1): data port 0x62, command/status port 0x66, GPE 0x17 (ec=sim: ",
+            "acpi: SSDT \"EC\" (revision 2, ",
+            "acpi: EC \\_SB_.EC0_: the ECDT's EC",
+            "acpi: AML Debug: gala SSDT: EC _REG",
+            "acpi: EC \\_SB_.EC0_: _REG(3, 1) evaluated",
+            "0x17 (the embedded controller's)",
+            "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
+            "acpi: EC: ec=sim: the host's events from pc-testdev's port 0xe0",
+            "power_test: plug in the AC adapter",
+            "acpi: EC: ec=sim: the AC adapter plugged in (charging at 20000 mW): query 0x50 raised",
+            "acpi: SCI: GPE 0x17: the embedded controller's (raised by ec=sim's model)",
+            "acpi: EC: query 0x50: \\_SB_.EC0_._Q50 evaluated in ",
+            "acpi: Notify(\\_SB_.ADP1, 0x80): the AC adapter's status changed",
+            "acpi: AC adapter \\_SB_.ADP1: on line",
+            "power_test: on AC power",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The battery icon following the EC's Notify on screen
+        // (BATTERY_UI_EC_SCREEN plugs the AC adapter in through the
+        // monitor once the desktop shows the battery, and sees the icon
+        // charging; the desktop comes after the boot's program, so
+        // power_test only reads the battery). xtask stops the machine
+        // after the screen check.
+        name: "battery_ui_ec",
+        cmdline: "wallpaper=night ec=sim run=power_test.exe args=battery",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "power_test: ok",
+            "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+            "acpi: EC: query 0x50: \\_SB_.EC0_._Q50 evaluated in ",
+            "desktop: battery icon: 75%, charging",
             "xtask: screen ok",
         ],
     },
@@ -23621,6 +23680,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
     ("battery_ui", "power_test"),
+    ("acpi_ec", "power_test"),
+    ("battery_ui_ec", "power_test"),
     ("arm_power_button", "power_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
@@ -24257,6 +24318,7 @@ fn own_devices(name: &str) -> bool {
         PCI_SCENARIOS,
         IOMMU_SCENARIOS,
         ACPI_TABLE_SCENARIOS,
+        EC_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -25090,6 +25152,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wifi_none", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
     ("battery_ui", "needs a screen (the battery icon is on the taskbar)"),
+    ("battery_ui_ec", "needs a screen (the battery icon is on the taskbar)"),
+    ("acpi_ec", "needs the firmware's ACPI tables and an embedded controller"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
@@ -30334,6 +30398,35 @@ const BATTERY_UI_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The battery icon following a Notify (battery_ui_ec: the battery behind
+/// ec=sim's EC, BATTERY_UI_SCREEN's place): 75 percent on battery, then
+/// the AC adapter plugged in by the host's event (the EC's query 0x50,
+/// the adapter's and battery's Notify 0x80), and the icon charging within
+/// at once: the bolt over the body (green at (1165, 777)), the fill
+/// beside it still there.
+const BATTERY_UI_EC_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1163, 776, 0x1b1b1b), // the fill
+                PixelCheck::At(1170, 776, 0xffffff), // the empty part
+            ],
+        },
+        ScreenStep { after: "", input: &[EC_AC_IN], pixels: &[] },
+        ScreenStep {
+            after: "desktop: battery icon: 75%, charging",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1165, 777, 0x107c10), // the bolt
+                PixelCheck::At(1162, 776, 0x1b1b1b), // the fill under it
+            ],
+        },
+    ],
+};
+
 /// The taskbar's network icon and flyout (user/wifi_test `ui`, `wlan=sim`:
 /// kernel/src/nt/desktop/wifi.rs). On a 1280 x 800 screen the icon is
 /// the slot left of the clock (1152 - 1184, its 16 x 16 bars from (1160,
@@ -31161,6 +31254,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("tray_test", TRAY_SCREEN),
     ("wifi_ui", WIFI_UI_SCREEN),
     ("battery_ui", BATTERY_UI_SCREEN),
+    ("battery_ui_ec", BATTERY_UI_EC_SCREEN),
     ("d2d1_window", D2D1_WINDOW_SCREEN),
     ("lx_wl_input", WL_INPUT_SCREEN),
     ("lx_simple_shm", SIMPLE_SHM_SCREEN),
@@ -32193,6 +32287,9 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         // one ABS_MT_POSITION event, the command a SYN_REPORT.
         Some("touch_down" | "touch_move") => Ok((0, 2 + 2 + 1)),
         Some("touch_up") => Ok((0, 2 + 1)),
+        // A write to an I/O port (`o /b <port> <value>`: ec=sim's host
+        // events through pc-testdev, EC_SCENARIOS) queues no input.
+        Some("o") => Ok((0, 0)),
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
@@ -32218,7 +32315,7 @@ fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             Ok((0, packets + if wheel { USB_WHEEL_REPORTS } else { 0 }))
         }
         Some("mouse_button") => ps2_bytes(command, 1, buttons),
-        Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        Some("sendkey" | "o") => ps2_bytes(command, 1, &mut 0),
         // usb-tablet (`qmp_input`): a report per command.
         Some("abs") => Ok((0, 1)),
         Some("abs_button") => {
@@ -32297,6 +32394,9 @@ fn ps2_bytes(command: &str, packet: u64, buttons: &mut u8) -> Result<(u64, u64)>
             }
             (bytes, 0)
         }
+        // A write to an I/O port (`o /b <port> <value>`: ec=sim's host
+        // events through pc-testdev, EC_SCENARIOS) queues no input.
+        Some("o") => (0, 0),
         _ => {
             return Err(format!(
                 "input command {command:?}: what it queues is not known (ps2_bytes)"
@@ -33025,6 +33125,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("multi_nic_test", MULTI_NIC_STEPS),
     ("acpi_power_button", POWER_BUTTON_STEPS),
     ("arm_power_button", POWER_BUTTON_STEPS),
+    ("acpi_ec", EC_AC_STEPS),
 ];
 
 /// acpi_power_button's step: the power button pressed (QEMU's ACPI power
@@ -33035,6 +33136,23 @@ const POWER_BUTTON_STEPS: &[(&str, &str)] =
 /// Scenarios whose machine has gala's own SSDT besides QEMU's tables
 /// (`POWER_SSDT`, `-acpitable`): an AC adapter, a battery and a lid.
 const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button", "battery_ui"];
+
+/// Scenarios whose machine has a laptop's embedded controller: gala's
+/// SSDT with an EC and the battery, AC adapter and lid behind it
+/// (`EC_SSDT`) and its ECDT (`EC_ECDT`), both with `-acpitable`; the
+/// kernel's `ec=sim` puts gala's model of an EC's firmware behind its
+/// ports (QEMU has no EC), and QEMU's pc-testdev carries the host's
+/// events to it (`o /b 0xe0 <n>` in the monitor: `EC_AC_IN` and the
+/// other bytes of kernel/src/acpi/ec.rs' `event`).
+const EC_SCENARIOS: &[&str] = &["acpi_ec", "battery_ui_ec"];
+const EC_SSDT: &str = "kernel/aml/fixtures/ec.aml";
+const EC_ECDT: &str = "kernel/aml/fixtures/ecdt.aml";
+
+/// The host's event for ec=sim: the AC adapter plugged in.
+const EC_AC_IN: &str = "o /b 0xe0 0x01";
+
+/// acpi_ec's step: the AC adapter plugged in once power_test waits.
+const EC_AC_STEPS: &[(&str, &str)] = &[("power_test: plug in the AC adapter", EC_AC_IN)];
 
 /// gala's SSDT for ACPI_TABLE_SCENARIOS, compiled from its ASL beside it
 /// (WORKFLOW "ACPI test tables").

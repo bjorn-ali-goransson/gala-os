@@ -11154,10 +11154,13 @@ owner's laptop):
    "The taskbar's battery icon"; `battery_ui`); (f) done: the Generic
    Event Device (ACPI0013) on hardware-reduced machines, its `_CRS`'s
    interrupts taken as GIC SPIs and `_EVT` run, so aarch64 virt's power
-   button shuts the machine down (`arm_power_button`). Next, in this
-   order: (g) the embedded
-   controller (ACPI 6.5 chapter 12: its region, `_GPE` and query
-   methods), which a laptop's battery and lid are behind; (h) the
+   button shuts the machine down (`arm_power_button`); (g) done: the
+   embedded controller (ACPI 6.5 chapter 12: the ECDT, its region
+   through the protocol, `_REG`, its `_GPE` and `_Qxx` queries), which
+   a laptop's battery and lid are behind, tested on gala's EC SSDT with
+   `ec=sim`, gala's model of an EC's firmware behind its ports
+   (`acpi_ec`, `battery_ui_ec`; ARCHITECTURE "ACPI in the kernel").
+   Next, in this order: (h) the
    backlight (`_BCL`/`_BCM`/`_BQC`, the display output devices under
    the graphics adapter); (i) S3, which the lid's default needs:
    `\_S3`'s sleep types, `_PTS(3)`, the waking vector in the FACS
@@ -11625,12 +11628,10 @@ Each entry: what, why it matters, the structural fix, the owning item.
   when all are inherited; a detached one gets NULL, one with a new hidden
   console that console's where its own would be NULL. Fix: the rule in
   `gala_create_process`, with the flags kernel32 already has.
-- **A laptop's battery and lid answer with errors** (open, HW step 5):
-  their `_BST`, `_PSR` and `_LID` read the embedded controller's
-  operation region, which gala refuses (no EC driver), so on such a
-  machine the battery is skipped with a logged AML error and
-  GetSystemPowerStatus says AC, no battery. QEMU's machines have no EC,
-  so the scenarios do not meet it. Fix: the EC (step 5 (g)).
+- **The embedded controller is tested on a model, not a machine's**
+  (open, HW step 5): QEMU has no EC, so gala's EC driver has only met
+  gala's own model of one (`ec=sim`); a laptop's EC, with its own
+  timing and queries, is first met on the owner's laptop (step 6).
 - **A zero NtDelayExecution never says it did not yield** (open): on
   Windows a zero delay (or NtYieldExecution) with no other thread ready
   returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the

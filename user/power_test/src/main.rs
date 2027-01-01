@@ -32,6 +32,12 @@
 //! accepts both shapes and prints the machine's answer, as on Windows.
 //! `button` then waits a minute for the power button (`acpi_power_button`
 //! presses it: the machine shuts down, as Windows' default action is).
+//! `ec` is `battery`'s machine with the battery behind an embedded
+//! controller (`acpi_ec`: gala's EC SSDT on `ec=sim`), and then waits a
+//! minute for the AC adapter to be plugged in (the host's event: the
+//! EC's query and the adapter's and battery's Notify): on AC, charging
+//! at 20000 mW, the life times unknown (-1) as Microsoft documents for a
+//! machine on AC power.
 //!
 //! Prints `power_test: ok` and exits with 0, or prints `power_test: check
 //! N got X (line L)` and exits with N.
@@ -211,6 +217,7 @@ enum Ask {
     NoBattery,
     Battery,
     Button,
+    Ec,
 }
 
 fn asked() -> Ask {
@@ -236,6 +243,8 @@ fn asked() -> Ask {
         Ask::Battery
     } else if ends(" button") {
         Ask::Button
+    } else if ends(" ec") {
+        Ask::Ec
     } else {
         Ask::Either
     }
@@ -243,6 +252,60 @@ fn asked() -> Ask {
 
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
+    let ask = asked();
+    let (s, b) = read_and_check(&mut c)?;
+    match ask {
+        Ask::Either => {}
+        Ask::NoBattery => {
+            c.eq(u64::from(s.ac_line_status), 1)?;
+            c.eq(u64::from(s.battery_flag), u64::from(NO_BATTERY))?;
+        }
+        Ask::Battery | Ask::Ec => {
+            c.eq(u64::from(s.ac_line_status), 0)?;
+            c.eq(u64::from(s.battery_flag), u64::from(HIGH))?;
+            c.eq(u64::from(s.battery_life_percent), 75)?;
+            c.eq(u64::from(s.battery_life_time), 3 * 3600)?;
+            c.eq(u64::from(s.battery_full_life_time), 4 * 3600)?;
+            c.eq(u64::from(b.max_capacity), 40000)?;
+            c.eq(u64::from(b.remaining_capacity), 30000)?;
+            c.eq(u64::from(b.rate), u64::from((-10000i32) as u32))?;
+            c.eq(u64::from(b.discharging), 1)?;
+        }
+        Ask::Button => {
+            Line::new().s(NAME.as_bytes()).s(b": waiting for the power button\r\n").print();
+            // SAFETY: plain call.
+            unsafe { Sleep(60_000) };
+            // The machine should have shut down meanwhile.
+            c.ok(false, 0)?;
+        }
+    }
+    if ask == Ask::Ec {
+        Line::new().s(NAME.as_bytes()).s(b": plug in the AC adapter\r\n").print();
+        let mut now = SystemPowerStatus::default();
+        for _ in 0..600 {
+            // SAFETY: an output of the structure's size.
+            unsafe { GetSystemPowerStatus(&mut now) };
+            if now.ac_line_status == 1 {
+                break;
+            }
+            // SAFETY: plain call.
+            unsafe { Sleep(100) };
+        }
+        c.eq(u64::from(now.ac_line_status), 1)?;
+        Line::new().s(NAME.as_bytes()).s(b": on AC power\r\n").print();
+        let (s, b) = read_and_check(&mut c)?;
+        c.eq(u64::from(s.battery_flag), u64::from(HIGH | CHARGING))?;
+        c.eq(u64::from(s.battery_life_percent), 75)?;
+        c.eq(u64::from(s.battery_life_time), u64::from(u32::MAX))?;
+        c.eq(u64::from(b.charging), 1)?;
+        c.eq(u64::from(b.discharging), 0)?;
+        c.eq(u64::from(b.rate), 20000)?;
+    }
+    Ok(())
+}
+
+/// Both calls' answers, with what every machine's must hold.
+fn read_and_check(c: &mut Checks) -> Result<(SystemPowerStatus, SystemBatteryState), u32> {
     let mut s = SystemPowerStatus::default();
     // SAFETY: an output of the structure's size.
     let r = unsafe { GetSystemPowerStatus(&mut s) };
@@ -319,33 +382,7 @@ fn run() -> Result<(), u32> {
             c.ok(p == ratio || p == ratio + 1, ratio)?;
         }
     }
-
-    match asked() {
-        Ask::Either => {}
-        Ask::NoBattery => {
-            c.eq(u64::from(s.ac_line_status), 1)?;
-            c.eq(u64::from(s.battery_flag), u64::from(NO_BATTERY))?;
-        }
-        Ask::Battery => {
-            c.eq(u64::from(s.ac_line_status), 0)?;
-            c.eq(u64::from(s.battery_flag), u64::from(HIGH))?;
-            c.eq(u64::from(s.battery_life_percent), 75)?;
-            c.eq(u64::from(s.battery_life_time), 3 * 3600)?;
-            c.eq(u64::from(s.battery_full_life_time), 4 * 3600)?;
-            c.eq(u64::from(b.max_capacity), 40000)?;
-            c.eq(u64::from(b.remaining_capacity), 30000)?;
-            c.eq(u64::from(b.rate), u64::from((-10000i32) as u32))?;
-            c.eq(u64::from(b.discharging), 1)?;
-        }
-        Ask::Button => {
-            Line::new().s(NAME.as_bytes()).s(b": waiting for the power button\r\n").print();
-            // SAFETY: plain call.
-            unsafe { Sleep(60_000) };
-            // The machine should have shut down meanwhile.
-            c.ok(false, 0)?;
-        }
-    }
-    Ok(())
+    Ok((s, b))
 }
 
 #[unsafe(no_mangle)]

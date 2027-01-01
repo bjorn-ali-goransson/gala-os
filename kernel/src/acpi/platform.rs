@@ -2,7 +2,9 @@
 //! operation regions' SystemMemory and SystemIO through
 //! `arch::firmware_io` (which refuses the kernel's own RAM), PCI_Config
 //! through `arch::pci_config` (segment 0, the only one gala reaches),
-//! time through the scheduler. Every refused access is logged once per
+//! EmbeddedControl through the embedded controller's driver once one is
+//! found (`ec`: the ECDT's, or the EC device's), time through the
+//! scheduler. Every refused access is logged once per
 //! address space and reason, with the address.
 
 use crate::arch::firmware_io::{self, Refused as Why};
@@ -16,11 +18,42 @@ pub struct Kernel {
     said: u64,
     /// Refused accesses, for the state dump.
     pub refused: u64,
+    /// The embedded controller's driver, once one is found: the acpi
+    /// thread's alone, as the interpreter is.
+    pub ec: Option<aml::ec::Ec<super::ec::Transport>>,
+    /// EC accesses that failed (logged: the first few).
+    pub ec_failed: u64,
 }
+
+/// How many failed EC accesses are logged one by one.
+const EC_FAILURES_LOGGED: u64 = 8;
 
 impl Kernel {
     pub const fn new() -> Self {
-        Kernel { said: 0, refused: 0 }
+        Kernel { said: 0, refused: 0, ec: None, ec_failed: 0 }
+    }
+
+    fn ec_failed(
+        &mut self,
+        write: bool,
+        address: u64,
+        width: u8,
+        why: Option<aml::ec::Timeout>,
+    ) -> Refused {
+        self.ec_failed += 1;
+        self.refused += 1;
+        if self.ec_failed <= EC_FAILURES_LOGGED {
+            let what = if write { "write" } else { "read" };
+            match why {
+                Some(t) => crate::warn!(
+                    "acpi: AML {what} of {width} bits at EmbeddedControl {address:#x} failed: {t}"
+                ),
+                None => crate::warn!(
+                    "acpi: AML {what} of {width} bits at EmbeddedControl {address:#x} refused (beyond the EC's 256 bytes)"
+                ),
+            }
+        }
+        Refused
     }
 
     fn refuse(
@@ -114,6 +147,20 @@ impl Platform for Kernel {
                     }
                 })
             }
+            space::EMBEDDED_CONTROL => match self.ec.as_mut() {
+                Some(ec) => match ec.read_bits(address, width) {
+                    Ok(v) => Ok(v),
+                    Err(t) => Err(self.ec_failed(false, address, width, t)),
+                },
+                None => Err(self.refuse(
+                    false,
+                    sp,
+                    address,
+                    width,
+                    "no embedded controller found (no ECDT, no EC device)",
+                    0,
+                )),
+            },
             _ => Err(self.refuse(
                 false,
                 sp,
@@ -180,6 +227,20 @@ impl Platform for Kernel {
                 }
                 Ok(())
             }
+            space::EMBEDDED_CONTROL => match self.ec.as_mut() {
+                Some(ec) => match ec.write_bits(address, width, value) {
+                    Ok(()) => Ok(()),
+                    Err(t) => Err(self.ec_failed(true, address, width, t)),
+                },
+                None => Err(self.refuse(
+                    true,
+                    sp,
+                    address,
+                    width,
+                    "no embedded controller found (no ECDT, no EC device)",
+                    0,
+                )),
+            },
             _ => Err(self.refuse(
                 true,
                 sp,

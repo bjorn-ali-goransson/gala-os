@@ -14,6 +14,8 @@
 //! - [`resource`]: interrupts in resource templates.
 //! - [`power`]: batteries (`_BIX`/`_BIF`, `_BST`), AC adapters (`_PSR`),
 //!   lids (`_LID`) and Generic Event Devices (`_CRS`, `_EVT`).
+//! - [`ec`]: the embedded controller's protocol (chapter 12) over a
+//!   transport, and a model of an EC's firmware to test it against.
 //!
 //! Invariants: nothing here panics on a table's bytes (every read is
 //! bounds-checked, arithmetic wraps as AML's does); every allocation is
@@ -27,6 +29,7 @@
 extern crate alloc;
 
 mod devices;
+pub mod ec;
 pub mod error;
 pub mod ids;
 mod interp;
