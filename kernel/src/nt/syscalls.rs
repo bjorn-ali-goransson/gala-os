@@ -5772,30 +5772,46 @@ pub fn request_sleep() -> bool {
 /// STATUS_ACCESS_DENIED, logged with the caller, on any other boot: only
 /// the updater asks for a handover there (GalaUpdate's UPDATE_APPLY).
 fn gala_request_handover(call: &mut Call<'_>) -> NtStatus {
+    if request_test_handover(call.process.name, call.process.id) {
+        NtStatus::SUCCESS
+    } else {
+        NtStatus::ACCESS_DENIED
+    }
+}
+
+/// A program's own request for a kernel handover (GalaRequestHandover,
+/// the Linux personality's too: `lx::carry`): served in a test run
+/// (`handover=1`), refused and logged otherwise.
+pub fn request_test_handover(name: &str, pid: u64) -> bool {
     let event = HANDOVER_REQUEST.lock().clone();
     match event {
         Some(event) if TEST_REQUESTS.load(core::sync::atomic::Ordering::Relaxed) => {
             wait::set_signal(&event, 1);
-            NtStatus::SUCCESS
+            true
         }
         _ => {
             crate::warn!(
-                "handover: {} (pid {}) asked for a handover: refused: only the updater asks for \
-                 one (gala system update apply, for the release it staged)",
-                call.process.name,
-                call.process.id
+                "handover: {name} (pid {pid}) asked for a handover: refused: only the updater \
+                 asks for one (gala system update apply, for the release it staged)"
             );
             crate::events::emit(
                 crate::events::Category::Update,
                 "update",
                 format_args!(
-                    r#""pid":{},"step":"request handover","outcome":"not the updater","release":0"#,
-                    call.process.id
+                    r#""pid":{pid},"step":"request handover","outcome":"not the updater","release":0"#
                 ),
             );
-            NtStatus::ACCESS_DENIED
+            false
         }
     }
+}
+
+/// The last handover that carried programs: its generation and pause
+/// (ms) (GalaHandoverPause's answer).
+pub fn handover_pause() -> (u64, u64) {
+    use core::sync::atomic::Ordering;
+    let generation = HANDOVER_PAUSE[0].load(Ordering::Acquire);
+    (generation, HANDOVER_PAUSE[1].load(Ordering::Relaxed))
 }
 
 /// The last kernel handover that carried programs: the generation it
@@ -5821,9 +5837,7 @@ pub fn set_handover_pause(generation: u64, ms: u64) {
 /// at the deadline or when the threads go on, whichever is later); tests
 /// bound their sleeps by it instead of guessing the handover's time.
 fn gala_handover_pause(call: &mut Call<'_>) -> NtStatus {
-    use core::sync::atomic::Ordering;
-    let generation = HANDOVER_PAUSE[0].load(Ordering::Acquire);
-    let ms = HANDOVER_PAUSE[1].load(Ordering::Relaxed);
+    let (generation, ms) = handover_pause();
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&generation.to_le_bytes());
     out[8..].copy_from_slice(&ms.to_le_bytes());

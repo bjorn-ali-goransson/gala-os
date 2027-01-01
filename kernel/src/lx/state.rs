@@ -366,6 +366,10 @@ pub struct LxThread {
     /// Its seccomp state (`lx::seccomp`): a thread it makes and a fork's
     /// child get its own; execve keeps it.
     pub seccomp: super::seccomp::Seccomp,
+    /// A kernel handover stopped its call `.0` (the number) and makes it
+    /// again: the deadline `.1` it had (monotonic ns), which the call
+    /// made again keeps (`Call::deadline_after`, `lx::carry`).
+    pub restart: Option<(u64, u64)>,
 }
 
 /// No alternate signal stack (a new thread's, after execve).
@@ -573,6 +577,91 @@ pub fn fork(parent: &LxProcess, pid: u64, vfork: bool) -> Result<KArc<LxProcess>
         return Err(e);
     }
     Ok(state)
+}
+
+/// A Linux process as a kernel handover carried it (`lx::carry`): its
+/// state, listed. Its threads' own parts are `threads`; their signal
+/// parts are in `signals`.
+pub struct Adopted {
+    pub pid: u64,
+    pub main_tid: u64,
+    pub threads: Vec<LxThread>,
+    pub parent: u64,
+    pub sid: u64,
+    pub pgid: u64,
+    pub exit_signal: u32,
+    pub brk: Brk,
+    pub signals: Signals,
+    pub children: Children,
+    pub fds: Vec<Option<Slot>>,
+    pub cwd: NodeId,
+    pub root: NodeId,
+    pub umask: u32,
+    pub exe: NodeId,
+    pub rlimits: super::resource::Limits,
+    pub no_new_privs: bool,
+    pub pdeathsig: u32,
+    pub auxv: Vec<u8>,
+    pub alarm: Option<super::timer::Alarm>,
+    pub lines: [Vec<u8>; 2],
+}
+
+/// Lists a process a kernel handover carried.
+pub fn adopt(a: Adopted) -> Result<KArc<LxProcess>, AllocError> {
+    let state = KArc::try_new(LxProcess {
+        pid: a.pid,
+        main_tid: AtomicU64::new(a.main_tid),
+        threads: IrqMutex::new(a.threads),
+        parent: a.parent,
+        sid: AtomicU64::new(a.sid),
+        pgid: AtomicU64::new(a.pgid),
+        exit_signal: a.exit_signal,
+        brk: IrqMutex::new(a.brk),
+        signals: IrqMutex::new(a.signals),
+        children: IrqMutex::new(a.children),
+        fds: IrqMutex::new(a.fds),
+        cwd: IrqMutex::new(a.cwd),
+        root: a.root,
+        umask: IrqMutex::new(a.umask),
+        exe: IrqMutex::new(a.exe),
+        rlimits: IrqMutex::new(a.rlimits),
+        no_new_privs: core::sync::atomic::AtomicBool::new(a.no_new_privs),
+        // Seccomp state is refused by the handover.
+        seccomp_used: core::sync::atomic::AtomicBool::new(false),
+        pdeathsig: core::sync::atomic::AtomicU32::new(a.pdeathsig),
+        life: super::pidfd::Life::new()?,
+        auxv: IrqMutex::new(a.auxv),
+        alarm: IrqMutex::new(a.alarm),
+        vfork: IrqMutex::new(Vfork { released: true, waiter: None }),
+        lines: IrqMutex::new(a.lines),
+        missing: IrqMutex::new(Vec::new()),
+    })?;
+    TABLE.lock().try_push(state.clone())?;
+    Ok(state)
+}
+
+/// Every Linux process listed (a kernel handover's collect).
+pub fn all() -> Result<Vec<KArc<LxProcess>>, AllocError> {
+    let t = TABLE.lock();
+    let mut v = Vec::new();
+    v.try_reserve_exact(t.len()).map_err(|_| AllocError)?;
+    for p in t.iter() {
+        v.try_push(p.clone())?;
+    }
+    Ok(v)
+}
+
+impl LxProcess {
+    /// stdout's and stderr's bytes since their last newline (a kernel
+    /// handover carries them, so a line is not cut in two on the log).
+    pub fn pending_lines(&self) -> Result<[Vec<u8>; 2], AllocError> {
+        let l = self.lines.lock();
+        let mut out = [Vec::new(), Vec::new()];
+        for (o, i) in out.iter_mut().zip(l.iter()) {
+            o.try_extend_from_slice(i)?;
+        }
+        Ok(out)
+    }
 }
 
 /// Undoes `fork` for a child whose thread could not start: unlisted, no
@@ -799,6 +888,7 @@ impl LxProcess {
             comm,
             altstack: DISABLED_STACK,
             seccomp: super::seccomp::Seccomp::default(),
+            restart: None,
         })?;
         if let Err(e) = self.signals.lock().add_thread(tid, mask) {
             self.threads.lock().retain(|t| t.tid != tid);

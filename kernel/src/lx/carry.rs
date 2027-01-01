@@ -1,0 +1,1184 @@
+//! Linux processes across a live kernel handover (ROADMAP LX "Next" 8,
+//! layer 1; ARCHITECTURE "Linux programs across a handover"): stopping
+//! their threads at a point a call can be made again from, writing down
+//! their own state (`handover::linux`'s sections) and building it again
+//! in the next kernel. What the core carries for every process (address
+//! space, threads' registers, token) is `handover::carry`'s.
+//!
+//! **Stopping.** The handover's collect calls `stop(true)` once threads
+//! returning to user mode are held (`thread::hold_for_handover`): the
+//! flag is set, then every Linux thread blocked in a wait (`lx::wait`,
+//! the one way a Linux call blocks) is woken, and a wait begun later
+//! sees the flag. The wait returns EINTR; `dispatch` finds no signal to
+//! deliver and rewinds the call (`rewind`: the registers of the
+//! `syscall` again, as Linux's freezer makes a call again, a transparent
+//! restart), so the thread is held on its way back to user mode and
+//! carried as a thread in user mode. A call made again keeps its first
+//! deadline (`LxThread::restart`, `Call::deadline_after`): a 3 s
+//! nanosleep stopped after 1 s sleeps 2 more. What Linux reports for a
+//! signal instead is what a signal gives (a write that moved some bytes
+//! returns their count). A thread blocked elsewhere (an NT wait through
+//! `lx::ntio`, a vfork parent) refuses the handover; so does anything
+//! below not carried soundly (`collect`'s refusals name it).
+//!
+//! **Observability.** Each process carried is logged with its counts
+//! (`handover: carrying Linux process P (name): T thread(s), F fd(s), ...`)
+//! and the totals; a refusal names the process and what it holds; the
+//! next kernel logs what it rebuilt.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use lx_abi::signal::{KSigaction, SigSet, Siginfo};
+
+use super::dispatch::{Call, Result};
+use super::errno::{EFAULT, EPERM};
+use super::file::{Cursor, DeviceKind, OpenFile};
+use super::signal::{Pending, Signals, ThreadSignals};
+use super::state::{self, Fd, LxProcess, LxThread, Object, Pipe, PipeState, Slot, Stream};
+use crate::fs::ramfs::{self, NodeId};
+use crate::handover::linux::{self as rec, Desc, FileRec, Linux, What};
+use crate::mm::heap::{AllocError, KArc, TryVec, try_box};
+use crate::nt::platform::{self, UserRegs};
+use crate::nt::process::Process;
+use crate::nt::status::NtStatus;
+use crate::sync::IrqMutex;
+use crate::unix::{self, CarriedPhase, ConnHandle, Cred, Right, Socket};
+
+/// gala's own calls (ENOSYS on Linux): ask for a kernel handover (a test
+/// program's, as NT's GalaRequestHandover), and the last one's
+/// generation and pause (GalaHandoverPause).
+pub const GALA_REQUEST_HANDOVER: u32 = 0x7f5a;
+pub const GALA_HANDOVER_PAUSE: u32 = 0x7f5b;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Whether a kernel handover is stopping the programs (a Linux wait
+/// returns EINTR and its call is made again).
+pub fn stopping() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Starts (or ends: the handover refused, or done) stopping the Linux
+/// threads: the flag first, then every sleeper woken (a wait begun after
+/// the flag sees it: `lx::wait::block`).
+pub fn stop(on: bool) {
+    STOP.store(on, Ordering::SeqCst);
+    if !on {
+        return;
+    }
+    state::each(|p| {
+        let s = p.signals.lock();
+        for (_, t) in s.threads() {
+            if let Some(w) = t.sleeper {
+                platform::wake(w);
+            }
+        }
+    });
+}
+
+/// Call `number` (first argument `arg0`) returned EINTR: if a handover
+/// stopped it (no signal to deliver, the process not ending), the
+/// registers that make it again, its deadline kept for then.
+pub fn rewind(call: &Call<'_>, number: u64, arg0: u64, deadline: Option<u64>) -> Option<UserRegs> {
+    if !stopping() || super::wait::ending(call) {
+        return None;
+    }
+    {
+        let mut s = call.lx.signals.lock();
+        if s.deliverable(call.tid).is_some() {
+            return None;
+        }
+        // rt_sigsuspend's mask goes back: the call sets it again.
+        s.restore_saved_mask(call.tid);
+    }
+    if let Some(t) = call.lx.threads.lock().iter_mut().find(|t| t.tid == call.tid) {
+        t.restart = deadline.map(|d| (number, d));
+    }
+    let mut regs = super::dispatch::return_regs(call.frame);
+    super::machine::restart(&mut regs, number, arg0);
+    Some(regs)
+}
+
+/// The carried deadline of call `number` by thread `tid`, made again
+/// after a handover stopped it (taken: any call clears it).
+pub fn take_restart(lx: &LxProcess, tid: u64, number: u64) -> Option<u64> {
+    let mut threads = lx.threads.lock();
+    let t = threads.iter_mut().find(|t| t.tid == tid)?;
+    match t.restart.take() {
+        Some((n, d)) if n == number => Some(d),
+        _ => None,
+    }
+}
+
+/// GalaRequestHandover from a Linux program (the test programs'
+/// `handover=1` runs: `nt::syscalls::request_test_handover`).
+pub fn request_handover(call: &Call<'_>) -> Result {
+    if crate::nt::syscalls::request_test_handover(call.process.name, call.process.id) {
+        Ok(0)
+    } else {
+        Err(EPERM)
+    }
+}
+
+/// GalaHandoverPause(out): the last handover's generation and pause (ms)
+/// as two u64s.
+pub fn handover_pause(call: &Call<'_>, out: u64) -> Result {
+    let (generation, ms) = crate::nt::syscalls::handover_pause();
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&generation.to_le_bytes());
+    b[8..].copy_from_slice(&ms.to_le_bytes());
+    call.process.write(out, &b).map_err(|_| EFAULT)?;
+    Ok(0)
+}
+
+/// Why the Linux state cannot be carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refuse {
+    NoMemory,
+    /// Process `pid` holds this.
+    Process(u64, &'static str),
+}
+
+impl From<AllocError> for Refuse {
+    fn from(_: AllocError) -> Self {
+        Refuse::NoMemory
+    }
+}
+
+/// The counts a carried process's log line and the totals give.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counts {
+    pub threads: usize,
+    pub fds: usize,
+    pub pipes: usize,
+    pub memfds: usize,
+    pub sockets: usize,
+    pub connections: usize,
+    pub queued: usize,
+    pub in_flight: usize,
+    pub epolls: usize,
+    pub entries: usize,
+    pub pending: usize,
+    pub children: usize,
+    pub zombies: usize,
+}
+
+/// Writes the state down, giving each object an id (1 upward) at first
+/// sight.
+struct Collector {
+    out: Linux,
+    /// Descriptions by `Fd::id`, with the description kept (their epoll
+    /// entries are looked at last).
+    descs: Vec<(usize, KArc<Fd>)>,
+    pipes: Vec<usize>,
+    memfds: Vec<NodeId>,
+    sockets: Vec<KArc<Socket>>,
+    conns: Vec<usize>,
+    epolls: Vec<usize>,
+    /// The process whose fds are being written (a refusal names it).
+    pid: u64,
+}
+
+fn refuse<T>(pid: u64, what: &'static str) -> core::result::Result<T, Refuse> {
+    Err(Refuse::Process(pid, what))
+}
+
+/// A node's path in the shared tree, if it is in it (not on a mounted
+/// volume) and the next kernel finds it (`nt::file::survives_handover`).
+fn carried_path(node: NodeId) -> Option<Vec<u16>> {
+    if !crate::nt::file::survives_handover(node) {
+        return None;
+    }
+    crate::nt::file::with_fs(|fs| {
+        let n = fs.node(node)?;
+        if n.volume() != ramfs::ROOT || n.detached() {
+            return None;
+        }
+        fs.path_of(node).ok()
+    })
+}
+
+/// The node at a carried path.
+fn node_at(path: &[u16]) -> core::result::Result<NodeId, NtStatus> {
+    let parts = crate::nt::file::components(path, false)?;
+    crate::nt::file::with_fs(|fs| fs.resolve(ramfs::ROOT, &parts))
+        .map_err(crate::nt::file::fs_status)
+}
+
+fn device_index(k: DeviceKind) -> Option<u32> {
+    Some(match k {
+        DeviceKind::Null => 0,
+        DeviceKind::Zero => 1,
+        DeviceKind::Full => 2,
+        DeviceKind::Random => 3,
+        DeviceKind::Urandom => 4,
+        _ => return None,
+    })
+}
+
+const DEVICES: [DeviceKind; 5] =
+    [DeviceKind::Null, DeviceKind::Zero, DeviceKind::Full, DeviceKind::Random, DeviceKind::Urandom];
+
+fn stream_index(s: Stream) -> u32 {
+    match s {
+        Stream::Stdin => 0,
+        Stream::Stdout => 1,
+        Stream::Stderr => 2,
+        Stream::Service => 3,
+    }
+}
+
+const STREAMS: [Stream; 4] = [Stream::Stdin, Stream::Stdout, Stream::Stderr, Stream::Service];
+
+fn cred_rec(c: Cred) -> rec::Cred {
+    (c.pid, c.uid, c.gid)
+}
+
+fn cred_of(c: rec::Cred) -> Cred {
+    Cred { pid: c.0, uid: c.1, gid: c.2 }
+}
+
+fn copy<T: Copy>(b: &[T]) -> core::result::Result<Vec<T>, AllocError> {
+    let mut v = Vec::new();
+    v.try_extend_from_slice(b)?;
+    Ok(v)
+}
+
+impl Collector {
+    fn desc(&mut self, f: &KArc<Fd>) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.descs.iter().position(|(id, _)| *id == f.id()) {
+            return Ok(i as u32 + 1);
+        }
+        self.descs.try_push((f.id(), f.clone()))?;
+        let id = self.descs.len() as u32;
+        // A placeholder, so a description reached again through itself
+        // (a socket passed over its own connection) has its id.
+        self.out.descs.try_push(Desc { id, nonblock: false, what: What::Console(0) })?;
+        let pid = self.pid;
+        let what = match &f.object {
+            Object::Console(s) => What::Console(stream_index(*s)),
+            Object::PipeRead(p) => What::PipeRead(self.pipe(p)?),
+            Object::PipeWrite(p) => What::PipeWrite(self.pipe(p)?),
+            Object::File(file) => What::File(self.file(file)?),
+            Object::Device(d) => match device_index(d.kind) {
+                Some(kind) => What::Device { kind, readable: d.readable, writable: d.writable },
+                None => return refuse(pid, "a terminal device"),
+            },
+            Object::Epoll(e) => {
+                let key = &**e as *const super::epoll::Epoll as usize;
+                let i = match self.epolls.iter().position(|&k| k == key) {
+                    Some(i) => i,
+                    None => {
+                        self.epolls.try_push(key)?;
+                        self.out.epolls.try_push(rec::EpollRec {
+                            id: self.epolls.len() as u32,
+                            entries: Vec::new(),
+                        })?;
+                        self.epolls.len() - 1
+                    }
+                };
+                What::Epoll(i as u32 + 1)
+            }
+            Object::Unix(u) => {
+                let (passcred, sndbuf, rcvbuf, rcvtimeo, sndtimeo) = u.options();
+                What::Unix {
+                    socket: self.socket(&u.core)?,
+                    options: rec::UnixOptions { passcred, sndbuf, rcvbuf, rcvtimeo, sndtimeo },
+                }
+            }
+            Object::EventFd(e) => {
+                let (value, semaphore, changes) = e.carried();
+                What::EventFd { value, semaphore, changes }
+            }
+            Object::TimerFd(t) => {
+                let (realtime, clock, s) = t.carried();
+                What::TimerFd {
+                    realtime,
+                    clock,
+                    next: s.next,
+                    interval: s.interval,
+                    ticks: s.ticks,
+                    changes: s.changes,
+                }
+            }
+            Object::Socket(_) => return refuse(pid, "a TCP or UDP socket"),
+            Object::PidFd(_) => return refuse(pid, "a pidfd"),
+            Object::Inotify(_) => return refuse(pid, "an inotify instance"),
+            Object::Nt(_) => {
+                return refuse(pid, "a Windows handle (an NT program's standard handle)");
+            }
+            Object::Pty(_) => return refuse(pid, "a pseudo-terminal"),
+            Object::Serial(_) => return refuse(pid, "a serial port"),
+            Object::Drm(_) => {
+                return refuse(pid, "the GPU's render node or an object made from it");
+            }
+        };
+        self.out.descs[id as usize - 1] = Desc { id, nonblock: f.nonblock(), what };
+        Ok(id)
+    }
+
+    fn pipe(&mut self, p: &KArc<Pipe>) -> core::result::Result<u32, Refuse> {
+        let key = &**p as *const Pipe as usize;
+        if let Some(i) = self.pipes.iter().position(|&k| k == key) {
+            return Ok(i as u32 + 1);
+        }
+        let st = p.state.lock();
+        let mut data = Vec::new();
+        data.try_reserve_exact(st.data.len()).map_err(|_| AllocError)?;
+        data.extend(st.data.iter().copied());
+        let r = rec::PipeRec {
+            id: self.pipes.len() as u32 + 1,
+            capacity: st.capacity as u64,
+            head: st.head as u64,
+            read_events: st.read_events,
+            write_events: st.write_events,
+            data,
+        };
+        drop(st);
+        self.pipes.try_push(key)?;
+        self.out.pipes.try_push(r)?;
+        Ok(self.pipes.len() as u32)
+    }
+
+    fn file(&mut self, f: &OpenFile) -> core::result::Result<FileRec, Refuse> {
+        let pid = self.pid;
+        let cursor = f.cursor.lock();
+        let cursor_last = match &cursor.last {
+            Some(l) => Some(copy(l)?),
+            None => None,
+        };
+        let mut r = FileRec {
+            path: Vec::new(),
+            memfd: 0,
+            dir: f.dir,
+            readable: f.readable,
+            writable: f.writable,
+            path_only: f.path_only,
+            append: f.append.load(Ordering::Relaxed),
+            position: *f.position.lock(),
+            cursor: cursor.index,
+            cursor_last,
+            access: f.access_bits(),
+        };
+        drop(cursor);
+        let node = f.node;
+        let detached = crate::nt::file::with_fs(|fs| fs.node(node).map(|n| n.detached()));
+        match detached {
+            None => return refuse(pid, "a file that is gone"),
+            Some(true) => r.memfd = self.memfd(node)?,
+            Some(false) => match carried_path(node) {
+                Some(p) => r.path = p,
+                None => {
+                    if let Ok(path) = super::file::path_of(ramfs::ROOT, node) {
+                        crate::warn!(
+                            "handover: Linux process {pid} holds {}, made or written since boot \
+                             or on a mounted volume: the next kernel would not find it",
+                            crate::events::Str(core::str::from_utf8(&path).unwrap_or("?"))
+                        );
+                    }
+                    return refuse(
+                        pid,
+                        "a file the next kernel would not find (written since boot)",
+                    );
+                }
+            },
+        }
+        Ok(r)
+    }
+
+    fn memfd(&mut self, node: NodeId) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.memfds.iter().position(|&n| n == node) {
+            return Ok(i as u32 + 1);
+        }
+        let pid = self.pid;
+        let got = crate::nt::file::with_fs(|fs| -> core::result::Result<_, Refuse> {
+            let n = fs.node(node).ok_or(Refuse::Process(pid, "a memfd that is gone"))?;
+            if n.write_maps() > 0 {
+                return Err(Refuse::Process(pid, "a memfd mapped shared and writable"));
+            }
+            let (size, mode, seals, name) = (n.size(), n.mode, n.seals(), copy(n.name())?);
+            let mut data = Vec::new();
+            data.try_reserve_exact(size as usize).map_err(|_| AllocError)?;
+            data.resize(size as usize, 0);
+            let read = fs
+                .read(node, 0, &mut data)
+                .map_err(|_| Refuse::Process(pid, "an unreadable memfd"))?;
+            data.truncate(read);
+            Ok((mode, seals, name, data))
+        })?;
+        let (mode, seals, name, data) = got;
+        self.memfds.try_push(node)?;
+        self.out.memfds.try_push(rec::MemfdRec {
+            id: self.memfds.len() as u32,
+            name,
+            mode: u32::from(mode.unwrap_or(0o777)),
+            seals: seals.unwrap_or(u32::MAX),
+            data,
+        })?;
+        Ok(self.memfds.len() as u32)
+    }
+
+    fn socket(&mut self, s: &KArc<Socket>) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.sockets.iter().position(|k| KArc::ptr_eq(k, s)) {
+            return Ok(i as u32 + 1);
+        }
+        let pid = self.pid;
+        let c = s.carried()?;
+        let path_named =
+            |a: &Option<unix::CarriedAddress>| a.as_ref().is_some_and(|a| a.1.is_some());
+        if path_named(&c.address) || path_named(&c.peer_address) {
+            return refuse(pid, "a unix socket with a path name (its file is not carried)");
+        }
+        self.sockets.try_push(s.clone())?;
+        let id = self.sockets.len() as u32;
+        let addr = |a: Option<unix::CarriedAddress>| {
+            a.map(|(bytes, _)| rec::AddressRec { bytes, node: None })
+        };
+        self.out.sockets.try_push(rec::SocketRec {
+            id,
+            kind: s.kind as u32,
+            cred: cred_rec(s.cred),
+            address: addr(c.address),
+            peer_address: addr(c.peer_address),
+            peer_cred: c.peer_cred.map(cred_rec),
+            shutdown: u32::from(c.shutdown),
+            bound: c.bound,
+            released: c.released,
+            phase: rec::PhaseRec::Fresh,
+        })?;
+        let phase = match c.phase {
+            CarriedPhase::Fresh => rec::PhaseRec::Fresh,
+            CarriedPhase::Listening { backlog, queue, cred, arrivals } => {
+                let mut ids = Vec::new();
+                for q in &queue {
+                    ids.try_push(self.socket(q)?)?;
+                }
+                rec::PhaseRec::Listening {
+                    backlog: backlog as u64,
+                    queue: ids,
+                    cred: cred_rec(cred),
+                    arrivals,
+                }
+            }
+            CarriedPhase::Connected { conn, side } => {
+                rec::PhaseRec::Connected { conn: self.conn(&conn)?, side: side as u32 }
+            }
+        };
+        self.out.sockets[id as usize - 1].phase = phase;
+        Ok(id)
+    }
+
+    fn conn(&mut self, c: &ConnHandle) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.conns.iter().position(|&k| k == c.id()) {
+            return Ok(i as u32 + 1);
+        }
+        let pid = self.pid;
+        self.conns.try_push(c.id())?;
+        let id = self.conns.len() as u32;
+        self.out.conns.try_push(rec::ConnRec {
+            id,
+            kind: c.kind() as u32,
+            sides: Default::default(),
+        })?;
+        // The rights as descriptions, taken under the connection's lock;
+        // written down after it (one may be a socket on it).
+        let sides = c.carried(|r: &Right| {
+            (**r)
+                .downcast_ref::<KArc<Fd>>()
+                .cloned()
+                .ok_or(Refuse::Process(pid, "a right of another personality in flight"))
+        })?;
+        let mut out: [rec::SideRec; 2] = Default::default();
+        for (o, s) in out.iter_mut().zip(sides) {
+            for (data, at, rights) in s.queue {
+                let mut ids = Vec::new();
+                for f in &rights {
+                    ids.try_push(self.desc(f)?)?;
+                }
+                o.queue.try_push(rec::MsgRec { data, at: at as u64, rights: ids })?;
+            }
+            o.queued = s.queued as u64;
+            o.shutdown = u32::from(s.shutdown);
+            o.open = s.open;
+            o.arrivals = s.arrivals;
+            o.room = s.room;
+        }
+        self.out.conns[id as usize - 1].sides = out;
+        Ok(id)
+    }
+
+    /// The epoll sets' entries, once every description is known.
+    fn epoll_entries(&mut self) -> core::result::Result<(), Refuse> {
+        let mut i = 0;
+        // Entries may name descriptions only an epoll holds no fd for:
+        // none (a description's end removes it from every set), but an
+        // epoll in an epoll is found here, so the list may grow.
+        while i < self.descs.len() {
+            let f = self.descs[i].1.clone();
+            i += 1;
+            let Object::Epoll(e) = &f.object else { continue };
+            let Some(Desc { what: What::Epoll(eid), .. }) = self.out.descs.get(i - 1) else {
+                continue;
+            };
+            let eid = *eid;
+            let mut entries = Vec::new();
+            for (fd, desc, interest) in e.carried()? {
+                let Some(d) = self.descs.iter().position(|(k, _)| *k == desc) else {
+                    return refuse(self.pid, "an epoll entry whose file is not carried");
+                };
+                entries.try_push(rec::EntryRec {
+                    fd,
+                    desc: d as u32 + 1,
+                    events: interest.events,
+                    data: interest.data,
+                    seen: interest.seen,
+                    disabled: interest.disabled,
+                })?;
+            }
+            self.out.epolls[eid as usize - 1].entries = entries;
+        }
+        Ok(())
+    }
+}
+
+fn pending_rec(p: &Pending) -> core::result::Result<rec::Pending, AllocError> {
+    let mut queue = Vec::new();
+    for i in p.queued() {
+        queue.try_push(i.to_bytes())?;
+    }
+    Ok(rec::Pending { set: p.set.0, queue })
+}
+
+/// Writes down the Linux state of `processes` (those with the Linux
+/// personality among the programs carried; their threads stopped), with
+/// each thread's thread pointers from `bases`; logs what is carried.
+pub fn collect(
+    processes: &[KArc<Process>],
+    bases: impl Fn(u64) -> Option<(u64, u64)>,
+) -> core::result::Result<Linux, Refuse> {
+    let mut c = Collector {
+        out: Linux::default(),
+        descs: Vec::new(),
+        pipes: Vec::new(),
+        memfds: Vec::new(),
+        sockets: Vec::new(),
+        conns: Vec::new(),
+        epolls: Vec::new(),
+        pid: 0,
+    };
+    let linux: Vec<&KArc<Process>> = {
+        let mut v = Vec::new();
+        for p in
+            processes.iter().filter(|p| p.personality == crate::personality::Personality::Linux)
+        {
+            v.try_push(p)?;
+        }
+        v
+    };
+    if linux.is_empty() {
+        return Ok(c.out);
+    }
+    if super::shm::segments() > 0 {
+        return refuse(
+            linux[0].id,
+            "a System V shared memory segment (the segment table is not carried)",
+        );
+    }
+    let mut counts = Vec::new();
+    for p in &linux {
+        let pid = p.id;
+        c.pid = pid;
+        let lx = state::get(pid).ok_or(Refuse::Process(pid, "no Linux state"))?;
+        if lx.root != ramfs::ROOT {
+            return refuse(pid, "a root in a WSL distribution (its volume is not carried)");
+        }
+        if lx.seccomp_used.load(Ordering::Relaxed) {
+            return refuse(pid, "seccomp state");
+        }
+        {
+            let v = lx.vfork.lock();
+            if !v.released || v.waiter.is_some() {
+                return refuse(pid, "a vfork child that has not called execve yet");
+            }
+        }
+        let before = (
+            c.out.descs.len(),
+            c.out.pipes.len(),
+            c.out.memfds.len(),
+            c.out.sockets.len(),
+            c.out.conns.len(),
+            c.out.epolls.len(),
+        );
+        let root = carried_path(lx.root)
+            .ok_or(Refuse::Process(pid, "a root the next kernel would not find"))?;
+        let cwd = carried_path(*lx.cwd.lock())
+            .ok_or(Refuse::Process(pid, "a current directory the next kernel would not find"))?;
+        let exe = carried_path(*lx.exe.lock())
+            .ok_or(Refuse::Process(pid, "a program the next kernel would not find"))?;
+        // Its threads' own state.
+        let sigs = lx.signals.lock();
+        let actions: Vec<[u64; 4]> = {
+            let mut v = Vec::new();
+            for a in sigs.actions() {
+                v.try_push([a.handler, a.flags, a.restorer, a.mask])?;
+            }
+            v
+        };
+        let pending = pending_rec(&sigs.process)?;
+        let mut tsigs = Vec::new();
+        for (tid, t) in sigs.threads() {
+            tsigs.try_push((
+                *tid,
+                t.mask.0,
+                pending_rec(&t.pending)?,
+                t.saved_mask.map(|m| m.0),
+            ))?;
+        }
+        drop(sigs);
+        let mut threads = Vec::new();
+        for t in lx.threads.lock().iter() {
+            if t.seccomp.mode() != 0 {
+                return refuse(pid, "seccomp state");
+            }
+            let at = tsigs
+                .iter()
+                .position(|s| s.0 == t.tid)
+                .ok_or(Refuse::Process(pid, "a thread without signal state"))?;
+            let (_, mask, pending, saved) = tsigs.swap_remove(at);
+            threads.try_push(rec::Thread {
+                tid: t.tid,
+                clear_tid: t.clear_tid,
+                robust_list: t.robust_list,
+                comm: t.comm.0,
+                altstack: (t.altstack.ss_sp, t.altstack.ss_flags as u32, t.altstack.ss_size),
+                mask,
+                pending,
+                saved_mask: saved,
+                bases: bases(t.tid).unwrap_or((0, 0)),
+                restart: t.restart,
+            })?;
+        }
+        // The fds.
+        let mut slots = Vec::new();
+        for (i, s) in lx.fds.lock().iter().enumerate() {
+            if let Some(s) = s {
+                slots.try_push((i as u32, s.fd.clone(), s.cloexec))?;
+            }
+        }
+        let mut fds = Vec::new();
+        for (fd, f, cloexec) in &slots {
+            fds.try_push(rec::FdRec { fd: *fd, desc: c.desc(f)?, cloexec: *cloexec })?;
+        }
+        drop(slots);
+        let children = lx.children.lock();
+        let running = copy(&children.running)?;
+        let mut ended = Vec::new();
+        for &(pid, status) in &children.ended {
+            ended.try_push((pid, status.0))?;
+        }
+        drop(children);
+        let mut rlimits = Vec::new();
+        for l in lx.rlimits.lock().0.iter() {
+            rlimits.try_push((l.cur, l.max))?;
+        }
+        let brk = *lx.brk.lock();
+        let n = Counts {
+            threads: threads.len(),
+            fds: fds.len(),
+            pipes: c.out.pipes.len() - before.1,
+            memfds: c.out.memfds.len() - before.2,
+            sockets: c.out.sockets.len() - before.3,
+            connections: c.out.conns.len() - before.4,
+            epolls: c.out.epolls.len() - before.5,
+            pending: pending.queue.len()
+                + threads.iter().map(|t| t.pending.queue.len()).sum::<usize>(),
+            children: running.len(),
+            zombies: ended.len(),
+            ..Counts::default()
+        };
+        let _ = before.0;
+        counts.try_push((pid, p.name, n))?;
+        c.out.processes.try_push(rec::Process {
+            pid,
+            parent: lx.parent,
+            sid: lx.sid.load(Ordering::Relaxed),
+            pgid: lx.pgid.load(Ordering::Relaxed),
+            main_tid: lx.main_tid.load(Ordering::Acquire),
+            exit_signal: lx.exit_signal,
+            brk: (brk.start, brk.current),
+            umask: *lx.umask.lock(),
+            no_new_privs: lx.no_new_privs.load(Ordering::Relaxed),
+            pdeathsig: lx.pdeathsig.load(Ordering::Relaxed),
+            root,
+            cwd,
+            exe,
+            auxv: copy(&lx.auxv.lock())?,
+            alarm: lx.alarm.lock().map(|a| (a.deadline, a.interval)),
+            rlimits,
+            running,
+            ended,
+            actions,
+            pending,
+            threads,
+            fds,
+            lines: lx.pending_lines()?,
+        })?;
+    }
+    c.epoll_entries()?;
+    // The totals, and each process's line.
+    let mut total = Counts::default();
+    for conn in &c.out.conns {
+        for s in &conn.sides {
+            total.queued += s.queue.len();
+            total.in_flight += s.queue.iter().map(|m| m.rights.len()).sum::<usize>();
+        }
+    }
+    total.entries = c.out.epolls.iter().map(|e| e.entries.len()).sum();
+    for (pid, name, n) in &counts {
+        crate::info!(
+            "handover: carrying Linux process {pid} ({name}): {} thread(s), {} fd(s), {} pipe(s), \
+             {} memfd(s), {} unix socket(s) on {} connection(s), {} epoll set(s), {} pending \
+             signal(s), {} child(ren) running, {} ended not waited for",
+            n.threads,
+            n.fds,
+            n.pipes,
+            n.memfds,
+            n.sockets,
+            n.connections,
+            n.epolls,
+            n.pending,
+            n.children,
+            n.zombies
+        );
+        total.threads += n.threads;
+        total.fds += n.fds;
+    }
+    crate::info!(
+        "handover: carrying {} Linux process(es): {} thread(s), {} fd(s) on {} open file \
+         description(s), {} pipe(s) ({} bytes), {} memfd(s) ({} bytes), {} unix socket(s), {} \
+         connection(s) with {} message(s) queued and {} fd(s) in flight, {} epoll set(s) with {} \
+         entr(ies)",
+        c.out.processes.len(),
+        total.threads,
+        total.fds,
+        c.out.descs.len(),
+        c.out.pipes.len(),
+        c.out.pipes.iter().map(|p| p.data.len()).sum::<usize>(),
+        c.out.memfds.len(),
+        c.out.memfds.iter().map(|m| m.data.len()).sum::<usize>(),
+        c.out.sockets.len(),
+        c.out.conns.len(),
+        total.queued,
+        total.in_flight,
+        c.out.epolls.len(),
+        total.entries
+    );
+    Ok(c.out)
+}
+
+/// What `restore` rebuilt that the core needs: each Linux thread's
+/// thread pointers, by thread id.
+pub type Bases = Vec<(u64, (u64, u64))>;
+
+fn no_memory(_: AllocError) -> NtStatus {
+    NtStatus::NO_MEMORY
+}
+
+fn pending_of(p: &rec::Pending) -> core::result::Result<Pending, NtStatus> {
+    let mut queue = Vec::new();
+    for i in &p.queue {
+        queue.try_push(Siginfo::from_bytes(i)).map_err(no_memory)?;
+    }
+    Ok(Pending::adopt(SigSet(p.set), queue))
+}
+
+/// Rebuilds the Linux state a handover record carries (its processes'
+/// core already rebuilt, their threads not started yet); returns their
+/// threads' pointers. Logs what it rebuilt.
+pub fn restore(l: &Linux) -> core::result::Result<Bases, NtStatus> {
+    let mut bases = Vec::new();
+    if l.processes.is_empty() {
+        return Ok(bases);
+    }
+    let now = platform::system_time();
+    // memfds: made again with their contents, held open until their
+    // descriptions are (their creation's open closed last).
+    let mut memfds: Vec<(u32, NodeId)> = Vec::new();
+    for m in &l.memfds {
+        let node = crate::nt::file::with_fs(|fs| -> core::result::Result<NodeId, ramfs::FsError> {
+            let node = fs.create_anonymous(
+                &m.name,
+                m.mode as u16,
+                Some(0),
+                super::file::READ_WRITE,
+                super::file::SHARE_ALL,
+                now,
+            )?;
+            fs.write(node, 0, &m.data, now)?;
+            fs.adopt_seals(node, (m.seals != u32::MAX).then_some(m.seals))?;
+            Ok(node)
+        })
+        .map_err(crate::nt::file::fs_status)?;
+        memfds.try_push((m.id, node)).map_err(no_memory)?;
+    }
+    let result = restore_with(l, &memfds, &mut bases);
+    crate::nt::file::with_fs(|fs| {
+        for &(_, node) in &memfds {
+            fs.close(node, super::file::READ_WRITE, super::file::SHARE_ALL);
+        }
+    });
+    result.map(|()| bases)
+}
+
+fn restore_with(
+    l: &Linux,
+    memfds: &[(u32, NodeId)],
+    bases: &mut Bases,
+) -> core::result::Result<(), NtStatus> {
+    let mut pipes: Vec<(u32, KArc<Pipe>)> = Vec::new();
+    for p in &l.pipes {
+        let mut data = alloc::collections::VecDeque::new();
+        data.try_reserve(p.data.len()).map_err(|_| NtStatus::NO_MEMORY)?;
+        data.extend(p.data.iter().copied());
+        let pipe = KArc::try_new(Pipe {
+            state: IrqMutex::new(PipeState {
+                data,
+                readers: 0,
+                writers: 0,
+                capacity: p.capacity as usize,
+                head: p.head as usize,
+                waiters: super::wait::WaitQueue::new(),
+                read_events: p.read_events,
+                write_events: p.write_events,
+                reading: false,
+            }),
+        })
+        .map_err(no_memory)?;
+        pipes.try_push((p.id, pipe)).map_err(no_memory)?;
+    }
+    let mut sockets: Vec<(u32, KArc<Socket>)> = Vec::new();
+    for s in &l.sockets {
+        let kind = match s.kind {
+            1 => unix::Kind::Stream,
+            2 => unix::Kind::Dgram,
+            5 => unix::Kind::SeqPacket,
+            _ => return Err(NtStatus::INVALID_PARAMETER),
+        };
+        let addr = |a: &Option<rec::AddressRec>| -> core::result::Result<_, NtStatus> {
+            match a {
+                None => Ok(None),
+                Some(a) => Ok(Some((copy(&a.bytes).map_err(no_memory)?, None))),
+            }
+        };
+        let socket = Socket::adopt(
+            kind,
+            cred_of(s.cred),
+            addr(&s.address)?,
+            addr(&s.peer_address)?,
+            s.peer_cred.map(cred_of),
+            s.shutdown as u8,
+            s.bound,
+            s.released,
+        )
+        .map_err(|e| {
+            crate::warn!("handover: Linux socket {} cannot be made again: {e:?}", s.id);
+            NtStatus::ADDRESS_ALREADY_EXISTS
+        })?;
+        sockets.try_push((s.id, socket)).map_err(no_memory)?;
+    }
+    let socket = |id: u32| {
+        sockets.iter().find(|s| s.0 == id).map(|s| s.1.clone()).ok_or(NtStatus::INVALID_PARAMETER)
+    };
+    let pipe = |id: u32| {
+        pipes.iter().find(|s| s.0 == id).map(|s| s.1.clone()).ok_or(NtStatus::INVALID_PARAMETER)
+    };
+    let mut epolls: Vec<(u32, KArc<super::epoll::Epoll>)> = Vec::new();
+    for e in &l.epolls {
+        epolls
+            .try_push((e.id, super::epoll::Epoll::empty().map_err(no_memory)?))
+            .map_err(no_memory)?;
+    }
+    // The descriptions.
+    let mut descs: Vec<(u32, KArc<Fd>)> = Vec::new();
+    for d in &l.descs {
+        let object = match &d.what {
+            What::Console(s) => {
+                Object::Console(*STREAMS.get(*s as usize).ok_or(NtStatus::INVALID_PARAMETER)?)
+            }
+            What::PipeRead(p) => Object::PipeRead(pipe(*p)?),
+            What::PipeWrite(p) => Object::PipeWrite(pipe(*p)?),
+            What::File(f) => {
+                let node = if f.memfd != 0 {
+                    memfds
+                        .iter()
+                        .find(|m| m.0 == f.memfd)
+                        .map(|m| m.1)
+                        .ok_or(NtStatus::INVALID_PARAMETER)?
+                } else {
+                    node_at(&f.path)?
+                };
+                let cursor = Cursor {
+                    index: f.cursor,
+                    last: match &f.cursor_last {
+                        Some(l) => Some(copy(l).map_err(no_memory)?),
+                        None => None,
+                    },
+                };
+                let file = OpenFile::adopt(
+                    node,
+                    f.dir,
+                    f.readable,
+                    f.writable,
+                    f.path_only,
+                    f.append,
+                    f.position,
+                    cursor,
+                    f.access,
+                )
+                .map_err(crate::nt::file::fs_status)?;
+                Object::File(KArc::try_new(file).map_err(no_memory)?)
+            }
+            What::Device { kind, readable, writable } => Object::Device(super::file::Device {
+                kind: *DEVICES.get(*kind as usize).ok_or(NtStatus::INVALID_PARAMETER)?,
+                readable: *readable,
+                writable: *writable,
+            }),
+            What::Epoll(e) => Object::Epoll(
+                epolls
+                    .iter()
+                    .find(|x| x.0 == *e)
+                    .map(|x| x.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
+            ),
+            What::Unix { socket: s, options: o } => Object::Unix(
+                super::unix::UnixSocket::adopt(
+                    socket(*s)?,
+                    (o.passcred, o.sndbuf, o.rcvbuf, o.rcvtimeo, o.sndtimeo),
+                )
+                .map_err(|_| NtStatus::NO_MEMORY)?,
+            ),
+            What::EventFd { value, semaphore, changes } => Object::EventFd(
+                super::eventfd::EventFd::adopt(*value, *semaphore, *changes).map_err(no_memory)?,
+            ),
+            What::TimerFd { realtime, clock, next, interval, ticks, changes } => {
+                let setting = super::timerfd::Setting {
+                    next: *next,
+                    interval: *interval,
+                    ticks: *ticks,
+                    changes: *changes,
+                };
+                Object::TimerFd(
+                    super::timerfd::TimerFd::adopt(*realtime, *clock, setting)
+                        .map_err(|_| NtStatus::NO_MEMORY)?,
+                )
+            }
+        };
+        let fd = KArc::try_new(Fd::new(object, d.nonblock)).map_err(no_memory)?;
+        descs.try_push((d.id, fd)).map_err(no_memory)?;
+    }
+    let desc = |id: u32| {
+        descs.iter().find(|s| s.0 == id).map(|s| s.1.clone()).ok_or(NtStatus::INVALID_PARAMETER)
+    };
+    // Connections, with the descriptions they pass.
+    let mut conns: Vec<(u32, ConnHandle)> = Vec::new();
+    for c in &l.conns {
+        let on = |side: u32| {
+            l.sockets.iter().find(|s| matches!(s.phase, rec::PhaseRec::Connected { conn, side: x } if conn == c.id && x == side)).map(|s| s.id)
+        };
+        let a = on(0).map(socket).transpose()?;
+        let b = on(1).map(socket).transpose()?;
+        let kind = match c.kind {
+            1 => unix::Kind::Stream,
+            2 => unix::Kind::Dgram,
+            5 => unix::Kind::SeqPacket,
+            _ => return Err(NtStatus::INVALID_PARAMETER),
+        };
+        let mut sides: [unix::CarriedSide<Right>; 2] = [empty_side(), empty_side()];
+        for (o, s) in sides.iter_mut().zip(&c.sides) {
+            for m in &s.queue {
+                let mut rights: Vec<Right> = Vec::new();
+                for &r in &m.rights {
+                    let boxed: Right = try_box(desc(r)?).map_err(no_memory)?;
+                    rights.try_push(boxed).map_err(no_memory)?;
+                }
+                o.queue
+                    .try_push((copy(&m.data).map_err(no_memory)?, m.at as usize, rights))
+                    .map_err(no_memory)?;
+            }
+            o.queued = s.queued as usize;
+            o.shutdown = s.shutdown as u8;
+            o.open = s.open;
+            o.arrivals = s.arrivals;
+            o.room = s.room;
+        }
+        let handle =
+            ConnHandle::adopt(kind, [a.as_deref(), b.as_deref()], sides).map_err(no_memory)?;
+        conns.try_push((c.id, handle)).map_err(no_memory)?;
+    }
+    for s in &l.sockets {
+        let phase = match &s.phase {
+            rec::PhaseRec::Fresh => CarriedPhase::Fresh,
+            rec::PhaseRec::Listening { backlog, queue, cred, arrivals } => {
+                let mut q = Vec::new();
+                for &id in queue {
+                    q.try_push(socket(id)?).map_err(no_memory)?;
+                }
+                CarriedPhase::Listening {
+                    backlog: *backlog as usize,
+                    queue: q,
+                    cred: cred_of(*cred),
+                    arrivals: *arrivals,
+                }
+            }
+            rec::PhaseRec::Connected { conn, side } => CarriedPhase::Connected {
+                conn: conns
+                    .iter()
+                    .find(|c| c.0 == *conn)
+                    .map(|c| c.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
+                side: *side as usize,
+            },
+        };
+        socket(s.id)?.adopt_phase(phase).map_err(no_memory)?;
+    }
+    for e in &l.epolls {
+        let ep = epolls
+            .iter()
+            .find(|x| x.0 == e.id)
+            .map(|x| x.1.clone())
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
+        for x in &e.entries {
+            let interest = super::epoll::Interest {
+                events: x.events,
+                data: x.data,
+                seen: x.seen,
+                disabled: x.disabled,
+            };
+            let f = desc(x.desc)?;
+            super::epoll::Epoll::adopt_entry(&ep, x.fd, &f, interest).map_err(no_memory)?;
+        }
+    }
+    // The processes.
+    for p in &l.processes {
+        let mut fds: Vec<Option<Slot>> = Vec::new();
+        for f in &p.fds {
+            let at = f.fd as usize;
+            if at >= state::MAX_FDS {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            while fds.len() <= at {
+                fds.try_push(None).map_err(no_memory)?;
+            }
+            fds[at] = Some(Slot { fd: desc(f.desc)?, cloexec: f.cloexec });
+        }
+        let mut threads = Vec::new();
+        let mut tsigs = Vec::new();
+        for t in &p.threads {
+            threads
+                .try_push(LxThread {
+                    tid: t.tid,
+                    clear_tid: t.clear_tid,
+                    robust_list: t.robust_list,
+                    comm: state::Comm(t.comm),
+                    altstack: lx_abi::signal::Stack {
+                        ss_sp: t.altstack.0,
+                        ss_flags: t.altstack.1 as i32,
+                        ss_size: t.altstack.2,
+                    },
+                    seccomp: super::seccomp::Seccomp::default(),
+                    restart: t.restart,
+                })
+                .map_err(no_memory)?;
+            tsigs
+                .try_push((
+                    t.tid,
+                    ThreadSignals {
+                        mask: SigSet(t.mask),
+                        pending: pending_of(&t.pending)?,
+                        saved_mask: t.saved_mask.map(SigSet),
+                        sleeper: None,
+                    },
+                ))
+                .map_err(no_memory)?;
+            bases.try_push((t.tid, t.bases)).map_err(no_memory)?;
+        }
+        let mut actions = Vec::new();
+        for a in &p.actions {
+            actions
+                .try_push(KSigaction { handler: a[0], flags: a[1], restorer: a[2], mask: a[3] })
+                .map_err(no_memory)?;
+        }
+        let signals = Signals::adopt(&actions, pending_of(&p.pending)?, tsigs);
+        let mut children =
+            state::Children { running: copy(&p.running).map_err(no_memory)?, ..Default::default() };
+        for &(pid, status) in &p.ended {
+            children.ended.try_push((pid, NtStatus(status))).map_err(no_memory)?;
+        }
+        let mut rlimits = super::resource::Limits::default();
+        for (l, &(cur, max)) in rlimits.0.iter_mut().zip(&p.rlimits) {
+            *l = super::resource::Limit { cur, max };
+        }
+        let exe = node_at(&p.exe)?;
+        let lx = state::adopt(state::Adopted {
+            pid: p.pid,
+            main_tid: p.main_tid,
+            threads,
+            parent: p.parent,
+            sid: p.sid,
+            pgid: p.pgid,
+            exit_signal: p.exit_signal,
+            brk: state::Brk { start: p.brk.0, current: p.brk.1 },
+            signals,
+            children,
+            fds,
+            cwd: node_at(&p.cwd)?,
+            root: node_at(&p.root)?,
+            umask: p.umask,
+            exe,
+            rlimits,
+            no_new_privs: p.no_new_privs,
+            pdeathsig: p.pdeathsig,
+            auxv: copy(&p.auxv).map_err(no_memory)?,
+            alarm: p.alarm.map(|(deadline, interval)| super::timer::Alarm { deadline, interval }),
+            lines: [copy(&p.lines[0]).map_err(no_memory)?, copy(&p.lines[1]).map_err(no_memory)?],
+        })
+        .map_err(no_memory)?;
+        // /proc/<pid>/exe and auxv, as exec made them.
+        if let Ok(path) = super::file::path_of(ramfs::ROOT, exe) {
+            super::procfs::image(p.pid, &path, &lx.auxv.lock());
+        }
+        crate::info!(
+            "handover: Linux process {} goes on: {} thread(s), {} fd(s), {} child(ren) running, {} \
+             ended not waited for",
+            p.pid,
+            p.threads.len(),
+            p.fds.len(),
+            p.running.len(),
+            p.ended.len()
+        );
+    }
+    crate::info!(
+        "handover: rebuilt {} Linux process(es): {} open file description(s), {} pipe(s), {} \
+         memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s)",
+        l.processes.len(),
+        l.descs.len(),
+        l.pipes.len(),
+        l.memfds.len(),
+        l.sockets.len(),
+        l.conns.len(),
+        l.epolls.len()
+    );
+    Ok(())
+}
+
+fn empty_side() -> unix::CarriedSide<Right> {
+    unix::CarriedSide {
+        queue: Vec::new(),
+        queued: 0,
+        shutdown: 0,
+        open: true,
+        arrivals: 0,
+        room: 0,
+    }
+}

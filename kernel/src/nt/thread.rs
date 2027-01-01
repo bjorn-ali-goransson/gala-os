@@ -1806,6 +1806,8 @@ pub struct Snapshot {
     pub entered: bool,
     /// What it starts with if it has not entered user mode yet.
     pub start: UserRegs,
+    /// The Linux system call it is in, by number (a Linux thread).
+    pub lx_call: Option<u64>,
 }
 
 /// `object`'s state, if it is a thread.
@@ -1823,6 +1825,7 @@ pub fn snapshot(object: &ObjectRef) -> Option<Snapshot> {
     let exit_status = *t.exit_status.lock();
     let held = t.held.lock().clone();
     let parked = t.parked.lock().clone();
+    let lx_call = t.lx_call.lock().map(|c| c.number);
     Some(Snapshot {
         id: t.id,
         teb: t.teb,
@@ -1845,6 +1848,7 @@ pub fn snapshot(object: &ObjectRef) -> Option<Snapshot> {
         parked,
         entered: t.entered.load(Ordering::SeqCst),
         start: t.start,
+        lx_call,
     })
 }
 
@@ -1896,6 +1900,10 @@ pub struct Adopted {
     /// Its suspend count and queued user APCs (oldest first).
     pub suspend: u32,
     pub apcs: Vec<UserApc>,
+    /// Its thread pointers (FS and GS bases; aarch64's TPIDR_EL0 as FS)
+    /// set before it goes on: a Linux thread's, which its TEB does not
+    /// give (`lx::carry`). None: the TEB's.
+    pub bases: Option<(u64, u64)>,
 }
 
 /// Rebuilds a thread object from a kernel handover's record. A live one
@@ -1945,7 +1953,7 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         impersonation: IrqMutex::new(None),
         ordinal: a.ordinal,
         resume: IrqMutex::new(a.resume),
-        start_bases: None,
+        start_bases: a.bases,
         restart_deadline: IrqMutex::new(None),
         held: IrqMutex::new(None),
         entered: core::sync::atomic::AtomicBool::new(false),

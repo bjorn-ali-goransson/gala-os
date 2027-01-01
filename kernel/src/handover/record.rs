@@ -207,6 +207,31 @@ pub mod tag {
     /// (`handover::wifi`). REQUIRED, written only when the device was
     /// opened or a desktop has an agent.
     pub const WIFI: u32 = 53;
+    // The Linux processes' own state (ROADMAP LX "Next" 8;
+    // `handover::linux` has their formats). REQUIRED, written only when a
+    // Linux process is carried, each only when there is such state: a
+    // reader that skipped one would lose what the programs hold.
+    /// Per Linux process: its ids, parent and children (zombies' statuses
+    /// too), session and group, break, cwd, root and program, umask,
+    /// limits, ITIMER_REAL, signal actions and pending signals, its
+    /// threads' signal state, thread pointers and alternate stacks, and
+    /// its fd table (fd, description, close-on-exec).
+    pub const LX_PROCESSES: u32 = 54;
+    /// The open file descriptions the fds and the messages in flight name
+    /// (status flags, offsets, what each is a view of).
+    pub const LX_FILES: u32 = 55;
+    /// Pipes: their size, the bytes in them and their change counts.
+    pub const LX_PIPES: u32 = 56;
+    /// memfds: name, mode, seals and contents.
+    pub const LX_MEMFDS: u32 = 57;
+    /// AF_UNIX sockets (`crate::unix`): kind, name, peer, credentials, a
+    /// listener's backlog and waiting connections.
+    pub const LX_SOCKETS: u32 = 58;
+    /// AF_UNIX connections: both directions' queued bytes and messages
+    /// with the descriptions they pass (SCM_RIGHTS), shutdowns, counts.
+    pub const LX_CONNECTIONS: u32 = 59;
+    /// epoll instances and their interest lists.
+    pub const LX_EPOLLS: u32 = 60;
 }
 
 /// What a kept physical range is (KEPT section).

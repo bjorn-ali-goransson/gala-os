@@ -26376,7 +26376,8 @@ Design rules:
   waits; **epoll** on the readiness AFD poll uses; **fork** on the
   existing copy-on-write; **ptys** on the core terminal.
 - The handover (R9) carries core objects, so a Linux personality needs
-  only its own sections; the remote/session plan (RS) is shared.
+  only its own sections (LX_*, "Linux programs across a handover"); the
+  remote/session plan (RS) is shared.
 - WSL1's weaknesses (file-system speed through NTFS and the filter
   stack; compatibility gaps) matter less: gala owns its file system, has
   no filter stack, and tests against real Linux first.
@@ -26405,9 +26406,8 @@ Design rules:
      handler) per personality, registered once at start and read without
      a lock on every system call.
    - `Process::personality`, fixed at creation (`process::spawn`: a PE
-     image is NT; `lx::exec`: Linux; `adopt` after a handover: NT, the
-     PROCESSES record has no personality field: a second carried
-     personality needs a record version). Each thread gets it at
+     image is NT; `lx::exec`: Linux; `adopt` after a handover: PROCESSES'
+     personality, version 4, NT from an older record). Each thread gets it at
      `platform::spawn_user(.., personality)`. `nt::syscalls::init`
      registers NT's dispatcher (`set_syscall_handler(Personality::Nt,
      "nt::syscalls", dispatch)`); `lx::init` (from `nt::init`, after
@@ -27321,7 +27321,11 @@ The running parts (milestone 1; `lxrun=`):
   sets the clear-tid address and returns the tid; exit(2) ends the
   thread: its clear-tid address gets 0 and one futex waiter there wakes
   (pthread_join), what was pending for it alone goes, and the process
-  ends with its last thread (that thread's status); exit_group ends
+  ends with its last thread (that thread's status); the exiting thread
+  takes nothing pending for the process (its call returns through
+  delivery after its signal state is gone: `Signals::deliverable` is
+  None for a thread not known, so a signal every live thread blocks
+  stays pending for them; carry_test); exit_group ends
   every thread. musl's pthreads (create, join, mutexes, condition
   variables with FUTEX_REQUEUE, pthread_kill) and glibc's (dyn_test)
   run on these. clone3 (thread_test; glibc tries it first) reads struct
@@ -27556,9 +27560,12 @@ The running parts (milestone 1; `lxrun=`):
   a namespace asked for by uid 0, no random generator), `linux
   syscall stub` (ioctl, wait4's rusage); a page mremap could not move
   logs why (and `out of memory`).
-- **Invariants**: a Linux process is never handed over (carry refuses "a
-  personality other than NT"); its threads have no TEB; NT threads' FS
-  base is 0. Signals are delivered only on the way back from a Linux
+- **Invariants**: a Linux process is handed over only through
+  `lx::carry` (its state in the LX_* sections, or a refusal naming what
+  it holds: "Linux programs across a handover"), and every Linux wait
+  goes through `lx::wait::block`, which a handover's stop ends (a wait
+  any other way refuses the handover); its threads have no TEB; NT
+  threads' FS base is 0. Signals are delivered only on the way back from a Linux
   system call, never while the process is ending; a signal's state is
   changed only under `LxProcess::signals`, which is never held across a
   user-memory access or a wait. A child is listed and counted as
@@ -32789,6 +32796,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 | 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 | 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
+| 54-60 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
 
 #### Memory
 
@@ -33019,7 +33027,7 @@ older entries).
   spanned the handover is due at once and may ask on another CPU before
   the boot thread logs "resumed".
 - **What is carried** (sections, all REQUIRED; version 1 except
-  PROCESSES 3 (4 in `handover_next`), THREADS 3, TIMERS 2; lists are
+  PROCESSES 4 (5 in `handover_next`), THREADS 3, TIMERS 2; lists are
   entries with a length, or tables with a stride, so items gain fields
   at their end; objects are named by ids unique in the record, one
   section per object kind, so a kernel that does not know a kind refuses
@@ -33028,7 +33036,7 @@ older entries).
 | Tag | Section | Contents |
 |---|---|---|
 | 11 | USER_FRAMES | physical ranges of the programs' own pages and of section pages: the next frame allocator claims them before anything is allocated (`mm::init`) |
-| 12 | PROCESSES | a header entry (the next NT id), then per process: id, parent, create time, image base and size, ntdll's dispatchers, threads created, priority class, name, Win32 path of the executable; v2: the digest of the executable's layout, its primary token's object id; v3: the session; v4 (`handover_next`): the handovers it came through |
+| 12 | PROCESSES | a header entry (the next NT id), then per process: id, parent, create time, image base and size, ntdll's dispatchers, threads created, priority class, name, Win32 path of the executable (a Linux process's: its Linux path); v2: the digest of the executable's layout, its primary token's object id; v3: the session; v4: the personality (NT 0, Linux 1; must_read 4 when a Linux process is carried, `programs::processes_must_read`); v5 (`handover_next`): the handovers it came through |
 | 13 | ADDRESS_SPACES | per process: the VAD (`Vad::write_to`), a table of section views (base, size, offset, section id), a table of pages (address, value, kind, flags). Kinds: OWNED (frame number, kept in place; also every written, copy-on-write-copied or privately relocated image page), IMAGE (page index: the executable laid out again from its file; the page is not mapped at adoption but comes back at its first touch from that layout, as only listed processes may map a layout's frames), SHARED_DATA (KUSER_SHARED_DATA: the new kernel's), SECTION (the view's section page), IMAGE_VIEW (page index in a DLL view: comes back at its first touch, the image section's shared frame for the view's base, unrelocated at the preferred base, relocated at the image's alternative base) |
 | 14 | THREADS | per live thread: ids, TEB, start address, create time, affinity, ordinal, priorities, object id, the system call (number, the user registers at the `syscall`), its deadline (absolute timer tick, or none), its x87/SSE state (FXSAVE); v2: how it stands (SYSCALL: make the call again; USER: go on with these registers; START: start with them once resumed, with its MXCSR), suspend count, impersonation token id, a table of queued user APCs (routine, three arguments, and whether it is special -- the record's own stride says which, so a 32-byte one from an older writer reads 0 and means a normal APC; who queued an APC is not carried, and a report of one carried says so); v3: its extended state after the APCs: the XCR0 components it covers (u64; 0 from an older writer: x87 and SSE) and a length-prefixed blob, the XSAVE area past the legacy 512 bytes (header and components, standard format, `xstate::size_of(XCR0)` - 512 bytes; empty without XSAVE) |
 | 15-23 | EVENTS, SEMAPHORES, MUTANTS, TIMERS, SECTIONS, FILES, IO_COMPLETIONS, EXITED_THREADS, PROCESS_OBJECTS | per object: id, name (re-linked in the namespace when its directory is a permanent one), state: signal, count and maximum, owner thread and count, due tick and period, size/protection/attributes and frames (pagefile-backed), volume path, rights, share access, options and position (opened again), queued packets, exit status and times, the process |
@@ -33123,11 +33131,109 @@ older entries).
   files deleted on close or written since boot (without `persist`);
   handles to processes or threads of programs not carried; timers whose
   APC goes to a thread not carried;
-- a Linux-personality process; clock control armed.
+- in a Linux process, what "Linux programs across a handover" lists;
+  clock control armed.
 
 **Not carried and not refused**: byte-range locks; a pipe client's
 captured security context (FSCTL_PIPE_IMPERSONATE on a carried pipe
 fails).
+
+#### Linux programs across a handover
+
+Linux processes (ROADMAP LX "Next" 8, layer 1) come across as NT ones
+do: their address space (every page the process's own: OWNED, the
+image's included, as `lx::exec` maps it), their threads' registers and
+their token, in PROCESSES (personality Linux), ADDRESS_SPACES and
+THREADS. A fork's copy-on-write pages are one frame listed by the
+parent's and the child's pages: the frame allocator's owner counts are
+not in the record, so the next kernel counts each OWNED frame's pages
+and gives it back its owners (`carry::share_owned_frames`, logged
+`handover: N frame(s) shared copy-on-write again`; NT programs never
+list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-60,
+`handover::linux`'s formats, host-tested), written and rebuilt by
+`lx::carry`.
+
+- **Stopping a blocked call** (Linux's freezer): after the threads
+  returning to user mode are held (`thread::hold_for_handover`),
+  `lx::carry::stop(true)` sets its flag and wakes every Linux thread in
+  a wait (each wait's sleeper; a wait begun later sees the flag,
+  `lx::wait::block`). The wait returns EINTR, and `dispatch` finds no
+  signal to deliver and rewinds the call (`lx::carry::rewind`: the
+  registers of the `syscall`/`svc` again, `machine::restart`), so the
+  thread is held on its way back to user mode and carried as in user
+  mode; it makes the call again when it goes on, in whichever kernel.
+  This is a transparent restart whatever SA_RESTART says: the program
+  never sees the EINTR. A call made again keeps its first deadline
+  (`LxThread::restart` holds the call's number and deadline, carried in
+  LX_PROCESSES; `Call::deadline_after`, where epoll_wait, poll, select,
+  futex, rt_sigtimedwait and a relative nanosleep make their deadline,
+  takes it), so a 10 ms sleep stopped after 4 ms sleeps 6 more after the
+  pause; rt_sigsuspend's mask goes back before the rewind and the call
+  sets it again. A signal that arrives during the stop is delivered as
+  Linux delivers it (EINTR, or SA_RESTART's restart), before the hold.
+  A write interrupted after it moved bytes returns their count, as on a
+  signal. A Linux thread blocked anywhere else (an NT wait through
+  `lx::ntio`, a vfork parent) refuses the handover, naming the call.
+- **What is carried**: per process the pid (the NT id) and the tids
+  (core thread ids, carried by THREADS with the same ids), parent,
+  session and group, exit signal, break, umask, limits, no_new_privs,
+  pdeathsig, auxv (and /proc/<pid>/exe made again), ITIMER_REAL's
+  deadline and interval, children running and ended-not-waited-for with
+  their statuses (so waitpid goes on), signal actions, process and
+  thread pending signals with their siginfos, masks, saved masks,
+  alternate stacks, clear-tid addresses and robust lists, names, the
+  thread pointers (FS/GS; aarch64's TPIDR_EL0, from the scheduler's
+  record of the stopped thread, `sched::user_bases_of`, set again before
+  it goes on: `thread::Adopted::bases`), stdout's and stderr's partial
+  lines. Root, cwd and program by path (re-resolved). The fd table (fd,
+  description, close-on-exec) over open file descriptions shared by id,
+  so dups, forks and descriptors passed along share again: their
+  O_NONBLOCK and what each is a view of -- the console stream, a pipe
+  end (the pipe with its bytes, capacity and change counts), a file or
+  directory (by path, with its access, offset, O_APPEND and getdents
+  place), a memfd (name, mode, seals, contents: made again anonymous),
+  /dev/null, zero, full, random and urandom, an epoll set (its entries
+  in order, each with its events, data, EPOLLET's last count and
+  EPOLLONESHOT's state), a unix socket (its options, and the socket:
+  kind, credentials, abstract name, peer's name and credentials,
+  shutdowns, a listener's backlog and the connections waiting for
+  accept, a connection's both directions with every message, how far a
+  stream's is read, its SCM_RIGHTS descriptions and the counts EPOLLET
+  reads), an eventfd (value, semaphore mode, changes) and a timerfd
+  (clock, next expiry, interval, expiries not read, changes; watched
+  again). Futex waiters are threads whose wait was stopped and is made
+  again, so nothing of the futex table is carried. The counts EPOLLET
+  compares are carried with their objects, so an edge reported before
+  is not reported again.
+- **Refused** (the handover refuses, naming the process and the thing):
+  a TCP or UDP socket, a pidfd, an inotify instance, a Windows handle
+  (an NT program's standard handle, `lx::ntio`), a pseudo-terminal or
+  /dev/tty, a serial port, the GPU's render node, seccomp state, a vfork
+  child that has not exec'd, a System V shared memory segment (the
+  segment table is not carried), a file mapped into memory (mmap of a
+  file: its section holds a Linux description the record does not
+  name), a memfd mapped shared and writable, a file or directory the
+  next kernel would not find (written since boot without `persist`, or
+  on a mounted volume), a unix socket with a path name (its socket file
+  is not carried), a process rooted in a WSL distribution (its volume
+  is not carried), a Linux program's windows (the Wayland server's
+  per-client state: layer 2, ROADMAP LX "Next" 8).
+- **Observability**: each process carried is logged with its counts
+  (`handover: carrying Linux process 4 (carry_test): 4 thread(s), 21
+  fd(s), 4 pipe(s), ...`), then the totals (`handover: carrying 2 Linux
+  process(es): ... {n} connection(s) with {m} message(s) queued and {k}
+  fd(s) in flight, ...`); a refusal names the process and what it holds
+  (`handover: refused: process 4 has an inotify instance`); the next
+  kernel logs each process that goes on and what it rebuilt
+  (`handover: rebuilt 2 Linux process(es): ...`), and `run: /lx/<path>
+  goes on from the previous kernel` for `lxrun=`'s.
+- **Test**: user/lx/carry_test sets up each kind of state, asks for a
+  handover (GalaRequestHandover 0x7f5a and GalaHandoverPause 0x7f5b, as
+  NT's numbers: ENOSYS on Linux, where the program just goes on) and
+  checks it all after; its expected.txt is real Linux's. Boot scenarios
+  `handover_lx` (and its aarch64 twin) and `handover_lx_pie`; `lx_carry`
+  (and its twin, and `lx_carry_pie`) runs it without a handover, so a
+  difference between the two is the handover's.
 
 #### Sockets across a handover
 
@@ -33718,7 +33824,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 53 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 60 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

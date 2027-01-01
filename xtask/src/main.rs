@@ -2041,6 +2041,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_sysinfo_pie", "user/lx/bin/sysinfo_test-pie", "lx"),
     ("lx_statfs", "user/lx/bin/statfs_test", "lx"),
     ("lx_statfs_pie", "user/lx/bin/statfs_test-pie", "lx"),
+    ("lx_carry", "user/lx/bin/carry_test", "lx"),
+    ("lx_carry_pie", "user/lx/bin/carry_test-pie", "lx"),
+    ("handover_lx", "user/lx/bin/carry_test", "lx"),
+    ("handover_lx_pie", "user/lx/bin/carry_test-pie", "lx"),
     ("lx_unix", "user/lx/bin/unix_test", "lx"),
     ("lx_unix_pie", "user/lx/bin/unix_test-pie", "lx"),
     ("lx_wl", "user/lx/bin/wl_test", "lx"),
@@ -9198,6 +9202,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_shm",
     "lx_sysinfo",
     "lx_statfs",
+    "lx_carry",
     "lx_unix",
     "lx_wl",
     "lx_wl_maximize",
@@ -9223,6 +9228,7 @@ const ARM64_TWINS: &[&str] = &[
     "handover_idle_twice",
     "handover_k32",
     "handover_k32_twice",
+    "handover_lx",
     "handover_upgrade",
     "handover_downgrade_refused",
     "handover_net",
@@ -17535,6 +17541,45 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP LX "Next" 8: a Linux program across a live kernel
+        // handover (user/lx/carry_test, whose expected.txt is real
+        // Linux's: there the handover call is ENOSYS and nothing
+        // happens between the two halves). It holds a pipe with bytes, a
+        // memfd and a dup of it, a socketpair with bytes and an fd in
+        // flight, datagrams, a listener with a connection waiting, epoll
+        // sets, an eventfd, a timerfd and an itimer, a handler with a
+        // signal pending, an alternate stack, a forked child blocked in a
+        // read and a zombie, and three threads blocked in a read, a futex
+        // wait and an epoll_wait; every blocked call is stopped, carried
+        // and made again, and all of it checks out after.
+        name: "handover_lx",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/carry_test lxargs=./carry_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying Linux process",
+            "handover: carrying 2 Linux process(es)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/carry_test goes on from the previous kernel",
+            "run: end /lx/carry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx as a static-pie.
+        name: "handover_lx_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/carry_test-pie lxargs=./carry_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/carry_test-pie goes on from the previous kernel",
+            "run: end /lx/carry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // R9 (c), twice: the kernel32 program goes on across a second
         // handover (its DLL views, pipes and kernel32 state again).
         name: "handover_k32_twice",
@@ -17643,7 +17688,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // Back from gala-next to gala (kernel-gala) with the desktop up:
-        // gala-next's record needs readers gala is not (PROCESSES 4, and
+        // gala-next's record needs readers gala is not (PROCESSES 5, and
         // DESKTOPS 2 behind it), so it refuses before stopping anything
         // and the desktop goes on in gala-next untouched: the held key's
         // release comes from the keyboard, input reaches the window.
@@ -17875,14 +17920,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // R9 (d): a handover to a newer kernel build with a changed state
         // format (the `handover_next` build, shipped as the boot module
-        // kernel-next: PROCESSES version 4 with a new field, the new WRITER
+        // kernel-next: PROCESSES version 5 with a new field, the new WRITER
         // section, the CLOCK record's in-memory structure laid out
         // differently), with the kernel32 program working across it. The
         // running kernel reads the next one's version note and checks the
         // record against it first; the new kernel reads PROCESSES version
-        // 3 with the new field's default. The program asks again and goes
+        // 4 with the new field's default. The program asks again and goes
         // on across a second handover, gala-next to gala-next (PROCESSES
-        // version 4 both ways).
+        // version 5 both ways).
         name: "handover_upgrade",
         cmdline: "qemu_exit handover=2 handover_image=kernel-next run=handover_k32_test.exe \
                   args=twice",
@@ -17892,12 +17937,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 53 section kinds; with programs)",
+             extended state 0xe7, 60 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
              (no WRITER section)",
-            "handover: section PROCESSES version 3 read as version 4 (new fields take their \
+            "handover: section PROCESSES version 4 read as version 5 (new fields take their \
              defaults)",
             "handover: process handover_k32_test.exe has come through 1 handover(s) (counted \
              from here: an older PROCESSES version)",
@@ -17922,7 +17967,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "firmware: UEFI x86_64",
             "handover: gala hands over to gala-next",
             "handover: this kernel is gala-next",
-            "handover: section PROCESSES version 3 read as version 4",
+            "handover: section PROCESSES version 4 read as version 5",
             "handover: resumed process handover_k32_test.exe",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
@@ -17932,8 +17977,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // R9 (d): back from the newer build to the older one (the boot
         // module kernel-gala) while the program runs: gala-next writes
-        // PROCESSES version 4, which needs a version-4 reader, and the
-        // older kernel's note says it reads version 3, so gala-next refuses
+        // PROCESSES version 5, which needs a version-5 reader, and the
+        // older kernel's note says it reads version 4, so gala-next refuses
         // before stopping anything and the program goes on in it. With no
         // programs left, the boot's own handover to the older build is
         // done: it skips the WRITER section it does not know.
@@ -17943,14 +17988,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 52 section kinds; with programs)",
-            "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
-             kernel writes version 4, which needs a reader of version 4",
+             extended state 0xe7, 59 section kinds; with programs)",
+            "handover: refused: the next kernel (gala) reads PROCESSES up to version 4; this \
+             kernel writes version 5, which needs a reader of version 5",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 52 section kinds)",
+             extended state 0xe7, 59 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -22689,6 +22734,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/statfs_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/carry_test without a handover (GalaRequestHandover
+        // refused: the program goes on at once, as on Linux): everything
+        // `handover_lx` carries, as gala runs it in one kernel.
+        name: "lx_carry",
+        cmdline: "qemu_exit lxrun=/lx/carry_test lxargs=./carry_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/carry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/carry_test as a static-pie, without a handover.
+        name: "lx_carry_pie",
+        cmdline: "qemu_exit lxrun=/lx/carry_test-pie lxargs=./carry_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/carry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/unix_test (LD step 2): AF_UNIX sockets, names, SCM_RIGHTS
         // from a forked child, socket pairs of every kind; its transcript
         // must be its expected.txt (real Linux's; `lx_expect::check_boot`).
@@ -25802,6 +25863,8 @@ const LX_FORKS: &[&str] = &[
     "lx_badhandler",
     "lx_badhandler_pie",
     "lx_busybox",
+    "lx_carry",
+    "lx_carry_pie",
     "lx_eventfd",
     "lx_eventfd_pie",
     "lx_exec",

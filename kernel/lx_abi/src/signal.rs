@@ -442,6 +442,19 @@ impl Siginfo {
         }
         b
     }
+
+    /// The siginfo `to_bytes` wrote (a kernel handover carries them so).
+    pub fn from_bytes(b: &[u8; SIGINFO_SIZE]) -> Siginfo {
+        let word =
+            |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        Siginfo {
+            signo: word(0) as i32,
+            errno: word(1) as i32,
+            code: word(2) as i32,
+            _pad: 0,
+            fields: core::array::from_fn(|i| word(4 + i)),
+        }
+    }
 }
 
 impl Sigcontext {

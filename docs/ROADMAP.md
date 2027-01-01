@@ -6763,6 +6763,42 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
    facade's and the desktop's Linux processes too); `--sim` and
    `--interp-check` for Linux threads (their FS changes hands at each
    signal); the Wayland and presenter scenarios with U5's screen.
+8. Linux programs across a kernel handover (the owner; R9 "Next" 2
+   waits on it). In two layers, in this order:
+   1. **Done**: the Linux processes themselves (ARCHITECTURE "Linux
+      programs across a handover"): PROCESSES version 4 carries the
+      personality, and the lx state is in LX_PROCESSES to LX_EPOLLS
+      (tags 54-60, `handover::linux`, `lx::carry`): fds and their open
+      file descriptions (flags, offsets, shared after fork, dup and
+      SCM_RIGHTS), pipes with their bytes, memfds with their contents,
+      AF_UNIX sockets (stream, datagram and seqpacket, pairs, listeners
+      with their backlog, queued messages with the descriptors in
+      flight), epoll sets, eventfds, timerfds and ITIMER_REAL, signal
+      state (actions, masks, pending signals, sigaltstack), cwd, umask,
+      rlimits, pids, tids, process groups and sessions, parents,
+      children and zombies, the break and the user memory. A blocked
+      call is stopped as Linux's freezer stops it and made again
+      transparently with its deadline. `handover_lx` (user/lx/
+      carry_test, recorded on Linux; aarch64 twin) and `handover_lx_pie`
+      show it. Still refused, each with the reason naming it (the next
+      steps, in the order programs need them): a file mapped into
+      memory (a dynamically linked program maps its libraries: the
+      section's Linux description needs a record of its own, the first
+      to do, and then busybox-style dynamic programs across a handover);
+      TCP and UDP sockets (the stack's sockets are carried for NT's
+      AFD, `handover::sockets`: the Linux view on them); a unix socket
+      with a path name (its socket file); ptys and /dev/tty; inotify;
+      pidfds; seccomp; a vfork under way; System V segments; a process
+      rooted in a WSL distribution (its volume); files the next kernel
+      would not find.
+   2. The Wayland server's per-client state (ARCHITECTURE "Desktops
+      across a handover", "Refused": a Linux program's windows): each
+      connection's objects (surfaces, buffers on shm pools, which are
+      memfds, the xdg roles and their configure serials, seats and
+      their focus, frame callbacks, pending requests and events in
+      both directions), and Xwayland's window manager (its X11
+      connection and what it maps to Wayland surfaces), so a desktop
+      with Linux windows is carried as one with Windows' is.
 
 **Done when** (each milestone): every corpus program of the milestone
 runs as a boot scenario whose transcript equals its `expected.txt`.
@@ -9387,10 +9423,11 @@ cannot be carried makes the handover refuse cleanly with the reason.
    handle to the AFD device.
 2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
    "Refused"): a Linux program's windows (the Wayland server's
-   connections), which wait on a Linux program
-   being carried at all (ROADMAP LX: `collect_process` refuses every
-   personality but NT, and the Wayland clients are all Linux
-   programs). Done: the Wi-Fi agent and its icon, the wlanapi sessions
+   connections), which wait on LX "Next" 8's second layer, the
+   Wayland server's per-client state and Xwayland's window manager
+   (its first, the Linux processes themselves, is done; a Wayland
+   client also maps its libraries, which the first layer's next step
+   carries). Done: the Wi-Fi agent and its icon, the wlanapi sessions
    and the connection (WIFI, `wifi_handover`). Real
    machines take the updater's handover request (only the updater's:
    `syscalls::take_handover_requests`, `update_desktop`). Also neither

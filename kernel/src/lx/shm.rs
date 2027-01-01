@@ -320,6 +320,12 @@ fn noted(call: &Call<'_>, op: &str, id: i64, arg: u64, size: u64, r: Result) -> 
     r
 }
 
+/// How many System V segments exist (a kernel handover refuses while any
+/// does: the segment table is not carried, `lx::carry`).
+pub fn segments() -> usize {
+    SEGMENTS.lock().segments().len()
+}
+
 /// The views of the section `mem` in the running processes.
 fn attachments(processes: &[KArc<crate::nt::process::Process>], mem: &ObjectRef) -> u64 {
     processes.iter().map(|p| super::mm::count_views(p, mem)).sum()
