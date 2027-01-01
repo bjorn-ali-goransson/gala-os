@@ -2873,6 +2873,8 @@ code `xtask/src/trust.rs`).
   (`test-signing.seed`, the private Ed25519 seed, mode 0600, never
   committed; `test-signing.pub`). Every kernel xtask builds trusts it
   (`GALA_TRUST_KEY` = its public key in hex, read at compile time).
+  Several threads or processes may want it first at once: the seed
+  appears whole, and the first one made is everyone's.
   Deleting `target/trust/` makes a new key: the next build recompiles
   the kernels with it. A kernel from another checkout refuses this
   checkout's manifests: `manifest: ... refused: signed by key X, this
