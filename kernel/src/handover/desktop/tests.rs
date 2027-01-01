@@ -180,6 +180,7 @@ fn sample() -> Desktops<u32> {
                 windows,
                 hooks,
                 shell: Some(shell),
+                on: alloc::vec![(0x10010, 9)],
                 handovers: if version::writes(tag::DESKTOPS) >= 2 { 3 } else { 0 },
             },
             Desk {
@@ -197,6 +198,7 @@ fn sample() -> Desktops<u32> {
                 },
                 hooks: winevent::Carried::default(),
                 shell: None,
+                on: Vec::new(),
                 handovers: 0,
             },
         ],
@@ -293,12 +295,21 @@ fn stations_and_connections_round_trip() {
         session: 1,
         station: "WinSta0".encode_utf16().collect(),
         desktop: Some("Default".encode_utf16().collect()),
+        owner: None,
+    };
+    // A logon session's station: its user goes with it.
+    let logon = Named {
+        session: 0,
+        station: "Service-0x0-3e5$".encode_utf16().collect(),
+        desktop: None,
+        owner: Some(crate::nt::token::Sid::new(5, &[19])),
     };
     let c = CarriedConnection {
         origin: Origin::Parent(4),
         spec: "winsta0\\default".encode_utf16().collect(),
-        inherited: Some(9),
-        resolved: Some(Ok((10, 11))),
+        inherited: Some((9, 0x37f)),
+        resolved: Some(Ok(((10, 0x37f), (11, 0x1ff)))),
+        station: Some(9),
         station_handle: 0x40,
         desktop_handle: 0x44,
         threads: alloc::vec![(21, 0x48, 11)],
@@ -308,6 +319,7 @@ fn stations_and_connections_round_trip() {
         spec: Vec::new(),
         inherited: None,
         resolved: Some(Err(NtStatus::ACCESS_DENIED)),
+        station: None,
         station_handle: 0,
         desktop_handle: 0,
         threads: Vec::new(),
@@ -315,6 +327,7 @@ fn stations_and_connections_round_trip() {
     let mut w = Writer::new(1).unwrap();
     w.section(tag::WINDOW_STATIONS, 1, record::REQUIRED).unwrap();
     write_station(&mut w, 11, &named).unwrap();
+    write_station(&mut w, 13, &logon).unwrap();
     w.section(tag::WINSTA_CONNECTIONS, 1, record::REQUIRED).unwrap();
     write_connection(&mut w, 12, &c, |&id| id).unwrap();
     write_connection(&mut w, 20, &failed, |&id| id).unwrap();
@@ -323,8 +336,13 @@ fn stations_and_connections_round_trip() {
     let mut s = rec.section(tag::WINDOW_STATIONS).unwrap();
     let (id, back) = read_station(&mut s.entry().unwrap()).unwrap();
     assert_eq!(
-        (id, back.session, &back.station, &back.desktop),
-        (11, 1, &named.station, &named.desktop)
+        (id, back.session, &back.station, &back.desktop, back.owner),
+        (11, 1, &named.station, &named.desktop, None)
+    );
+    let (id, back) = read_station(&mut s.entry().unwrap()).unwrap();
+    assert_eq!(
+        (id, &back.station, back.desktop, back.owner),
+        (13, &logon.station, None, logon.owner)
     );
     let mut s = rec.section(tag::WINSTA_CONNECTIONS).unwrap();
     assert_eq!(read_connection(&mut s.entry().unwrap()).unwrap(), (12, c));

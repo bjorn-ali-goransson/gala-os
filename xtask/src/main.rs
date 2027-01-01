@@ -15,6 +15,7 @@ mod mm {
 
         pub trait TryVec<T> {
             fn try_push(&mut self, value: T) -> Result<(), AllocError>;
+            fn try_insert(&mut self, index: usize, value: T) -> Result<(), AllocError>;
             fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
             where
                 T: Clone;
@@ -23,6 +24,10 @@ mod mm {
         impl<T> TryVec<T> for Vec<T> {
             fn try_push(&mut self, value: T) -> Result<(), AllocError> {
                 self.push(value);
+                Ok(())
+            }
+            fn try_insert(&mut self, index: usize, value: T) -> Result<(), AllocError> {
+                self.insert(index, value);
                 Ok(())
             }
             fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
@@ -403,6 +408,12 @@ const USER_DLLS: &[Dll] = &[
     // NetworkListManager (netprofm_test; Word asks for its class object
     // while it starts up and dies of an unregistered class).
     Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // propsys.dll: the property system's PROPVARIANT helpers and its store
+    // in memory (browser_setup_test; Chromium's setup.exe imports it).
+    Dll { package: "propsys", file: "propsys.dll", exported_as: "testpropsys.dll" },
+    // cabinet.dll: the File Decompression Interface (cabinet_test;
+    // Chromium's mini_installer.exe unpacks its setup.exe with it).
+    Dll { package: "cabinet", file: "cabinet.dll", exported_as: "testcabinet.dll" },
     // mmdevapi.dll and audioses.dll: WASAPI's endpoints (the class
     // MMDeviceEnumerator) and its shared-mode audio client on the
     // kernel's mixer (audio_test; ARCHITECTURE "Sound").
@@ -537,6 +548,11 @@ const USER_DLLS_X86: &[Dll] = &[
     Dll { package: "iphlpapi", file: "iphlpapi.dll", exported_as: "testiphlpapi32.dll" },
     // wldp (ODT's setup.exe loads it to check for S mode).
     Dll { package: "wldp", file: "wldp.dll", exported_as: "testwldp32.dll" },
+    // propsys (32-bit installers import it as 64-bit ones do).
+    Dll { package: "propsys", file: "propsys.dll", exported_as: "testpropsys32.dll" },
+    // cabinet (32-bit installers unpack themselves with it;
+    // wow64_cabinet_test).
+    Dll { package: "cabinet", file: "cabinet.dll", exported_as: "testcabinet32.dll" },
     // msi (ODT's setup.exe delay-loads it by ordinal; wow64_msi_test).
     Dll { package: "msi", file: "msi.dll", exported_as: "testmsi32.dll" },
     // webservices (ODT's setup.exe delay-loads it to read the
@@ -559,6 +575,8 @@ const USER_DLLS_X86: &[Dll] = &[
     Dll { package: "rstrtmgr", file: "rstrtmgr.dll", exported_as: "testrstrtmgr32.dll" },
     // wintrust (ODT's setup.exe delay-loads it; wow64_wintrust_test).
     Dll { package: "wintrust", file: "wintrust.dll", exported_as: "testwintrust32.dll" },
+    // userenv (app containers' names and profiles; wow64_appcontainer_test).
+    Dll { package: "userenv", file: "userenv.dll", exported_as: "testuserenv32.dll" },
     // setupapi (ODT's setup.exe unpacks its cabinets with
     // SetupIterateCabinetW; wow64_setupcab_test).
     Dll { package: "setupapi", file: "setupapi.dll", exported_as: "testsetupapi32.dll" },
@@ -1213,6 +1231,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winsta_test", "ntdll.dll", "Windows/System32"),
     ("winsta_test", "kernel32.dll", "Windows/System32"),
     ("winsta_test", "user32.dll", "Windows/System32"),
+    ("winsta_test", "advapi32.dll", "Windows/System32"),
+    ("winsta_test", "bcryptprimitives.dll", "Windows/System32"),
     // Closing another program's window (user/closewin_test).
     ("closewin_test", "ntdll.dll", "Windows/System32"),
     ("closewin_test", "kernel32.dll", "Windows/System32"),
@@ -1369,6 +1389,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("quota_test", "ws2_32.dll", "Windows/System32"),
     ("gpu_stub_test", "ntdll.dll", "Windows/System32"),
     ("gpu_stub_test", "kernel32.dll", "Windows/System32"),
+    // dcomp.dll asks user32 about windows.
+    ("gpu_stub_test", "user32.dll", "Windows/System32"),
+    ("gpu_stub_test", "gdi32.dll", "Windows/System32"),
+    ("gpu_stub_test", "advapi32.dll", "Windows/System32"),
     ("gpu_stub_test", "dxgi.dll", "Windows/System32"),
     ("gpu_stub_test", "d3d10.dll", "Windows/System32"),
     ("gpu_stub_test", "d3d10_1.dll", "Windows/System32"),
@@ -1838,6 +1862,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dwrite_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSans-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSans-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansArabic-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansArabic-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansHebrew-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
@@ -1846,6 +1878,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("chromium", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSans-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSans-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansArabic-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansArabic-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansHebrew-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
     ("browser_api_test", "ntdll.dll", "Windows/System32"),
     ("browser_api_test", "kernel32.dll", "Windows/System32"),
     ("browser_api_test", "version.dll", "Windows/System32"),
@@ -1873,7 +1913,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("hostnet", "ws2_32.dll", "Windows/System32"),
     ("hostnet", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("chromium_host", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
+    ("chromium_site", "user/roots/public-roots.pem", "Windows/System32/gala/roots"),
     ("winsock_test", "ntdll.dll", "Windows/System32"),
+    ("iobench", "ntdll.dll", "Windows/System32"),
+    ("iobench", "kernel32.dll", "Windows/System32"),
+    ("iobench", "ws2_32.dll", "Windows/System32"),
     ("tcptimeout_test", "ntdll.dll", "Windows/System32"),
     ("tcptimeout_test", "kernel32.dll", "Windows/System32"),
     ("tcptimeout_test", "ws2_32.dll", "Windows/System32"),
@@ -2351,6 +2395,225 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("mlang_test", "mlang.dll", "Windows/System32"),
     ("mlang_test", "user/bin/mlang_test.exe", "gala"),
+    ("browser_setup_test", "ntdll.dll", "Windows/System32"),
+    ("browser_setup_test", "kernel32.dll", "Windows/System32"),
+    ("browser_setup_test", "msvcrt.dll", "Windows/System32"),
+    ("browser_setup_test", "ole32.dll", "Windows/System32"),
+    ("browser_setup_test", "propsys.dll", "Windows/System32"),
+    ("browser_setup_test", "advapi32.dll", "Windows/System32"),
+    ("browser_setup_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("browser_setup_test", "user/bin/browser_setup_test.exe", "gala"),
+    ("label_test", "ntdll.dll", "Windows/System32"),
+    ("label_test", "kernel32.dll", "Windows/System32"),
+    ("label_test", "advapi32.dll", "Windows/System32"),
+    ("label_test", "msvcrt.dll", "Windows/System32"),
+    ("label_test", "user/bin/label_test.exe", "gala"),
+    ("wow64_label_test", "wow64.dll", "Windows/System32"),
+    ("wow64_label_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "user/bin/wow64_label_test.exe", "gala"),
+    ("otherthread_test", "ntdll.dll", "Windows/System32"),
+    ("otherthread_test", "kernel32.dll", "Windows/System32"),
+    ("otherthread_test", "advapi32.dll", "Windows/System32"),
+    ("otherthread_test", "msvcrt.dll", "Windows/System32"),
+    ("otherthread_test", "user/bin/otherthread_test.exe", "gala"),
+    ("wow64_otherthread_test", "wow64.dll", "Windows/System32"),
+    ("wow64_otherthread_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "user/bin/wow64_otherthread_test.exe", "gala"),
+    ("otherthread_wow64", "ntdll.dll", "Windows/System32"),
+    ("otherthread_wow64", "kernel32.dll", "Windows/System32"),
+    ("otherthread_wow64", "advapi32.dll", "Windows/System32"),
+    ("otherthread_wow64", "msvcrt.dll", "Windows/System32"),
+    ("otherthread_wow64", "user/bin/otherthread_test.exe", "gala"),
+    ("otherthread_wow64", "wow64.dll", "Windows/System32"),
+    ("otherthread_wow64", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "user/bin/wow64_otherthread_test.exe", "gala"),
+    ("dcomp_test", "ntdll.dll", "Windows/System32"),
+    ("dcomp_test", "kernel32.dll", "Windows/System32"),
+    ("dcomp_test", "user32.dll", "Windows/System32"),
+    ("dcomp_test", "gdi32.dll", "Windows/System32"),
+    ("dcomp_test", "advapi32.dll", "Windows/System32"),
+    ("dcomp_test", "msvcrt.dll", "Windows/System32"),
+    ("dcomp_test", "dxgi.dll", "Windows/System32"),
+    ("dcomp_test", "d3d11.dll", "Windows/System32"),
+    ("dcomp_test", "dcomp.dll", "Windows/System32"),
+    ("dcomp_test", "user/bin/dcomp_test.exe", "gala"),
+    ("dcomp_screen_test", "ntdll.dll", "Windows/System32"),
+    ("dcomp_screen_test", "kernel32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "user32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "gdi32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "advapi32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "msvcrt.dll", "Windows/System32"),
+    ("dcomp_screen_test", "dxgi.dll", "Windows/System32"),
+    ("dcomp_screen_test", "d3d11.dll", "Windows/System32"),
+    ("dcomp_screen_test", "dcomp.dll", "Windows/System32"),
+    ("dcomp_screen_test", "user/bin/dcomp_screen_test.exe", "gala"),
+    ("altdesk_test", "ntdll.dll", "Windows/System32"),
+    ("altdesk_test", "kernel32.dll", "Windows/System32"),
+    ("altdesk_test", "user32.dll", "Windows/System32"),
+    ("altdesk_test", "gdi32.dll", "Windows/System32"),
+    ("altdesk_test", "advapi32.dll", "Windows/System32"),
+    ("altdesk_test", "msvcrt.dll", "Windows/System32"),
+    ("altdesk_test", "user/bin/altdesk_test.exe", "gala"),
+    ("wow64_altdesk_test", "wow64.dll", "Windows/System32"),
+    ("wow64_altdesk_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "user/bin/wow64_altdesk_test.exe", "gala"),
+    ("job_test", "ntdll.dll", "Windows/System32"),
+    ("job_test", "kernel32.dll", "Windows/System32"),
+    ("job_test", "user32.dll", "Windows/System32"),
+    ("job_test", "gdi32.dll", "Windows/System32"),
+    ("job_test", "advapi32.dll", "Windows/System32"),
+    ("job_test", "msvcrt.dll", "Windows/System32"),
+    ("job_test", "user/bin/job_test.exe", "gala"),
+    ("wow64_job_test", "wow64.dll", "Windows/System32"),
+    ("wow64_job_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "user/bin/wow64_job_test.exe", "gala"),
+    ("badwindow_test", "ntdll.dll", "Windows/System32"),
+    ("badwindow_test", "kernel32.dll", "Windows/System32"),
+    ("badwindow_test", "user32.dll", "Windows/System32"),
+    ("badwindow_test", "gdi32.dll", "Windows/System32"),
+    ("badwindow_test", "msvcrt.dll", "Windows/System32"),
+    ("badwindow_test", "user/bin/badwindow_test.exe", "gala"),
+    ("wow64_badwindow_test", "wow64.dll", "Windows/System32"),
+    ("wow64_badwindow_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "user/bin/wow64_badwindow_test.exe", "gala"),
+    ("cputime_test", "ntdll.dll", "Windows/System32"),
+    ("cputime_test", "kernel32.dll", "Windows/System32"),
+    ("cputime_test", "msvcrt.dll", "Windows/System32"),
+    ("cputime_test", "user/bin/cputime_test.exe", "gala"),
+    ("wow64_cputime_test", "wow64.dll", "Windows/System32"),
+    ("wow64_cputime_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_cputime_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_cputime_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_cputime_test", "user/bin/wow64_cputime_test.exe", "gala"),
+    ("appcontainer_test", "ntdll.dll", "Windows/System32"),
+    ("appcontainer_test", "kernel32.dll", "Windows/System32"),
+    ("appcontainer_test", "kernelbase.dll", "Windows/System32"),
+    ("appcontainer_test", "advapi32.dll", "Windows/System32"),
+    ("appcontainer_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("appcontainer_test", "msvcrt.dll", "Windows/System32"),
+    ("appcontainer_test", "ole32.dll", "Windows/System32"),
+    ("appcontainer_test", "userenv.dll", "Windows/System32"),
+    ("appcontainer_test", "user32.dll", "Windows/System32"),
+    ("appcontainer_test", "gdi32.dll", "Windows/System32"),
+    ("appcontainer_test", "user/bin/appcontainer_test.exe", "gala"),
+    ("wow64_appcontainer_test", "wow64.dll", "Windows/System32"),
+    ("wow64_appcontainer_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/kernelbase.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/ole32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/userenv.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "user/bin/wow64_appcontainer_test.exe", "gala"),
+    ("thunk_test", "ntdll.dll", "Windows/System32"),
+    ("thunk_test", "kernel32.dll", "Windows/System32"),
+    ("thunk_test", "msvcrt.dll", "Windows/System32"),
+    ("thunk_test", "user/bin/thunk_test.exe", "gala"),
+    ("ntdll_test", "ntdll.dll", "Windows/System32"),
+    ("ntdll_test", "kernel32.dll", "Windows/System32"),
+    ("ntdll_test", "msvcrt.dll", "Windows/System32"),
+    ("ntdll_test", "user/bin/ntdll_test.exe", "gala"),
+    ("wow64_ntdll_test", "wow64.dll", "Windows/System32"),
+    ("wow64_ntdll_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "user/bin/wow64_ntdll_test.exe", "gala"),
+    ("mitigation_test", "ntdll.dll", "Windows/System32"),
+    ("mitigation_test", "kernel32.dll", "Windows/System32"),
+    ("mitigation_test", "advapi32.dll", "Windows/System32"),
+    ("mitigation_test", "msvcrt.dll", "Windows/System32"),
+    ("mitigation_test", "version.dll", "Windows/System32"),
+    ("mitigation_test", "user/bin/mitigation_test.exe", "gala"),
+    ("wow64_mitigation_test", "wow64.dll", "Windows/System32"),
+    ("wow64_mitigation_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/version.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "user/bin/wow64_mitigation_test.exe", "gala"),
+    ("startattr_test", "ntdll.dll", "Windows/System32"),
+    ("startattr_test", "kernel32.dll", "Windows/System32"),
+    ("startattr_test", "msvcrt.dll", "Windows/System32"),
+    ("startattr_test", "user/bin/startattr_test.exe", "gala"),
+    ("wow64_startattr_test", "wow64.dll", "Windows/System32"),
+    ("wow64_startattr_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "user/bin/wow64_startattr_test.exe", "gala"),
+    ("stdhandles_test", "ntdll.dll", "Windows/System32"),
+    ("stdhandles_test", "kernel32.dll", "Windows/System32"),
+    ("stdhandles_test", "msvcrt.dll", "Windows/System32"),
+    ("stdhandles_test", "user/bin/stdhandles_test.exe", "gala"),
+    ("wow64_stdhandles_test", "wow64.dll", "Windows/System32"),
+    ("wow64_stdhandles_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "user/bin/wow64_stdhandles_test.exe", "gala"),
+    ("procinfo_test", "ntdll.dll", "Windows/System32"),
+    ("procinfo_test", "kernel32.dll", "Windows/System32"),
+    ("procinfo_test", "msvcrt.dll", "Windows/System32"),
+    ("procinfo_test", "user/bin/procinfo_test.exe", "gala"),
+    ("wow64_procinfo_test", "wow64.dll", "Windows/System32"),
+    ("wow64_procinfo_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "user/bin/wow64_procinfo_test.exe", "gala"),
+    ("dllpath_test", "ntdll.dll", "Windows/System32"),
+    ("dllpath_test", "kernel32.dll", "Windows/System32"),
+    ("dllpath_test", "user32.dll", "Windows/System32"),
+    ("dllpath_test", "gdi32.dll", "Windows/System32"),
+    ("dllpath_test", "msvcrt.dll", "Windows/System32"),
+    ("dllpath_test", "version.dll", "Windows/System32"),
+    ("dllpath_test", "user/bin/dllpath_test.exe", "gala"),
+    ("wow64_dllpath_test", "wow64.dll", "Windows/System32"),
+    ("wow64_dllpath_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/version.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "user/bin/wow64_dllpath_test.exe", "gala"),
+    ("sxs_test", "ntdll.dll", "Windows/System32"),
+    ("sxs_test", "kernel32.dll", "Windows/System32"),
+    ("sxs_test", "msvcrt.dll", "Windows/System32"),
+    ("sxs_test", "user/bin/sxs_test.exe", "gala"),
+    ("wow64_sxs_test", "wow64.dll", "Windows/System32"),
+    ("wow64_sxs_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "user/bin/wow64_sxs_test.exe", "gala"),
     ("netprofm_test", "ntdll.dll", "Windows/System32"),
     ("netprofm_test", "kernel32.dll", "Windows/System32"),
     ("netprofm_test", "msvcrt.dll", "Windows/System32"),
@@ -2608,6 +2871,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pk_install_inno", "msctf.dll", "Windows/System32"),
     // The UCRT: gala's ucrtbase.dll, in System32 as on Windows.
     ("pk_install_inno", "ucrtbase.dll", "Windows/System32"),
+    // pk_install_chromium: Chromium's installer in the snapshot's mirror.
+    // It, its setup.exe and the browser load what they will of the system
+    // (FULL_SYSTEM_SCENARIOS).
+    (
+        "pk_install_chromium",
+        "target/prebuilt/chromium-installer/mini_installer.exe",
+        "pk_source/installers",
+    ),
     // pk_install_https: `gala install` downloads over winhttp from
     // schannel_test's Nginx (MODULE_SETS), which serves the package; the
     // machine root store holds the public CA bundle beside the test CA.
@@ -3232,7 +3503,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pwsh", "target/prebuilt/jdk/jdk-21.0.5+11/bin/ucrtbase.dll", "pwsh"),
     // BR stage 1: headless Chromium (PREBUILT) with every gala DLL its
     // imports and delay imports name (delay-loaded ones load on first call).
-    ("chromium", "target/prebuilt/chromium/chrome-win/", "chromium"),
+    // Where a machine-wide installation puts it: app containers may read
+    // Program Files, and its network process runs in one.
+    ("chromium", "target/prebuilt/chromium/chrome-win/", "Program Files/Chromium/Application"),
     ("chromium", "user/chromium/page.html", "gala"),
     ("chromium", "user/chromium/window.html", "gala"),
     ("chromium", "user/chromium/window2.html", "gala"),
@@ -3240,7 +3513,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     (
         "chromium_driver",
         "target/prebuilt/chromedriver/chromedriver_win32/chromedriver.exe",
-        "chromium",
+        "Program Files/Chromium/Application",
     ),
     ("chromium", "ntdll.dll", "Windows/System32"),
     ("chromium", "kernel32.dll", "Windows/System32"),
@@ -4065,6 +4338,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_wintrust_test", "user/roots/microsoft-roots.pem", "Windows/System32/gala/roots"),
     ("wow64_wintrust_test", "target/prebuilt/odt/setup.exe", "gala"),
     // SetupIterateCabinetW (user/setupcab_test), x64 and x86.
+    ("cabinet_test", "ntdll.dll", "Windows/System32"),
+    ("cabinet_test", "kernel32.dll", "Windows/System32"),
+    ("cabinet_test", "cabinet.dll", "Windows/System32"),
+    ("wow64_cabinet_test", "wow64.dll", "Windows/System32"),
+    ("wow64_cabinet_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_cabinet_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_cabinet_test", "x86/cabinet.dll", "Windows/SysWOW64"),
     ("setupcab_test", "ntdll.dll", "Windows/System32"),
     ("setupcab_test", "kernel32.dll", "Windows/System32"),
     ("setupcab_test", "setupapi.dll", "Windows/System32"),
@@ -4629,6 +4909,7 @@ const USER_PROGRAMS: &[&str] = &[
     "replay_test",
     "kernel32_env_test",
     "winsock_test",
+    "iobench",
     "tcptimeout_test",
     "sshfwd_test",
     "hostnet_test",
@@ -4684,6 +4965,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wintrust_test",
     "cab_probe",
     "setupcab_test",
+    "cabinet_test",
     "svc_test",
     "svcrun_test",
     "msxml_test",
@@ -4737,6 +5019,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_threadpool_test",
     "wow64_wintrust_test",
     "wow64_setupcab_test",
+    "wow64_cabinet_test",
     "wow64_svc_test",
     "wow64_svcrun_test",
     "wow64_msxml_test",
@@ -5727,6 +6010,14 @@ fn build(release: bool, name: &str, cmdline: &str) -> Result<PathBuf> {
     make_iso(release, name, cmdline, &[])
 }
 
+/// Whether scenario `name`'s image takes aarch64's kernel build: its own
+/// machine is aarch64, or it is an update scenario, whose feeds carry both
+/// machines' releases (`make_update_feeds`, `make_release_image_feeds`)
+/// whichever machine it runs on.
+fn needs_aarch64_kernel(name: &str) -> bool {
+    is_aarch64_scenario(name) || UPDATE_SCENARIOS.contains(&scenario_base(name))
+}
+
 /// The aarch64 kernel (`AARCH64_SCENARIOS`'s), built as x86-64's is.
 fn build_kernel_aarch64(release: bool) -> Result {
     let mut cmd = cargo();
@@ -6092,10 +6383,9 @@ fn make_iso_unchecked(
     }
     // R9 (d): the other build as a boot module, to hand over to.
     // A twin has its x64 scenario's, built for aarch64.
-    let builds = name.strip_prefix("test-").and_then(|n| {
-        let n = twin_base(n).unwrap_or(n);
-        HANDOVER_BUILD_SCENARIOS.iter().find(|s| s.0 == n).map(|s| s.1)
-    });
+    let n = image_scenario(name);
+    let n = twin_base(n).unwrap_or(n);
+    let builds = HANDOVER_BUILD_SCENARIOS.iter().find(|s| s.0 == n).map(|s| s.1);
     let mut other_kernel = None;
     if let Some(boots_next) = builds {
         let next = build_next_kernel(release, target)?;
@@ -7398,7 +7688,7 @@ fn qemu_aarch64(iso: &Path, store: Option<&Path>) -> Result<Command> {
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary_aarch64());
     let cpus = telemetry::vm_cpus(iso).to_string();
-    let memory = format!("{}M", base_memory_mib(iso));
+    let memory = format!("{}M", base_memory_mib(image_mib(iso)));
     cmd.args(["-machine", "virt,gic-version=3", "-cpu", "max", "-m", &memory, "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
     if !extra.split_whitespace().any(|a| a == "-accel") {
@@ -8059,7 +8349,12 @@ const MANUAL: &[&str] = &[
     "office_word",
     "office_excel",
     "office_powerpoint",
+    // BR: a site on the internet in Chromium's window, to look at.
+    "chromium_site",
 ];
+
+/// The page `chromium_site` opens unless XTASK_SITE names another.
+const SITE: &str = "https://example.com/";
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
 fn named_only(name: &str) -> bool {
@@ -8080,6 +8375,8 @@ const UEFI_SCENARIOS: &[&str] = &[
     // The firmware's boot services memory, taken back (memstatus_test).
     "memstatus_uefi",
     "presenter_test",
+    // Its picture is looked at (`DCOMP_SCREEN`).
+    "dcomp_screen_test",
     // A desktop to press Alt+F4 on (`CLOSEWIN_ALTF4_SCREEN`).
     "closewin_altf4",
     // The firmware's variables (UEFI's runtime services).
@@ -8723,6 +9020,7 @@ const ARM64_TWINS: &[&str] = &[
     "uac_manifest_test",
     "uac_manifest_user",
     "setupcab_test",
+    "cabinet_test",
     "msi_test",
     "webservices_test",
     "rstrtmgr_test",
@@ -9180,9 +9478,11 @@ fn is_aarch64_scenario(name: &str) -> bool {
 }
 
 /// The scenario an image is for (`test-<scenario>`, `batch-<first
-/// scenario>`, `earlier-<scenario>`), or the image's name.
+/// scenario>`, `earlier-<scenario>`, galavm-test's `galavm-<scenario>`),
+/// or the image's name.
 fn image_scenario(name: &str) -> &str {
     name.strip_prefix("test-")
+        .or_else(|| name.strip_prefix("galavm-"))
         .or_else(|| name.strip_prefix("batch-"))
         .or_else(|| name.strip_prefix("earlier-"))
         .unwrap_or(name)
@@ -9615,9 +9915,52 @@ fn build_qemu() -> Result {
 /// boot modules stay in memory, and programs like a JVM map them; a
 /// GTK root did not fit beside them in 512 MiB: Limine's "High memory
 /// allocation failed").
-fn base_memory_mib(iso: &Path) -> u64 {
-    let image_mib = fs::metadata(iso).map_or(0, |m| m.len() >> 20);
+fn base_memory_mib(image_mib: u64) -> u64 {
     if image_mib > 64 { 512 + 2 * image_mib } else { 512 }
+}
+
+fn image_mib(iso: &Path) -> u64 {
+    fs::metadata(iso).map_or(0, |m| m.len() >> 20)
+}
+
+/// The memory of the machine for scenario `name` (or its image's file
+/// name), whose image is `image_mib` large, in MiB.
+fn memory_mib(name: &str, image_mib: u64) -> u64 {
+    let mut memory = base_memory_mib(image_mib);
+    // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
+    // the files it writes on C: (in memory) need more than that; with
+    // ~1.5 GiB it ran out of frames (Elastic asks for several GiB).
+    // SQL Server LocalDB asks for about 1 GB, and its 280 MB of files are
+    // in memory too. PostgreSQL: its default shared memory (128 MB of
+    // buffers), a process per backend and helper, and its cluster on C:
+    // ran the 750 MB machine out of frames.
+    if ["elasticsearch", "sqllocaldb", "postgres", "chromium"].iter().any(|s| name.contains(s)) {
+        memory = memory.max(ELASTICSEARCH_MEMORY_MIB);
+    }
+    // memload_test: a machine smaller than the default, so that what it
+    // downloads is more than the machine's memory within the slow
+    // scenarios' time (TCG's loopback HTTP moved about 1.4 MB/s).
+    if name.contains("memload") {
+        memory = MEMLOAD_MEMORY_MIB;
+    }
+    // The page file's scenarios: more private memory than the machine
+    // has, written and read back, within the scenario's time.
+    if name.contains("pagefile") {
+        memory = PAGEFILE_MEMORY_MIB;
+    }
+    if name.contains("memstatus") {
+        memory = MEMSTATUS_MEMORY_MIB;
+    }
+    if name.contains("memory_floor") {
+        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
+            .ok()
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(MEMORY_FLOOR_MIB);
+    }
+    if name.contains("linux_menu") {
+        memory = memory.max(LINUX_MENU_MEMORY_MIB);
+    }
+    memory
 }
 
 fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
@@ -9667,44 +10010,8 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if boot == Boot::UefiAarch64 {
         return qemu_aarch64(iso, store);
     }
-    let mut memory = base_memory_mib(iso);
-    // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
-    // the files it writes on C: (in memory) need more than that; with
-    // ~1.5 GiB it ran out of frames (Elastic asks for several GiB).
-    // SQL Server LocalDB asks for about 1 GB, and its 280 MB of files are
-    // in memory too. PostgreSQL: its default shared memory (128 MB of
-    // buffers), a process per backend and helper, and its cluster on C:
-    // ran the 750 MB machine out of frames.
-    if iso.file_name().is_some_and(|n| {
-        ["elasticsearch", "sqllocaldb", "postgres", "chromium"]
-            .iter()
-            .any(|s| n.to_string_lossy().contains(s))
-    }) {
-        memory = memory.max(ELASTICSEARCH_MEMORY_MIB);
-    }
-    // memload_test: a machine smaller than the default, so that what it
-    // downloads is more than the machine's memory within the slow
-    // scenarios' time (TCG's loopback HTTP moved about 1.4 MB/s).
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memload")) {
-        memory = MEMLOAD_MEMORY_MIB;
-    }
-    // The page file's scenarios: more private memory than the machine
-    // has, written and read back, within the scenario's time.
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("pagefile")) {
-        memory = PAGEFILE_MEMORY_MIB;
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memstatus")) {
-        memory = MEMSTATUS_MEMORY_MIB;
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memory_floor")) {
-        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
-            .ok()
-            .and_then(|m| m.parse().ok())
-            .unwrap_or(MEMORY_FLOOR_MIB);
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("linux_menu")) {
-        memory = memory.max(LINUX_MENU_MEMORY_MIB);
-    }
+    let name = iso.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let memory = memory_mib(&name, image_mib(iso));
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary());
     // Two processors (one for `onecpu_*` scenarios: telemetry::vm_cpus).
@@ -11051,6 +11358,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["bench: null_syscall ns_per_op", "bench: done", "exited with status 0x00000000"],
     },
     Scenario {
+        // The same of files and the network, `serve-page` its peer
+        // (HOST_PAGE_SCENARIOS): what it moves arrives whole.
+        name: "iobench",
+        cmdline: "qemu_exit run=iobench.exe args=10.0.2.100:80",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "bench: tcp_receive_64k ns_per_op",
+            "bench: tcp_send_64k_of_8 ns_per_op",
+            "bench: directory_list_1000 ns_per_op",
+            "iobench: done",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         name: "kernel32_test",
         cmdline: "qemu_exit run=kernel32_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -11560,7 +11881,6 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "is on WinSta0\\Default (its logon session's)",
             "is on WinSta0\\Default (STARTUPINFO.lpDesktop)",
-            "is on WinSta0\\Default (its parent's, pid",
             "asked for window station \"dummy name\": 0xc0000034",
             "winsta_test: ok",
             "exited with status 0x00000000",
@@ -12226,6 +12546,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["browser_api_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // GPU G0: what Chromium shows its pictures with without a GPU
+        // (software Direct3D 11, a DXGI swap chain, DirectComposition, a
+        // child window another process takes over), in answers and, below,
+        // on the screen (user/dcomp_test, mingw).
+        name: "dcomp_test",
+        cmdline: "qemu_exit run=dcomp_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dcomp_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same picture looked at (DCOMP_SCREEN).
+        name: "dcomp_screen_test",
+        cmdline: "qemu_exit run=dcomp_screen_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dcomp_screen_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // GPU G0: the Direct3D stubs fail cleanly (no adapter).
         name: "gpu_stub_test",
         cmdline: "qemu_exit run=gpu_stub_test.exe",
@@ -12419,7 +12756,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory3 {9A1B41C3-D3BB-466A-87FC-FE67556A3B65}): refused",
             "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
             "dwrite_test: ok",
             "exited with status 0x00000000",
@@ -12995,6 +13332,24 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "found-by=ProductCode",
             "installed id=JRSoftware.InnoSetup.7 version=7.1.1",
             "arp-entry-gone key=HKCU",
+            "pk_install_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // `gala install` of Chromium as the Start menu's tile installs it
+        // (winget-pkgs' manifest Hibbiki.Chromium; its installer from the
+        // snapshot's mirror): mini_installer.exe unpacks setup.exe and the
+        // browser's archive, setup.exe installs per user under
+        // %LOCALAPPDATA% and registers it; then the installed browser
+        // prints a page.
+        name: "pk_install_chromium",
+        cmdline: "qemu_exit logtee=C:/Users/gala/AppData/Local/gala/logs run=pk_install_test.exe args=chromium \
+                  dump=C:/Users/gala/AppData/Local/Temp/chromium_installer.log",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "mini_installer.exe\" /silent /install",
+            "installed id=Hibbiki.Chromium version=159.0.8154.113",
             "pk_install_test: ok",
             "exited with status 0x00000000",
         ],
@@ -14231,6 +14586,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=wintrust_test.exe args=require",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["wintrust_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // cabinet.dll's FDI functions (user/cabinet_test) with Windows'
+        // answers: what the program is told and when, MSZIP and LZX,
+        // files skipped, every way it can go wrong.
+        name: "cabinet_test",
+        cmdline: "qemu_exit run=cabinet_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["cabinet_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same through WOW64 (user/cabinet_test built for x86).
+        name: "wow64_cabinet_test",
+        cmdline: "qemu_exit run=wow64_cabinet_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_cabinet_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // SetupIterateCabinetW (user/setupcab_test): Wine's setupcab.c
@@ -15888,6 +16259,247 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["mlang_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // BR: what Chromium's installer calls that gala lacked, with
+        // Windows' answers: listing a module's resources, propsys'
+        // PROPVARIANT helpers and store in memory, a process under another
+        // token, waiting for a pipe's instance and the pipes' own facts
+        // (user/browser_setup_test/main.c, mingw).
+        name: "browser_setup_test",
+        cmdline: "qemu_exit run=browser_setup_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["browser_setup_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Mandatory integrity labels: setting an object's, the one a new
+        // object gets, what a Low token may do (user/label_test, mingw).
+        name: "label_test",
+        cmdline: "qemu_exit run=label_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["label_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_label_test",
+        cmdline: "qemu_exit run=wow64_label_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_label_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Another process's threads: suspended, their registers read and
+        // set, an APC and a token given to them (user/otherthread_test,
+        // mingw).
+        name: "otherthread_test",
+        cmdline: "qemu_exit run=otherthread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["otherthread_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "wow64_otherthread_test",
+        cmdline: "qemu_exit run=wow64_otherthread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["times, 0 stale", "wow64_otherthread_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The x64 program and an x86 child, through Wow64GetThreadContext.
+        name: "otherthread_wow64",
+        cmdline: "qemu_exit run=otherthread_test.exe args=wow64_otherthread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["times, 0 stale", "otherthread_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // BR: window stations and desktops a program makes, as Chromium's
+        // sandbox does for its children: names, access, descriptors,
+        // lifetime, who sees which window, where children start
+        // (user/altdesk_test, mingw).
+        name: "altdesk_test",
+        cmdline: "qemu_exit run=altdesk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["altdesk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_altdesk_test",
+        cmdline: "qemu_exit run=wow64_altdesk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_altdesk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Job objects as a sandbox's broker uses them: limits, the
+        // completion port's messages, jobs within jobs, breaking away,
+        // interface limits (user/job_test, mingw).
+        name: "job_test",
+        cmdline: "qemu_exit run=job_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["job_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_job_test",
+        cmdline: "qemu_exit run=wow64_job_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_job_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // What user32's functions answer for a window that is none
+        // (user/badwindow_test, mingw).
+        name: "badwindow_test",
+        cmdline: "qemu_exit run=badwindow_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["badwindow_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_badwindow_test",
+        cmdline: "qemu_exit run=wow64_badwindow_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_badwindow_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The processor time of threads, processes and the machine, the
+        // kernel's and the programs' (user/cputime_test, mingw).
+        name: "cputime_test",
+        cmdline: "qemu_exit run=cputime_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["cputime_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_cputime_test",
+        cmdline: "qemu_exit run=wow64_cputime_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_cputime_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // ntdll's stubs, as a program that puts itself before them needs
+        // them (user/thunk_test, mingw).
+        name: "thunk_test",
+        cmdline: "qemu_exit run=thunk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["thunk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // What programs look up in ntdll by name: its C string functions,
+        // ANSI strings, signal and wait (user/ntdll_test, mingw).
+        name: "ntdll_test",
+        cmdline: "qemu_exit run=ntdll_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["ntdll_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_ntdll_test",
+        cmdline: "qemu_exit run=wow64_ntdll_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_ntdll_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // App containers: their names, tokens and access rules, and what a
+        // program started in one finds (user/appcontainer_test, mingw).
+        name: "appcontainer_test",
+        cmdline: "qemu_exit run=appcontainer_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["appcontainer_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_appcontainer_test",
+        cmdline: "qemu_exit run=wow64_appcontainer_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_appcontainer_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // What a program gives up for good, by itself or by how it was
+        // started, and what that blocks (user/mitigation_test, mingw).
+        name: "mitigation_test",
+        cmdline: "qemu_exit run=mitigation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["mitigation_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_mitigation_test",
+        cmdline: "qemu_exit run=wow64_mitigation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_mitigation_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Start-up attributes: their sizes and errors, and which handles
+        // a child gets (user/startattr_test, mingw).
+        name: "startattr_test",
+        cmdline: "qemu_exit run=startattr_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["startattr_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_startattr_test",
+        cmdline: "qemu_exit run=wow64_startattr_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_startattr_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The standard handles a child gets, and whether it holds a pipe it
+        // was not given (user/stdhandles_test, mingw).
+        name: "stdhandles_test",
+        cmdline: "qemu_exit run=stdhandles_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["stdhandles_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_stdhandles_test",
+        cmdline: "qemu_exit run=wow64_stdhandles_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_stdhandles_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Memory priorities, absolute priorities and power throttling of
+        // processes and threads (user/procinfo_test, mingw).
+        name: "procinfo_test",
+        cmdline: "qemu_exit run=procinfo_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["procinfo_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_procinfo_test",
+        cmdline: "qemu_exit run=wow64_procinfo_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_procinfo_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Where the loader looks for a library (SetDllDirectory's, the
+        // current and PATH's directories), and that it knows a module by
+        // its file, whatever the path (user/dllpath_test, mingw).
+        name: "dllpath_test",
+        cmdline: "qemu_exit run=dllpath_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dllpath_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_dllpath_test",
+        cmdline: "qemu_exit run=wow64_dllpath_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_dllpath_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // BR: a program whose libraries are found through its manifest, in
+        // a private side-by-side assembly, as Chromium's chrome.exe finds
+        // chrome_elf.dll (user/sxs_test, mingw).
+        name: "sxs_test",
+        cmdline: "qemu_exit run=sxs_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sxs_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_sxs_test",
+        cmdline: "qemu_exit run=wow64_sxs_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_sxs_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // OF: the Network List Manager (netprofm.dll) as Windows serves
         // it -- the class object and factory, the interfaces its object
         // answers, the three questions about this machine's network and
@@ -16390,7 +17002,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "handover_k32_test: ready",
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0)",
             "handover: resumed process handover_k32_test.exe",
             "handover_k32_test: slept",
@@ -16407,7 +17019,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit handover=2 run=handover_k32_test.exe args=twice",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0)",
             "handover_k32_test: writer wrote lines:",
             "handover: carrying 1 process(es), 1 thread(s)",
@@ -16547,6 +17159,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A handover while a program holds a desktop of its own
+        // (CreateDesktop, as Chromium's sandbox makes one): its
+        // descriptor and its windows' desktop are the program's, not
+        // carried yet, so the handover refuses and says why; once the
+        // desktop is closed (and gone) the next request hands the
+        // session's desktop over.
+        name: "handover_desk_altdesk",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=altdesk",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover_desk_test: a desktop of its own made",
+            "has a window station or desktop a program made (not carried yet)",
+            "handover_desk_test: not handed over (a desktop of its own)",
+            "handover_desk_test: its desktop closed",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // A handover while remote assistance is under way (ROADMAP RS
         // B5): the helper's frame and the banner are not carried, so the
         // handover refuses and says why (as the updater's wait reason
@@ -16594,8 +17232,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 44 section kinds; with programs)",
-            "handover: carrying 1 process(es), 10 thread(s)",
+             extended state 0xe7, 45 section kinds; with programs)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
              (no WRITER section)",
@@ -16645,14 +17283,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 43 section kinds; with programs)",
+             extended state 0xe7, 44 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 43 section kinds)",
+             extended state 0xe7, 44 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17189,7 +17827,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "firmware: UEFI x86_64",
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: resumed process handover_k32_test.exe",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
@@ -17387,7 +18025,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "sshd_login",
         cmdline: "qemu_exit as=system wait=all cwd=C:/Program%20Files/OpenSSH run=ssh-keygen.exe,sshd.exe args=-A,-ddd%20-e%20-p%207",
         exit_status: XTASK_STOPS,
-        expect: &["xtask: net client: ssh ok"],
+        // The unprivileged process runs as a virtual account, on its own
+        // logon's window station.
+        expect: &["window station Service-0x0-", "xtask: net client: ssh ok"],
     },
     Scenario {
         // PostgreSQL 17.2 (EnterpriseDB's Windows binaries, PREBUILT):
@@ -17928,7 +18568,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // about:blank and prints its DOM: the browser process, its
         // children (renderer, network service) over Mojo, V8.
         name: "chromium_version",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<html><head></head><body></body></html>",
@@ -17939,7 +18579,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // BR stage 1: a local page whose script changes it (so V8 ran),
         // its DOM printed after the script.
         name: "chromium_dump",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "<p id=\"static\">static text</p>",
+            "<p id=\"dynamic\">V8 ran: 42</p>",
+            "chrome.exe finished with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // BR stage 3: chromium_dump with Chromium's sandbox: the browser
+        // (the broker) starts its renderers with restricted tokens, in
+        // jobs, on a desktop of their own, patched before they run.
+        name: "chromium_sandbox",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<p id=\"static\">static text</p>",
@@ -17955,8 +18608,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // through crypt32's chain engine.
         name: "chromium_https",
         cmdline: "qemu_exit start=nginx.exe start_args=-p%20C:/nginx/%20-c%20conf/nginx.conf \
-                  run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20https://127.0.0.1:8443/ \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+                  run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20https://127.0.0.1:8443/ \
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["<h1>Welcome to nginx!</h1>", "chrome.exe finished with status 0x00000000"],
     },
@@ -17967,8 +18620,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // `serve-page` on the host: HOST_PAGE_SCENARIOS); the network
         // service's sockets leave the guest through virtio-net.
         name: "chromium_host",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20http://gala-host.test/ \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20http://gala-host.test/ \
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<h1>hello from the host</h1>",
@@ -17977,16 +18630,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // BR: a site on the internet (XTASK_SITE, else SITE), checked
+        // against the public roots, in Chromium's window. MANUAL and on
+        // galavm only: it needs the host's internet, and nothing ends it
+        // (XTASK_TIMEOUT does, with a state dump), so it judges nothing:
+        // it is to look at, and for its ledger rows.
+        name: "chromium_site",
+        cmdline: "qemu_exit run=chrome.exe args=--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--window-position=0%2C0%20--window-size=1280%2C750%20https://example.com/",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["chrome.exe finished with status 0x00000000"],
+    },
+    Scenario {
         // BR stage 2: Chromium with a window (software rendering) on the
         // desktop: a page with a green background and a magenta box,
         // checked on the screen (SCREEN_SCENARIOS), then closed with
-        // Alt+F4. --disable-direct-composition: a stopgap until GPU
-        // G2/G4; --ipc-connection-timeout=120: a stopgap until guest time
+        // Alt+F4. Sandboxed, drawing as it does without a GPU
+        // (DirectComposition). --ipc-connection-timeout=120: a stopgap until guest time
         // follows the emulated CPU's work (ROADMAP "Known issues and
         // stopgaps").
         name: "chromium_window",
-        cmdline: "qemu_exit run=chrome.exe args=--no-sandbox%20--disable-gpu%20--disable-direct-composition%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--ipc-connection-timeout=120%20--window-position=0%2C0%20--window-size=800%2C600%20file:///C:/gala/window.html \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--ipc-connection-timeout=120%20--window-position=0%2C0%20--window-size=800%2C600%20file:///C:/gala/window.html \
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "gala window painted",
@@ -18005,7 +18669,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // UIAutomationCore) by ControlType and Name, invokes it
         // (window2.html's title) and closes Chromium with WM_CLOSE.
         name: "chromium_uia",
-        cmdline: "qemu_exit run=uia_chromium_test.exe dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=uia_chromium_test.exe dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "uia_chromium_test: link found",
@@ -18023,8 +18687,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // the run ends and `dump=` copies ChromeDriver's log and
         // Chromium's (ChromeDriver does not pass Chromium its stderr).
         name: "chromium_driver",
-        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--verbose%20--log-path=C:\\chromium\\chromedriver.log \
-                  dump=C:/chromium/chromedriver.log,C:/chromium/chrome_driven.log",
+        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--verbose%20--log-path=C:\\gala\\chromedriver.log \
+                  dump=C:/gala/chromedriver.log,C:/gala/chrome_driven.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["xtask: net client: webdriver ok"],
     },
@@ -18037,10 +18701,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // Each session's Chrome logs to its own file (a FATAL in one
         // stays when the next session starts), the first eight dumped.
         name: "chromium_wpt",
-        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--log-path=C:\\chromium\\chromedriver.log \
-                  dump=C:/chromium/chromedriver.log,C:/chromium/chrome_wpt-0.log,C:/chromium/chrome_wpt-1.log,\
-                  C:/chromium/chrome_wpt-2.log,C:/chromium/chrome_wpt-3.log,C:/chromium/chrome_wpt-4.log,\
-                  C:/chromium/chrome_wpt-5.log,C:/chromium/chrome_wpt-6.log,C:/chromium/chrome_wpt-7.log",
+        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--log-path=C:\\gala\\chromedriver.log \
+                  dump=C:/gala/chromedriver.log,C:/gala/chrome_wpt-0.log,C:/gala/chrome_wpt-1.log,\
+                  C:/gala/chrome_wpt-2.log,C:/gala/chrome_wpt-3.log,C:/gala/chrome_wpt-4.log,\
+                  C:/gala/chrome_wpt-5.log,C:/gala/chrome_wpt-6.log,C:/gala/chrome_wpt-7.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["xtask: wpt: summary", "xtask: net client: wpt ok"],
     },
@@ -22861,6 +23525,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("pk_install_machine", "pk_install_test"),
     ("pk_install_inno", "pk_install_test"),
     ("pk_install_inno", "pk_install_inno"),
+    ("pk_install_chromium", "pk_install_test"),
+    ("pk_install_chromium", "pk_install_chromium"),
     ("pk_install_inno32", "pk_install_test"),
     ("pk_install_inno32", "wow64_inno"),
     ("pk_install_inno32", "pk_install_inno32"),
@@ -22947,6 +23613,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_downgrade_refused", "handover_desk"),
     ("handover_desk_screen", "handover_desk"),
     ("handover_desk_assist", "handover_desk"),
+    ("handover_desk_altdesk", "handover_desk"),
     ("handover_desk_console", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
@@ -23008,9 +23675,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("python_mp", "python_mp"),
     ("chromium_version", "chromium"),
     ("chromium_dump", "chromium"),
+    ("chromium_sandbox", "chromium"),
     ("chromium_https", "chromium"),
     ("chromium_host", "chromium"),
     ("chromium_window", "chromium"),
+    ("chromium_site", "chromium"),
     ("chromium_uia", "chromium"),
     ("chromium_uia", "chromium_uia"),
     ("chromium_driver", "chromium"),
@@ -23137,6 +23806,7 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "install_second_disk",
     "install_free_space",
     "install_free_space_esp",
+    "pk_install_chromium",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -23695,13 +24365,7 @@ fn boot_tests(release: bool, filter: Option<&String>) -> Result {
     if selected.is_empty() {
         return Err("no boot test scenario matches the filter".into());
     }
-    // The update scenarios' feeds carry both machines' releases
-    // (`make_update_feeds`, `make_release_image_feeds`): aarch64's build
-    // too, whichever machine the scenario's is.
-    if selected
-        .iter()
-        .any(|s| is_aarch64_scenario(s.name) || UPDATE_SCENARIOS.contains(&scenario_base(s.name)))
-    {
+    if selected.iter().any(|s| needs_aarch64_kernel(s.name)) {
         build_kernel_aarch64(release)?;
     }
     if snapshot::request().is_some() && selected.len() != 1 {
@@ -24234,6 +24898,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_threadpool_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_wintrust_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_setupcab_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_cabinet_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_combase_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_svc_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_msxml_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -24241,6 +24906,15 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_winhttp_cb_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_schannel_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_wininet_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_sxs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_dllpath_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_altdesk_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_job_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_cputime_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_badwindow_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_label_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_otherthread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("otherthread_wow64", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_shlwapi_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install_gui", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -24262,6 +24936,14 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("win32_misc_test", "a child process (its 32-bit wow64_test.exe, IsWow64Process2)"),
     ("conpty_test", "child processes: the console host and the child"),
     ("process_test", "child processes (one NT process per Linux process)"),
+    ("dcomp_test", "child processes (one NT process per Linux process)"),
+    ("dcomp_screen_test", "child processes (one NT process per Linux process)"),
+    ("altdesk_test", "child processes (one NT process per Linux process)"),
+    ("dllpath_test", "child processes (one NT process per Linux process)"),
+    ("otherthread_test", "child processes (one NT process per Linux process)"),
+    ("sxs_test", "child processes (one NT process per Linux process)"),
+    ("job_test", "child processes (one NT process per Linux process)"),
+    ("cputime_test", "child processes (one NT process per Linux process)"),
     ("office_k32_test", "WinExec starts a child process (one NT process per Linux process)"),
     ("pkgview_test", "a child process in the package (one NT process per Linux process)"),
     ("quota_test", "child processes (one NT process per Linux process)"),
@@ -24366,6 +25048,18 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_appcontainer_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("mitigation_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_mitigation_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("startattr_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_startattr_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("stdhandles_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_stdhandles_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("procinfo_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_procinfo_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("thunk_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_ntdll_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("no_i8042", "a machine with no PS/2 controller: gala-um has no I/O ports and no input thread"),
 ];
 
@@ -26277,33 +26971,7 @@ fn run_vm_once(
             let monitor = socket.clone();
             let serial = log.clone();
             client = Some(thread::spawn(move || {
-                missing_client_program(&kind)?;
-                match kind {
-                    NetClient::Echo => net_client(port),
-                    NetClient::Http(page) => http_client(port, page),
-                    NetClient::Nginx => nginx_client(port),
-                    NetClient::Tls => tls_client(port),
-                    NetClient::Contains(parts) => contains_client(port, parts),
-                    NetClient::Outbound => Ok(()),
-                    NetClient::Ssh => ssh_client(port, false),
-                    NetClient::SshPassword => ssh_client(port, true),
-                    NetClient::SshServer => ssh_server_client(port),
-                    NetClient::SshShell => ssh_shell_client(port),
-                    NetClient::Sftp => sftp_client(port),
-                    NetClient::Scp => scp_client(port),
-                    NetClient::SshForward => ssh_forward_client(port),
-                    NetClient::SshInner => ssh_inner_client(port),
-                    NetClient::Psql => psql_client(port),
-                    NetClient::Ftp => ftp_client(port),
-                    NetClient::WebDriver => webdriver_client(port),
-                    NetClient::Wpt => wpt::client(port, &serve_log, &monitor),
-                    NetClient::HandoverNet => handover_net_client(port),
-                    NetClient::Udp => udp_client(port),
-                    NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
-                    NetClient::Rdp => rdp_client_check(port, "check"),
-                    NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
-                    NetClient::Remote(r) => webrtc::client(r, port, &serial, &monitor),
-                }
+                run_net_client(kind, port, &serve_log, &serial, &monitor)
             }));
         }
         // A scenario that ends in the bootloader (R8: Limine refusing a
@@ -26497,35 +27165,9 @@ fn run_vm_once(
         remote_notes(&mut serial);
     }
     if let Some(client) = client {
-        let verdict = client.join().unwrap_or_else(|_| Err("client panicked".into()));
+        let verdict = client.join();
         remote_notes(&mut serial);
-        serial += &match verdict {
-            Ok(()) => format!(
-                "xtask: net client: {} ok\n",
-                match kind {
-                    NetClient::Echo => "echo",
-                    NetClient::Tls => "tls",
-                    NetClient::Ssh | NetClient::SshPassword => "ssh",
-                    NetClient::SshServer => "ssh server",
-                    NetClient::SshShell => "ssh shell",
-                    NetClient::Sftp => "sftp",
-                    NetClient::Scp => "scp",
-                    NetClient::SshForward => "ssh forward",
-                    NetClient::SshInner => "ssh client",
-                    NetClient::Psql => "psql",
-                    NetClient::Ftp => "ftp",
-                    NetClient::HandoverNet => "handover",
-                    NetClient::Udp => "udp",
-                    NetClient::WebDriver => "webdriver",
-                    NetClient::Wpt => "wpt",
-                    NetClient::Kiosk(_) => "kiosk",
-                    NetClient::Rdp | NetClient::RdpDesktop => "rdp",
-                    NetClient::Remote(_) => "remote",
-                    _ => "http",
-                }
-            ),
-            Err(e) => format!("xtask: net client: {e}\n"),
-        };
+        serial += &net_client_verdict(&kind, verdict);
     }
     // The log on disk is where a run's story is read from afterwards
     // (`cargo xtask triage`, CI's artifacts, the next session): write
@@ -27520,6 +28162,69 @@ enum PixelCheck {
     /// the program's to choose and not the desktop's.
     Most(u32, u32, u32, u32, u32, u32),
 }
+
+/// dcomp_screen_test's window at (200, 150), 400 x 300 and blue, with
+/// another process's child at (20, 30) in it whose DirectComposition
+/// picture is 200 x 100: red, its right half see-through. Each key takes
+/// it one state on.
+const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dcomp_screen_test: shown: a picture",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(210, 160, 0x0000ff), // painted, beside it
+                PixelCheck::At(221, 181, 0xff0000),
+                PixelCheck::At(319, 279, 0xff0000),
+                PixelCheck::At(321, 200, 0x80007f), // over the blue
+                PixelCheck::At(419, 279, 0x80007f),
+                PixelCheck::At(421, 200, 0x0000ff),
+                PixelCheck::At(300, 281, 0x0000ff),
+            ],
+        },
+        // A dirty rectangle, over the picture before.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[
+                PixelCheck::At(231, 191, 0x00ff00),
+                PixelCheck::At(269, 229, 0x00ff00),
+                PixelCheck::At(225, 185, 0xff0000),
+                PixelCheck::At(321, 200, 0x80007f),
+            ],
+        },
+        // The window 100 to the right, and painted again under it.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[
+                PixelCheck::At(331, 191, 0x00ff00),
+                PixelCheck::At(325, 185, 0xff0000),
+                PixelCheck::At(421, 200, 0x80007f),
+                PixelCheck::At(310, 160, 0x0000ff),
+            ],
+        },
+        // The child hidden: what is painted there.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x0000ff), PixelCheck::At(421, 200, 0x0000ff)],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x00ff00), PixelCheck::At(421, 200, 0x80007f)],
+        },
+        // The process that showed it has ended.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x0000ff), PixelCheck::At(421, 200, 0x0000ff)],
+        },
+        ScreenStep { after: "", input: &["sendkey a"], pixels: &[] },
+    ],
+};
 
 /// user/lx/wl_input_test's windows on a headless desktop (1280 x 800,
 /// the pointer starting in its middle): the first, 200 x 150 with
@@ -30044,6 +30749,7 @@ const RADV_WSI_SCREEN: ScreenCheck = radv_wsi_screen!(0x000000);
 const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
 
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
+    ("dcomp_screen_test", DCOMP_SCREEN),
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
         // below Chromium's own tab strip and toolbar: the green body, the
@@ -30061,6 +30767,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     pixels: &[
                         PixelCheck::AnyIn(20, 400, 60, 60, 0x2e8b57), // the body
                         PixelCheck::AnyIn(120, 200, 160, 160, 0xff00ff), // the box
+                        // The heading's text: the sandboxed page has a font.
+                        PixelCheck::AnyIn(5, 150, 90, 30, 0xffffff),
                     ],
                 },
                 ScreenStep {
@@ -30087,10 +30795,10 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                 ScreenStep {
                     after: "",
                     // A click in the text field (page (100, 250) -
-                    // (300, 290): 200..400 x 493..533 on the screen after
+                    // (300, 290): 200..400 x 437..482 on the screen after
                     // the drag; the pointer is at (600, 120)): it takes
                     // the focus.
-                    input: &["mouse_move -300 393", "mouse_button 1", "mouse_button 0"],
+                    input: &["mouse_move -300 340", "mouse_button 1", "mouse_button 0"],
                     pixels: &[],
                 },
                 ScreenStep {
@@ -30103,9 +30811,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                 ScreenStep {
                     after: "gala typed gala",
                     // A click on the link block's middle (the pointer is at
-                    // (300, 513); the block spans 500..700 x 343..443 now,
-                    // below the toolbar and the --no-sandbox infobar):
-                    // Chromium follows it.
+                    // (300, 460); the block spans 500..700 x 287..387 now,
+                    // below the toolbar): Chromium follows it.
                     input: &["mouse_move 300 -123", "mouse_button 1", "mouse_button 0"],
                     pixels: &[],
                 },
@@ -31711,9 +32418,8 @@ fn headless_screen(name: &str) -> bool {
 /// from the serial log's last `presenter: test frame for session 1:` line
 /// (the kernel logs it when it makes the frame; ARCHITECTURE
 /// "Presenters (B3a)").
-fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
+fn frame_place(text: &str) -> Result<(u64, usize, usize)> {
     const LINE: &str = "presenter: test frame for session 1: ";
-    let text = fs::read_to_string(log).map_err(|e| format!("reading {log:?}: {e}"))?;
     let rest = text
         .lines()
         .rev()
@@ -31732,7 +32438,9 @@ fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
 /// The guest's Test frame as a PPM at `ppm` (its place from the serial
 /// log, its pixels through the monitor).
 fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Path) -> Result {
-    let (address, w, h) = frame_place(&iso.with_extension("serial.log"))?;
+    let log = iso.with_extension("serial.log");
+    let text = fs::read_to_string(&log).map_err(|e| format!("reading {log:?}: {e}"))?;
+    let (address, w, h) = frame_place(&text)?;
     memsave_ppm(monitor, address, w, h, ppm)
 }
 
@@ -31772,6 +32480,11 @@ fn memsave_ppm(
             "memsave of the {size} bytes at {address:#x} gave no file; the monitor: {said:?}"
         ));
     }
+    write_ppm(&data, w, h, ppm)
+}
+
+/// `w` by `h` 0x00RRGGBB pixels as a PPM at `ppm`.
+fn write_ppm(data: &[u8], w: usize, h: usize, ppm: &Path) -> Result {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     for p in data.chunks_exact(4) {
         out.extend_from_slice(&[p[2], p[1], p[0]]);
@@ -32191,7 +32904,7 @@ const QMP_INPUT_SCENARIOS: &[&str] = &["touch", "usb_tablet"];
 /// is found and set up, nothing connects (`add_card`); `LINK_STEPS` may
 /// take its link down.
 const CARD_SCENARIOS: &[&str] =
-    &["arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
+    &["chromium_site", "arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
 
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {
@@ -32563,6 +33276,7 @@ fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
 /// (`add_host_page_net`).
 const HOST_PAGE_SCENARIOS: &[&str] = &[
     "hostnet",
+    "iobench",
     "chromium_host",
     "chromium_wpt",
     "linux_menu",
@@ -32693,7 +33407,7 @@ fn make_installed_feeds() -> Result {
 /// replaces the last one (another scenario's image may be reading it;
 /// its keys are the same).
 fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) -> Result {
-    let scenario = name.strip_prefix("test-").unwrap_or(name);
+    let scenario = image_scenario(name);
     let out = update_feed_dir(scenario);
     if INSTALLED_UPDATE_SCENARIOS.contains(&scenario) {
         make_installed_feeds()?;
@@ -32750,12 +33464,19 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
     if exe.contains(',') || exe.contains(' ') {
         return Err(format!("xtask's path {exe:?} cannot go in a -netdev option"));
     }
-    // serve-page's standard error is the connection too: it logs each
-    // request to `log`, which the run adds to the serial log.
-    cmd.env("XTASK_SERVE_PAGE_LOG", log);
+    host_page_env(cmd, log)?;
     if log.to_string_lossy().contains("chromium_wpt") {
         return wpt::guestfwd();
     }
+    Ok(format!(",guestfwd=tcp:10.0.2.100:80-cmd:{exe} serve-page"))
+}
+
+/// What `serve-page` is told in its environment (`cmd`'s: its own, or that
+/// of who runs it), in the run whose requests go to `log`.
+fn host_page_env(cmd: &mut Command, log: &Path) -> Result {
+    // serve-page's standard error is the connection too: it logs each
+    // request to `log`, which the run adds to the serial log.
+    cmd.env("XTASK_SERVE_PAGE_LOG", log);
     // linux_menu: the suggested distributions' stand-ins, by file name,
     // held part-way until the screen check has seen the progress
     // (HELD_DOWNLOADS).
@@ -32775,7 +33496,7 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
         let _ = fs::remove_file(&release);
         cmd.env("XTASK_SERVE_HOLD", release);
     }
-    Ok(format!(",guestfwd=tcp:10.0.2.100:80-cmd:{exe} serve-page"))
+    Ok(())
 }
 
 /// `cargo xtask serve-page` (QEMU runs it for each connection to
@@ -32789,6 +33510,12 @@ fn serve_page() -> Result {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     let mut stdin = std::io::stdin().lock();
+    // No request begins with a small letter: user/iobench's commands do.
+    match stdin.read(&mut byte) {
+        Ok(1) if byte[0].is_ascii_lowercase() => return bench_peer(byte[0], &mut stdin),
+        Ok(n) => head.extend(&byte[..n]),
+        Err(_) => {}
+    }
     while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
         match stdin.read(&mut byte) {
             Ok(1) => head.push(byte[0]),
@@ -32869,6 +33596,37 @@ fn serve_page() -> Result {
         HOST_PAGE.len()
     );
     out.write_all(response.as_bytes()).and_then(|()| out.flush()).map_err(|e| e.to_string())
+}
+
+/// The peer of user/iobench on one connection (standard input and output),
+/// told `command` (its module's documentation).
+fn bench_peer(command: u8, from: &mut dyn std::io::Read) -> Result {
+    use std::io::{Read, Write};
+    let error = |e: std::io::Error| format!("iobench's peer: {e}");
+    let mut out = std::io::stdout().lock();
+    let mut buffer = vec![0x5a; 1 << 20];
+    match command {
+        b'e' => loop {
+            match from.read(&mut buffer).map_err(error)? {
+                0 => return Ok(()),
+                n => out.write_all(&buffer[..n]).and_then(|()| out.flush()).map_err(error)?,
+            }
+        },
+        b'd' => {
+            let mut mib = [0; 4];
+            from.read_exact(&mut mib).map_err(error)?;
+            for _ in 0..u32::from_le_bytes(mib) {
+                out.write_all(&buffer).map_err(error)?;
+            }
+            out.flush().map_err(error)
+        }
+        b'u' => {
+            let all =
+                std::io::copy(&mut from.take(u64::MAX), &mut std::io::sink()).map_err(error)?;
+            out.write_all(&all.to_le_bytes()).and_then(|()| out.flush()).map_err(error)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Scenarios with QEMU's PCI test devices (`add_pci_test_devices`; the
@@ -36384,6 +37142,74 @@ fn client_program(kind: &NetClient) -> Option<&'static str> {
 /// as its own exit 127 ("failed to execute process"), and that reads in
 /// the log as a client that failed rather than as a host without the
 /// tool -- after a boot where the guest did its part.
+/// Runs a net scenario's client against host `port` (the guest's listener
+/// is there): `serve_log`, `serial` and `monitor` are the run's, for the
+/// clients that look at them.
+fn run_net_client(
+    kind: NetClient,
+    port: u16,
+    serve_log: &Path,
+    serial: &Path,
+    monitor: &Path,
+) -> Result {
+    missing_client_program(&kind)?;
+    match kind {
+        NetClient::Echo => net_client(port),
+        NetClient::Http(page) => http_client(port, page),
+        NetClient::Nginx => nginx_client(port),
+        NetClient::Tls => tls_client(port),
+        NetClient::Contains(parts) => contains_client(port, parts),
+        NetClient::Outbound => Ok(()),
+        NetClient::Ssh => ssh_client(port, false),
+        NetClient::SshPassword => ssh_client(port, true),
+        NetClient::SshServer => ssh_server_client(port),
+        NetClient::SshShell => ssh_shell_client(port),
+        NetClient::Sftp => sftp_client(port),
+        NetClient::Scp => scp_client(port),
+        NetClient::SshForward => ssh_forward_client(port),
+        NetClient::SshInner => ssh_inner_client(port),
+        NetClient::Psql => psql_client(port),
+        NetClient::Ftp => ftp_client(port),
+        NetClient::WebDriver => webdriver_client(port),
+        NetClient::Wpt => wpt::client(port, serve_log, monitor),
+        NetClient::HandoverNet => handover_net_client(port),
+        NetClient::Udp => udp_client(port),
+        NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
+        NetClient::Rdp => rdp_client_check(port, "check"),
+        NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
+        NetClient::Remote(r) => webrtc::client(r, port, serial, monitor),
+    }
+}
+
+/// What the serial log says of a client's end.
+fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String {
+    let name = match kind {
+        NetClient::Echo => "echo",
+        NetClient::Tls => "tls",
+        NetClient::Ssh | NetClient::SshPassword => "ssh",
+        NetClient::SshServer => "ssh server",
+        NetClient::SshShell => "ssh shell",
+        NetClient::Sftp => "sftp",
+        NetClient::Scp => "scp",
+        NetClient::SshForward => "ssh forward",
+        NetClient::SshInner => "ssh client",
+        NetClient::Psql => "psql",
+        NetClient::Ftp => "ftp",
+        NetClient::HandoverNet => "handover",
+        NetClient::Udp => "udp",
+        NetClient::WebDriver => "webdriver",
+        NetClient::Wpt => "wpt",
+        NetClient::Kiosk(_) => "kiosk",
+        NetClient::Rdp | NetClient::RdpDesktop => "rdp",
+        NetClient::Remote(_) => "remote",
+        _ => "http",
+    };
+    match ended.unwrap_or_else(|_| Err("client panicked".into())) {
+        Ok(()) => format!("xtask: net client: {name} ok\n"),
+        Err(e) => format!("xtask: net client: {e}\n"),
+    }
+}
+
 fn missing_client_program(kind: &NetClient) -> Result {
     let Some(program) = client_program(kind) else { return Ok(()) };
     if on_path(program) {
@@ -36527,7 +37353,7 @@ fn webdriver_session(port: u16) -> Result {
     // (a CPU-bound UI thread: image page faults and relocation, lockdep in
     // the test kernel, Chrome's own code), 40-70 s after launch under TCG
     // with the gate's load. Removed once Chrome starts within 60 s there.
-    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\chromium\\chrome.exe","args":["--headless","--no-sandbox","--disable-gpu","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\chromium\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
+    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\Program Files\\Chromium\\Application\\chrome.exe","args":["--headless","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\gala\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
     let (status, body) = webdriver(port, "POST", "/session", capabilities, 600)?;
     let Some(id) = json_string(&body, "sessionId").filter(|_| status == 200) else {
         return Err(format!("POST /session: {status} {body}"));
@@ -39463,12 +40289,21 @@ fn is_test_dll(file: &str) -> bool {
 /// dwrite reads from the file system, because DirectWrite hands a program
 /// the file and its path (`IDWriteFontFile::GetReferenceKey`,
 /// `GetFilePathW`) and an embedded copy would make those a lie. An image
-/// without them leaves DirectWrite with no font at all.
-const FONT_FILES: [&str; 4] = [
+/// without them leaves DirectWrite with no font at all. Noto's fonts are
+/// for the scripts Selawik has not got.
+const FONT_FILES: [&str; 12] = [
     "fonts/selawik/selawksl.ttf",
     "fonts/selawik/selawk.ttf",
     "fonts/selawik/selawksb.ttf",
     "fonts/selawik/selawkb.ttf",
+    "fonts/noto/NotoSans-Regular.ttf",
+    "fonts/noto/NotoSans-Bold.ttf",
+    "fonts/noto/NotoSansArabic-Regular.ttf",
+    "fonts/noto/NotoSansArabic-Bold.ttf",
+    "fonts/noto/NotoSansHebrew-Regular.ttf",
+    "fonts/noto/NotoSansHebrew-Bold.ttf",
+    "fonts/noto/NotoSansThai-Regular.ttf",
+    "fonts/noto/NotoSansThai-Bold.ttf",
 ];
 
 fn system_modules() -> Vec<(&'static str, &'static str)> {
@@ -39766,10 +40601,16 @@ mod release_tree_tests {
         // copies), so a full image ships them: without them a program that
         // lays its text out with dwrite has no font at all, which is what
         // Word's error 47 was.
-        for font in ["selawksl.ttf", "selawk.ttf", "selawksb.ttf", "selawkb.ttf"] {
-            let path = format!("fonts/selawik/{font}");
-            assert!(m.iter().any(|&(f, d)| f == path && d == "Windows/Fonts"), "{font}");
+        for font in FONT_FILES {
+            assert!(m.contains(&(font, "Windows/Fonts")), "{font}");
         }
+        // Every font dwrite has a row for, or the family is missing there.
+        let own = include_str!("../../user/dwrite/src/font.rs");
+        for font in FONT_FILES {
+            let name = font.rsplit('/').next().unwrap_or(font);
+            assert!(own.contains(&format!("own(\"{name}\"")), "{name}");
+        }
+        assert_eq!(own.matches("    own(\"").count(), FONT_FILES.len());
         for (file, _) in &m {
             assert!(!is_test_dll(file) && !file.ends_with(".exe"), "{file}");
             assert!(!USER_PROGRAMS.iter().any(|p| file.starts_with(p)), "{file}");

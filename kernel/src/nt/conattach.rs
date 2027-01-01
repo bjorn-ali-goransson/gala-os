@@ -293,8 +293,11 @@ fn swap_in(p: &KArc<Process>, s: &KArc<Session>, made_for: u64) -> Result<usize,
         }
         for (which, &h) in std.iter().enumerate() {
             let object = if which == 0 { input.clone() } else { output.clone() };
-            let entry =
-                HandleEntry { object: object.clone(), access: object.mapping().all, attributes: 0 };
+            let entry = HandleEntry {
+                object: object.clone(),
+                access: object.mapping().all,
+                attributes: super::object::OBJ_INHERIT,
+            };
             // Standard output and error are often one handle.
             if h != 0 && swapped.iter().any(|s| s.handle == h) {
                 continue;

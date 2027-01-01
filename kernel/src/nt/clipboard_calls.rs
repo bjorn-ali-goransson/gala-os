@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use super::super::clipboard::{
     self, Clipboard, KIND_DELAYED, KIND_HANDLE, KIND_MEMORY, MAX_FORMATS, WM_DESTROYCLIPBOARD,
 };
+use super::super::job;
 use super::super::object::ObjectRef;
 use super::super::status::NtStatus;
 use super::super::thread;
@@ -135,7 +136,9 @@ pub(super) fn gala_clipboard_empty(call: &mut Call<'_>) -> NtStatus {
 }
 
 /// GalaClipboardSet(Format, Kind, *Data, Length, *Serial):
-/// SetClipboardData. Kind 0: `Length` bytes at `Data` (an HGLOBAL's),
+/// SetClipboardData (STATUS_ACCESS_DENIED first of all where a job's
+/// interface limits forbid it, as GalaClipboardGet does). Kind 0: `Length`
+/// bytes at `Data` (an HGLOBAL's),
 /// copied into the kernel and charged to the caller's paged pool quota
 /// (STATUS_QUOTA_EXCEEDED over it); 1: a handle value (8 bytes at `Data`),
 /// valid in the caller only; 2: delayed rendering (no data). The new
@@ -144,6 +147,9 @@ pub(super) fn gala_clipboard_empty(call: &mut Call<'_>) -> NtStatus {
 pub(super) fn gala_clipboard_set(call: &mut Call<'_>) -> NtStatus {
     let (format, kind) = (tri!(call.arg(0)) as u32, tri!(call.arg(1)) as u32);
     let (ptr, length, out) = (tri!(call.arg(2)), tri!(call.arg(3)) as usize, tri!(call.arg(4)));
+    if job::forbids(&call.process, job::UI_WRITE_CLIPBOARD, "putting data on the clipboard") {
+        return NtStatus::ACCESS_DENIED;
+    }
     let station = tri!(call.clipboard_station());
     let Some(clip) = clip_of(&station) else { return NtStatus::OBJECT_TYPE_MISMATCH };
     // Checked before anything is copied: a caller without the clipboard
@@ -200,6 +206,9 @@ pub(super) fn gala_clipboard_set(call: &mut Call<'_>) -> NtStatus {
 pub(super) fn gala_clipboard_get(call: &mut Call<'_>) -> NtStatus {
     let format = tri!(call.arg(0)) as u32;
     let (buffer, length, info) = (tri!(call.arg(1)), tri!(call.arg(2)) as usize, tri!(call.arg(3)));
+    if job::forbids(&call.process, job::UI_READ_CLIPBOARD, "the clipboard's data") {
+        return NtStatus::ACCESS_DENIED;
+    }
     let station = tri!(call.clipboard_station());
     let Some(clip) = clip_of(&station) else { return NtStatus::OBJECT_TYPE_MISMATCH };
     let got = tri!(clip.get(call.pid(), tid(), format));

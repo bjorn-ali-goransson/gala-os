@@ -76,7 +76,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Handover of everything else",
         status: "planned",
-        what: "Open registry keys, the clipboard, remote assistance under way, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
+        what: "Open registry keys, the clipboard, remote assistance under way, a sandbox's own desktop, composition layers, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
       },
       {
         name: "Signed system images",
@@ -335,6 +335,12 @@ export const componentGroups: ComponentGroup[] = [
         path: "user/rdpsrv",
         status: "building",
         what: "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.",
+      },
+      {
+        name: "Sharing with a browser",
+        path: "galavm",
+        status: "works",
+        what: "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told.",
       },
       {
         name: "Remote sessions from a browser",
@@ -623,7 +629,7 @@ export const liveCapabilities: Capability[] = [
     status: "works",
     what: "The running kernel hands the machine to a new kernel image, without the firmware or the bootloader, and the programs carry on: their memory stays where it is, threads blocked in waits and I/O are reissued, and open TCP and UDP connections survive.",
     how: "Every thread is stopped at a quiescent point and the kernel's state is written as a versioned record. The new kernel can be a newer build with a different state format; what it cannot carry yet makes the handover refuse with the reason, never half-happen.",
-    proof: ["handover_k32", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "update_desktop"],
+    proof: ["handover_k32", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "handover_desk_altdesk", "update_desktop"],
   },
   {
     id: "snapshot",

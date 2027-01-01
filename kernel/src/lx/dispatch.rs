@@ -106,6 +106,12 @@ pub fn return_regs(f: &SyscallFrame) -> UserRegs {
 }
 
 fn dispatch(frame: &mut SyscallFrame) {
+    platform::enter_kernel();
+    serve(frame);
+    platform::leave_kernel();
+}
+
+fn serve(frame: &mut SyscallFrame) {
     let number = frame.number();
     let Some(me) = thread::current() else {
         panic!("linux syscall {number} from a thread without a process");

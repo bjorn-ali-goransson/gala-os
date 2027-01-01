@@ -74,6 +74,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
 micro/                  gala micro: a kernel of its own for a microcontroller (docs/GALA_MICRO.md) [unsafe allowed in src/board]
+galavm/                 gala's own virtual machine program (KVM, Windows Hypervisor Platform)
 kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
 kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
 kernel/x64thumb/        x86-64 to Thumb-2 translation for gala micro ("gala micro's translator")
@@ -514,8 +515,9 @@ faults, its exit).
 
 ROADMAP HV. `galavm/` is a host program that boots gala's kernel in a
 virtual machine of its own: on KVM on Linux and on Windows Hypervisor
-Platform on Windows (`galavm.exe`; `gala.exe` later). It is the bootloader and the machine at
-once:
+Platform (WHP) on Windows (`galavm.exe`; `gala.exe` later). It is the
+bootloader and the machine at once (its options are listed at the top of
+`main.rs`):
 
 - **The image**: an image tree as `make_iso` stages it: a scenario's
   (`Output::ScenarioTree`, its ISO's files, test programs included) or a
@@ -525,7 +527,15 @@ once:
   `module_string`); with `hash_mismatch_panic: yes` every file's
   BLAKE2B (`blake2b.rs`, RFC 7693) must match the `#<digest>` after its
   path, or galavm refuses to boot, as Limine refuses: the chain of
-  trust (R8) starts at galavm as it does at Limine.
+  trust (R8) starts at galavm as it does at Limine. `--append <options>`
+  adds options at the end of the `cmdline`.
+- **Loading** (`boot::load`, `config::Source`): the files' sizes say
+  where each module goes in guest RAM, on pages of its own. So
+  `read_modules` reads them straight to their places, several at a time,
+  with at most a thread for each of the host's processors, the largest
+  file first. A file is read 256 KiB at a time (`PIECE`) and each piece
+  digested while it is in the processor's cache, because the digests are
+  what takes the time.
 - **The handoff** (`boot.rs`): the Limine protocol's x86-64 entry state
   at base revision 6, built into guest RAM. The kernel's PT_LOAD
   segments at their virtual addresses from a 2 MiB-aligned physical
@@ -535,67 +545,288 @@ once:
   0xffff_8000_0000_0000 over all physical memory to the top of RAM (at
   least 4 GiB, so the hole's devices are in it), 2 MiB pages, not
   executable; Limine's GDT (64-bit code 0x28, data 0x30); a 64 KiB stack
-  whose return address is 0; interrupts off. galavm finds the base
-  revision tag and each request by their magic numbers (8-byte aligned,
-  as the protocol says) and answers bootloader info, firmware type
-  (BIOS), command line, HHDM, memory map, executable address and file,
-  modules, date at boot, MP (the BSP alone), RSDP and, on a machine
-  with a screen, the framebuffer (without one it goes unanswered);
-  SMBIOS and the EFI system table and memory map (it is no UEFI
-  firmware) go unanswered (named in galavm's log). Every pointer in a
-  response is an HHDM address.
+  for each processor, whose return address is 0; interrupts off. galavm
+  finds the base revision tag and each request by their magic numbers
+  (8-byte aligned, as the protocol says) and answers bootloader info,
+  firmware type (BIOS), command line, HHDM, memory map, executable
+  address and file, modules, date at boot, MP (every processor of
+  `--cpus`), RSDP and, on a machine with a screen, the framebuffer
+  (without one it goes unanswered), and SMBIOS (`smbios.rs`: BIOS,
+  system, the memory array and its one device of all the memory, at
+  0xf0000, reserved but mapped); the EFI system table and memory map (it
+  is no UEFI firmware) go unanswered (galavm's log has their ids). Every
+  pointer in a response is an HHDM address.
 - **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
   starts its APs from is there), the legacy area reserved, galavm's
-  pages (tables, GDT, stack, responses) bootloader-reclaimable, the ACPI
-  tables ACPI-reclaimable, the kernel and modules
-  executable-and-modules, the rest usable; RAM over 3 GiB continues at
-  4 GiB (`memory.rs`).
+  pages (tables, GDT, stacks, responses) bootloader-reclaimable, the
+  ACPI tables ACPI-reclaimable, the kernel's image
+  executable-and-modules, its file and the modules
+  bootloader-reclaimable (as Limine has files whose hashes it checks: the
+  kernel keeps what it uses and takes the rest back), the rest usable; RAM (`--memory <MiB>`, 2048
+  if not given) over 3 GiB continues at 4 GiB (`memory.rs`). The hole
+  between has the devices: the screen at 3 GiB, the PCI devices'
+  registers from 0xe000_0000, the local APICs at 0xfee0_0000. Invariant:
+  once the machine runs, nothing in galavm borrows guest RAM, because
+  the guest's processors write it meanwhile: `Ram` copies it out and in,
+  and an aligned word (a page table's entry, `goto_address`) is one
+  atomic load (`read_u64`).
 - **ACPI** (`acpi.rs`): an RSDP (revision 2), an XSDT, a MADT with one
   local APIC per processor and a FADT whose PM timer is port 0x608, 32
   bits. No DSDT: the kernel loads no AML there (`acpi: no DSDT or SSDT:
-  no AML`; "ACPI in the kernel"). Host tests parse them with the
-  kernel's own `boot::acpi`.
-- **The ports** (`devices.rs`): COM1 (the kernel's log, to galavm's
-  standard output; the line status always ready), QEMU's isa-debug-exit
-  (0xf4: galavm exits with `(code << 1) | 1`, as QEMU, so a scenario is
-  judged the same way on both), the debug console (0xe9, the event
-  stream, to a file with `--events`), the boot phase port (0x403,
-  OBSERVABILITY "Early boot", to a file with `--phases`), the PM timer (the host's
-  monotonic clock at 3.579545 MHz), the CMOS clock (UTC, BCD), PCI
-  configuration (no devices). Every other port reads all ones, as an
-  empty bus does (on a machine without a screen the i8042 too, which
-  then reads as absent), and its first access
-  is logged (`galavm: port 0x..: a read of N byte(s) to a port galavm
-  does not model`), and so is any MMIO access outside RAM.
-- **The backends**: `kvm.rs` (rust-vmm's `kvm-ioctls`) makes the VM, its
-  in-kernel interrupt controller (each processor's local APIC: the
-  kernel's timer and IPIs; HLT stays in KVM), the RAM slots and the
-  BSP in the entry state, then runs it: port I/O to `devices`, a triple
-  fault, a failed entry or an exit it does not handle ends galavm with
-  the processor's registers on its log. gala's drivers poll, so no
-  I/O APIC or PIC is modelled. `whp.rs` (Windows, ROADMAP HV step 2)
-  does the same on the Windows Hypervisor Platform: `WinHvPlatform.dll`
-  is loaded from System32 at run time (an import would keep galavm.exe
-  from starting where the feature is off; this way it names the
-  feature), the partition gets one processor and x2APIC emulation, RAM
-  is mapped read/write/execute and the BSP set to the entry state
-  through `WHvSetVirtualProcessorRegisters` (segment attributes from
-  `whpbits.rs`). WHP leaves the port instruction to the program:
-  `portio.rs` performs it (IN/OUT on RAX, INS/OUTS through the guest's
-  page tables, REP on RCX, DF backwards, an exit port stopping a
-  string where it is) and galavm moves RIP past it by the exit's
-  instruction length. Invariant: only the registers the instruction
-  writes are written back (`portio::written`), and a string
-  instruction's RCX, RSI and RDI are read from the processor: the exit
-  reports them as 0 for a plain IN or OUT. A HLT exit with interrupts on runs the processor
-  again (the hypervisor's APIC wakes it); with them off, or an access
-  outside RAM (no MMIO emulation yet), a triple fault or an exit it
-  does not handle, galavm ends with the registers.
+  no AML`; "ACPI in the kernel"). No MCFG either: PCI configuration goes
+  through the ports. Host tests parse them with the kernel's own
+  `boot::acpi`.
+- **The ports** (`devices.rs`): COM1 (0x3f8, the kernel's log, to
+  galavm's standard output), QEMU's isa-debug-exit (0xf4: galavm exits
+  with `(code << 1) | 1`, as QEMU, so a scenario is judged the same way
+  on both), the debug console (0xe9, the event stream, to a file with
+  `--events`), the boot phase port (0x403, OBSERVABILITY "Early boot",
+  to a file with `--phases`), the PM timer (the host's monotonic clock
+  at 3.579545 MHz), the CMOS clock (UTC, BCD), POST codes (0x80,
+  ignored), the i8042 on a machine with a screen ("Input" below; its
+  reset command ends the machine with status 0) and PCI configuration
+  (0xcf8, 0xcfc; all ones on a machine without a PCI device). Every
+  other port reads all ones, as an empty bus does (without a screen the
+  i8042 too, which then reads as absent), and its first read and its
+  first write are logged (`galavm: port 0x..: a read of N byte(s) to a
+  port galavm does not model`).
+  - **The UART** at COM1 is a 16750 (Texas Instruments' TL16C750 data
+    sheet) that only sends: its transmitter is always empty, and nothing
+    comes in. A driver that turns on the 64-byte FIFO, with the divisor
+    latch open, gets it; to any other it is a 16550. The kernel's does
+    (`arch::x86_64::serial`): up to 64 bytes of its log go out in one
+    `rep outsb`, which is one exit, and it reads the line status once
+    for every 64.
+  - **Standard output** (`output.rs`): the kernel's log and galavm's own
+    `galavm:` lines go into one row, which a thread writes out: the
+    guest's processor stands still while its port access is served, and
+    a console window is slow to write to. Once 1 MiB waits (`LIMIT`),
+    whoever adds to the row waits too. galavm empties the row before it
+    exits; one that is killed loses what was in it.
+- **The backends**: each maps the RAM, the devices' registers and the
+  screen into the guest, makes the processors and serves what they leave
+  the guest for. A triple fault, a failed entry or an exit it does not
+  handle ends the machine, with the processor's registers in galavm's
+  log.
+  - **KVM** (`kvm.rs`, rust-vmm's `kvm-ioctls`): KVM's in-kernel
+    interrupt controller has the local APICs (the kernel's timer and
+    IPIs), and HLT stays in KVM. A port access or a write to a device
+    comes out as an address and bytes. CPUID is what KVM supports; leaf
+    1 says how many processors there are and which this is, leaves 0xB
+    and 0x1F that each is a core with one thread, all in one package. An
+    access where there is neither RAM nor a device reads all ones or is
+    ignored, and is logged each time.
+  - **WHP** (`whp.rs`, ROADMAP HV step 2): `WinHvPlatform.dll` is loaded
+    from System32 at run time (an import would keep galavm.exe from
+    starting where the feature is off; this way it names the feature, as
+    `galavm --probe` does). The hypervisor emulates the local APICs, in
+    x2APIC mode. A HLT exit with interrupts on runs the processor again
+    (the hypervisor's APIC wakes it). With them off (a panic's halt) the
+    processor rests 10 ms before it is run again, and when every
+    processor that has started is halted like that, the machine ends
+    (`halted with interrupts off`). An access where there is neither RAM
+    nor a device ends it as well. Invariant: a register's value lies on
+    16 bytes (`Aligned`), as Microsoft's header has it and windows-sys's
+    declaration does not: the DLL copies it with aligned moves.
+  - **Port instructions on WHP** (`portio.rs`): WHP leaves the
+    instruction to the program. `portio::emulate` performs it (IN/OUT on
+    RAX, INS/OUTS through the guest's page tables, REP on RCX, DF
+    backwards, an exit port stopping a string where it is; a `rep outsb`
+    to the serial port, the debug console or the phase port a page at a
+    time) and galavm moves RIP past it by the exit's instruction length.
+    Invariant: only the registers the instruction writes are written
+    back (`portio::written`), and a string instruction's RCX, RSI and
+    RDI are read from the processor: the exit reports them as 0 for a
+    plain IN or OUT.
+  - **CPUID on WHP** (`whpbits::cpuid`): Windows does not tell a guest
+    that there is a hypervisor, which one, or the rates of its clocks.
+    So three leaves exit to galavm (`CPUID_LEAVES`): 1, with the bit
+    that there is one; 0x40000000, with the name `galavmgalavm`, by
+    which the kernel knows that the boot phase port is there
+    (`arch::bootphase`); and 0x40000010, with the rates of the TSC and
+    the APIC timer in kHz, as VMware and QEMU on KVM give them, which
+    the kernel then need only check (`clockcal::confirms`).
+  - **Memory ahead of the guest on WHP** (`Filler`): a page that the
+    guest is the first to touch costs an exit to Windows, which finds,
+    clears and maps it. So a thread gives the partition all of its RAM
+    (`WHvAdviseGpaRange`, 64 MiB at a time) while the guest already
+    boots, and the host has given up the whole of `--memory` soon after
+    the start. If Windows refuses a step, the rest comes page by page.
+    The end of a run says how much was given and in what time; the pages
+    that the guest touched first are among its nested page faults ("What
+    a run says"). On KVM every page comes when it is touched.
+- **Processors** (`processors.rs`; `--cpus <n>`, at most 64, the
+  kernel's `MAX_CPUS`): each runs on a host thread of its own, and its
+  number is its APIC id.
+  - **How many**: without the option half of the host's, so that the
+    host stays usable and a processor that holds one of the kernel's
+    locks keeps running; 8 at most, since more make even a browser's
+    start slower.
+  - **Starting**: the first enters the kernel at once. The others are
+    parked as Limine parks them: each one's thread looks at the
+    `goto_address` of its structure in the MP response, with waits of 10
+    ms at most, until the kernel has written where to go. Only then does
+    it enter the guest, there, on a stack of its own and with RDI at the
+    structure. Invariants: all are made before the first runs, since an
+    IPI to one that is not there is lost; and each enters runnable, not
+    waiting for the startup IPI that a PC's begin with
+    (`KVM_MP_STATE_RUNNABLE`, `WHvRegisterInternalActivityState`).
+  - **The ports** are one processor's at a time (`Shared::ports`, a
+    lock): those that log or send events at the same time wait for each
+    other.
+  - **The end** (`Shared::end`): the first to end the machine says how
+    it ended, and with several processors a failure names its own. The
+    others are made to leave the guest (KVM: a signal to the thread;
+    WHP: `WHvCancelRunVirtualProcessor`), every millisecond until their
+    threads have returned, since that does nothing to one just about to
+    enter.
+- **The PCI bus** (`pci.rs`): a machine with a disk or a network card
+  has bus 0, reached through configuration mechanism #1: the host bridge
+  is its device 0, then come the disks in the order of the options, the
+  card last. A device has one 32-bit memory BAR, placed as a PC's
+  firmware would, which stays there (a guest that moves it is logged),
+  and no interrupt, neither a pin nor MSI; the MADT names no I/O APIC.
+  Without either the kernel's drivers poll ("MsiError").
+- **A device's registers** (`mmio.rs`): host memory mapped read-only
+  into the guest (`KVM_MEM_READONLY`, `WHvMapGpaRangeFlagRead`), so a
+  driver that polls reads them without an exit. A write comes out, and
+  the device then changes what is read. KVM hands over the bytes
+  written. WHP gives the address and the instruction's bytes (or none:
+  they are then read at RIP through the guest's page tables), and
+  `mmio::store` decodes a MOV of a register or an immediate (88, 89, C6,
+  C7 and their prefixes), which is what a volatile write is compiled to.
+  Any other instruction that writes there ends the machine.
+- **Virtio devices** (`virtio.rs`): the modern PCI interface alone
+  (virtio 1.2), which the kernel's `arch::virtio` drives: the registers
+  a driver starts a device with, and split queues of up to 256 entries.
+  What the device is, a disk or a network card, is its `Backend`. A
+  thread of the device's serves its queues, so the processor that asked
+  goes on at once; after the last request the thread looks for another
+  for 50 us (`LINGER`) before it sleeps. Meanwhile the used ring says
+  that no notification is needed, but gala's drivers do not read that:
+  each of their notifications is an exit. A driver that accepts features
+  that were not offered, or not VIRTIO_F_VERSION_1, is refused and
+  logged. Invariant: once `Backend::stop` has returned (the driver reset
+  the device, or the machine ended), nothing of the device touches guest
+  memory.
+- **Disks** (`disk.rs`; `--disk <file>`, once for each): virtio-blk, the
+  sectors a file of the host's byte for byte, so whatever reads a raw
+  image reads it. A file that is not there is made, of 64 GiB or
+  `--disk-size <GiB>`, and takes only the room that is written; one that
+  is there keeps its size. One machine at a time has a disk that it can
+  write (the file is opened unshared on Windows, locked on Linux); where
+  galavm may not write the file, the disk is read-only. A write is
+  answered once the host's file system has it, a flush once it is on the
+  host's disk (`File::sync_data`): what was answered survives the end of
+  the guest and of galavm, and what was flushed also a crash of the
+  host. The file's failures are I/O errors to the guest, and the
+  first 8 are logged. `--append persist` keeps C: on it ("Disk").
+- **The network** (`net/`; `--net internet|lan`): a virtio-net card on a
+  network of its own, and the router that joins that to the host's
+  (`net/nat.rs`). The router is a part of galavm: it needs no driver and
+  no rights on the host, whose own sockets carry what the guest sends.
+  Card and router are one thread, woken by those that wait at the
+  sockets. The router stays when the card is reset (a driver that starts
+  it again, a kernel handover), and the connections with it.
+  - **Addresses**: those of QEMU's user network, 10.0.2.0/24: the router
+    at .2, DNS at .3, the guest at .15, which the kernel takes by
+    itself, or from DHCP with `net=dhcp`. DHCP has that one address to
+    give, for a day, and refuses a request for another.
+    `--net-network <a.b.c.0>` is another /24, which the kernel learns of
+    only by DHCP. ARP is answered for the router, DNS and the addresses
+    of `--net-map`, a ping for the first two.
+  - **What the guest reaches**: with `internet` public addresses alone
+    (`public`, after RFC 6890's list of special-purpose ones), because
+    whoever uses the guest's desktop need not be who the host belongs
+    to. A host that has a public address itself is reachable at it.
+    With `lan` also the networks around the host, and the host's own
+    services (its 127.0.0.1) at the router's address. Loopback,
+    multicast and broadcast addresses and the rest of the guest's own
+    network lead nowhere. `--net-map <address>:<port>=<address>:<port>`
+    makes an address and port of the guest's network (the first) stand
+    for one that the host can reach (the second), whatever the reach.
+  - **TCP**: the guest's connection ends at galavm, where `smoltcp`
+    answers for every address, and goes on as one of the host's, which
+    is made first: the guest's SYN waits (`Side::Connecting`) until the
+    host is connected, and only then is it answered. A connection that
+    the host cannot make is refused, as is one that the reach does not
+    allow; one that nobody answers within 21 s (`CONNECT`) stays
+    unanswered. Each way has buffers of 256 KiB (`TO_HOST`, `TO_GUEST`);
+    when they are full, the side that is ahead waits. Each side ends on
+    its own, a connection that breaks is reset, and a guest that
+    acknowledges nothing for 120 s is taken to be gone.
+  - **UDP**: a port of the guest's has one socket of the host's, whoever
+    it writes to, and only those it wrote to can answer. The socket goes
+    when nothing came or went for 120 s. Datagrams to multicast
+    addresses and to any that ends in .255 (taken for a broadcast) go
+    nowhere, without a line in the log. An answer is dropped if it is
+    over 1472 bytes, more than a frame holds, or if over 1024 frames
+    wait for the guest.
+  - **DNS**: queries to .3 go to the host's own servers with either
+    reach: resolv.conf's on Linux, on Windows those of the adapters that
+    are up, the lowest metric first (`net/servers.rs`), looked up again
+    when 5 s old. A query that comes again from the same port goes to
+    the next server. An answer is waited for 10 s (`DNS_IDLE`).
+  - **From outside**: `--net-forward <address>:<port>=<port>` sends the
+    connections and datagrams that come to an address of the host's to a
+    port of the guest's, which sees them come from the router. Port 0
+    takes one that is free, which the log names. An address that cannot
+    be listened at is logged, and the machine runs without it.
+  - **Observability**: `galavm: net:` lines: the host's DNS servers,
+    what the guest may not reach and the connections that failed, with
+    the reason (the first 20 of each), and the counts at the end.
+  - **Limits**: no IPv6 for the guest; of IP only TCP, UDP and pings of
+    the router and DNS; fragments are not put together.
+- **Events and samples**: `--events <file>` keeps the kernel's event
+  stream (port 0xe9; the kernel's `events=` option says of what),
+  unbuffered, so the file has the guest's last word when galavm is
+  killed. With it, `--samples <n>` adds a profiler's samples
+  (`samples.rs`): n times a second every processor is made to leave the
+  guest, and where it was becomes a `sample` event as the kernel's own
+  are (OBSERVABILITY "Event stream"), with up to 16 return addresses in
+  the kernel, for `cargo xtask profile`. That sees code that runs with
+  interrupts off, also on a machine of one processor, where the kernel's
+  sampler has no other to send it an NMI, and the guest does none of the
+  writing. galavm's lines go between two of the guest's, on the guest's
+  clock, whose zero the first event tells (`events.rs`). Invariant: this
+  relies on the kernel's frame pointers and on where the per-processor
+  block has the running thread (`samples::CLIENT`; the kernel asserts
+  that `arch::percpu`'s `CLIENT_OFFSET` is the same).
+- **What a run says** (`galavm:` lines): first where the kernel is, how
+  many modules there are, how long loading took and which requests were
+  answered, then the id of each that was not. At the end, what the
+  machine did:
+  - On WHP a line for each processor that ran and did not fail: `galavm:
+    WHP: processor N: ran X ms, Y ms of it the hypervisor's: <count>
+    <kind> in <time> us, ...; E exits served here in F ms, H of them
+    halts`. The kinds (port I/O, CPUID, halts, page invalidations,
+    nested page faults, ...) are Windows' own count of what it
+    intercepted (`WHvGetVirtualProcessorCounters`), the longest first;
+    the exits served are those that came to galavm. Then, if the
+    memory's thread is done, how much it gave, in what time, and why not
+    all if Windows refused. On KVM there are no such lines.
+  - A line for each disk that the guest used: reads, writes and flushes
+    with their time, failures, how often its thread was woken. One for
+    the network card: frames, connections, datagram ports, bytes, what
+    was not let through or dropped. Both also come when the driver
+    resets the device.
+  - After a failure `galavm: error: <reason>`, on standard error too,
+    and exit status 2.
 - **Tests**: host tests (a synthetic kernel's requests answered, the
   memory map, the page tables walked in software, gala's real kernel's
-  request block when it has been built, the ports, BLAKE2B's vectors);
+  request block when it has been built, the ports, BLAKE2B's vectors,
+  how processors park, fail and end, the stores `mmio` decodes, a
+  driver's side of PCI and the virtio queues, a disk's file, the router
+  against a guest's network stack that loses frames);
   `cargo xtask galavm-test <scenarios>` boots scenarios on KVM and
-  judges them as boot-test does (CI's Linux job).
+  judges them as boot-test does (CI's Linux job runs some). Each has the
+  processors, the memory, the disks and the network that it has under
+  QEMU: a disk scenario its earlier boots and the look at its disks
+  afterwards, a network scenario the client that connects to it and the
+  pages that the host serves. `galavm-test --list` names the scenarios
+  it takes, and why not the others (`not_yet`). `whp.rs` has no
+  automated test: CI's Windows job builds and lints it, but its runner
+  has no hypervisor.
 - **The screen** (`screen.rs`; `--screen <width>x<height>`): 32-bit
   pixels in host memory of their own, mapped at 3 GiB, the start of the
   device hole (framebuffer in the memory map; the direct map covers it),
@@ -612,22 +843,31 @@ once:
 - **The window** (`window.rs`, Windows, `--window`): a thread that
   paints the rectangles that changed, at most 60 times a second; closing
   it ends the machine (status 0) and logs how many looks it took in how
-  many seconds, how many found changes, and the pixels painted.
+  many seconds, how many found changes, and the pixels painted. The
+  program ends there: what the machine did ("What a run says") is not
+  printed, and a disk's request under way is cut off.
   Invariant (`screen::Pace`, the window's and RDP's): a wait between
   looks is `thread::sleep`, 4 ms, or the rest of a picture's 1/60 s. A
   wait with a timeout and a window's timer end on Windows' 15.6 ms clock
   tick (31 pictures a second), and timer and paint messages come only
   when no input is left, so the looks are posted and painted at once.
-- **The monitor** (`monitor.rs`, `--monitor`): `screendump <file>` and
+- **The monitor** (`monitor.rs`, `--monitor`): `nmi` (an NMI to every
+  processor, sent by each processor's own thread once it has left the
+  guest: the kernel's state dump, which `galavm-test` asks for when a
+  scenario's time has passed), `screendump <file>` and
   `changes` on standard input, a line back on standard error. Its
   picture is a viewer's, kept as the window's is, so a screen check
-  tests the change tracking as well as the pixels. `sendkey`,
+  tests the change tracking as well as the pixels. `memsave <address>
+  <size> <file>` reads the guest's memory at a virtual address, as
+  QEMU's does, for a desktop that is only in memory (`presenter=test`):
+  the first processor reads it between two entries of the guest, with
+  its own page tables. `sendkey`,
   `mouse_move` and `mouse_button` are QEMU's commands of those names;
   each is answered once the guest has read it, so nothing is paced by
   time.
-- **Input** (`input.rs`; a machine with a screen has it): the i8042
-  gala polls, with a keyboard (scan code set 1) and a wheel mouse
-  behind it. The window and the monitor put events in one queue, in
+- **Input** (`input.rs`; a machine with a screen has it): the i8042 gala
+  polls, with a keyboard (scan code set 1) and a wheel mouse behind it.
+  The window, the monitor and RDP clients put events in one queue, in
   order; they become bytes as the guest reads, so no 16-byte buffer
   overflows. The window's mouse is not captured: a PS/2 mouse says only
   how far it moved, so when the host's pointer comes over the picture
@@ -680,11 +920,62 @@ once:
     scrolls); 32-bit colour only; no clipboard, sound, drives or
     printers; keys as scan codes (no Unicode input, so phones' on-screen
     keyboards may not type).
-- **Limits**: one processor; no disk or network; no Pause key; Windows
-  keeps Alt+Tab, Ctrl+Alt+Del and opens its own Start menu on the
-  Windows key; a scenario
-  without a screen check that boots through UEFI under QEMU boots here
-  with `noscreen`; the kernel and modules must fit below 3 GiB.
+- **Sharing with a browser** (`p2p/`; `--share`): one other person sees
+  the machine's screen and works it from a web page, over a direct
+  WebRTC connection. No server takes part and there is no relay.
+  - **Introduction**: galavm makes an invitation, a link to
+    gala-os.com/share/ whose text is behind the `#` (browsers send that
+    part to nobody); the page (`web/public/share/index.html`, one file,
+    no script of anyone else's, no analytics) answers with a text to send
+    back. Each (`block.rs`: base64url, a checksum) holds its side's DTLS
+    fingerprint, ICE credentials and addresses, about 100 characters;
+    everything else of the two SDPs is fixed. The addresses from outside
+    are asked of STUN servers (`stun.rs`), two, so that a network that
+    shows everybody another port is noticed and said at once.
+  - **Two-way verification**: both show a code of six digits, read out by
+    one person and typed by the other. The codes are made of both
+    fingerprints and of a random number from each side; galavm's was
+    promised (its digest sent) before it knew the visitor's. So whoever
+    exchanged the texts on their way has one guess in a million and
+    nothing to compute. Three wrong codes end the session. Until both
+    codes are typed no picture leaves and no input is taken.
+  - **The connection**: the page offers, galavm answers (DTLS server,
+    controlled side); two negotiated data channels, one for messages and
+    one for pictures. A person takes minutes to paste a text, and routers
+    forget in 30 s: galavm keeps asking STUN from its sockets, and the
+    page starts its checks anew every 8 s until connected (browsers give
+    up long before). After the reply it takes well under a second, or
+    after 45 s both ends say that there is no direct way, and which side's
+    network is the strict one.
+  - **Pictures** are what changed as PNGs (`picture.rs`), looked for again
+    only when the line has room: `flow.rs` measures the line's speed and
+    its trip from the page's word on what it has drawn, and keeps two
+    trips' worth on its way, so a slow line drops pictures and never
+    falls behind.
+  - **Observability**: `galavm: share:` lines: the addresses found, the
+    reply, each stage, which way the sides reached each other, codes
+    wrong or right, why it ended, and the pictures' number, size and time.
+    `share?` on the monitor says the stage.
+  - **Tests**: `p2p/tests.rs`, a visitor over real sockets (codes, a
+    changed certificate, wrong codes, the picture compared, input as the
+    guest reads it); `tools/share_test`, the page in Chrome and Firefox
+    behind home routers of several kinds, the reply pasted at once or
+    minutes later.
+  - **Limits**: one visitor at a time; two networks that both hide behind
+    ports nobody can foretell have no direct way (many companies' and
+    phones' networks); IPv4 and IPv6 of the computer itself, no port
+    opened on the router (UPnP); no clipboard, sound or files; a broken
+    connection needs a new invitation.
+- **Limits**: INIT and a startup IPI do not start a processor that never
+  ran (its thread has not entered the hypervisor), so the kernel cannot
+  start one by itself here ("APs the bootloader missed"); a kernel
+  without an MP request has one processor, though the MADT lists all of
+  `--cpus`; on KVM a machine whose processors are all halted with
+  interrupts off does not end; no firmware, so nothing boots from a
+  disk; no Pause key; Windows keeps Alt+Tab, Ctrl+Alt+Del and opens its
+  own Start menu on the Windows key; a scenario without a screen check
+  that boots through UEFI under QEMU boots here with `noscreen`; the
+  kernel and modules must fit below 3 GiB.
 
 ## The web platform
 
@@ -976,9 +1267,9 @@ once as it had, and could not pin one (the processor number was always
   (`deliver`).
 - **What programs see**: RDTSCP's TSC_AUX and NtGetCurrentProcessorNumber
   are the thread's processor; ContextSwitches (SystemProcessInformation)
-  counts the times it was given one; a thread's CPU time (its
-  KernelTime, what Task Manager shows) is the time it held a processor
-  (`cpus::held_ns`), and a processor's busy and idle times
+  counts the times it was given one; a thread's CPU time is the time it
+  held a processor (`cpus::held_ns`), all of it reported as its
+  program's (UserTime), and a processor's busy and idle times
   (SystemProcessorPerformanceInformation) are its holders' added up
   against the time since boot (`cpus::load`).
 
@@ -4749,6 +5040,44 @@ Invariants:
   out; a ready thread preempted there reads `(preempted in its wait at
   <site>: queued to run on to it)`.
 
+### Processor time
+
+What a thread has run, and how it divides between its program and the
+kernel (`sched::cputime`; `cputime_test`, `wow64_cputime_test`).
+
+- **Counted at the switch.** At every `schedule` a CPU's time since its
+  last one goes to the thread it ran (`Thread::run_ns`) and to the CPU's
+  own busy or idle time (`Scheduler::account`); `cpu_times` and
+  `cpu_load` add the turn in progress.
+- **Divided by the thread itself.** Its system calls (both
+  personalities') and its page faults say when they begin and end
+  (`sched::enter_kernel`, `leave_kernel`): one store each, into one word
+  of the thread's own block (`cputime::Split`), without a lock. In the
+  kernel the word holds the program's time, which stands still then;
+  outside it, the kernel's. The other of the two is the rest of what the
+  thread has run, so a reader needs the word and that time only,
+  whatever the thread is doing. What a kernel thread runs is all the
+  kernel's.
+- **Neither time goes back** (`Times::next`, which remembers what was
+  said of the thread): one taken off its CPU as it crosses is found on
+  either side of the line, some nanoseconds apart, and two CPUs' clocks
+  may differ by as little.
+- **A process's time** is its live threads' and that of those that have
+  ended: each keeps its own (`NtThread::ran`) and adds it as it leaves
+  the process's list, under that list's lock, so none is missed or
+  counted twice.
+- **An interrupt's time** is the thread's that it interrupted: gala
+  reports no time of interrupts or DPCs of their own.
+- **Who reports it**: ThreadTimes and ProcessTimes,
+  SystemProcessInformation (whose CycleTime is the time by a nominal
+  3 GHz clock, and whose process 0 has the CPUs' idle time),
+  SystemProcessorPerformanceInformation, which kernel32's GetSystemTimes
+  adds up, a job's accounting, and GalaTasks (Task Manager, `gala ps`).
+- **Limits.** gala-um reports none (the host schedules) and processors
+  idle since they started. After a kernel handover times start from
+  nothing. Linux programs' clocks of processor time (clock_gettime's 2
+  and 3, getrusage) are not served from it.
+
 ## NT personality
 
 `kernel/src/nt/`: the Windows user-mode ABI on top of the kernel core:
@@ -4828,7 +5157,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f5d | GalaHandledException | OBSERVABILITY "Handled exceptions" |
 | 0x7f76 | GalaStartupModule | "The module graph" (kernel32 loaded for the process, not by an import) |
 | 0x7f5e | GalaUpdate | "The updater" |
-| 0x7fa0-0x7fa5 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum | "Window stations and desktops" |
+| 0x7fa0-0x7fa6 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum, GalaUserObjectCreate | "Window stations and desktops" |
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
 | 0x7fe0-0x7fe2 | GalaLxNode, GalaLxSpawn, GalaLxDistro | "The WSL facade" (records: `kernel/src/nt/wsl_calls.rs`) |
 | 0x7fc0-0x7fc7 | GalaClipboardOpen, GalaClipboardClose, GalaClipboardEmpty, GalaClipboardSet, GalaClipboardGet, GalaClipboardInfo, GalaClipboardFormats, GalaClipboardListener | "The clipboard" |
@@ -4838,7 +5167,7 @@ numbers and the version reported to programs depend on it.
   NtCancelIoFileEx, 0x7f03 NtCreateNamedPipeFile, 0x7f04 NtFsControlFile,
   0x7f05 NtSetInformationObject, 0x7f06-0x7f09 NtOpenKeyEx, NtDeleteKey,
   NtDeleteValueKey, NtFlushKey, 0x7fd6 NtSetInformationKey,
-  0x7f0a-0x7f0e the job services,
+  0x7f0a-0x7f0e, 0x7f64 and 0x7f65 the job services ("Job objects"),
   0x7f0f-0x7f12 the keyed-event services, 0x7f13
   NtNotifyChangeDirectoryFile, 0x7f14/0x7f15 NtReadFileScatter/
   NtWriteFileGather, 0x7f16-0x7f1e the token services, 0x7f1f/0x7f20
@@ -4969,8 +5298,11 @@ one flat structure, 120 bytes plus the extensions its flags name:
 | 120, 128 | with flag 4: PROC_THREAD_ATTRIBUTE_HANDLE_LIST, count |
 | 136, 144 | with flag 8: lpReserved2 (the C runtime's descriptors), length |
 | 152 | with flag 16: the primary token (CreateProcessAsUserW; "Access tokens") |
-| 160 | with flag 32: the console session (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: the HPCON's first field); flag 64 with it: the child gets new console handles as its standard handles (no STARTF_USESTDHANDLES), without 64 a NULL one at 64..88 is a new console handle; flag 128: DETACHED_PROCESS, no console session |
+| 160 | with flag 32: the console session (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: the HPCON's first field); flag 64 with it: the child gets new console handles as its standard handles (no STARTF_USESTDHANDLES), without 64 a NULL one at 64..88 is a new console handle; flag 128: DETACHED_PROCESS, no console session; flag 16384: the handles at 64..88 are STARTUPINFO's; flag 32768: a console of its own |
 | 168, 176 | with flag 256: STARTUPINFO.lpDesktop (UTF-16, `station\desktop` or `desktop`), length in characters ("Window stations and desktops") |
+| 184, 192 | with flag 512: SetDllDirectory's directory in the caller, length in characters: the child's parameters' DllPath, which its loader searches too (`dllpath_test`) |
+| 200, 208 | with flag 1024: PROC_THREAD_ATTRIBUTE_JOB_LIST, count: jobs the child joins ("Job objects"); flag 2048: CREATE_BREAKAWAY_FROM_JOB |
+| 216, 224, 232 | with flag 4096: the 128 bits of PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, the 32 of PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY ("Mitigation policies") |
 
 - **Search** (kernel32): a program named without a directory is searched
   for as CreateProcess documents: the caller's executable's directory,
@@ -4996,28 +5328,51 @@ one flat structure, 120 bytes plus the extensions its flags name:
   fails with ERROR_ELEVATION_REQUIRED (740) before the kernel is asked,
   with a ledger row `kernel32.dll!CreateProcessW: elevation required
   (<file>)` (`other`, the level as detail). ShellExecute turns that
-  error into UAC's prompt (SECURITY.md "Elevation"). A manifest that
-  does not parse asks for nothing here (Windows refuses the start with
-  ERROR_SXS_CANT_GEN_ACTCTX; the program's own default context records
-  the refusal when it reads it). Programs the kernel starts itself (the
+  error into UAC's prompt (SECURITY.md "Elevation"). A program whose
+  activation context cannot be made -- its manifest does not parse, or
+  names an assembly that is not there -- is not started either:
+  ERROR_SXS_CANT_GEN_ACTCTX (14001), as on Windows (`sxs_test`), the
+  reason in the ledger (`kernel32.dll!CreateActCtxW: <reason>`) beside
+  `CreateProcessW: manifest refused <file>`. The manifest's `*`
+  architecture is the program's there, not its starter's. Programs the kernel starts itself (the
   start menu's tiles, `run=`) are not checked: they run with the
   session's token, the menu's "Install gala" asking UAC itself.
 - **Image**: the kernel opens it like NtOpenFile (a missing file is
   STATUS_OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND to the caller) and
   builds the process with `process::spawn` from the given command line,
   current directory, environment and standard handles.
-- **Handles**: the child's table starts with the parent's inheritable
-  handles (OBJ_INHERIT, i.e. bInheritHandle in the SECURITY_ATTRIBUTES)
-  at the same values, and the three standard handles at their values
-  whatever the inherit flag (console handles are shared, as with
-  Windows' console). With flag 4 only the listed inheritable handles are
-  inherited (kernel32 reads STARTUPINFOEXW's attribute list with
-  EXTENDED_STARTUPINFO_PRESENT; Go's os/exec relies on it, since a child
-  holding another pipe's write end keeps that pipe from reaching end of
-  file). UpdateProcThreadAttribute accepts the handle list, group
-  affinity, ideal processor and pseudo console; other attributes fail
-  (ledger). The attribute list's layout is gala's own (programs only see
-  its size).
+- **Handles**: with bInheritHandles the child's table starts with the
+  parent's inheritable handles (OBJ_INHERIT, i.e. bInheritHandle in the
+  SECURITY_ATTRIBUTES) at the same values. Its standard handles
+  (`stdhandles_test`): with bInheritHandles the values it is given, each a
+  handle there if it was one to inherit; without, none when STARTUPINFO
+  names them (flag 16384), and copies of the parent's own only for a
+  console program that shares its console. A GUI program gets none: one
+  that kept the pipe of whoever started an installer would keep its reader
+  waiting for as long as it runs. A console program with a console of its
+  own (flag 32768: CREATE_NEW_CONSOLE, CREATE_NO_WINDOW), or started by a
+  GUI program, gets new handles to one; **limit**: they are the caller's
+  console session's, so its output shows there. With flag 4 only the listed handles are inherited
+  (Go's os/exec relies on it, since a child holding another pipe's write
+  end keeps that pipe from reaching end of file): each may be there once,
+  must be one of the parent's and inheritable, and bInheritHandles must
+  be TRUE, else ERROR_INVALID_PARAMETER; with NULL among them the child
+  inherits nothing.
+- **Start-up attributes** (kernel32's `attributes.rs`; `startattr_test`,
+  `wow64_startattr_test`): a PROC_THREAD_ATTRIBUTE_LIST is as long as
+  Windows' (24 and 24 for each attribute, x86 20 and 12), and its errors
+  come in Windows' order: arguments (87), a full list (31), no such
+  attribute (50), one there already (698), a wrong size (24). It keeps
+  the address of a value, which is read when the list is used.
+  EXTENDED_STARTUPINFO_PRESENT wants STARTUPINFOEX's size in `cb`,
+  exactly. `ATTRIBUTES` says which attributes there are and which gala
+  does: the handle and job lists, both policies, the pseudo console, a
+  thread's affinity and processor, and those that ask for what gala does
+  anyway (the preferred node, the component filter, the policies about
+  packages). The others are refused with ERROR_NOT_SUPPORTED and a row in
+  the ledger (`kernel32.dll!UpdateProcThreadAttribute(attribute)`): the
+  parent process, security capabilities, the protection level, the
+  machine type, win32k filters, the audit policy.
 - **C runtime descriptors** (flag 8): stored as the child's
   RTL_USER_PROCESS_PARAMETERS.RuntimeData (0xe0); GetStartupInfo returns
   them ("msvcrt").
@@ -5027,10 +5382,70 @@ one flat structure, 120 bytes plus the extensions its flags name:
   exist: without memory for them the child, which has not run, is
   terminated and the call fails with STATUS_NO_MEMORY.
 - The child inherits the caller's console session (unless flags 32/128
-  say otherwise), job ("Job objects") and a copy of its primary token
+  say otherwise), jobs ("Job objects") and a copy of its primary token
   (unless flag 16 gives one). Its window station and desktop: an
   inherited window station handle's, else lpDesktop's (flag 256), else
   the caller's ("Window stations and desktops").
+
+### Mitigation policies
+
+What a program gives up for good, so that whoever takes it over has less
+to work with: `nt::mitigation`, a word of flags per policy
+(PROCESS_MITIGATION_POLICY's number) in `Process::mitigation`. The rules
+are Windows 11's as measured (`mitigation_test`, `wow64_mitigation_test`).
+
+- **By itself** (SetProcessMitigationPolicy; class 52,
+  ProcessMitigationPolicy, { policy, flags }; a program changes its own
+  only): a flag that restricts stays once it is on, one that loosens a
+  restriction does not come later, a policy's audit flag goes when the
+  policy itself comes. DEP is always on, for good (class 34,
+  ProcessExecuteFlags).
+- **At the start** (`given`): the two attributes' options, of which
+  CreateProcess refuses impossible values, on top of what the creator
+  passes on (`inherited`): no window and drawing calls, no file system
+  controls, the three about images, no following of others' links. Child
+  processes are not passed on: a program with that policy has none.
+- **What the kernel holds a program to**, by the policies of the process
+  that calls, whatever process it calls for:
+  - *new code* (2): NtAllocateVirtualMemory and NtProtectVirtualMemory to
+    an executable protection and views of data to run from are
+    STATUS_DYNAMIC_CODE_BLOCKED (ERROR_DYNAMIC_CODE_BLOCKED, 1655). An
+    image's code stays code until it is made something else, and is never
+    made writable (`Vad::makes_code`). Where the policy lets threads opt
+    out, one does so for itself (thread class 42);
+  - *file system controls* (4, bit 4): STATUS_ACCESS_DENIED for files,
+    not for pipes;
+  - *images* (10): no view of an image with a label below medium, nor of
+    one that is another machine's, STATUS_ACCESS_DENIED, unless its pages
+    never run. For gala the files of a Linux distribution are another
+    machine's, by whichever path they were opened (`wslfs::holds`).
+    PreferSystem32Images is ntdll's: it asks once, at the program's start
+    ("ntdll: the loader");
+  - *child processes* (13): NtCreateUserProcess's counterpart is
+    STATUS_CHILD_PROCESS_BLOCKED (ERROR_CHILD_PROCESS_BLOCKED, 367), once
+    the program to start was found.
+- **What is only kept and shown**, each with a ledger row `mitigation
+  policy` when a program asks for it (`NOT_HELD`): addresses moved about,
+  exceptions for invalid handles, no window calls, control flow guard,
+  signed images only, processor side channels, redirections, and audits.
+  A program that turns randomisation on is not told that it is
+  (`ASLR`'s first and third bits are off). There is nothing to hold it to
+  for extension points and for fonts from outside the system, for gala
+  has neither.
+- **A kernel handover** carries them (section POLICIES, with the threads
+  that opted out), and refuses a next kernel that does not know them.
+- **In the logs**: `mitigation: pid N (x.exe) starts with ...`, each
+  refusal with what was refused, the events `mitigation`, and the
+  policies in the state dump's process lines (OBSERVABILITY).
+
+A memory priority, an absolute thread priority and what may be throttled
+to save power (Set- and GetProcessInformation, Set- and
+GetThreadInformation; the services' process classes 39 and 77, thread
+classes 24, 25 and 49; `nt::hints`) are kept by the kernel, for other
+processes too, checked by Windows' rules and told back
+(`procinfo_test`, `wow64_procinfo_test`). A process passes its memory
+priority on to its threads and children. gala's memory manager and
+scheduler act on none of them, and a kernel handover starts them afresh.
 
 ### Process lifetime, OpenProcess and process lists
 
@@ -5158,9 +5573,8 @@ current process, -2 = current thread.
   absolute one stays in SYSTEM_THREAD_INFORMATION. A ThreadPriority in
   the real-time range (16-31) takes SeIncreaseBasePriorityPrivilege
   (STATUS_PRIVILEGE_NOT_HELD otherwise), as the REALTIME class does.
-  No processor time is accounted (TODO, in the scheduler): thread times
-  are zero and kernel32's GetSystemTimes reports every processor idle
-  since boot. ThreadBasicInformation's TebBaseAddress is NULL once the
+  Its KernelTime and UserTime are the scheduler's ("Processor time",
+  Scheduling). ThreadBasicInformation's TebBaseAddress is NULL once the
   thread has ended. The ideal processor (ThreadIdealProcessor, a ULONG
   whose previous value is the returned status, 64 only asking;
   ThreadIdealProcessorEx, a PROCESSOR_NUMBER, the previous one written
@@ -5205,15 +5619,30 @@ current process, -2 = current thread.
   starts from the initial state, or from what `platform::xrstor`/
   `set_mxcsr` set just before it (gala-um: GALA_UM "FPU state"). kernel32's CreateThread
   builds the stack and start CONTEXT itself ("kernel32").
-- **Suspension and context**: a thread with a suspend count parks in the
-  user-return hook, publishing its registers and XSAVE state;
-  NtGetContextThread/NtSetContextThread on it read and replace them (the
-  change applies when it resumes). A thread spinning in user mode parks
-  at the next timer tick; one blocked in a wait keeps waiting and parks
-  when the wait ends. NtGetContextThread of a thread suspended inside a
-  system call returns the registers the dispatcher recorded at entry,
-  with the default floating-point state, as Windows does. The caller's
-  own context comes from its system call frame. Every raise and every
+- **Suspension and context**: a thread that is to stand still parks in
+  the user-return hook, publishing its registers and XSAVE state
+  (`thread::stand`), for as long as its suspend count says so or a caller
+  looks at its registers (`thread::Suspend`). NtSuspendThread,
+  NtGetContextThread, NtSetContextThread, NtSetInformationThread's
+  impersonation token and NtQueueApcThread take a thread of any process,
+  by the handle's access rights alone (a sandbox's broker and a crash
+  handler do these to another process's; `otherthread_test`); a CONTEXT is
+  exchanged between programs of the same machine type only (an ARM64
+  caller and an x64 thread: STATUS_NOT_SUPPORTED, in the ledger).
+  NtGetContextThread and NtSetContextThread need no suspension: a thread
+  that runs is stopped for them and goes on after (`thread::stop`, which
+  no suspend count shows; NtSetContextThread holds it over its reading,
+  changing and writing). A thread running its program is interrupted; one
+  blocked in a wait keeps waiting and parks when the wait ends. Until
+  then its context is the registers the dispatcher recorded at the call's
+  entry, with the default floating-point state, as Windows does, and one
+  set for it is what it shows from then on and goes on with when the call
+  returns (`Parked::early`; a kernel handover refuses while a thread has
+  one). Invariant: a thread takes its parked state back under the lock
+  that decides that it goes on, so whoever has stopped it never reads a
+  state it has left; for the same reason a thread found on a processor is
+  waited for until it parks, never taken as being in a system call. The
+  caller's own context comes from its system call frame. Every raise and every
   drop of the count, and every one gala refuses, leaves a mark on the
   thread -- who asked, the return address above that thread's
   system-call stub, the count left behind, the uptime -- because a
@@ -5626,7 +6055,7 @@ fault) and used only if the view is still there.
 ### Commit charge
 
 `nt::charge` (ROADMAP R6; `commit_test` checks the Windows behaviour):
-committed private memory is charged to its process, the process's job
+committed private memory is charged to its process, the process's jobs
 and the system, and a commit over a limit fails with
 STATUS_COMMITMENT_LIMIT (ERROR_COMMITMENT_LIMIT, 1455) at
 NtAllocateVirtualMemory, so the program using too much is the one that
@@ -5642,15 +6071,19 @@ fails, not whichever one faults next on an empty frame pool.
   to the VAD's count, which also gives back a failed commit, a decommit,
   a release, and charges (without a limit) what the kernel commits itself
   (stacks, TEBs, stack growth). `charge::ended` returns a finished
-  process's charge; `charge::joined` adds a process's charge to the job
-  it joins.
+  process's charge. A process that joins a job brings its charge along
+  (`job::join`, under the VAD lock).
 - Limits: the system commit limit is physical memory plus the page file
   ("The page file"; without one, memory alone): `GlobalMemoryStatusEx`'s
   page-file figures are the limit and what is left of it; a commit that
   would pass it first grows the page file (`vm::allocate`, with no lock
-  held) and is tried again; a job's JOB_OBJECT_LIMIT_PROCESS_MEMORY and
-  JOB_OBJECT_LIMIT_JOB_MEMORY (JobObjectExtendedLimitInformation, which
-  reports PeakProcessMemoryUsed and PeakJobMemoryUsed).
+  held) and is tried again; each of the process's jobs'
+  JOB_OBJECT_LIMIT_PROCESS_MEMORY and JOB_OBJECT_LIMIT_JOB_MEMORY
+  (JobObjectExtendedLimitInformation, which reports PeakProcessMemoryUsed
+  and PeakJobMemoryUsed). A commit a job refuses is taken back from the
+  jobs within that one, which had it already, and told to that job's
+  completion port and in the log (`job N: pid P (x.exe) may not commit
+  ...`).
 - `NtQuerySystemInformation(SystemBasicInformation)` (class 0, 64
   bytes) reports the page size, the allocation granularity, the
   user-mode address range, the processor count and its affinity mask,
@@ -5667,14 +6100,13 @@ fails, not whichever one faults next on an empty frame pool.
   0x158 bytes, size to be checked) fills only the memory counts:
   AvailablePages (free frames), CommittedPages, CommitLimit,
   PeakCommitment.
-- Lock order: a process's VAD, then its job pointer, then the job's
-  state. The system count is one atomic step against the limit, so
+- Lock order: a process's VAD, then its job pointer, then one job's
+  state at a time. The system count is one atomic step against the limit, so
   commits in different processes cannot both slip under it.
 - `NtQueryInformationProcess(ProcessVmCounters)` reports the charge as
   PagefileUsage and PrivateUsage, and its peak as PeakPagefileUsage
   (`Process::commit_peak`).
-- Not done: the job's completion-port message when a limit is hit,
-  charging copy-on-write views of sections, and limits on what the
+- Not done: charging copy-on-write views of sections, and limits on what the
   kernel commits itself (a thread's stack is charged but never refused).
 
 ### The page file
@@ -5969,6 +6401,13 @@ address-space teardown never free.
   (the VAD allocation's AllocationProtect; an image's is
   PAGE_EXECUTE_WRITECOPY), itself within the section's and the
   handle's, checked at map time (`Section::allows`, `view_access`).
+  "Within" is one rule (`vad::within`): what a protection does to the
+  section's own pages. A copy-on-write one only reads them, so a section
+  or view for reading takes PAGE_WRITECOPY; PAGE_EXECUTE does not
+  include reading. The handle needs SECTION_MAP_WRITE alone for a view
+  that writes to the section, SECTION_MAP_EXECUTE alone for
+  PAGE_EXECUTE, SECTION_MAP_READ for any other. `section_test` holds
+  Windows' whole tables.
   NtProtectVirtualMemory and MEM_COMMIT on a view's pages go through
   `vad::view_protection`: access beyond the maximum is
   STATUS_SECTION_PROTECTION, write asked of an image's pages becomes
@@ -5990,9 +6429,9 @@ address-space teardown never free.
   that frame (a shared one) or the write is a private copy; the fault
   path and `sync_range` map a section's frame with the VAD's protection,
   so the VAD is where it is kept (`views_keep_within_their_mapped_protection`;
-  `section_test`, `cow_test`). Not measured on Windows: the statuses of
-  MEM_COMMIT in a view and of caching modifiers on one, and whether a
-  read-only view may take PAGE_WRITECOPY (refused here).
+  `section_test`, `cow_test`). A Linux mapping has its own rule on top
+  (`lx::mm::changed_protect`): a shared one of a file open for reading
+  only never takes PROT_WRITE, not as a copy either (EACCES).
 - **Rules**: view protections must be a subset of the section's
   (STATUS_SECTION_PROTECTION); offsets are 64 KiB aligned;
   NtFreeVirtualMemory on a view is STATUS_UNABLE_TO_DELETE_SECTION. For
@@ -6023,7 +6462,11 @@ address-space teardown never free.
   keep an `ImageLayout`: the file laid out at its RVAs, with a
   Windows-style protection per page (writable sections are WRITECOPY).
   Non-PE files fail with STATUS_INVALID_IMAGE_NOT_MZ. PE32 images are
-  accepted (ntdll loads only IL-only ones: "ntdll: the loader").
+  accepted (ntdll loads only IL-only ones: "ntdll: the loader"). One made
+  with SEC_IMAGE_NO_EXECUTE is there to be looked at (LoadLibraryEx's
+  AS_DATAFILE and AS_IMAGE_RESOURCE): it and its views take PAGE_READONLY
+  alone (STATUS_INVALID_PAGE_PROTECTION), every page of a view can only
+  be read, and nothing in it becomes executable (`mitigation_test`).
 - **Image cache**: `section::image_layout(node)` returns the laid-out
   image of a file, cached by node and content version: every layout in
   use (held by a section or process) and up to 16 unused ones, the least
@@ -6035,7 +6478,10 @@ address-space teardown never free.
   file system), so a changed or replaced file is never served stale; a
   read-only data section leaves the version alone. A layout of 8 MB or
   more, and a failed one, is logged ("section: laid out ...").
-  NtCreateSection(SEC_IMAGE) and process creation both use it. A layout
+  NtCreateSection(SEC_IMAGE) and process creation both use it. The
+  handle's rights are the protection's, an image's as data's: reading for
+  all but PAGE_EXECUTE, which takes FILE_EXECUTE alone (`file_rights`,
+  `ntdll_test`); a refusal is a `security:` line. A layout
   is the image once: its pages are page-sized heap allocations
   (`ramfs::Page`, frames by `frame_of_heap_page`, as a file's pages are)
   that views at the preferred base map borrowed, so processes of one
@@ -6182,6 +6628,16 @@ access, as Windows does. Handle values are `(slot + 1) * 4`.
   protect-from-close bit; file opens keep OBJ_INHERIT from
   OBJECT_ATTRIBUTES. NtQueryObject also answers basic and name
   information.
+- **Names** (NtQueryObject's class 1, `object_name`): a file's is its
+  device's followed by its path there, by the hard link it was opened
+  by; any other object's is its place in the object directory. Room for
+  less than the UNICODE_STRING is STATUS_INFO_LENGTH_MISMATCH, for the
+  string alone STATUS_BUFFER_OVERFLOW (`ntdll_test`). Chromium's sandbox
+  makes its rules from these names and starts no renderer without them.
+- **A process's handles** (NtQueryInformationProcess's class 58,
+  ProcessHandleTable): their values, ascending, as many as fit
+  (`procinfo_test`). A sandboxed Chromium process closes what it should
+  not have by that list.
 - **NtDuplicateObject**: source and target process are
   NtCurrentProcess() or process handles with PROCESS_DUP_HANDLE (else
   STATUS_ACCESS_DENIED); the source handle is looked up in the source
@@ -6197,7 +6653,13 @@ access, as Windows does. Handle values are `(slot + 1) * 4`.
   duplicated into a writable one (`browser_api_test` 35).
   WSADuplicateSocketW duplicates the socket's handle into the
   target process and leaves it in WSAPROTOCOL_INFOW.dwProviderReserved,
-  which that process's WSASocketW(FROM_PROTOCOL_INFO) returns.
+  which that process's WSASocketW(FROM_PROTOCOL_INFO) returns. Child
+  processes inherit that handle, as every socket's but those made with
+  WSA_FLAG_NO_HANDLE_INHERIT and those a listener made so accepts
+  (`winsock_test`; Win32-OpenSSH hands a connection to its session's
+  process as standard input). **Limit**: ws2_32 reads whether a listener
+  was made so when it begins to listen, so SetHandleInformation before
+  listen counts, which Windows ignores.
 
 **Namespace** (`nt::namespace`): a tree of `Directory` objects rooted at
 `\` with `\BaseNamedObjects`, `\KernelObjects`, `\Sessions\0`,
@@ -6447,25 +6909,86 @@ Invariants:
 
 ### Job objects
 
-`nt::job` and `nt/job_calls.rs` (`process_test`): NtCreateJobObject (named
-through the namespace like events), NtAssignProcessToJobObject,
-NtSet/NtQueryInformationJobObject (basic accounting, basic and extended
-limits) and NtIsProcessInJob (0x7f0a-0x7f0e).
+`nt::job` (the objects and their rules) and `nt/job_calls.rs` (the
+services: NtCreateJobObject, NtOpenJobObject, NtAssignProcessToJobObject,
+NtTerminateJobObject, NtSet/NtQueryInformationJobObject,
+NtIsProcessInJob). Where the documentation leaves something open, or says
+otherwise, gala does what Windows 11 does: `job_test` and
+`wow64_job_test` hold it.
 
-- A new job has no limits in effect (LimitFlags 0) but reports
-  PriorityClass NORMAL_PRIORITY_CLASS (32) and SchedulingClass 5 in its
-  basic limits, as Windows 11 does; what NtSetInformationJobObject sets
-  is reported back as given.
-- A process is in at most one job (`Process::job`); a process created by
-  one in a job joins it. Nested jobs (Windows 8+) are not done: assigning
-  a process that is in another job is STATUS_ACCESS_DENIED.
-- Enforced: JOB_OBJECT_LIMIT_ACTIVE_PROCESS (GalaCreateProcess fails with
-  STATUS_QUOTA_EXCEEDED, ERROR_NOT_ENOUGH_QUOTA, when the caller's job
-  already has that many running processes, counted over the process
-  list; Elasticsearch forbids itself child processes this way) and the
-  memory limits ("Commit charge").
-- Other limits are kept and reported back, not applied; accounting has
-  process counts but no times.
+- **Jobs within jobs.** A process is in its innermost job
+  (`Process::job`) and in every job that one is within (`jobs_of`). A job
+  gets its place with its first process: within the innermost job of that
+  process, or in none; and keeps it for good, also when it is empty
+  again. A process can be assigned to a job below the one it is in,
+  however far, and joins those between; to one it is in already, which
+  changes nothing; to any other it is STATUS_ACCESS_DENIED. A job's
+  members, counts and limits are of the processes of the jobs within it
+  too.
+- **A child** starts in its creator's jobs (`job::for_child`). From the
+  innermost outwards it leaves those that let it:
+  JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, or _BREAKAWAY_OK for a creator
+  that asks (CREATE_BREAKAWAY_FROM_JOB; where already the innermost does
+  not allow it, STATUS_ACCESS_DENIED). Then it joins the jobs of
+  PROC_THREAD_ATTRIBUTE_JOB_LIST, one after the other. All this is before
+  its first thread runs; a child that cannot join ends and the creation
+  fails.
+- **Limits enforced**: the number of active processes
+  (STATUS_QUOTA_EXCEEDED for an assignment and for a member's
+  CreateProcess), the two of memory ("Commit charge"),
+  KILL_ON_JOB_CLOSE, breaking away, and of the interface limits
+  _HANDLES (to its processes the windows of programs outside the job are
+  no windows, in GalaWindowQuery, -SurfaceOpen, -Post and -Send;
+  FindWindow finds them all the same), _READCLIPBOARD, _WRITECLIPBOARD
+  and _DESKTOP (CreateDesktop). Only one job of a chain may ever be given
+  interface limits (STATUS_NOT_SUPPORTED).
+- **Limits kept and reported only** (a ledger row
+  `NtSetInformationJobObject` `limits, not enforced`, the flags as
+  detail): working sets, processor time and rate, affinity, priority and
+  scheduling class. The remaining interface limits are on what gala does
+  not do yet: changing system parameters and display settings,
+  ExitWindows; global atoms are each process's own.
+- **What a job keeps of its limits** (`Limits::set`): a value only with
+  its flag, else a new job's (priority class NORMAL, scheduling class 5,
+  the rest 0). The basic class sets its own flags and leaves the extended
+  ones. Working sets, high priorities and scheduling classes above 5 take
+  SeIncreaseBasePriorityPrivilege, enabled (STATUS_PRIVILEGE_NOT_HELD).
+- **Messages.** A completion port associated with a job
+  (JobObjectAssociateCompletionPortInformation) gets a packet for each
+  process there is and then as things happen: the association's key, the
+  process's id where the OVERLAPPED would be, and as the number of bytes
+  the message: a process joined (6), ended (7), ended abnormally (8: the
+  exceptions a processor raises, and Ctrl+C, whoever gave the status; not
+  a fast fail or a C++ exception), the job is empty (4), a limit of
+  processes (3), of a process's memory (9) or of the job's (10) refused
+  something. Inner jobs hear first. Everything that changes who is in
+  which job happens with `MEMBERSHIP` held, and so do its messages: a
+  port has them in the order of the changes.
+- **The end of a job.** NtTerminateJobObject ends its processes; the port
+  hears only that the job is empty, and the job is signaled from then on
+  (nothing else signals one). When the last handle to a job closes, its
+  name goes, the port hears no more, and with KILL_ON_JOB_CLOSE its
+  processes end with status 0; without, they go on in it. That happens
+  after the handle table's lock is let go (`object::ClosedHandle`, which
+  every closing returns): ending processes takes their locks.
+- **Accounting**: how many ever joined and how many are there, and the
+  processor time of all of them ("Processor time"). TotalPageFaultCount
+  and the I/O counters are 0.
+- **A job always has a mandatory label**, its maker's level with
+  no-write-up, also when it has no name (`security_calls::assign_labelled`).
+- **What shows it**: log lines `job N: ...` for a process refused (the
+  job full, a commit over a limit, a program that may not start outside
+  it), for processes ended with their job, and once a job for each
+  interface limit that kept a program from something; an event
+  `"ev":"job"` (category `process`: `job`, `message`, `pid`) for every
+  message, whether a port hears it or not; the state dump's `process: pid
+  P is in job N (M processes, limits 0x..., ui 0x...) within job ...`.
+- Lock order: `MEMBERSHIP`, a process's VAD, its job pointer, one job's
+  state at a time, a port's queue. A chain that can be reached from a
+  process does not change, only the process's end of it, and that with
+  its VAD locked, so the commit charge walks it with that lock alone.
+- Not done: UserHandleGrantAccess; a kernel handover refuses while a
+  process is in a job or a handle to one is open.
 
 ### Files
 
@@ -6563,7 +7086,9 @@ share it (LX seam 4; the Linux side is `lx::file`, "The lx module"):
   is a FILE_CREATE (STATUS_OBJECT_NAME_COLLISION on the link); 63 at most
   (STATUS_REPARSE_POINT_NOT_RESOLVED, a loop included); another tag is
   STATUS_IO_REPARSE_TAG_NOT_HANDLED (no filter handles it). The access
-  check is the target's. NtQueryAttributesFile, rename targets and
+  check is the target's. NtQueryAttributesFile and
+  NtQueryFullAttributesFile (which need FILE_READ_ATTRIBUTES of what they
+  describe, as an open does), rename targets and
   kernel32's GetFileAttributesExW, DeleteFileW and RemoveDirectoryW act
   on the link itself. Limits: the Linux personality sees an NT link as
   the empty file or directory it is (WSL would follow it); a link to
@@ -6923,7 +7448,8 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
   STATUS_INSTANCE_NOT_AVAILABLE); FILE_CREATE
   (FILE_FLAG_FIRST_PIPE_INSTANCE) fails with STATUS_ACCESS_DENIED once
   one exists. kernel32's CreatePipe uses a unique `Win32Pipes.<pid>.<n>`
-  name, reads the server end and writes the client end; CreateNamedPipeW
+  name (Windows' have none, ROADMAP BR stage 3), reads the
+  server end and writes the client end; CreateNamedPipeW
   maps its modes to the NT arguments.
 - **Connection life**: an instance listens from its creation, so a
   client may connect before FSCTL_PIPE_LISTEN (ConnectNamedPipe: then
@@ -6961,7 +7487,9 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
     and a copy (STATUS_BUFFER_OVERFLOW if it does not all fit);
     PeekNamedPipe's lpBytesLeftThisMessage is that length less what was
     copied whatever the mode, so a byte pipe's goes below 0 (Windows does
-    the same, its docs say 0).
+    the same, its docs say 0). What the other end left is there after it
+    has gone; then STATUS_PIPE_BROKEN. A server without a client:
+    STATUS_INVALID_PIPE_STATE.
 - **Asynchronous ends** (opened without FILE_SYNCHRONOUS_IO_*): a listen
   or read that would wait pends (STATUS_PENDING) and completes through a
   `notify::Request` (status block, event, the end's signal, its
@@ -7015,8 +7543,28 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
   be missed; message read mode only (STATUS_INVALID_PIPE_STATE), unread
   data in the pipe is STATUS_PIPE_BUSY; asynchronous handles complete it
   later like a read (`pipe_test`).
-- Not done: WaitNamedPipe (FSCTL_PIPE_WAIT), PIPE_NOWAIT (recorded), pipe
-  security (pipes are not access-checked).
+- **FSCTL_PIPE_WAIT** (WaitNamedPipe; `browser_setup_test`) goes to the
+  device itself, `\Device\NamedPipe\`, which opens as an object of its
+  own: it returns once an instance of the name listens, at once if one
+  does (another client may still take it first), with STATUS_IO_TIMEOUT
+  when none did in time (the DefaultTimeout the name's oldest instance
+  was created with if the caller names none; 50 ms if that names none)
+  and with STATUS_OBJECT_NAME_NOT_FOUND without an instance, also when
+  the last one goes meanwhile. A waiter is an event on one list, put
+  there before it looks: every creation, listen and close of an instance
+  sets them all, and each looks for its name again. It waits in the call
+  whatever the handle was opened for, and a handover's programs make the
+  call again.
+- **What a pipe says of itself**: FilePipeLocalInformation reports the
+  quotas as the creator asked for them, 0 included (GetNamedPipeInfo;
+  the queues hold 4 KiB at least), and the attributes ServerProcessId
+  and ClientProcessId (FSCTL_PIPE_GET_PIPE_ATTRIBUTE and
+  _CONNECTION_ATTRIBUTE: GetNamedPipeServerProcessId and
+  GetNamedPipeClientProcessId) the processes that made its two ends: the
+  client's stays after the client closed and goes with the disconnect
+  (STATUS_NOT_FOUND). Another attribute is a row in the ledger.
+- Not done: PIPE_NOWAIT (recorded), pipe security (pipes are not
+  access-checked).
 
 ### Time and KUSER_SHARED_DATA
 
@@ -7027,6 +7575,10 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
   XState configuration; InterruptTime, SystemTime and TickCount (1 ms
   ticks, multiplier `1 << 24`) are rewritten on every timer tick using
   the KSYSTEM_TIME protocol (High2Time, LowPart, High1Time).
+  Invariant: a wait until a time of its own, which may end between two
+  ticks, brings the page to that time before the program goes on
+  (`kuser::reach`; a GPU wait's timeout in `gpu_calls`): it would
+  otherwise read the last tick's clock and find that it woke early.
 - **System time** comes from Limine's boot timestamp plus the TSC clock
   (or from `clock=`/`replay=`); the time zone is UTC. The performance
   counter runs at 10 MHz; SystemQueryPerformanceCounterInformation (124)
@@ -7435,7 +7987,7 @@ SECURITY.md phase S1 holds the model; the kernel side is
   logon_creator` (the logon session of the process whose GalaLogonUser
   made the logon with a password; kept by copies, not by a kernel
   handover) is its logon session. Otherwise the thread holds a copy at
-  identification level with the original's descriptor
+  identification level with the caller's default descriptor
   (`as_permitted`), logged. advapi32's ImpersonateSelf, SetThreadToken,
   RevertToSelf, ImpersonateNamedPipeClient and ImpersonateLoggedOnUser
   set it.
@@ -7454,6 +8006,11 @@ SECURITY.md phase S1 holds the model; the kernel side is
   either the caller's own lineage (a restricted or duplicated version of
   its token) or an enabled SeAssignPrimaryTokenPrivilege
   (STATUS_PRIVILEGE_NOT_HELD), as CreateProcessAsUser documents.
+  CreateProcessWithTokenW asks for SeImpersonatePrivilege
+  (ERROR_PRIVILEGE_NOT_HELD) and is then CreateProcessAsUserW: Windows'
+  Secondary Logon service starts the program for a caller that may only
+  impersonate, gala's caller does itself and needs the right to assign a
+  primary token too (LOGON_WITH_PROFILE is recorded, no profile loaded).
   kernel32's CreateProcessAsUserW enables SeAssignPrimaryTokenPrivilege
   for the call and restores it (a service holds it disabled).
 - **Services** (0x7f16-0x7f1e, 0x7f23):
@@ -7513,7 +8070,20 @@ SECURITY.md phase S2; rules in `kernel/src/nt/security.rs`, services in
     parent's DACL is auto-inherited, as on Windows 11 25H2; other types
     always mark them; generic rights mapped through the type's mapping and CREATOR
     OWNER/GROUP replaced, with an inherit-only copy when they also
-    propagate), else the token's default DACL (mapped);
+    propagate), else the token's default DACL (mapped). Every ACE that
+    applies to the object itself is stored with its generic rights
+    mapped, a given one too;
+  - a mandatory label (`unlabelled_sacl`, `given_sacl`; `label_test`):
+    the first one the given descriptor has, without its inheritance
+    flags unless the object is a container; else what the parent
+    directory's or key's label passes on; else, for a token below
+    Medium, one of the token's own level, without which it could not
+    open for writing again what it made; else none, which counts as
+    Medium. A given label above the maker's level is
+    STATUS_PRIVILEGE_NOT_HELD (SeRelabelPrivilege allows it), and so is
+    a SACL that holds anything but labels, is empty or protected, without
+    SeSecurityPrivilege. The SACL is SE_SACL_AUTO_INHERITED unless the
+    label is the maker's own;
   - named objects take the descriptor from OBJECT_ATTRIBUTES
     (create_object and NtCreateEvent), files from NtCreateFile's
     attributes when it creates the file, keys from NtCreateKey's when it
@@ -7555,9 +8125,13 @@ SECURITY.md phase S2; rules in `kernel/src/nt/security.rs`, services in
 - **Services** (0x7f1f-0x7f20): NtQuerySecurityObject (the parts asked
   for, self-relative; READ_CONTROL, ACCESS_SYSTEM_SECURITY for the SACL;
   STATUS_BUFFER_TOO_SMALL with the size) and NtSetSecurityObject
-  (WRITE_DAC for the DACL, WRITE_OWNER for owner and group; the DACL's
+  (WRITE_DAC for the DACL, WRITE_OWNER for owner, group and label). The
+  SACL has two parts that are read and set apart: LABEL its mandatory
+  labels, SACL its other ACEs; setting one keeps the other, and a list
+  without a label takes the object's away. A label above the setter's own
+  level is STATUS_INVALID_LABEL. (The DACL's
   control bits come from the descriptor given,
-  PROTECTED_/UNPROTECTED_DACL_SECURITY_INFORMATION override). Absolute and
+  PROTECTED_/UNPROTECTED_DACL_SECURITY_INFORMATION override.) Absolute and
   self-relative descriptors are captured from user memory.
 - **User mode**: advapi32 (`objsec.rs`): Get/SetFileSecurity(A/W),
   Get/SetKernelObjectSecurity, Get/SetSecurityInfo,
@@ -7618,11 +8192,11 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   level: STATUS_BAD_IMPERSONATION_LEVEL), else the process's.
 - **Mandatory labels** (S5): before the DACL, a token whose integrity
   level (its label group, Medium if none) is below the object's (the
-  SACL's SYSTEM_MANDATORY_LABEL_ACE, else Medium with no-write-up) is
-  barred from writing (the mapping's write rights, DELETE, WRITE_DAC,
-  WRITE_OWNER; READ_CONTROL and SYNCHRONIZE stay) and, if the label asks,
-  reading or executing; MAXIMUM_ALLOWED leaves those out. TODO: objects a
-  low-integrity token creates get no label of their own yet.
+  SACL's SYSTEM_MANDATORY_LABEL_ACE, else Medium with no-write-up) keeps
+  what the mapping reads and executes with, READ_CONTROL and SYNCHRONIZE,
+  less what the label bars; MAXIMUM_ALLOWED leaves the rest out. What a
+  token below Medium creates gets a label of its level (`label_test`).
+- **App containers**: one check more ("App containers").
 - **Where applied**: opening existing files and directories
   (NtCreateFile/NtOpenFile; the parent directory adds DELETE through
   FILE_DELETE_CHILD and FILE_READ_ATTRIBUTES through FILE_LIST_DIRECTORY;
@@ -7640,13 +8214,64 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   source handle has. The handle gets the rights granted. A refused
   process, thread or token is a `security:` warning and an `access
   denied` event (`security_calls::denied`).
-- **Not checked yet**: pipes and other devices, traversal (SeChangeNotify
-  is enabled for everyone).
+  Named pipes (the first instance's descriptor, for every open and every
+  further instance) and the devices opened by name are checked too.
+- **Not checked yet**: traversal (SeChangeNotify is enabled for everyone).
 - kernel32 asks for what Windows' kernel32 asks for: CreateFileW adds
   FILE_READ_ATTRIBUTES and, for synchronous handles, SYNCHRONIZE;
   DeleteFileW/RemoveDirectoryW open with DELETE | FILE_READ_ATTRIBUTES
   (not synchronous); advapi32's descriptor functions open overlapped (no
   SYNCHRONIZE).
+
+### App containers
+
+An app container (Windows' AppContainer, a "low box") is a sandbox a
+program is started in: its token names a package, and only what lets that
+package in is open to it. Chromium runs its network service in one. What
+Windows 11 answers is in `user/appcontainer_test` (and its 32-bit build,
+`wow64_appcontainer_test`).
+
+- **Names** (kernelbase's and userenv's `container.rs`): a package's SID is
+  `S-1-15-2-` and seven numbers of the SHA-256 of its name in lower case;
+  a capability's `S-1-15-3-1024-` and eight of its name's in upper case, or
+  one of the known short ones. The registered names are keys below `HKCU\Software\Classes\Local
+  Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings`
+  (AppContainerRegisterSid); a profile (CreateAppContainerProfile) adds the
+  package's folder, `%LOCALAPPDATA%\Packages\<name>\AC`, and its key below
+  `Storage`.
+- **The token** (`nt::container`, `TokenData::container`): made by
+  NtCreateLowBoxToken from an ordinary one: integrity Low, the package, its
+  capabilities, a number of its own, and of the privileges only
+  SeChangeNotify and SeIncreaseWorkingSet. Copies of it stay in the
+  container. CreateProcess makes one from the attribute
+  PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES (kernel32's `token_for`) and
+  points LOCALAPPDATA, TEMP and TMP of the new program at the package's
+  folder; PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY makes it a
+  less privileged one.
+- **What it may open**: SECURITY.md "The access check". The Windows folder,
+  Program Files, the machine's registry and the user's, the null device and
+  the random number devices let all packages read, as measured
+  (`security_calls`' anchors, `disk::open_device_descriptor`); the root of
+  the drive, Users and ProgramData do not. Its refusals are `access denied`
+  events with the `package`.
+- **Its named objects** are in `\Sessions\<n>\AppContainerNamedObjects\
+  <package SID>`, where `Local` and `Session` lead back to the directory
+  itself and `Global` is a directory in it. kernel32 creates there and
+  opens there first, then among the session's objects
+  (`container::own_directory`). The token's maker creates the directories
+  and hands them over; the token keeps them (`Container::directories`), with
+  the links in them, for as long as it exists. The kernel lets a container's
+  program make names nowhere else.
+- **Its pipes**: `\\.\pipe\LOCAL\x` is `x` below `\Device\NamedPipe\Sessions\
+  <n>\AppContainerNamedObjects\<package SID>`; it may not make another
+  (`security_calls::pipe_name`, `new_pipe`). The named pipe's first instance
+  gives all of them their descriptor, which every open and every further
+  instance is checked against.
+- **Whom it acts for**: a token of its own package; any other becomes an
+  identification token (`may_impersonate`). Acting for nobody
+  (NtImpersonateAnonymousToken) it stays in its container.
+- A kernel handover refuses while a program runs in a container or a handle
+  to a container's token is open.
 
 ### Accounts and logon
 
@@ -8182,8 +8807,8 @@ ships each under its own name).
 | crypto | bcrypt, bcryptprimitives, ncrypt, crypt32 |
 | networking | ws2_32 ("ws2_32.dll"), mswsock (forwarders to ws2_32), wsock32 (Winsock 1.1: forwarders to ws2_32 with the standard ordinals), iphlpapi, winhttp, wininet, urlmon, dhcpcsvc, netapi32, mpr, wldap32 |
 | UI | user32, gdi32, comctl32, comdlg32, uxtheme, msimg32, riched20, msftedit, oleacc, uiautomationcore ("Windows on the screen", "UI Automation"), msctf (input scopes, "Other DLLs"), gdiplus (GDI+'s flat API: bitmaps, PNG, solid fills, "Other DLLs"), windows.ui (Windows.UI.ViewManagement.UISettings, "Other DLLs") |
-| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages), windows.storage (Windows.Security.EnterpriseData.ProtectionPolicyManager's factory) |
-| other | winmm, mmdevapi and audioses (WASAPI's endpoints and shared-mode audio client over the kernel's mixer, "Sound"), powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
+| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages), windows.storage (Windows.Security.EnterpriseData.ProtectionPolicyManager's factory), propsys (PROPVARIANT helpers and the property store in memory, "propsys") |
+| other | winmm, mmdevapi and audioses (WASAPI's endpoints and shared-mode audio client over the kernel's mixer, "Sound"), powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force), cabinet (the File Decompression Interface, "cabinet") |
 
 Programs in System32 beside the DLLs: `user/conhost` (conhost.exe,
 "Consoles") and `user/cmd` (cmd.exe, "Other DLLs and programs").
@@ -8298,8 +8923,14 @@ reads like a gap in the DLL and not a gap in the list.
   `LdrGetDllHandle`/`LdrUnloadDll`, 256 modules with up to 64
   dependencies each, with reference counts; a DLL not found, a full table
   and a full dependency list are in the ledger. Each module keeps the
-  path it was loaded from (LdrGetDllFullName, for GetModuleFileName). A
-  module's name is its file name (the path's last component, which
+  path it was loaded from (LdrGetDllFullName, for GetModuleFileName) and
+  which file that is (FILE_ID_INFORMATION). A module is its file,
+  whatever the path that leads to it (`dllpath_test`): an 8.3 name, a
+  hard link of any name, `\\?\`, forward slashes, a relative path, a
+  32-bit program's `System32` find the same one, for LoadLibrary and for
+  GetModuleHandle, while a copy is another module. A file's number on its
+  volume is given to another file once it is deleted, so a module found by
+  its number is one only if its own path still leads there. A module's name is its file name (the path's last component, which
   Windows limits to 255 units), lowercased, with `.dll` added when it has
   no extension; names and paths are UTF-16 throughout, the directories
   before the name of any characters and length (`Jürgen
@@ -8334,21 +8965,30 @@ reads like a gap in the DLL and not a gap in the list.
   (`missing_import_test`); a DLL's comes from the table (`loader_test`,
   where testdll's ordinal 2 is both, from the program and from
   testdll_gap.dll).
-- **Search** (`map_dll`): the executable's directory, SetDllDirectoryW's
-  directory (LdrSetDllDirectory, kept under the loader lock), then
-  `<NtSystemRoot>\System32` (from KUSER_SHARED_DATA). A bare name is
-  the loaded module of that name if there is one. A name with an
+- **Search** (`search_directories`; `dllpath_test`): the executable's
+  directory; SetDllDirectoryW's (LdrSetDllDirectory, kept under the
+  loader lock, and passed on to the programs this one starts);
+  `<NtSystemRoot>\System32` (from KUSER_SHARED_DATA), `System`, the
+  Windows directory; the current directory, unless SetDllDirectory was
+  called, if only with an empty string; PATH's directories, a relative
+  one below the current directory, an empty one none. PATH is read
+  entry by entry under the PEB's lock (RtlAcquirePebLock,
+  PEB.FastPebLock), which kernel32 holds while it replaces the
+  environment. A bare name is first what an activation context says it is
+  ("The loader follows a manifest"), then the loaded module of that name
+  if there is one, then searched for. A name with an
   absolute directory (`C:\jdk\bin\server\jvm.dll`; `.` and `..`
   resolved as RtlDosPathNameToNtPathName does) is loaded from that
-  directory only, and is the loaded module only if that one came from
+  directory only, and is the loaded module only if that one is
   the same file: a DLL of the same name from another directory is a
   second module (DXVK's `dxgi.dll` beside a program, and the Vulkan
   loader's `System32\dxgi.dll`; `loader_test`). A name with a relative
   directory (`plugins\x.dll`, `..\lib\x.dll`) is searched for as a bare
   name is, with all of it after each directory searched ("the entire
   relative path is appended to every token in the DLL search path",
-  LoadLibraryEx), and is the loaded module only if that one came from the
-  file found (`loader_test`'s `gala_rel\testdll.dll`). A path relative to
+  LoadLibraryEx), and is the loaded module only if that one is the
+  file found (`loader_test`'s `gala_rel\testdll.dll`); GetModuleHandle
+  too goes by the first file found, loaded or not. A path relative to
   a drive (`\x\y.dll`, `C:x\y.dll`) is not resolved: its file name is
   searched for, with a ledger row (`ntdll.dll!LdrLoadDll(path relative to
   a drive)`). A DLL's imports are searched as usual, or, with
@@ -8365,7 +9005,49 @@ reads like a gap in the DLL and not a gap in the list.
   kernel32's AddDllDirectory, up to 16, kept by the loader), SYSTEM32;
   DEFAULT_DIRS is all three; SetDllDirectory's directory is not used
   then (numpy finds the OpenBLAS in `numpy.libs` through
-  os.add_dll_directory so).
+  os.add_dll_directory so). A program started with the image policy
+  PreferSystem32Images has System32 before all other directories, where
+  it is among those searched at all; one that sets the policy itself has
+  not (`SYSTEM_FIRST`, asked for once at the start; `mitigation_test`).
+- **The loader follows a manifest** (`contexts.rs`; `sxs_test`,
+  `wow64_sxs_test`): a bare name, imported or loaded or asked a handle of,
+  is first looked up in the thread's active activation context, then in
+  the process's default one. Chromium's `chrome.exe` finds its
+  `chrome_elf.dll` only so: its manifest depends on the assembly
+  `159.0.8154.113`, whose manifest, in the directory of that name, says
+  `<file name="chrome_elf.dll"/>`. The rules, all measured:
+  - What a context names is that file or nothing (error 126): no
+    directory is searched instead, whatever LOAD_LIBRARY_SEARCH_* flags
+    say, and a DLL of the name beside the program is another module, to
+    be had by its path only.
+  - A module a context led to is known by the name asked for, in that
+    context, not by its file's name.
+  - A file is beside its assembly's manifest, or where its `loadFrom`
+    says: a directory if that ends in a backslash, else the file itself,
+    with environment variables expanded.
+  - A DLL with a manifest of its own (RT_MANIFEST 2) has its imports bound
+    and its DllMain run in its own context, whose assemblies are looked
+    for in the DLL's directory; if one is not there the DLL does not load
+    (14001).
+  - A program whose context cannot be made does not start: CreateProcess
+    fails (14001), and one that gets as far as its loader ends with
+    STATUS_SXS_CANT_GEN_ACTCTX.
+  - A thread starts in the context its maker had active.
+  - SearchPath without a path gives the same answer, not looking whether
+    the file is there, and LoadLibraryEx as a data file loads it.
+
+  Manifests are kernel32's to read, so its DllMain hands ntdll the
+  routines that answer (`GalaSetContextRoutines`): make the default
+  context, name a redirected file, enter and leave a DLL's own context,
+  forget one that is unloaded. A program pays for this only if its
+  manifest says `dependentAssembly` or `<file`: the loader looks for those
+  words before the program's imports are bound and, finding them, loads
+  kernel32 first; a DLL's manifest 2 is looked at the same way. The files
+  of Microsoft's assemblies that gala has itself (Common-Controls'
+  comctl32.dll, GdiPlus) are the ones in System32, so a context does not
+  redirect those. Not there: window classes are not redirected (user32
+  asks no context), and thread-pool work runs outside the context of
+  whoever queued it.
 - **API sets** (`api-ms-win-*`) are resolved in name normalization, as
   the schema does on Windows whatever files exist: the `core-` sets to
   kernelbase, as on Windows, except those the schema gives another host
@@ -8519,6 +9201,12 @@ reads like a gap in the DLL and not a gap in the list.
   entries whose thread handle is signaled are freed before a thread is
   refused one (`tls_limits`: 100 loads of tlsdll.dll, 1100 terminated
   threads).
+  A thread that is ended by another runs nothing of its program after the
+  wait it is in: the return hook runs only for a thread that has been asked
+  (`sched::ask`), so `request_termination` asks under the lock of the
+  request, before a wait can end for it. One that got out first would be
+  ended in its own exit, with the loader lock, and no thread could start
+  again (`tls_limits` counts the waits that end).
 - **Also in ntdll**: the exception and APC dispatchers and vectored
   handlers ("Exceptions"), the account of the exceptions a program's own
   handlers took (`handled.rs`, OBSERVABILITY "Handled exceptions"), `RtlNtStatusToDosError`, C runtime helpers
@@ -8557,6 +9245,10 @@ reads like a gap in the DLL and not a gap in the list.
   be reused by a large request that fits, where Windows coalesces its
   segments for anything, so a program whose large requests keep growing
   holds more than Windows would.
+- **C strings** (`strings.rs`, `ntdll_test`): the comparisons and the
+  length that programs take from ntdll because no C runtime is there yet
+  (Chromium's sandbox in a child it patches). Most of Windows' other C
+  functions in ntdll are not there.
 - **Run-time library** (`rtl.rs`, `rtl_test`; the MSYS2 runtime calls
   ntdll directly): counted strings (init, compare, prefix, copy, append,
   upcase/downcase, to ANSI as UTF-8; ASCII case folding), SIDs, ACLs,
@@ -8672,12 +9364,13 @@ ntdll imports.
   one kind; GlobalUnlock and LocalUnlock differ for fixed memory and bad
   handles.
 - **Language runtimes' needs** (`runtime.rs`): alertable multi-object
-  waits, SignalObjectAndWait (not atomic here; TODO a kernel service),
+  waits,
   user APCs, the stack guarantee and error mode in the TEB, cycle times
   scaled from thread times, remembered VirtualLock ranges, memory
   resource notifications that never report low memory, WER registration
-  as a no-op, GetSystemTimes (every processor idle), the process
-  settings Go sets at startup.
+  as a no-op, GetSystemTimes (the processors' times added up:
+  SystemProcessorPerformanceInformation), the process settings Go sets
+  at startup.
 - **Thread pool** (`threadpool.rs`; `threadpool_test`,
   `wow64_threadpool_test`, `kernel32_pool_test`): Windows' whole
   family as kernel32 exports it (Windows has it in ntdll's Tp*, with
@@ -8983,9 +9676,15 @@ ntdll imports.
   resource directory (type, name, language; ids, case-insensitive names,
   "#n"); an HRSRC is the data entry's address, LoadResource and
   LockResource give the data inside the mapped image. The manifest read
-  for the reported version uses the same walk, and so does
-  EnumResourceLanguagesW (a resource's languages in directory order;
-  ERROR_RESOURCE_TYPE/NAME_NOT_FOUND). Writing resources
+  for the reported version uses the same walk, and so do the listings
+  EnumResourceTypesW, EnumResourceNamesW and EnumResourceLanguagesW with
+  their Ex forms (`browser_setup_test`): in directory order, which is
+  names before ids, both ascending, a name as the resource compiler
+  wrote it (upper case), an id as MAKEINTRESOURCE, the type passed on as
+  the caller gave it. The callback's FALSE ends one: FALSE with
+  ERROR_RESOURCE_ENUM_USER_STOP; what is not there is
+  ERROR_RESOURCE_DATA/TYPE/NAME_NOT_FOUND. gala's modules have no .mui
+  files, so the Ex forms' flags choose nothing. Writing resources
   (BeginUpdateResourceW, UpdateResourceW, EndUpdateResourceW: rewriting
   a PE's resource section) is not there: they are stubs, which Inno
   Setup's compiler imports and calls when it makes a Setup.
@@ -8995,7 +9694,8 @@ ntdll imports.
   into a model and the sections built from it once, at CreateActCtxW;
   a handle is the context's address (a magic tells it from anything
   else), reference-counted; ActivateActCtx/DeactivateActCtx keep a
-  per-thread stack (16 deep, 64 threads) with unique cookies.
+  list per thread, from TEB.ActivationContextStackPointer, with unique
+  cookies. The loader follows contexts ("The loader follows a manifest").
   - Sources: RT_MANIFEST `lpResourceName` (default 1) of hModule or of
     the PE file lpSource (mapped as an image), else
     `<file>[.<id>].manifest` beside it; or the manifest file lpSource
@@ -9023,8 +9723,9 @@ ntdll imports.
     the context, else a private assembly (`<dir>\<name>.dll` with
     manifest resource 1, `<dir>\<name>.manifest`, then the same in
     `<dir>\<name>\`, for the application directory, then the root
-    manifest's), its version exactly the one asked; else, with
-    Microsoft's public key token (6595b64144ccf1df: Common-Controls,
+    manifest's), its version exactly the one asked; else (or before, for
+    one whose files gala has: Windows looks in its side-by-side store
+    first), with Microsoft's public key token (6595b64144ccf1df: Common-Controls,
     GdiPlus, ...), a system assembly with that identity, the
     manifest path Windows would have for it
     (`%SystemRoot%\WinSxS\Manifests\<directory>.manifest`, a file gala
@@ -9066,9 +9767,10 @@ ntdll imports.
     activatableClass are read but build no section yet (recorded at
     creation, and when such a section is searched).
   - The process default context is the executable's RT_MANIFEST 1, else
-    `<exe>.manifest`, made on first use and never freed; a refused one
-    is recorded (`process default activation context refused`) and the
-    process has none (Windows would not have started it). It is not on
+    `<exe>.manifest`, never freed: made by the loader before the program's
+    imports if it names assemblies or files, else on first use; a refused
+    one is recorded (`process default activation context refused`) and
+    the process has none. It is not on
     the stack: GetCurrentActCtx is NULL without an activation.
     FindActCtxSectionStringW/A (DLL redirection 2, window classes 3,
     ProgIDs 7; other documented sections 1-13 ERROR_SXS_KEY_NOT_FOUND,
@@ -9094,9 +9796,9 @@ ntdll imports.
     Windows), the run level, the compatibility list of 32-byte
     elements); a buffer too small is ERROR_INSUFFICIENT_BUFFER with the
     size in `written`. A context without a manifest answers zeros.
-  - Not there: redirection itself (gala's loader and user32 do not
-    consult contexts: programs that ask see what Windows would tell
-    them), ACTCTX_FLAG_SET_PROCESS_DEFAULT (recorded),
+  - Not there: window class redirection (user32 does not consult
+    contexts: programs that ask see what Windows would tell them),
+    ACTCTX_FLAG_SET_PROCESS_DEFAULT (recorded),
     QueryActCtxSettingsW, ZombifyActCtx, publisher policy.
 - **What Office imports** (`office_api_test`, `wow64_office_api_test`):
   CreateFile2 (CreateFileW with the parameters' attributes, flags and
@@ -9209,9 +9911,15 @@ ntdll imports.
   file alone and fails with ERROR_ACCESS_DENIED, as for a standard user
   (no boot-time renames; recorded). CreateFileW adds DELETE access for
   FILE_FLAG_DELETE_ON_CLOSE (NtCreateFile refuses the option without it).
-- **Security attributes**: CreateFileMappingW passes the
-  SECURITY_ATTRIBUTES' descriptor on to NtCreateSection, named or not
-  (the kernel keeps a given descriptor on unnamed objects too).
+- **CreateFileMappingW** passes the SECURITY_ATTRIBUTES' descriptor on
+  to NtCreateSection, named or not (the kernel keeps a given descriptor
+  on unnamed objects too), and the SEC_ flags in the protection's upper
+  bits as the section's kind (none is SEC_COMMIT; images too, of either
+  sort). Its handle has the rights the protection stands for, no more:
+  to read always, to write for the two READWRITE ones, to execute for
+  the four EXECUTE ones. A view that asks for more fails by the handle
+  (ERROR_ACCESS_DENIED), before the protection is looked at
+  (`kernel32_system_test`).
 - **Version resource**: kernel32.dll carries a VS_VERSION_INFO with the
   pinned build, 10.0.26100.<UBR of the registry seed> (`build.rs` writes
   the .res); programs read the system's version from it.
@@ -9231,10 +9939,9 @@ ntdll imports.
   class only (64-bit; the other capture flags are recorded and not
   taken).
 - **Process and system queries** (what Chromium's start-up asks):
-  mitigation policies kept per process and read back (not enforced),
-  Get/SetProcessInformation (memory priority, power throttling,
-  protection level none, machine x64), SetThreadInformation,
-  HeapSetInformation/GetProcessHeaps/HeapLock, K32QueryWorkingSetEx
+  mitigation policies, memory priorities and power throttling
+  ("Mitigation policies"), GetProcessInformation's protection level
+  (none) and machine, HeapSetInformation/GetProcessHeaps/HeapLock, K32QueryWorkingSetEx
   (committed pages are valid), power requests, ProcessIdToSessionId,
   GetActive/MaximumProcessorCount, GetTempFileName, WaitOnAddress and
   WakeByAddress* (over ntdll's `address_wait.rs`: waiters on a list,
@@ -9500,11 +10207,21 @@ definition for both layouts, "Plan: WOW64").
   (LocalAlloc'd, the part pointers inside it). SetEntriesInAclW builds the
   new ACL as documented (GRANT, SET, DENY, REVOKE; SID trustees or
   names, CURRENT_USER; denied ACEs first).
-- **SDDL** (ConvertStringSecurityDescriptorToSecurityDescriptorW/A): O:,
-  G:, D:, S: with the documented SID and rights abbreviations, ACL flags
-  (P, AI, AR, NO_ACCESS_CONTROL) and simple ACEs (A, D, AU, AL, ML; object
-  and conditional ACEs recorded and refused), into a self-relative
-  descriptor.
+- **SDDL** (`sddl.rs`; ConvertStringSecurityDescriptorToSecurityDescriptorW/A
+  and ConvertSecurityDescriptorToStringSecurityDescriptorW/A,
+  ConvertStringSidToSidW): O:, G:, D:, S: with the documented SID and
+  rights abbreviations, ACL flags (P, AI, AR, NO_ACCESS_CONTROL) and
+  simple ACEs (A, D, AU, AL, ML), to and from a self-relative
+  descriptor. Both ways are Windows' own, text by text and error by
+  error (`advapi32_test`'s `TEXTS` and `NO_TEXTS`, checked on Windows):
+  a mask that is a whole right is written by its name (`FA`, `KR`), any
+  other as letters from its lowest bit up, or as a number when a bit has
+  no letter; a label's rights are `NW` 1, `NR` 2 and `NX` 4; LABEL
+  selects the SACL's label ACEs and SACL the others; the length returned
+  counts one more character per ACE and pads each number to eight
+  digits, as Windows' does. Object, callback, resource, policy and trust
+  ACEs are recorded and refused; blanks are taken between any two parts,
+  where Windows takes them in some places only.
 - **Service SIDs**: `NT SERVICE\<name>` is S-1-5-80 followed by the SHA-1
   of the upper-cased UTF-16 name (five DWORDs; bcrypt, loaded on first
   use); LookupAccountNameW/SidW resolve them for services registered
@@ -12015,7 +12732,7 @@ of their own, clients of it) is the yardstick.
   process registered already, measured on 26200, issue #63) and its
   listener thread. Invariant: a listening instance always exists, since the
   listener creates the next instance before it waits on the current one
-  (gala has no WaitNamedPipe, so a client finding none would fail). Each
+  (so a client never has to wait for one, or miss the endpoint). Each
   connection has a thread reading its PDUs; a bind accepts an interface
   that is registered (or the management interface) over NDR. Requests
   are dispatched through the interface's dispatch table under
@@ -12104,6 +12821,53 @@ of their own, clients of it) is the yardstick.
   user_marshal, interface pointers, unions, conformant structures,
   structures by value on the server, transmit_as/represent_as,
   expression callbacks, comm/fault status parameters, the x86 build.
+
+### cabinet (the File Decompression Interface)
+
+`user/cabinet` is gala's cabinet.dll: FDICreate, FDIIsCabinet, FDICopy
+and FDIDestroy (fdi.h), with which installers unpack the cabinets they
+carry (Chromium's mini_installer.exe takes its setup.exe out of one).
+The program does all input and output through the callbacks it hands
+over, so everything it can observe is part of the interface: which
+notification comes when and with which fields, that the cabinet is
+opened twice (once for its directory, once for its data), the numbers in
+the error block. `cabinet_test` holds that to Windows' answers in about
+35 cases, damaged cabinets included, on x64 and x86.
+
+- **The format** is galapkg's (`cab.rs`, "Installing software"), whose
+  reader is made of pieces two readers share: `Header`, `Reserve`,
+  `Folder`, `Entry` and `Block` parse what is on disk, `Unpacker` turns
+  a folder's blocks into its data one by one (MSZIP, LZX, stored).
+  `Cabinet` puts them over a cabinet in memory, cabinet.dll over the
+  program's read callback.
+- **Memory**: a block at a time. Of what a folder became, five windows of
+  32 KiB are kept (`KEPT`): a block may reach back one, and the rest saves
+  moving it at every block. Files follow one another in a folder, so the
+  stream goes on from file to file; for one that lies behind what is
+  kept, the folder is unpacked from its start again.
+- **Errors** say at which stage it was: 1 the cabinet does not open, 2 no
+  cabinet's header, 3 another version than 1.3 (the type is the version),
+  4 a file entry, a folder or a block that is not whole or fails its
+  checksum, 5 no memory, 6 a compression there is not, 7 a block that
+  does not unpack, 8 the target does not take the data, 11 a callback
+  answered -1. Each kind of damage is a row in the ledger with the place
+  in the cabinet, which the error block does not say.
+- Not here, each a row in the ledger when a program asks: files that go
+  on in another cabinet (refused as damaged), Quantum compression,
+  FDITruncateCabinet, making cabinets (FCI) and the compression functions
+  of Windows 8 (CreateCompressor, Decompress...).
+
+### propsys (the property system)
+
+`user/propsys` is gala's propsys.dll, as far as programs import it:
+PROPVARIANTs made of a class id (InitPropVariantFromCLSID) and of strings
+(InitPropVariantFromStringVector), whose copies are the task allocator's
+as PropVariantClear frees them, and the property store in memory
+(PSCreateMemoryPropertyStore: IPropertyStore, IAgileObject), which keeps
+a copy of each value; a property set to VT_EMPTY stays, empty.
+`browser_setup_test` has Windows' answers. Not here: the property schema
+(PSGetPropertyKeyFromName and what builds on it), conversions between
+variants, the store's other interfaces: rows in the ledger.
 
 ### Other DLLs and programs
 
@@ -12252,7 +13016,7 @@ of their own, clients of it) is the yardstick.
   PdhGetFormattedCounterValue, PdhRemoveCounter, PdhCloseQuery) of
   `\Processor(_Total)` and `\Processor Information(_Total)`'s `% Processor
   Time` and `% Idle Time`, rates over GetSystemTimes between the last two
-  collections (so 0% busy until the kernel keeps processor times); other
+  collections; other
   objects and counters are recorded and fail as on a machine without
   them; handles carry a generation (`pdh_test`; Chromium's CPU probe).
   **setupapi**: device information sets over the Plug and Play device
@@ -12482,8 +13246,9 @@ of their own, clients of it) is the yardstick.
   printer (winspool has none: PDERR_NODEFAULTPRN, as on a Windows
   without printers); a call that would show a dialog fails with
   CDERR_DIALOGFAILURE and is recorded; the file and font dialogs are
-  stubs. Mostly stubs: userenv (GetUserProfileDirectoryW,
-  LoadUserProfileW, UnloadUserProfile: "Accounts and logon"), mpr
+  stubs. userenv has the profiles ("Accounts and logon"), a user's
+  environment block, group policy and AppContainer profiles. Mostly
+  stubs: mpr
   (WNetGetConnectionW: no network drives), rpcrt4, netapi32, wldap32
   ("Other DLLs and programs").
 - **Delay-loaded imports** are resolved by the program's own helper
@@ -12611,7 +13376,13 @@ is the transport's. x86-64's debug console (`arch::x86_64::debugcon`)
 holds a line until its newline and hands it to the virtio console
 (`virtio_console.rs`) when the machine has one, which every boot
 scenario's QEMU does; otherwise, and for the lines before the device
-starts, it writes the line to port 0xe9. aarch64 writes the stream to a
+starts, it writes the line to port 0xe9. galavm has no virtio console and
+KVM hands `rep outsb` over a byte at a time, so there the line goes by its
+address: a 32-bit read of the port that gives "gala" says the machine takes
+it, and then one 32-bit write is a line (the low half of the address of
+`Line`'s buffer, which is aligned to its 1024 bytes in the kernel's image,
+with the length less one in the low 10 bits; galavm's `Ports::line` finds
+the buffer in the page tables once). aarch64 writes the stream to a
 file by semihosting (the file the host names, `events_host`) and has no
 virtio console.
 
@@ -18096,6 +18867,9 @@ session's is shown by nothing unless GalaSession attaches a presenter
     `out`, which faults in user mode - so the desktop keeps what is to
     be told (`Quieted`, as it keeps `launch`) and the module's free
     functions drain it (`tell_quiet`).
+    An installer may end before its pid is watched (a DLL it needs is
+    missing): once it is, the desktop asks whether it still runs
+    (`gone_already`).
   - **An install that ends is told above the notification area**, since
     the tile it ran on is out of sight as soon as the menu is closed:
     the program's name over "Installed. Its tile starts it now." (a
@@ -18517,7 +19291,7 @@ registry ("Plan: windows across processes").
 | Number | Call | What it does |
 |---|---|---|
 | 0x7f30 | GalaWindowCreate(x, y, w, h, title, title_len, *id, style) | a top-level window (style 1: popup) |
-| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized, 3 shown without activating (SW_SHOWNOACTIVATE, SW_SHOWNA) |
+| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized, 3 shown without activating (SW_SHOWNOACTIVATE, SW_SHOWNA), 4 make a shown one the foreground window (SetForegroundWindow: a popup is active only so). A key pressed while no window is active is noted in the state dump as lost |
 | 0x7f32 | GalaWindowPresent(id, x, y, w, h, pixels, stride) | copies a client rectangle in |
 | 0x7f33 | GalaWindowDestroy(id) | |
 | 0x7f34 | GalaWindowListen(event) | the event set when input is queued |
@@ -18907,6 +19681,35 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   control type (Delphi's VCL) compare the procedure with their own
   before registering again. Classes are process-wide (32), keyed by name
   without the instance.
+- **A handle that is no window** (`badwindow_test`, `wow64_badwindow_test`:
+  some 270 calls as Windows 11 answers them): every function that takes a
+  window fails with ERROR_INVALID_WINDOW_HANDLE for one that has been
+  destroyed or that a job's limits keep from the program, and says it
+  through one place (`window::no_window`, `window::exists`); without the
+  error most answers, 0, would read as something about a window there is.
+  The exceptions are Windows' (GetDpiForWindow and FlashWindow say
+  ERROR_INVALID_PARAMETER, SetWindowText and InvalidateRect return TRUE
+  all the same). A function that does nothing yet with another program's
+  window takes `window::ours`, which leaves a ledger row
+  `user32.dll!<function>(another program's window)`. The desktop's window
+  is visible, enabled, as large as the screen, its children are the
+  top-level windows and its DC is the screen's.
+- **Searches** (FindWindow, FindWindowEx) are one call into the kernel's
+  registry (GalaWindowFind): the ASCII letters of a class or a title match
+  in either case, every other character exactly; a class atom stands for
+  the class's name; finding nothing leaves no error.
+- **Message-only windows** (HWND_MESSAGE as the parent, `Window::message`)
+  get messages and are nothing else: they have no window on the desktop,
+  are never visible whatever their style says, get no broadcast and are in
+  no enumeration. FindWindowEx finds them for HWND_MESSAGE, and FindWindow
+  and FindWindowEx with neither parent nor sibling after the top-level ones
+  (`windows_across_test`, which `message` as its argument runs without a
+  window that shows). Chromium's second start finds the first by one.
+  **Limits**: their parent, a window of class `Message` on Windows, is NULL
+  to GetAncestor; SetParent to HWND_MESSAGE fails.
+- **Properties** (SetProp, `session.rs`) are kept by the process that sets
+  them, not with the window: another program does not see them. They go
+  with their window.
 - **The style bits the system decides** (`window::settled_styles`,
   `window::effective_style`; measured over the system user32 by
   `user32_test` `style_bits`): a window's style is not the one its
@@ -19099,7 +19902,10 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
 - **Waiting**: MsgWaitForMultipleObjects(Ex) and WaitMessage wait on the
   caller's handles plus the queue event (and the next timer for
   QS_TIMER) and return WAIT_OBJECT_0 + count while GetQueueStatus finds
-  a message of the wake mask. gala does not tell new input from old, so
+  a message of the wake mask. A message sent from another thread or
+  process counts too (QS_SENDMESSAGE) and is left for GetMessage or
+  PeekMessage to run: a program that waits for its window to be told
+  something looks when the wait returns. gala does not tell new input from old, so
   it always behaves as with MWMO_INPUTAVAILABLE (wx's modal loops wait
   there).
 - **Painting**: each top-level window owns a client pixel buffer;
@@ -20125,8 +20931,8 @@ then riched20.dll).
   startup asks after Times New Roman, Arial and Symbol with
   DEFAULT_CHARSET, and a table that could not express a symbol family
   answered the third with nothing -- a name Word is given no font for.
-  Their *glyphs* are another question: gala ships Selawik and Noto Sans
-  Mono and no symbol font, so a symbol family enumerates and realizes
+  Their *glyphs* are another question: gdi32 draws with Selawik and Noto
+  Sans Mono and has no symbol font, so a symbol family enumerates and realizes
   but draws Latin outlines. Enumerating a face and drawing it are two
   steps here, and only the first is answered (ROADMAP **OF**).
 
@@ -21096,7 +21902,12 @@ uninstall; winget's APPINSTALLER_CLI_ERROR_COMMAND_REQUIRES_ADMIN).
     a JSON array of entries with `name` and `type`), files from
     `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`;
     unauthenticated, so GitHub's rate limit (60 requests an hour per
-    address, its documentation) bounds how many installs an hour work;
+    address, its documentation) bounds how many installs an hour work.
+    An install costs two listings (`Source::latest`, `find`): the
+    package's, then the latest version's own, and one more for each
+    directory that sorts later and is another package's. Listing every
+    version (`Source::versions`) costs one each, and a browser has a
+    hundred: nothing that reads GitHub does it;
   - any other `http(s)://` URL: a tree served as files, each directory's
     listing at `<url>/<path>/` as JSON (Nginx's `autoindex_format json`).
   Listings are read by `galapkg::json` (RFC 8259 in full, nesting bounded,
@@ -21105,8 +21916,9 @@ uninstall; winget's APPINSTALLER_CLI_ERROR_COMMAND_REQUIRES_ADMIN).
   HTTP(S) is an install-log line (`source list url=`, `source read url=`,
   `source <what> bytes=`, `error source <what> code= url=`) and goes
   through `Host::fetch` (winhttp, below). A package missing from the
-  source is a 404 (exit 2); another failure is exit 4 naming the URL
-  and the WinHTTP error. The source used is kept in the ARP entry
+  source is a 404 (exit 2); another failure, of any listing or file, is
+  exit 4 naming the URL and the WinHTTP error, and GitHub's refusals
+  (403, 429) say what its limit is. The source used is kept in the ARP entry
   (`GalaSource`) for `gala upgrade`. Search (and `list`'s matching)
   walks the whole tree: fine for snapshots and small mirrors, refused
   for a GitHub source (exit 3), which needs winget's source index.
@@ -21629,7 +22441,8 @@ host-tested, not yet called by gala.exe.
     ([MS-OLEPS]: code page, title, subject, author, template, revision =
     package code, page count = installer version, word count = source
     flags, security).
-- `cab`: cabinets ([MS-CAB]): header with reserved areas and the
+- `cab`: cabinets ([MS-CAB]; the pieces are shared with cabinet.dll,
+  "cabinet"): header with reserved areas and the
   previous/next names skipped, folders, files, data blocks with their
   checksum checked when not 0; compression none, MSZIP ([MS-MCI]: `CK`
   + a deflate stream per block, the window carried over: miniz_oxide's
@@ -23063,9 +23876,12 @@ expected answers are those of `user/d3d10_1_test` run on Windows.
 
 `user/dwrite`. Chromium CHECKs that a factory exists and that Skia's
 font manager comes up on its system collection. gala's collection has
-one family, Selawik, in four faces read from
-`C:\Windows\Fonts\selawk*.ttf` (ttf-parser); Segoe UI, Arial, Times New
-Roman, ... are found as Selawik, as in gdi32. The files come from
+the families of `font.rs`'s `OWN_FONTS`, read from `C:\Windows\Fonts`
+(ttf-parser): Selawik in four faces first, as which Segoe UI, Arial,
+Times New Roman, ... are found, as in gdi32; then, because Selawik is
+Latin alone, Noto Sans (Greek, Cyrillic and more), Noto Sans Arabic,
+Hebrew and Thai, Regular and Bold each. A family beyond Selawik whose
+file the image leaves out is not in the collection. The files come from
 `system_modules` (the release tree above), so every full image has them
 and a scenario that is not one ships them itself (`EXTRA_MODULES`).
 They are files and not bytes in the DLL, where gdi32 embeds its four
@@ -23083,7 +23899,7 @@ and streams, localized strings (en-us). Each method not built yet
 records its own name, interface and all
 (`dwrite.dll!IDWriteFactory3::GetSystemFontSet`), and a call about an
 interface gala has not got names the interface and its whole IID
-(`dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory2
+(`dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory3
 {GUID}): refused`) from the
 89 interfaces of the public SDK headers (`dwrite.h`, `dwrite_1.h`,
 `dwrite_2.h`, `dwrite_3.h`; `IDWriteFont2/3` is one entry because the
@@ -23098,10 +23914,20 @@ when the methods that revision adds exist, and refuses it until then
 (E_NOINTERFACE, the whole IID recorded), the one place DirectWrite
 diverges on purpose: a program asks for the revision it would like and
 takes a fallback when it is refused, while a method answering E_NOTIMPL
-is an answer it did not plan for. Chromium is the measurement -- it asks
-for IDWriteFactory2, and with that answered its first call of it
-(GetSystemFontFallback) ends the browser on a CHECK, where the refusal
-costs it only its font fallback. The vtable is IDWriteFactory7's whole
+is an answer it did not plan for. IDWriteFactory1 and 2 are answered; of
+theirs only CreateFontFallbackBuilder is not built. The system's font
+fallback (`fallback.rs`, IDWriteFontFallback::MapCharacters) puts a
+character in the base family's font if that has a glyph for it, else in
+the first family's that has, at the weight nearest the one asked for,
+and answers for the text up to where the font changes; joiners and
+combining marks stay with the letter before them; text no font has comes
+back as that much text and no font (S_OK), with a ledger row. It is how
+Chromium draws a script its page's fonts have not got: a sandboxed page
+asks the browser process, which asks this and hands back the *name* of
+the mapped font's family, so the family must be one FindFamilyName has.
+A text layout uses the same rule for each character it measures. A font
+here has its own design units (Selawik 2048 to the em, Noto 1000), so
+everything measured is asked of the very face. The vtable is IDWriteFactory7's whole
 length all the same: a program that takes the factory for a later
 revision on the Windows version alone, rather than asking, lands on a
 slot that records the method's name where a word past the end of the
@@ -23111,7 +23937,9 @@ Windows, so one static object here), which bridges a font and a
 LOGFONT, answers IDWriteGdiInterop and IDWriteGdiInterop1 as itself; of
 its methods the two LOGFONT conversions are built (`logfont.rs`, below)
 and the rest record their own names, so the run of a program that wants
-one of those names it. Test: `dwrite_test` step 11, which
+one of those names it. Tests: `dwrite_test` steps 72
+and 73 (the fallback and the revisions' methods, the same on Windows)
+and step 11, which
 takes either answer for a revision -- Windows' object or gala's refusal
 -- because that program runs on Windows too (`user/windows/ci-passing.txt`);
 the refusal itself is pinned by the `dwrite_test` scenario, which expects
@@ -23154,11 +23982,17 @@ Custom font files and collections (the renderer's font proxy: its
 collection loader enumerates the browser's handles to the system's font
 files, its file loader serves them as streams) are read through the
 caller's loaders: CreateCustomFontFileReference reads the stream whole
-and finds the system font with those exact bytes (its file object);
-CreateCustomFontCollection enumerates the loader's files and, when they
-are system fonts, gives the system collection. A font gala does not ship
-is left out (ledger: `(not a gala font)`); with none, the call fails
-with DWRITE_E_FILENOTFOUND. Test: `dwrite_test` step 7.
+and gives the file object of the system font with those exact bytes. A
+sandboxed process may read no font file itself (its broker hands it the
+bytes), so there a font that says it is a system font, by its PostScript
+name, becomes that font's data. Any other font is a file of its own, one
+per contents, never freed. CreateCustomFontCollection enumerates the
+loader's files and gives a collection whose one family holds just the
+system fonts among them (a bit each, `COLLECTIONS`): Chromium's page
+makes one from a single file and takes its first font. A font gala does not ship has no family there (ledger:
+`(not a gala font)`); with none of gala's, the call fails with
+DWRITE_E_FILENOTFOUND. Test: `dwrite_test` step 7; `chromium_window` for
+the sandboxed case (its page's heading).
 
 Text-rendering parameters (`params.rs`, IDWriteRenderingParams): the
 gamma, the enhanced contrast, the ClearType level, the pixel geometry
@@ -23648,12 +24482,10 @@ Conversions:
   fails with STATUS_INVALID_INFO_CLASS. Variable results go through
   scratch memory (wow64.dll has no heap: `mem::Scratch`).
 - **Threads and contexts** (`thread`): NtCreateThread (above);
-  NtGetContextThread gives the x86 CONTEXT from the CPU area (the
-  caller's own, or a thread in wow64.dll's code: a system call) or from
-  the registers of a thread the kernel stopped in 32-bit code (its
-  64-bit CONTEXT says CS 0x23); NtSetContextThread writes the same
-  places; the x87/SSE state from FXSAVE (EXTENDED_REGISTERS, and
-  FLOATING_SAVE_AREA derived from it).
+  NtGetContextThread and NtSetContextThread with the x86 CONTEXT: the
+  caller's own from and to its CPU area, any other thread's through the
+  kernel's ThreadWow64Context ("Contexts" below); the x87/SSE state from
+  FXSAVE (EXTENDED_REGISTERS, and FLOATING_SAVE_AREA derived from it).
 
 A service or class without a conversion fails with
 STATUS_NOT_IMPLEMENTED (STATUS_INVALID_INFO_CLASS for a class) and is
@@ -23713,7 +24545,7 @@ fields, handles sign-extended). The compiler's runtime symbols (`memcpy`, `__aul
 raw-dylib import does not define the symbol the compiler calls on x86.
 Its x86 answers: GetSystemInfo PROCESSOR_ARCHITECTURE_INTEL with the
 process's range (wow64.dll's SystemBasicInformation), GetNativeSystemInfo
-AMD64, GetSystemDirectory SysWOW64. Done too: the 32-bit msvcrt
+AMD64, GetSystemDirectory System32. Done too: the 32-bit msvcrt
 (`user/msvcrt` built for i686, "msvcrt": the `va_list` slots, the cdecl
 variadic entry points, the x86 jump buffer and SEH unwinding of
 longjmp, the x87 control word, FILE/lconv/STARTUPINFO with 4-byte
@@ -23898,6 +24730,16 @@ under their own names: `testdll32.dll`).
   names Sysnative (kernel32's pseudo console host, conhost.exe). Not
   redirected yet: names relative to a RootDirectory handle (wow64.dll
   would need the handle's full name).
+- **Names of modules**: a 32-bit program knows the system's DLLs by
+  `<Windows>\System32\...`: in the loader's list, GetModuleFileName and
+  toolhelp, and also when it loads one by its SysWOW64 path (`known_as`;
+  a `\\?\` path keeps what it says). So the 32-bit ntdll searches
+  System32 like the 64-bit one and lets the redirector find the file. The
+  loader's own opens are redirected whatever the thread has asked for
+  (`redirected`), so that LoadLibrary works in a thread that switched the
+  redirector off; its LOAD_LIBRARY_AS_DATAFILE is an ordinary open and
+  reads the 64-bit file then. The name of the file behind a view
+  (GetMappedFileName) is SysWOW64's (`wow64_dllpath_test`).
 - **Registry**: the 32-bit view (`HKLM\Software\Wow6432Node` and the
   other redirected keys of "Registry Keys Affected by WOW64", shared keys
   left alone) in the kernel's registry, chosen per open by the caller (a
@@ -23981,10 +24823,26 @@ under their own names: `testdll32.dll`).
   the routine (stdcall) and NtContinues with TestAlert: the next APC,
   or the caller resumes. NtContinue's TestAlert in wow64.dll is an
   alertable zero wait after taking the new context.
-- **Contexts**: ThreadWow64Context (Wow64Get/SetThreadContext, for
-  64-bit debuggers) would read and write what wow64.dll's
-  NtGet/SetContextThread do: the CPU area, or the 32-bit registers of a
-  thread stopped in 32-bit code.
+- **Contexts**: ThreadWow64Context (NtQueryInformationThread's and
+  NtSetInformationThread's class 29: the 64-bit kernel32's
+  Wow64GetThreadContext and Wow64SetThreadContext, for debuggers and
+  crash handlers, and wow64.dll for its own program) exchanges the
+  WOW64_CONTEXT of any 32-bit program's thread (`abi::wow64_context`;
+  STATUS_INVALID_PARAMETER for any other thread): the registers of a
+  thread the kernel stopped in 32-bit code, else those in its CPU area.
+  There the transition puts a system call's caller's, and the kernel
+  those 32-bit code raised an exception with (`wow64::keep_registers`),
+  and from there 32-bit code is entered. A thread is never stopped among
+  the instructions that move the registers from one to the other
+  (`Wow64Process::between`, by wow64.dll's exports GalaWow64Entering,
+  GalaWow64Entered, GalaWow64Leaving and GalaWow64Left): it goes on to
+  its next interrupt, so what a caller reads is of one moment, and what
+  it sets is not lost. Windows gives the registers of the system call
+  before, or some of each, now and then, for which programs ask with
+  CONTEXT_EXCEPTION_REQUEST (`otherthread_test`: up to a fifth of the
+  stops of a thread that calls the system all the time there, none in
+  gala). Limit: a context set while wow64.dll builds an exception's or
+  an APC's 32-bit frame is not what the program goes on with.
 
 ### Observability
 
@@ -23994,6 +24852,7 @@ under their own names: `testdll32.dll`).
   `process start`; `thread create` carries `"teb32"`.
 - `wow64: using ...wow64.dll, GalaWow64Start at rva ..., GalaWow64Transition
   at rva ..., GalaWow64Exception at rva ..., GalaWow64Apc at rva ...`
+  (or `wow64: ... lacks <export>`)
   once, `ntdll: using \Windows\SysWOW64\ntdll.dll, LdrInitializeThunk at
   rva ...` (or why it is not usable: not a PE32 image, no
   LdrInitializeThunk); `wow64: <name> (pid N): cannot free an exited
@@ -24028,9 +24887,8 @@ under their own names: `testdll32.dll`).
   kernel32 or others do not start yet (the ledger names the DLL).
 - Without a 32-bit ntdll an exception in 32-bit code ends the process
   (with its crash report) and 32-bit APCs are dropped (in the ledger).
-- Not converted yet (the ledger names them): the job information
-  classes, the pseudo console's services, CONTEXT_FLOATING_POINT on
-  NtSetContextThread. gala has no
+- Not converted yet (the ledger names them): the pseudo console's
+  services, CONTEXT_FLOATING_POINT on NtSetContextThread. gala has no
   NtCreateThreadEx (kernel32 uses NtCreateThread).
 - A kernel handover refuses a WOW64 process ("32-bit code (WOW64)").
 - gala-um cannot run 32-bit code (the segments are the host kernel's).
@@ -24214,22 +25072,49 @@ sessions' registries, posts and thread posts across them),
 host tests there), `syscalls/winsta_calls.rs` (gala's services),
 `user/user32/src/winsta.rs`. Test programs: `user/winsta_test`
 (scenarios `winsta_test`, the boot user's, and `winsta_service`, the
-same program as SYSTEM).
+same program as SYSTEM) and `user/altdesk_test` (stations and desktops a
+program makes; also through WOW64).
 
 - **Objects**: types `WindowStation` and `Desktop` (object type names
   as NtQueryObject reports them; access rights and generic mappings of
   winuser.h and "Window Station/Desktop Security and Access Rights").
-  A station is a permanent named object in its session's window
-  stations directory and holds its desktops, which are not in the
-  namespace (opened by name relative to the caller's station, as
-  Windows' station parses them). Every station has the desktop
-  `Default`.
+  A station is a named object in its session's window stations directory
+  and holds its desktops, which are not in the namespace (opened by name
+  relative to the caller's station, as Windows' station parses them).
+  Every station gala makes has the desktop `Default`; one a program
+  makes has none until the program makes one.
 - **Per session** (made with the session, `winsta::make_session`):
   `WinSta0`, interactive; session 0 also SYSTEM's `Service-0x0-3e7$`.
   A non-interactive logon session's station, `Service-0x<high>-<low>$`
   after its LUID, is made with its Default desktop the first time a
   process of that logon connects ("Process Connection to a Window
-  Station"). Stations are never removed.
+  Station"). These stay for good.
+- **Made by a program** (GalaUserObjectCreate; what Chromium's sandbox
+  does for the desktop its children start on, which shares no window
+  with the user's). They live as long as a handle or a process or thread
+  connected to them.
+  - CreateWindowStation without a name opens or makes the logon
+    session's own station, with a new handle each time (the last error 0
+    either way); any other name takes an administrator
+    (ERROR_ACCESS_DENIED), and CWF_CREATE_ONLY fails on one that exists.
+    The caller stays where it is.
+  - CreateDesktop makes the desktop in the process's window station, or
+    opens the one of that name (any case). A new one needs
+    DESKTOP_CREATEWINDOW in the access asked for (ERROR_NOT_ENOUGH_MEMORY
+    without). The maker's handle has the access it asked for whatever
+    the descriptor given says. A new desktop without a descriptor takes
+    the station's inheritable ACEs, no mandatory label.
+  - OpenDesktop and OpenInputDesktop grant DESKTOP_READOBJECTS and
+    DESKTOP_WRITEOBJECTS besides what is asked for; CreateDesktop does
+    not.
+- **Who may open them**: their security descriptors, checked against the
+  caller's token and never against its station handle's access. `WinSta0`
+  and its `Default` have Windows' DACLs with INTERACTIVE where Windows
+  names the logon session's SID, and the low mandatory label that lets a
+  Low program keep its windows on the user's desktop; a service's logon
+  session's (SYSTEM's too) is its user's, administrators seeing only what
+  is there (`winsta_test service`). So a program below Medium
+  opens no desktop a Medium one made until its maker labels it lower.
 - **USEROBJECTFLAGS.dwFlags**: WSF_VISIBLE for every user session's
   WinSta0; not for session 0's (never displayed, session 0 isolation;
   gala's choice, unverified) nor a logon session's station. OpenSSL
@@ -24239,22 +25124,48 @@ same program as SYSTEM).
   its creator records what it asks for before the process runs
   (GalaCreateProcess): an inherited window station handle's station,
   else STARTUPINFO.lpDesktop (`station\desktop` or a desktop alone),
-  else the creator's own station and desktop names (resolved, or what
-  it was asked for), else nothing. The first window station or desktop
-  call resolves it (`winsta::choose`, in the process's session): the
-  inherited station, the named one, or WinSta0 for an interactive
+  else, if the creator itself was told where to start, the names of the
+  station and desktop it started on, else nothing (so a service's child
+  under another account is on that logon's own station: Win32-OpenSSH's
+  unprivileged process); nothing too when the creator is in
+  another session, whose stations the process's session does not have
+  (from the documentation, not measured: a service that starts a program
+  in a user's session names `winsta0\default`). What the shell starts
+  (`process::launch`: the start menu, the taskbar, a console window's
+  host, an elevation, kiosk mode's program) asks for its session's
+  `WinSta0\Default`, as Explorer's children are on Explorer's desktop,
+  whatever their token: a SYSTEM token's logon station is a desktop
+  nothing shows, where GalaWindowCreate refuses windows. The first window station
+  or desktop call resolves it (`winsta::choose`, in the process's
+  session): the inherited station, the named one, or WinSta0 for an interactive
   logon (the token holds INTERACTIVE, S-1-5-4) and the logon session's
-  station otherwise; the desktop named, else Default. A name the
-  session lacks leaves the process without a station (the calls fail;
-  on Windows user32's start-up fails there) and says so in the log.
+  station otherwise; the desktop named, else Default. user32 connects as
+  it loads, so a process whose station or desktop does not exist, or is
+  closed to its token, ends with STATUS_DLL_INIT_FAILED (0xc0000142)
+  before its first instruction, as on Windows, and the log says which
+  name and why.
 - **Handles**: the process's station handle (GetProcessWindowStation)
   and the startup desktop's (GetThreadDesktop, the same for every
-  thread) are opened on first use with all access, not inheritable.
-  SetProcessWindowStation and SetThreadDesktop replace them with the
-  caller's handle. Handles in use cannot be closed: NtClose returns
-  STATUS_HANDLE_NOT_CLOSABLE (ERROR_INVALID_HANDLE), CloseDesktop
-  STATUS_DEVICE_BUSY (ERROR_BUSY), CloseWindowStation of the process's
-  station too. A thread's own desktop handle is freed when it ends.
+  thread) are opened on first use with the access the process's token
+  gets, not inheritable. SetProcessWindowStation and SetThreadDesktop
+  replace them with the caller's handle. Handles in use cannot be
+  closed: NtClose returns STATUS_HANDLE_NOT_CLOSABLE
+  (ERROR_INVALID_HANDLE), CloseDesktop STATUS_DEVICE_BUSY (ERROR_BUSY),
+  CloseWindowStation of the process's station too. A thread's own
+  desktop handle is freed when it ends. No desktop handle is closed by
+  CloseHandle, only by CloseDesktop (`OBJ_OWN_CLOSE` in the handle
+  table, which NtQueryObject does not report); a copy made by
+  DuplicateHandle closes as any handle.
+- **Windows on a made desktop**: a thread's windows are on its desktop
+  (`window::Info::on`). EnumWindows, FindWindow and EnumDesktopWindows
+  without a handle see the calling thread's desktop alone;
+  EnumDesktopWindows takes any the caller can open (256 windows at
+  most). Such a window is never visible (IsWindowVisible), has no
+  window on the screen, is never the foreground window and gets no
+  input; messages reach it from other desktops, SetParent across
+  desktops fails (ERROR_INVALID_PARAMETER), and SetThreadDesktop fails
+  with ERROR_BUSY for a thread that has windows. A program started on
+  one has the desktop as its GetThreadDesktop.
 - **Other calls**: OpenWindowStation (an unknown name is
   STATUS_OBJECT_NAME_NOT_FOUND, a backslash inside the name
   STATUS_OBJECT_PATH_NOT_FOUND, a leading one STATUS_OBJECT_PATH_SYNTAX_BAD;
@@ -24272,7 +25183,9 @@ same program as SYSTEM).
   UOI_IO, which is a desktop's alone -- a window station answers
   ERROR_INVALID_FUNCTION, as Windows does; the size with the NUL, also
   when short; the A form reports the UTF-16 size when short and the ANSI
-  bytes on success, as Windows does),
+  bytes on success, as Windows does; UOI_HEAPSIZE a desktop's alone;
+  UOI_USER_SID the logon SID of `WinSta0` and its Default, nothing, with
+  success, for one a program made),
   SetUserObjectInformationW/A, whose two routes the handle tells apart
   (measured on 26100): a window station or desktop handle takes
   UOI_FLAGS and nothing else, over a buffer that holds a whole
@@ -24289,25 +25202,28 @@ same program as SYSTEM).
   succeeds. Office's shared runtime delay-loads this function, which is
   why its absence ended Word's startup. EnumWindowStationsW (the
   caller's session's), EnumDesktopsW.
-- **Limits**: no DACLs on stations and desktops (any process of the
-  session may open them); CreateWindowStation and CreateDesktop are
-  unsupported (ledger; BR stage 3, Chromium's sandbox); SwitchDesktop
-  does not exist; every desktop of a session shares its `Desk`, so
-  SetThreadDesktop does not refuse a thread with windows (Windows:
-  ERROR_BUSY when the desktop differs); UOI_USER_SID and UOI_HEAPSIZE
-  are unsupported (ledger); a process holding a station or desktop
-  handle is refused by a kernel handover (B5), and a carried process
-  connects again from its logon session; no atom table per station yet
-  (each station has its clipboard: "The clipboard").
+- **Limits**: SwitchDesktop does not exist, so nothing on a made desktop
+  can be seen; names have at most 256 characters; SetThreadDesktop does
+  not count a thread's hooks; a console program on a made desktop has
+  its console's window on the user's; a process holding a station or
+  desktop handle, or on a desktop a program made, is refused by a kernel
+  handover (B5), and a carried process connects again from its logon
+  session; no atom table per station yet (each station has its
+  clipboard: "The clipboard").
 - **Observability**: the first call logs where the process is and why
   (`winsta: pid 4 (x.exe, session 1) is on WinSta0\Default (its logon
-  session's)`, or `(STARTUPINFO.lpDesktop)`, `(its parent's, pid 4)`, `(an
-  inherited window station handle)`), or a warning when the name is not
-  found; an open of an unknown station or desktop name is logged (the
-  first 32); a logon session's station made says so. Events (category
-  `window`): `"ev":"winsta"` with `"op":"connect"` (pid, session,
-  station, desktop, `from`), `"connect failed"`, `"made"`. The state
-  dump's sessions part lists each session's stations.
+  session's)`, or `(STARTUPINFO.lpDesktop)`, `(the shell's: started from
+  the desktop)`, `(its parent's, pid 4)`, `(an
+  inherited window station handle)`), or a warning when it has none
+  (`pid 40 (x.exe, session 1) has no window station: "none\Default"
+  (STARTUPINFO.lpDesktop) gives 0xc0000034 (user32 does not start in
+  it)`); an open of an unknown station or desktop name is logged, and a
+  refused one with the access asked for (the first 32 each); a logon
+  session's station made says so. Events (category `window`):
+  `"ev":"winsta"` with `"op":"connect"` (pid, session, station, desktop,
+  `from`), `"connect failed"`, `"made"`, `"closed"`, `"refused"`; a
+  window's `create` event names its `desktop` (0 the one with the
+  input). The state dump's sessions part lists each session's stations.
 
 ### The clipboard
 
@@ -27426,13 +28342,8 @@ scheduling statistics). Tests: `taskmgr_test`, scenario `taskmgr`
   processes only; a Linux process is no Windows process. `/proc` inside
   LX is unchanged. Only gala's own tools (`taskmgr.exe`, `gala ps`)
   read GalaTasks.
-- **CPU time** is the scheduler's (`sched`): at every `schedule` a CPU's
-  span since its last one goes to the thread it ran and to the CPU's
-  busy or idle time (`Cpu::account`); `cpu_time_ns` and `cpu_load` add
-  the turn in progress. A process's time is its ended threads'
-  (`Core::cpu_ended_ns`, each adds its own at its exit) plus its live
-  ones'. gala-um reports 0 (the host schedules: the `Threads` trait's
-  defaults). ProcessTimes and GetSystemTimes do not use it yet (TODO).
+- **CPU time** is the scheduler's ("Processor time", Scheduling), the
+  same that ProcessTimes and GetSystemTimes report.
 - **The name and the command line are one fact**: a process keeps
   both under the one lock (`process::Naming`), set when it starts
   (`set_command_line` from `announce_start`) and replaced together by
@@ -28017,21 +28928,20 @@ licence.
 | Direct2D, DirectWrite | `d2d1.dll`, `dwrite.dll` | D2D draws on D3D11 (or WARP); DirectWrite (fonts, shaping, glyphs) is CPU work needed without a GPU (Chromium's text, BR stage 1) |
 | OpenGL | `opengl32.dll`, gdi32's `ChoosePixelFormat`/`SetPixelFormat`/`SwapBuffers` | WGL (`wglCreateContext`, `wglGetProcAddress`); Microsoft's opengl32 loads a vendor ICD; gala ships Mesa's own `opengl32.dll` (gallium WGL) in System32 as the whole implementation ("Software 3D (G2)" below) |
 | Vulkan | `vulkan-1.dll` (Khronos loader, Apache-2.0) | ICDs found through `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` (JSON manifests); presentation through `VK_KHR_win32_surface` |
-| DirectComposition | `dcomp.dll` | Chromium composes overlays with it on a GPU and does without when creating a DComp device fails |
+| DirectComposition | `dcomp.dll` | from Windows 11 22H2 on Chromium shows its windows through it, with a GPU or without; in software ("DirectComposition" below) |
 | GDI | gdi32 | exists: draws into client pixel buffers that shasha composes; stays every program's path |
 
 ### Options
 
 **Software first** (every VM, servers, CI):
 
-- **Chromium needs no system GPU for BR stage 2**: `--disable-gpu`
-  composites in software (Skia raster) and presents through GDI (a DIB
-  blitted to the window); WebGL in software uses what Chromium ships,
-  ANGLE over SwiftShader (`vk_swiftshader.dll`, Apache-2.0,
-  `--use-angle=swiftshader`), also presenting through GDI. Its Windows
-  default is ANGLE on D3D11, so D3D11CreateDevice, CreateDXGIFactory*
-  and DirectComposition creation must fail *cleanly* for it to fall
-  back.
+- **Chromium needs no system GPU**: without an adapter it composites in
+  software (Skia raster) and shows the picture through a software Direct3D
+  11 device's textures, a DXGI swap chain and DirectComposition, which
+  gala has ("DirectComposition"); no switch is needed. WebGL in software
+  uses what Chromium ships, ANGLE over SwiftShader (`vk_swiftshader.dll`,
+  Apache-2.0). Its default is ANGLE on D3D11, whose device creation must
+  fail *cleanly* for it to fall back.
 - **D3D on Vulkan**: DXVK (zlib: `d3d9`, `d3d10core`, `d3d11`, `dxgi`)
   and vkd3d-proton (LGPL-2.1: `d3d12`, `d3d12core`) are PE DLLs that run
   unmodified over any Vulkan ICD, with no gala code in them.
@@ -28085,7 +28995,7 @@ Wine's winevulkan does), in a VM through Venus.
 
 | Stage | Content | Tests | Status |
 |---|---|---|---|
-| G0 (for BR stage 2) | `dxgi.dll`, `d3d11.dll`, `d3d12.dll`, `dcomp.dll`, and for Office's shared code `d3d10_1.dll` (D3D10CreateStateBlock; its D3D10CreateDevice1 is a real device now, "Direct3D 10.1") and `d3d10.dll` (D3D10CreateEffectFromMemory), as gala stubs (`user/gpu_common.rs`): every device entry point fails with DXGI_ERROR_UNSUPPORTED (E_INVALIDARG for a missing output), its outputs set to NULL, the call in the ledger; dxgi's factory exists but lists no adapters (G2: the Vulkan loader needs it); d3d12's ordinals 101/102 pinned as Wine's spec numbers them (chrome.dll imports #101). Chromium's GPU process takes the failure as "no GPU" (its callers check `FAILED`); a Windows machine always has an adapter, so this is gala's contract until G2 | `gpu_stub_test` | done |
+| G0 (for BR stage 2) | `d3d12.dll`, and for Office's shared code `d3d10_1.dll` (D3D10CreateStateBlock; its D3D10CreateDevice1 is a real device now, "Direct3D 10.1") and `d3d10.dll` (D3D10CreateEffectFromMemory), as gala stubs (`user/gpu_common.rs`): every device entry point fails with DXGI_ERROR_UNSUPPORTED (E_INVALIDARG for a missing output), its outputs set to NULL, the call in the ledger; dxgi's factory exists but lists no adapters (G2: the Vulkan loader needs it); d3d12's ordinals 101/102 pinned as Wine's spec numbers them (chrome.dll imports #101). `d3d11.dll`, `dxgi.dll` and `dcomp.dll` fail the same way in what needs an adapter and work in software for the rest ("Direct3D 11 in software"); a Windows machine always has an adapter, so this is gala's contract until G2 | `gpu_stub_test` | done |
 | G0 (Office's Click-to-Run UI) | `d3dcompiler_47.dll` (`user/d3dcompiler`, x64): D3DCreateBlob gives a real ID3DBlob; D3DCompile, D3DCompile2 and D3DCompileFromFile fail with E_NOTIMPL, no code and an error-message blob, recorded with the profile (no HLSL compiler until DXVK brings a device that can use shaders: ROADMAP G2) | `office_api_test` | stopgap |
 | G1 | virtio-gpu 2D | `virtio_gpu`, `virtio_gpu_reset` | built |
 | G2 (software 3D everywhere) | `vulkan-1.dll`, lavapipe as ICD, DXVK (d3d9/10/11, dxgi), vkd3d-proton (d3d12), llvmpipe `opengl32.dll`; all PREBUILT (fetched and checked by xtask, never committed), registered in the registry as on Windows | `vk_test` (instance, device, a triangle read back), `d3d11_test` (device, swap chain on an HWND, a frame in a screen check), `gl_test` (WGL context, glClear, SwapBuffers), then DXVK's and vkd3d-proton's test programs | OpenGL, Vulkan and Direct3D 11 built (`gl_test`, `vk_test`, `d3d11_test`); d3d12 and shaders to come |
@@ -28219,6 +29129,56 @@ The first GPU driver (G1). Code: `kernel/src/arch/virtio.rs`
   on the firmware's framebuffer, which a `virtio-gpu-pci` display no
   longer shows once the driver has started, so the screen is black until
   the desktop draws).
+
+### Direct3D 11 in software
+
+gala's `d3d11.dll` and `dxgi.dll` give a program that draws by itself a way
+to show its pictures; nothing in them draws. Chromium without a GPU is such
+a program. Test: `dcomp_test` (in the values Windows' software device, WARP,
+gives).
+
+- **The device**: D3D11CreateDevice with D3D_DRIVER_TYPE_WARP and no
+  adapter; any other type is DXGI_ERROR_UNSUPPORTED. Its
+  feature level is 9.1, the lowest, because there is no shader and no
+  pipeline: a program that lists its levels without 9.1 gets no device.
+  Textures are made, mapped, updated, copied and cleared.
+- **Swap chains**: IDXGIFactory2::CreateSwapChainForComposition, flip model.
+  Buffer 0 is always the one to draw into; the memory goes round, the
+  textures a program holds stay what they are (`Pixels::exchange`).
+- **What is missing says so**: each method without an implementation leaves
+  `d3d11.dll!ID3D11DeviceContext::<method>` or its like in the ledger, and
+  so do CreateSwapChainForHwnd, IDXGIDevice and IDXGISurface.
+- DXVK's DLLs beside a program are that program's instead ("Software 3D
+  (G2)").
+
+### DirectComposition
+
+`dcomp.dll` shows swap chains in windows. A target is a window and a tree of
+visuals, each at an offset with a swap chain's picture; Commit takes the
+tree as it is, and from then on each picture presented goes into the window.
+The target puts its visuals together in the calling process and hands the
+part that changed to the kernel (GalaWindowCompose, 0x7f68). Surfaces to
+draw into, transforms, clips, effects and animations are not there and leave
+ledger rows. Tests: `dcomp_test`, and `dcomp_screen_test` by the screen's
+pixels.
+
+### Composition layers
+
+What the kernel keeps of it (`nt::winstate::layers`): a layer is a picture,
+premultiplied, over or under what is painted into a window, blended by the
+desktop. It belongs to a window of the registry, often a child in another
+process than the top-level window (Chromium's GPU process), and shows in the
+top-level window that one is in now, at its client area. It lives until its
+window goes, shown or not.
+
+- A top-level window with a layer keeps two pictures: `base`, what its
+  program painted, and `client`, that with the layers over it, which
+  everything that composes or reads the desktop reads. Painting under a
+  layer changes nothing it covers, and a layer that goes gives back what
+  was painted.
+- **Limits**: "over" and "under" are of the whole painted tree of the
+  top-level window, not of one child in it. A painted child of another
+  process's window has no picture of its own (a ledger row says so).
 
 ### Software 3D (G2)
 
@@ -28961,14 +29921,13 @@ registers lavapipe.
   switch ports); the other card stays on the host's amdgpu, which is
   where Linux's reference results come from. The BAR is resized before
   binding (`resource0_resize` in sysfs: 15 for 32 GiB).
-- **QEMU, not galavm**: galavm's KVM backend has no PCI devices at all
-  (`galavm/src/devices.rs`: configuration reads answer all ones), no
-  VFIO, no MSI routing and no UEFI to run the card's option ROM
-  (`galavm/src/kvm.rs` is memory, processors and port I/O). VFIO could
-  be added to it later (the container, group and device fds, BARs as
-  memory slots, interrupts through irqfd); nothing needs it now. QEMU:
-  q35, OVMF, `-accel kvm -cpu host`, the card on its own PCIe root port
-  (`-device pcie-root-port,id=rp1 -device
+- **QEMU, not galavm**: galavm's PCI bus takes only galavm's own virtio
+  devices (`galavm/src/pci.rs`), and it has no VFIO, no MSI routing and
+  no UEFI to run the card's option ROM. VFIO could be added to it later
+  (the container, group and device fds, BARs as memory slots, interrupts
+  through irqfd); nothing needs it now. QEMU: q35, OVMF, `-accel kvm
+  -cpu host`, the card on its own PCIe root port (`-device
+  pcie-root-port,id=rp1 -device
   vfio-pci,host=<gpu>,bus=rp1,multifunction=on -device
   vfio-pci,host=<audio>,bus=rp1,addr=00.1`), OVMF given a 64-bit MMIO
   window large enough for the 32 GiB BAR (`-fw_cfg
@@ -30292,7 +31251,7 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
 | GalaWindowUpdate(\*info) | 0x7f42 | mirrors a change |
 | GalaWindowUnregister(hwnd) | 0x7f43 | removes it |
 | GalaWindowQuery(hwnd, \*info) | 0x7f44 | reads another window's record |
-| GalaWindowChildren(parent, \*hwnds, max, \*count) | 0x7f45 | children (0: every top-level window, highest first) |
+| GalaWindowChildren(parent, \*hwnds, max, \*count) | 0x7f45 | children (0: every top-level window, HWND_MESSAGE: every message-only one; highest first) |
 | GalaWindowPost(hwnd, msg, wParam, lParam) | 0x7f46 | posts to another process's window |
 | GalaWindowPosted(records, max, \*count) | 0x7f47 | takes the process's posted messages (32-byte records) |
 | GalaWindowSend(\*request, \*id) | 0x7f48 | queues a sent message |
@@ -30305,6 +31264,8 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
 | GalaWindowSurfaceOpen(hwnd, \*section, \*info) | 0x7f53 | a handle to any window's surface section on the caller's desktop |
 | GalaWindowDrag(id) | 0x7f54 | the caller's window follows the pointer while the left button is down (its own caption) |
 | GalaWindowResize(id, edges) | 0x7f55 | the caller's window is resized from those edges by the pointer, placed when the button goes up (its own border) |
+| GalaWindowFind(parent, after, \*class, \*title, \*hwnd) | 0x7f56 | FindWindow's and FindWindowEx's search: the highest matching window below `after` |
+| GalaWindowCompose(hwnd, \*request, \*pixels, stride) | 0x7f68 | a part of the picture DirectComposition keeps over or under a window of the caller's ("Composition layers") |
 | GalaWindowIdle() | 0x7f6b | the calling process is input idle (latched for its life) |
 | GalaWindowWaitIdle(process, ms) | 0x7f6c | waits for that process's latch (WaitForInputIdle) |
 
@@ -30342,7 +31303,11 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
   GetDlgItem, GetWindowLongPtr (style, ex style, id, parent), GetWindow
   (GW_CHILD, GW_OWNER, the sibling walk), EnumChildWindows. EnumWindows,
   FindWindow and FindWindowEx search every process's windows of the
-  caller's session.
+  caller's session. Its client area is not in the record: GetClientRect,
+  ClientToScreen and MapWindowPoints fail for it (ledger). To a program
+  whose job limits window handles (JOB_OBJECT_UILIMIT_HANDLES, "Job
+  objects") the windows of programs outside its job are no windows; only
+  the searches still find them.
 - The kernel drops a process's windows when it ends.
 
 **Posted messages** (step 2):
@@ -31404,6 +32369,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 38 | LEASE | the card's DHCP lease and its client's renew, rebind and expiry deadlines (optional, written whenever the client holds a lease, programs or not): the next kernel's client goes on with it ("The stack", DHCP) |
 | 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
 | 40 | RELEASE | (physical address, length) of the signed manifest of the release the next kernel is (optional; kept pages, `KEPT`-style carved out of the map): written when the updater staged a release, or when this kernel itself came by an update; the next kernel verifies it with its own key, checks that its own image is listed, and runs as that release ("The updater") |
+| 41 | POLICIES | REQUIRED, written only when a program gave something up: per process its mitigation policies (a word each, by their number) and the ids of the threads that may make code all the same ("Mitigation policies"). A policy more is a new version that must be read |
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name (REQUIRED, written only when one is carried) |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
@@ -31592,7 +32558,9 @@ older entries).
     (a SendMessage waiting for its reply) and GalaWindowWaitIdle
     (WaitForInputIdle), which wait and then read the carried window
     registry (their millisecond timeouts keep their deadline,
-    `Call::timeout_ms`);
+    `Call::timeout_ms`), and
+    NtSignalAndWaitForSingleObject, whose signal is given: it makes a
+    plain NtWaitForSingleObject instead;
   - suspended on the way back to user mode (its parked context);
   - created suspended and never run (its start context).
   A keyed event call whose partner already came (paired, woken, not run)
@@ -31651,9 +32619,9 @@ older entries).
 | 15-23 | EVENTS, SEMAPHORES, MUTANTS, TIMERS, SECTIONS, FILES, IO_COMPLETIONS, EXITED_THREADS, PROCESS_OBJECTS | per object: id, name (re-linked in the namespace when its directory is a permanent one), state: signal, count and maximum, owner thread and count, due tick and period, size/protection/attributes and frames (pagefile-backed), volume path, rights, share access, options and position (opened again), queued packets, exit status and times, the process |
 | 24 | CONSOLES | console input/output objects (no state) |
 | 25 | HANDLES | per process: (handle value, object id, granted access, attributes) |
-| 26 | IMAGE_SECTIONS | per image section (an executable or DLL): id, name, the digest of its layout (`ImageLayout::digest`, FNV-1a over the laid-out bytes and the base), size, the image's alternative base (0: none), the file's volume path. The next kernel lays the file out again (the image cache; the system ntdll's own section when it is that file), refuses a different digest (STATUS_INVALID_IMAGE_HASH) and takes the alternative base again (`adopt_dynamic`: later ones are handed out below it) |
+| 26 | IMAGE_SECTIONS | per image section (an executable or DLL): id, name, the digest of its layout (`ImageLayout::digest`, FNV-1a over the laid-out bytes and the base), size, the image's alternative base (0: none), the file's volume path. The next kernel lays the file out again (the image cache; the system ntdll's own section when it is that file), refuses a different digest (STATUS_INVALID_IMAGE_HASH) and takes the alternative base again (`adopt_dynamic`: later ones are handed out below it); v2: whether its views never run (SEC_IMAGE_NO_EXECUTE) |
 | 27 | FILE_SECTIONS | per data section on a file: id, name, size, protection, the file object's id (FILES): mapped again from the file. Only read-only or copy-on-write sections (a writable view's writes are in the file's pages, which the next kernel reads again from the disk or the boot module) |
-| 28, 29 | PIPES, PIPE_ENDS | per pipe: its number, the instance's name if clients can still open it, max instances, type, quotas, connection state and generation, both directions' queued bytes and message lengths; per end object: the pipe, server or client, its connection, synchronous, read mode, notification modes. Waiting threads make their calls again |
+| 28, 29 | PIPES, PIPE_ENDS | per pipe: its number, the instance's name if clients can still open it, max instances, type, quotas, connection state and generation, both directions' queued bytes and message lengths; v2: the quotas as asked for, the time WaitNamedPipe waits by default, the processes at the two ends (an older writer's: the queues' quotas, 50 ms, none); per end object: the pipe, server or client, its connection, synchronous, read mode, notification modes. Waiting threads make their calls again |
 | 30 | KEYED_EVENTS | keyed event objects (id, name); their unpaired waiters make their calls again |
 | 31 | SECURITY | objects' assigned security descriptors (id, self-relative bytes) |
 | 32 | TOKENS | access tokens as data: id, primary or impersonation (level), token id and lineage, user, groups, privileges, restricting SIDs, primary group, owner, default DACL, logon id, modified id, session, elevation type, source, sandbox-inert. Processes' primary tokens (privilege changes kept), threads' impersonation tokens, token handles |
@@ -31727,7 +32695,8 @@ older entries).
   finger on a touch screen, UAC's consent prompt up, an install or a
   launch from the start menu under way, the Wi-Fi agent's state, a Linux
   program's windows (the Wayland server's), a window station whose
-  clipboard holds anything, remote assistance under way;
+  clipboard holds anything, a window station or desktop a program made,
+  a window's composition layers, remote assistance under way;
 - jobs; registry keys (a key the program created or changed would need
   the registry's volatile state and, without `persist`, its unsaved
   changes); object directories and symbolic links made by programs (and
@@ -31877,7 +32846,9 @@ build), `handover_desk_upgrade` (to `handover_next`, DESKTOPS 1 read as
 2), `handover_desk_downgrade_refused` (back: refused, the desktop goes
 on), `handover_desk_screen` (on UEFI's framebuffer: the screen read
 before and during the pause), `handover_desk_assist` (refused while
-remote assistance is under way, handed over once it ends), on
+remote assistance is under way, handed over once it ends),
+`handover_desk_altdesk` (refused while a program holds a desktop of its
+own, handed over once it is closed), on
 `user/handover_desk_test`.
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
@@ -31908,8 +32879,15 @@ remote assistance is under way, handed over once it ends), on
   RegisterWindowMessage's table live in user32 and kernel32's memory
   and come across with it. Window station and desktop objects go by
   session and name (WINDOW_STATIONS; the next kernel finds or makes the
-  same permanent objects), each process's connection with its handles
-  and threads' desktops by object id (WINSTA_CONNECTIONS).
+  same permanent objects, a logon session's station for the user its
+  descriptor's owner names, as `logon_station` makes it), each
+  process's connection by object id with the access its station and
+  desktop grant, the station SetProcessWindowStation gave it, its
+  handles and threads' desktops (WINSTA_CONNECTIONS; the next kernel
+  holds the station and desktop again as `Held` does). The desktop each
+  registered window is on (`window::Info::on`, a number of the kernel's
+  own) goes as the desktop object's id (DESKTOPS' `on` table) and is
+  this kernel's number again after it.
 - **Keys held**: winstate notes each key that went down to a window
   (`State::held`). The carried copy queues each one's WM_KEYUP
   (WM_SYSKEYUP for Alt) for the window it went down in and lists it as
@@ -31951,7 +32929,11 @@ remote assistance is under way, handed over once it ends), on
   start menu under way, the Wi-Fi agent's state on the taskbar (not
   carried yet), a Linux program's windows (served by the Wayland server,
   whose connections are kernel state), a window station whose clipboard
-  holds anything (not carried yet), remote assistance under way (the
+  holds anything (not carried yet), a window station or desktop a
+  program made (CreateWindowStation, CreateDesktop: a sandbox's, with
+  the program's descriptor; not carried yet), a window's composition
+  layers (DirectComposition's pictures, Chromium's GPU process: not
+  carried yet), remote assistance under way (the
   helper's frame, the banner and the RDP server's use of them are not in
   the record: carried, the next kernel would end it without a word;
   its end not yet logged counts too), and what programs hold that the
@@ -32052,7 +33034,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 44 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 45 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -32425,8 +33407,8 @@ updater checks them with the same `Client` ("The updater").
   xtask release-tree <dir>`, `release_tree` and `system_modules` in
   xtask): `boot/kernel` (stripped), every DLL of USER_DLLS but the test
   DLLs (`boot/<dll>`, module string `Windows/System32`), the root store
-  (`public-roots.pem`), the four Selawik files (module string
-  `Windows/Fonts`, which is where DirectWrite reads them), Limine
+  (`public-roots.pem`), the font files (`FONT_FILES`: Selawik's four and
+  Noto's eight, 2.1 MB; module string `Windows/Fonts`, which is where DirectWrite reads them), Limine
   (`EFI/BOOT/BOOTX64.EFI`, `boot/limine/*`), the sealed
   `boot/limine/limine.conf` (the kernel command line `net=dhcp`,
   RELEASE_CMDLINE) and `boot/gala.manifest`; about 80 files, 14 MB.

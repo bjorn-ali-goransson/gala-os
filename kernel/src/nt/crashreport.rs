@@ -24,6 +24,7 @@
 //! 0xffff7002 when its handler fails), unless the filter continued
 //! execution.
 
+use alloc::boxed::Box;
 use core::fmt;
 
 use super::pe;
@@ -31,6 +32,7 @@ use super::platform::UserRegs;
 use super::process::Process;
 use super::status::NtStatus;
 use super::vad;
+use crate::sync::IrqMutex;
 
 /// What tells one exception from another where a count of them in a row
 /// is the point: its status, the address it happened at, and the access
@@ -78,6 +80,17 @@ impl Notes {
     }
 }
 
+/// A process's place for a note, empty. A note is kilobytes, so it is
+/// on the heap: in the process itself it goes over the kernel stack each
+/// time one is made.
+pub type NoteSlot = IrqMutex<Box<Option<Note>>>;
+
+/// Not inlined: the empty note is on the stack while it is moved.
+#[inline(never)]
+pub fn note_slot() -> Result<NoteSlot, crate::mm::heap::AllocError> {
+    Ok(IrqMutex::new(crate::mm::heap::try_box(None)?))
+}
+
 /// Stack values kept and shown as they are.
 const STACK_WORDS: usize = 8;
 /// Stack values kept above those: shown when they point into an image
@@ -86,8 +99,9 @@ const DEEP_WORDS: usize = 128;
 /// Words kept at each general register that points to readable memory.
 const REG_WORDS: usize = 8;
 /// Registers whose memory is kept (x86 or x64 numbering: ax, cx, dx, bx,
-/// sp skipped, bp, si, di).
-const REG_DUMPED: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
+/// sp skipped, bp, si, di, and x64's other two argument registers: what a
+/// failed call was given, an exception's record among it).
+const REG_DUMPED: [usize; 9] = [0, 1, 2, 3, 5, 6, 7, 8, 9];
 
 /// ntdll's own account of its search for a handler, as
 /// `GalaUnhandledException` passes it (`Walk` in gala's ntdll, which
@@ -316,15 +330,15 @@ impl Note {
         // `platform::x64`): rax.. in x64's numbering. ARM64's are not
         // dumped.
         #[cfg(target_arch = "aarch64")]
-        let gprs: [u64; 8] = match process.guest {
-            super::abi::Guest::Native => [0; 8],
+        let gprs: [u64; 16] = match process.guest {
+            super::abi::Guest::Native => [0; 16],
             #[cfg(emulates_x64)]
             super::abi::Guest::X64 => {
                 let w = regs.to_words();
                 core::array::from_fn(|i| w[i])
             }
         };
-        // In `Gpr` order and zero-padded: aarch64 carries eight.
+        // In `Gpr` order and zero-padded: an x86 process has eight.
         let mut all_gprs = [0u64; 16];
         for (i, &v) in gprs.iter().enumerate() {
             all_gprs[i] = v;
@@ -332,7 +346,7 @@ impl Note {
         let mut mem = [[0u64; REG_WORDS]; REG_DUMPED.len()];
         let mut mem_len = [0usize; REG_DUMPED.len()];
         for (k, &r) in REG_DUMPED.iter().enumerate() {
-            let base = if wow64 { u64::from(gprs[r] as u32) } else { gprs[r] };
+            let base = if wow64 { u64::from(all_gprs[r] as u32) } else { all_gprs[r] };
             // Small values are numbers, not pointers.
             if base < 0x10000 {
                 continue;
@@ -392,6 +406,10 @@ pub const CXX_EXCEPTION: u32 = 0xe06d_7363;
 const CXX_TYPES: usize = 4;
 /// Bytes kept of a decorated type name and of what().
 const CXX_NAME: usize = 64;
+/// The most of a text a register points at: a program that ends itself
+/// over a failed check has its whole message there (Chromium's: file,
+/// line and what was checked).
+const REGISTER_TEXT: usize = 256;
 const CXX_WHAT: usize = 160;
 
 /// The exception code libgcc raises a C++ throw as, `"GCC"` in its low
@@ -1247,9 +1265,9 @@ pub fn unread(process: &Process, record: u64, context: u64, what: &str) {
 pub fn keep_fault(process: &Process, note: Note) {
     match super::thread::keep_fault(note) {
         super::thread::Kept::Thread => {}
-        super::thread::Kept::NoThread => *process.last_exception.lock() = Some(note),
+        super::thread::Kept::NoThread => **process.last_exception.lock() = Some(note),
         super::thread::Kept::NoRoom => {
-            *process.last_exception.lock() = Some(note);
+            **process.last_exception.lock() = Some(note);
             no_room(process, &note);
         }
     }
@@ -1260,9 +1278,9 @@ pub fn keep_fault(process: &Process, note: Note) {
 pub fn keep_unhandled(process: &Process, note: Note) {
     match super::thread::keep_unhandled(note) {
         super::thread::Kept::Thread => {}
-        super::thread::Kept::NoThread => *process.unhandled_exception.lock() = Some(note),
+        super::thread::Kept::NoThread => **process.unhandled_exception.lock() = Some(note),
         super::thread::Kept::NoRoom => {
-            *process.unhandled_exception.lock() = Some(note);
+            **process.unhandled_exception.lock() = Some(note);
             no_room(process, &note);
         }
     }
@@ -1298,10 +1316,10 @@ fn no_room(process: &Process, note: &Note) {
 pub fn promote(process: &Process, deciding: &super::object::ObjectRef, status: NtStatus) {
     if let Some((fault, unhandled)) = super::thread::take_notes(deciding) {
         if let Some(fault) = fault {
-            *process.last_exception.lock() = Some(fault);
+            **process.last_exception.lock() = Some(fault);
         }
         if let Some(unhandled) = unhandled {
-            *process.unhandled_exception.lock() = Some(unhandled);
+            **process.unhandled_exception.lock() = Some(unhandled);
         }
     }
     let whose = super::thread::id_of(deciding);
@@ -2022,7 +2040,7 @@ pub(super) fn report_register_targets(
         if value < 0x1_0000 {
             continue;
         }
-        let mut text = [0u8; CXX_NAME];
+        let mut text = [0u8; REGISTER_TEXT];
         let chars = read_text(value, &mut text, &read);
         if chars >= 4 {
             info!("{prefix}{name} -> \"{}\"", Lossy(&text[..chars]));
@@ -2038,7 +2056,7 @@ pub(super) fn report_register_targets(
 const ENTRIES_SHOWN: usize = 4;
 
 /// x86-64's general registers in `Gpr` order, for the readings below
-/// (the register dump names the seven whose memory it shows).
+/// (the register dump names those whose memory it shows).
 const GPR_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
@@ -2222,9 +2240,9 @@ pub(crate) fn function_entry(process: &Process, module: &Module, addr: u64) -> u
 fn report_memory(process: &Process, note: &Note) {
     let width = if note.wow64 { 4 } else { 8 };
     let names: [&str; REG_DUMPED.len()] = if note.wow64 {
-        ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"]
+        ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi", "", ""]
     } else {
-        ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi"]
+        ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9"]
     };
     for (k, name) in names.iter().enumerate() {
         let len = note.mem_len[k];

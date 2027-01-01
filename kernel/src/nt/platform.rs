@@ -62,11 +62,13 @@ pub use crate::hosted::memory::{SharedPage, SharedUserSpace, SpaceLock, UserSpac
 pub use crate::mm::PAGE_SIZE;
 pub use crate::mm::frame::Frame;
 /// A page's age for the page file's clock, and the end of user space.
-pub use crate::mm::paging::{Age, CacheMode, PageFlags, USER_END, WRITES_TRACKED};
+pub use crate::mm::paging::{Age, CacheMode, Leaf, PageFlags, USER_END, WRITES_TRACKED};
 /// Frames in use by kind and the scheduler's thread counts, for
 /// persist's low-memory line.
 pub use crate::mm::{FrameUses, frame_uses};
 pub use crate::personality::Personality;
+/// Threads' and processors' time, divided between the kernel and programs.
+pub use crate::sched::cputime::{Load as CpuLoad, Times as CpuTimes};
 pub use crate::sched::stats::{BUCKETS as WAIT_BUCKETS, CLASSES as WAIT_CLASSES};
 pub use crate::sched::stats::{Hist, ThreadStats, WaitClass, WaitNote, note_for};
 pub use crate::sched::thread_counts;
@@ -130,6 +132,25 @@ pub trait Threads {
         client: u64,
     ) -> Result<ThreadId, SpawnError>;
     fn current() -> ThreadId;
+    /// Sets (or, with None, takes away) what the running thread is to the
+    /// NT layer: its thread object. The platform keeps the reference.
+    fn set_object(object: Option<super::object::ObjectRef>);
+    /// What `set_object` left for the running thread. Asked on every
+    /// system call, so found without a lock or a search.
+    fn object() -> Option<super::object::ObjectRef>;
+    /// The object of another thread, for a platform that schedules (the
+    /// task manager's rows are the scheduler's: `thread_stats`).
+    fn object_of(_thread: ThreadId) -> Option<super::object::ObjectRef> {
+        None
+    }
+    /// Asks `thread` to pass through the user-return hook before it goes
+    /// back to its program: where the hook runs only when asked, what it
+    /// is to find (a termination, a suspension) is stored first and asked
+    /// for after. A platform that runs the hook at every return has
+    /// nothing to do.
+    fn ask(_thread: ThreadId) {}
+    /// Asks every thread, for as long as `on`; from an NMI too.
+    fn ask_all(_on: bool) {}
     fn exit() -> !;
     fn yield_now();
     fn sleep_ms(ms: u64);
@@ -185,15 +206,28 @@ pub trait Threads {
     /// DR6 into its record, so the CONTEXT its handler gets says which
     /// watchpoint matched. Nothing to do where no debug trap can happen.
     fn note_debug_status() {}
-    /// Nanoseconds `id` has run on a processor (the task manager's CPU
-    /// time); 0 where the host schedules (gala-um).
-    fn cpu_time_ns(_id: ThreadId) -> u64 {
-        0
-    }
-    /// Processor `cpu`'s (busy, idle) nanoseconds so far; None where they
-    /// are not counted (gala-um) or the processor does not schedule.
-    fn cpu_load(_cpu: usize) -> Option<(u64, u64)> {
+    /// How long `id` has run on a processor, in the kernel and in its
+    /// program; None once its record is gone, and where the host schedules
+    /// (gala-um).
+    fn cpu_times(_id: ThreadId) -> Option<CpuTimes> {
         None
+    }
+    /// Processor `cpu`'s time so far; None where it is not counted
+    /// (gala-um) or the processor does not schedule.
+    fn cpu_load(_cpu: usize) -> Option<CpuLoad> {
+        None
+    }
+    /// The running thread goes from its program into the kernel, for a
+    /// system call or a page fault, until `leave_kernel`: that is the
+    /// kernel's part of `cpu_times`. Both say what the clock says
+    /// (`flight::now_ns`), which a dispatcher needs there anyway.
+    #[inline]
+    fn enter_kernel() -> u64 {
+        crate::flight::now_ns()
+    }
+    #[inline]
+    fn leave_kernel() -> u64 {
+        crate::flight::now_ns()
     }
     fn current_cpu() -> u32;
     fn online_count() -> u32;
@@ -211,7 +245,8 @@ pub trait UserEntry {
         name: &'static str,
         handler: fn(&mut SyscallFrame),
     );
-    /// `hook` runs before each return to user mode (told whether that is
+    /// `hook` runs before a return to user mode of a thread that has been
+    /// asked (`Threads::ask`), or before each (told whether that is
     /// to 32-bit code, a WOW64 thread interrupted in compatibility mode);
     /// it may change the registers (APCs, suspension) and returns whether
     /// it did.
@@ -636,6 +671,26 @@ pub fn current() -> ThreadId {
     <P as Threads>::current()
 }
 #[inline]
+pub fn set_object(object: Option<super::object::ObjectRef>) {
+    <P as Threads>::set_object(object)
+}
+#[inline]
+pub fn object() -> Option<super::object::ObjectRef> {
+    <P as Threads>::object()
+}
+#[inline]
+pub fn object_of(thread: ThreadId) -> Option<super::object::ObjectRef> {
+    <P as Threads>::object_of(thread)
+}
+#[inline]
+pub fn ask(thread: ThreadId) {
+    <P as Threads>::ask(thread)
+}
+#[inline]
+pub fn ask_all(on: bool) {
+    <P as Threads>::ask_all(on)
+}
+#[inline]
 pub fn exit() -> ! {
     <P as Threads>::exit()
 }
@@ -703,12 +758,20 @@ pub fn note_debug_status() {
     <P as Threads>::note_debug_status()
 }
 #[inline]
-pub fn cpu_time_ns(id: ThreadId) -> u64 {
-    <P as Threads>::cpu_time_ns(id)
+pub fn cpu_times(id: ThreadId) -> Option<CpuTimes> {
+    <P as Threads>::cpu_times(id)
 }
 #[inline]
-pub fn cpu_load(cpu: usize) -> Option<(u64, u64)> {
+pub fn cpu_load(cpu: usize) -> Option<CpuLoad> {
     <P as Threads>::cpu_load(cpu)
+}
+#[inline]
+pub fn enter_kernel() -> u64 {
+    <P as Threads>::enter_kernel()
+}
+#[inline]
+pub fn leave_kernel() -> u64 {
+    <P as Threads>::leave_kernel()
 }
 #[inline]
 pub fn current_cpu() -> u32 {

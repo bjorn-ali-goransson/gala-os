@@ -245,15 +245,24 @@ fn answer(call: &Call<'_>, file: &KArc<DrmFile>, nr: u32, buf: &mut [u8]) -> Res
         Ok(t.elevated() || t.user.sid == token::LOCAL_SYSTEM)
     })
     .unwrap_or(false);
+    let mut until = None;
     loop {
         // The device's change count before the look: a change between
         // the look and the wait below ends the wait at once.
         let seen = device.generation();
         let c = Caller { user: &user, now: platform::monotonic_ns(), quota: &quota, privileged };
-        let deadline = match file.ioctl(&c, nr, buf)? {
-            Done::Ok => return Ok(Done::Ok),
-            Done::Pending(deadline) => deadline,
+        let deadline = match file.ioctl(&c, nr, buf) {
+            Ok(Done::Ok) => return Ok(Done::Ok),
+            Ok(Done::Pending(deadline)) => deadline,
+            Err(e) => {
+                // The clock the program reads has passed it too.
+                if let Some(at) = until {
+                    crate::nt::kuser::reach(at);
+                }
+                return Err(e);
+            }
         };
+        until = deadline;
         // An NT wait, alertable, on an event the next change sets, until
         // the deadline; then the same question again (past the deadline
         // the open answers the ioctl's own timeout).

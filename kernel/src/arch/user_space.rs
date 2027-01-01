@@ -215,6 +215,11 @@ impl UserSpace {
         self.map_zeroed(virt / PAGE_SIZE * PAGE_SIZE, 1, flags)
     }
 
+    /// What is at `virt` now: a page, the page file's token, nothing.
+    pub fn look(&mut self, virt: u64) -> crate::mm::paging::Leaf {
+        self.mapper.look(virt)
+    }
+
     /// Whether `virt` has a page-table mapping (of any kind).
     pub fn is_mapped(&mut self, virt: u64) -> bool {
         self.mapper.translate(virt).is_some()
@@ -607,6 +612,34 @@ impl UserSpace {
         )?;
         crate::mm::note_user_map(frame, true);
         Ok(())
+    }
+
+    /// The pages a fault on a section's page maps at most, its own among
+    /// them (`map_around`): the 64 KiB unit it is in. A fault costs a
+    /// processor more than all sixteen entries.
+    pub const FAULT_AROUND: usize = 16;
+
+    /// Maps `frames`, a section's from the page at `virt` on (page-aligned,
+    /// all in one `FAULT_AROUND` unit), as `map_borrowed` does, leaving
+    /// alone what is there already (`Mapper::map_absent`): the page a fault
+    /// was at, `frames[touched]`, and those around it. Returns how many
+    /// were mapped.
+    pub fn map_around(
+        &mut self,
+        virt: u64,
+        frames: &[Option<Frame>],
+        touched: usize,
+        mut flags: PageFlags,
+    ) -> Result<u64, PagingError> {
+        flags.user = true;
+        flags.global = false;
+        flags.borrowed = true;
+        let mut count = 0;
+        self.mapper.map_absent(virt, frames, touched, flags, &mut alloc_table, &mut |frame| {
+            crate::mm::note_user_map(frame, true);
+            count += 1;
+        })?;
+        Ok(count)
     }
 
     /// Maps `frame`, which the caller hands over (its contents kept), at

@@ -11,6 +11,8 @@ pub mod card;
 pub mod dhcp;
 pub mod http1;
 pub mod loopback;
+#[cfg(test)]
+mod resend_tests;
 pub mod route;
 pub mod tcp;
 pub mod udp;

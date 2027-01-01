@@ -7,6 +7,7 @@
 //! across processes".
 
 use crate::window::{Hwnd, MAX_WINDOWS, window, with};
+use crate::winsta::UnicodeString;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Whether this process has told the kernel it is input idle. Reported
@@ -113,6 +114,13 @@ unsafe extern "system" {
     fn GalaWindowUnregister(hwnd: u64) -> u32;
     fn GalaWindowQuery(hwnd: u64, info: *mut u8) -> u32;
     fn GalaWindowChildren(parent: u64, hwnds: *mut u64, max: u32, count: *mut u32) -> u32;
+    fn GalaWindowFind(
+        parent: u64,
+        after: u64,
+        class: *const UnicodeString,
+        title: *const UnicodeString,
+        hwnd: *mut u64,
+    ) -> u32;
     fn GalaWindowPost(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u32;
     fn GalaWindowPosted(records: *mut u8, max: u32, count: *mut u32) -> u32;
     fn GalaWindowSend(request: *const u8, id: *mut u64) -> u32;
@@ -206,11 +214,14 @@ unsafe extern "system" {
 const CLASS_CHARS: usize = 64;
 const TEXT_CHARS: usize = 256;
 /// The record's size (nt::window::INFO_SIZE): version 1's, then the
-/// window's id on the screen (version 2) and 4 reserved bytes.
-const INFO_SIZE: usize = 88 + 2 * CLASS_CHARS + 2 * TEXT_CHARS + 8;
-/// The record's format version (nt::window::INFO_VERSION). Records read
-/// back (GalaWindowQuery, zeroed buffer) come as version 1.
-const INFO_VERSION: u32 = 2;
+/// window's id on the screen (version 2) and 4 reserved bytes, then the
+/// client area (version 3).
+const INFO_SIZE: usize = 88 + 2 * CLASS_CHARS + 2 * TEXT_CHARS + 24;
+/// The record's format version (nt::window::INFO_VERSION), of the records
+/// written and of those asked for: a version 1 record, which a zeroed
+/// buffer gets, does not say whether the window is on the screen or
+/// where its client area is.
+const INFO_VERSION: u32 = 3;
 const FLAG_VISIBLE: u32 = 1;
 const FLAG_ENABLED: u32 = 2;
 /// Maximized (IsZoomed) and minimized (IsIconic), for UI Automation's
@@ -245,6 +256,8 @@ pub(crate) fn index_of(hwnd: Hwnd) -> Option<usize> {
 pub(crate) struct Info {
     pub hwnd: Hwnd,
     pub parent: Hwnd,
+    /// A message-only window (its parent is 0 here).
+    pub message: bool,
     pub owner: Hwnd,
     pub id: usize,
     pub pid: u32,
@@ -264,13 +277,26 @@ pub(crate) struct Info {
     pub text_len: usize,
     /// The window's id on the screen (GalaWindowCreate's; version 2).
     pub desktop: u32,
+    /// The client area on the screen (version 3).
+    pub client: [i32; 4],
+}
+
+/// CreateWindowEx's parent of a message-only window: one that gets
+/// messages and is nothing else (never shown, enumerated or broadcast to).
+pub(crate) const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
+
+/// `parent` as the kernel's registry has it, the same from a 32-bit
+/// program.
+fn registered(parent: Hwnd) -> u64 {
+    parent as isize as i64 as u64
 }
 
 impl Info {
     fn bytes(&self) -> [u8; INFO_SIZE] {
         let mut b = [0u8; INFO_SIZE];
         b[0..8].copy_from_slice(&(self.hwnd as u64).to_le_bytes());
-        b[8..16].copy_from_slice(&(self.parent as u64).to_le_bytes());
+        let parent = registered(if self.message { HWND_MESSAGE } else { self.parent });
+        b[8..16].copy_from_slice(&parent.to_le_bytes());
         b[16..24].copy_from_slice(&(self.owner as u64).to_le_bytes());
         b[24..32].copy_from_slice(&(self.id as u64).to_le_bytes());
         b[36..40].copy_from_slice(&self.tid.to_le_bytes());
@@ -298,6 +324,9 @@ impl Info {
         }
         let d = t + 2 * TEXT_CHARS;
         b[d..d + 4].copy_from_slice(&self.desktop.to_le_bytes());
+        for (k, v) in self.client.iter().enumerate() {
+            b[d + 8 + 4 * k..d + 12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
         b
     }
 
@@ -306,7 +335,8 @@ impl Info {
         let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or([0; 4]));
         let mut info = Info {
             hwnd: u64_at(0) as Hwnd,
-            parent: u64_at(8) as Hwnd,
+            message: u64_at(8) == registered(HWND_MESSAGE),
+            parent: if u64_at(8) == registered(HWND_MESSAGE) { 0 } else { u64_at(8) as Hwnd },
             owner: u64_at(16) as Hwnd,
             id: u64_at(24) as usize,
             pid: u32_at(32),
@@ -324,7 +354,8 @@ impl Info {
             text_len: (u32_at(80) as usize).min(TEXT_CHARS),
             class: [0; CLASS_CHARS],
             text: [0; TEXT_CHARS],
-            desktop: 0,
+            desktop: u32_at(INFO_SIZE - 24),
+            client: core::array::from_fn(|k| u32_at(INFO_SIZE - 16 + 4 * k) as i32),
         };
         for (k, c) in info.class.iter_mut().enumerate() {
             *c = u16::from_le_bytes([b[88 + 2 * k], b[89 + 2 * k]]);
@@ -353,6 +384,7 @@ fn local_info(i: usize) -> Option<Info> {
     let mut info = Info {
         hwnd,
         parent: w.parent,
+        message: w.message,
         owner: w.owner,
         id: w.id,
         pid: 0,
@@ -375,6 +407,7 @@ fn local_info(i: usize) -> Option<Info> {
         text: [0; TEXT_CHARS],
         text_len: 0,
         desktop: 0,
+        client: [0; 4],
     };
     info.class_len = spelled.iter().position(|&c| c == 0).unwrap_or(spelled.len());
     info.class[..info.class_len].copy_from_slice(&spelled[..info.class_len]);
@@ -384,6 +417,9 @@ fn local_info(i: usize) -> Option<Info> {
         info.desktop = w.desktop;
     }
     crate::tree::GetWindowRect(hwnd, &mut info.rect);
+    let mut at = [0, 0];
+    crate::tree::ClientToScreen(hwnd, &mut at);
+    info.client = [at[0], at[1], at[0] + w.cw, at[1] + w.ch];
     Some(info)
 }
 
@@ -395,6 +431,7 @@ pub(crate) fn assign(i: usize) -> Hwnd {
     let blank = Info {
         hwnd: 0,
         parent: 0,
+        message: with(|s| s.windows[i].message),
         owner: 0,
         id: 0,
         pid: 0,
@@ -413,6 +450,7 @@ pub(crate) fn assign(i: usize) -> Hwnd {
         text: [0; TEXT_CHARS],
         text_len: 0,
         desktop: 0,
+        client: [0; 4],
     };
     let mut hwnd = 0u64;
     // SAFETY: our record and output.
@@ -457,18 +495,20 @@ pub(crate) fn query(hwnd: Hwnd) -> Option<Info> {
         return None;
     }
     let mut b = [0u8; INFO_SIZE];
+    b[84..88].copy_from_slice(&INFO_VERSION.to_le_bytes());
     // SAFETY: our buffer of INFO_SIZE bytes.
     let status = unsafe { GalaWindowQuery(hwnd as u64, b.as_mut_ptr()) };
     (status == 0).then(|| Info::from_bytes(&b))
 }
 
 /// The windows whose parent is `parent` (0: every top-level window of
-/// the desktop), highest first, into `out`; how many.
+/// the calling thread's desktop), highest first, into `out`; how many.
 pub(crate) fn children(parent: Hwnd, out: &mut [Hwnd; 256]) -> usize {
     let mut raw = [0u64; 256];
     let mut count = 0u32;
     // SAFETY: our array of 256.
-    let status = unsafe { GalaWindowChildren(parent as u64, raw.as_mut_ptr(), 256, &mut count) };
+    let status =
+        unsafe { GalaWindowChildren(registered(parent), raw.as_mut_ptr(), 256, &mut count) };
     if status != 0 {
         return 0;
     }
@@ -479,23 +519,6 @@ pub(crate) fn children(parent: Hwnd, out: &mut [Hwnd; 256]) -> usize {
     n
 }
 
-/// Whether `a` (UTF-16, any case for ASCII letters) is `b` (a
-/// NUL-terminated string).
-pub(crate) fn same_name(a: &[u16], b: *const u16, ignore_case: bool) -> bool {
-    let fold = |c: u16| {
-        if ignore_case && (u16::from(b'a')..=u16::from(b'z')).contains(&c) { c - 32 } else { c }
-    };
-    for (k, &c) in a.iter().enumerate() {
-        // SAFETY: the caller's NUL-terminated string, read up to its NUL.
-        let t = unsafe { *b.add(k) };
-        if t == 0 || fold(t) != fold(c) {
-            return false;
-        }
-    }
-    // SAFETY: as above: the character after the match.
-    unsafe { *b.add(a.len()) == 0 }
-}
-
 /// Another process's window `hwnd` (None for ours and for none).
 pub(crate) fn remote(hwnd: Hwnd) -> Option<Info> {
     if index_of(hwnd).is_some() || hwnd == crate::tree::DESKTOP {
@@ -504,8 +527,8 @@ pub(crate) fn remote(hwnd: Hwnd) -> Option<Info> {
     query(hwnd)
 }
 
-/// Whether another process's window and its ancestors are visible
-/// (IsWindowVisible).
+/// Whether another process's window and its ancestors are visible, on
+/// the user's desktop (IsWindowVisible; `tree::shown`).
 pub(crate) fn remote_shown(info: &Info) -> bool {
     let mut cur = *info;
     for _ in 0..64 {
@@ -513,7 +536,7 @@ pub(crate) fn remote_shown(info: &Info) -> bool {
             return false;
         }
         if cur.parent == 0 {
-            return true;
+            return cur.desktop != 0;
         }
         match query(cur.parent) {
             Some(p) => cur = p,
@@ -538,50 +561,66 @@ pub(crate) fn copy_out(text: &[u16], buf: *mut u16, n: i32) -> i32 {
     len as i32
 }
 
-type EnumProc = extern "system" fn(Hwnd, isize) -> i32;
-
-/// EnumWindows over the desktop's top-level windows (every process's),
-/// highest first; None when the registry has none (an older kernel).
-pub(crate) fn enum_top_levels(p: EnumProc, data: isize) -> Option<i32> {
-    let mut all = [0; 256];
-    let n = children(0, &mut all);
-    if n == 0 {
-        return None;
+/// The first window after `after` (0: from the highest) among `parent`'s
+/// children (0: the top-level windows of every process) whose class
+/// (NULL: any; a name, or the atom of a class of ours) and text (NULL: any)
+/// match: the kernel's search (GalaWindowFind). ERROR_INVALID_NAME for an
+/// empty class name, ERROR_INVALID_WINDOW_HANDLE for an `after` that is no
+/// window; finding nothing is no error.
+/// FindWindow, and FindWindowEx for no parent and nothing to search after:
+/// the message-only windows too, after the top-level ones (Windows 11:
+/// windows_across_test).
+pub(crate) fn find_any(class: *const u16, title: *const u16) -> Hwnd {
+    match find(0, 0, class, title) {
+        0 => find(HWND_MESSAGE, 0, class, title),
+        found => found,
     }
-    Some(i32::from(all[..n].iter().all(|&h| p(h, data) != 0)))
 }
 
-/// The first window after `after` (0: from the first) among `parent`'s
-/// children (0: the top-level windows of every process) whose class
-/// (any case; NULL: any) and text (NULL: any) match.
 pub(crate) fn find(parent: Hwnd, after: Hwnd, class: *const u16, title: *const u16) -> Hwnd {
-    let mut all = [0; 256];
-    let n = children(parent, &mut all);
-    let start = if after == 0 {
-        0
-    } else {
-        match all[..n].iter().position(|&h| h == after) {
-            Some(k) => k + 1,
-            None => return 0,
+    const ERROR_INVALID_NAME: u32 = 123;
+    let atom = class as usize as u16;
+    let of_atom;
+    let class = match class as usize {
+        0..=0xffff if atom == 0 => None,
+        0..=0xffff => {
+            // Another program's class of that name has the same atom on
+            // Windows, whose atoms are the session's: it is found by name.
+            let Some(name) = crate::window::class_name(atom) else { return 0 };
+            of_atom = name;
+            Some(string(of_atom.as_ptr(), CLASS_CHARS - 1))
         }
+        // Registered names are as long at most (window::spelled).
+        _ => Some(string(class, CLASS_CHARS - 1)),
     };
-    let atom = !class.is_null() && (class as usize) <= 0xffff;
-    for &h in &all[start..n] {
-        let Some(info) = query(h) else { continue };
-        if atom {
-            // A class atom: only our classes have atoms we know.
-            if crate::window::class_atom_of(h) != Some(class as usize as u16) {
-                continue;
-            }
-        } else if !class.is_null() && !same_name(info.class(), class, true) {
-            continue;
-        }
-        if !title.is_null() && !same_name(info.text(), title, false) {
-            continue;
-        }
-        return h;
+    if class.as_ref().is_some_and(|c| c.length == 0) {
+        crate::set_last_error(ERROR_INVALID_NAME);
+        return 0;
     }
-    0
+    let title = (!title.is_null()).then(|| string(title, 0x7fff));
+    let pointer =
+        |s: &Option<UnicodeString>| s.as_ref().map_or(core::ptr::null(), |s| s as *const _);
+    let mut found = 0u64;
+    // SAFETY: the caller's strings (or a class name of ours) and our output.
+    let status = unsafe {
+        GalaWindowFind(
+            registered(parent),
+            after as u64,
+            pointer(&class),
+            pointer(&title),
+            &mut found,
+        )
+    };
+    if status != 0 { crate::window::no_window(0) } else { found as Hwnd }
+}
+
+/// The NUL-terminated string `s` as a UNICODE_STRING, `most` characters of
+/// it at most.
+fn string(s: *const u16, most: usize) -> UnicodeString {
+    // SAFETY: the caller's NUL-terminated string, read up to its NUL.
+    let n = (0..most).find(|&n| unsafe { s.add(n).read_unaligned() } == 0).unwrap_or(most);
+    let bytes = 2 * n as u16;
+    UnicodeString { length: bytes, maximum: bytes, buffer: s }
 }
 
 /// The system messages below WM_USER whose parameters carry pointers:
@@ -709,7 +748,7 @@ pub(crate) fn post_thread(tid: u32, msg: u32, wparam: usize, lparam: isize) -> i
     const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816;
     // A User call: the calling thread has a message queue from now on
     // (so it can post to itself).
-    note_queue();
+    sent_waits();
     // SAFETY: a plain call.
     match unsafe { GalaWindowPostThread(tid, msg, wparam as u64, lparam as u64) } {
         0 => 1,
@@ -730,7 +769,7 @@ pub(crate) fn post_thread(tid: u32, msg: u32, wparam: usize, lparam: isize) -> i
 
 /// Tells the kernel the calling thread has a message queue (and whether a
 /// message sent to it waits: true).
-fn note_queue() -> bool {
+pub(crate) fn sent_waits() -> bool {
     // SAFETY: no buffers: only whether one waits.
     unsafe {
         GalaWindowReceive(crate::window::me(), core::ptr::null_mut(), core::ptr::null_mut(), 0) == 0
@@ -1039,7 +1078,7 @@ pub(crate) fn take_sent() {
     let me = crate::window::me();
     loop {
         // Most of the time nothing waits: ask before allocating.
-        if !note_queue() {
+        if !sent_waits() {
             return;
         }
         // SAFETY: plain calls; the buffers are ours.

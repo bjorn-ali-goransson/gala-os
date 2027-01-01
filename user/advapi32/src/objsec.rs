@@ -258,7 +258,7 @@ fn parts(sd: *mut u8, info: u32, outs: [*mut *mut u8; 4]) {
         if off == 0 { core::ptr::null_mut() } else { sd.wrapping_add(off) }
     };
     for (i, (bit, field)) in
-        [(OWNER, 4), (GROUP, 8), (DACL, 16), (SACL, 12)].into_iter().enumerate()
+        [(OWNER, 4), (GROUP, 8), (DACL, 16), (SACL | LABEL, 12)].into_iter().enumerate()
     {
         if !outs[i].is_null() && info & bit != 0 {
             // SAFETY: the caller's output.
@@ -366,7 +366,7 @@ fn set_parts(
             control |= SE_DACL_PROTECTED;
         }
     }
-    if info & SACL != 0 {
+    if info & (SACL | LABEL) != 0 {
         control |= SE_SACL_PRESENT;
         if info & PROTECTED_SACL != 0 {
             control |= SE_SACL_PROTECTED;

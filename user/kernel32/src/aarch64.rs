@@ -163,18 +163,19 @@ const _: () = assert!(size_of::<Context>() == 0x390);
 /// CONTEXT_FLOATING_POINT.
 const CONTEXT_FULL: u32 = 0x40_0007;
 
-/// The CONTEXT a new thread starts with: at `entry(args[0], args[1])`
-/// (x0, x1) with its stack ending at `top` (16-byte aligned), no return
-/// address (lr 0). NtCreateThread takes the Win32 start address
+/// The CONTEXT a new thread starts with: at `entry(args[0], args[1],
+/// args[2])` (x0-x2) with its stack ending at `top` (16-byte aligned), no
+/// return address (lr 0). NtCreateThread takes the Win32 start address
 /// (ThreadQuerySetWin32StartAddress) from x0, the start routine here, as
 /// x64's from rax.
-pub fn thread_context(entry: usize, args: [usize; 2], top: usize) -> Context {
+pub fn thread_context(entry: usize, args: [usize; 3], top: usize) -> Context {
     // SAFETY: an all-zero CONTEXT is a valid bit pattern.
     let mut context: Context = unsafe { core::mem::zeroed() };
     context.context_flags = CONTEXT_FULL;
     context.pc = entry as u64;
     context.x[0] = args[0] as u64;
     context.x[1] = args[1] as u64;
+    context.x[2] = args[2] as u64;
     context.sp = (top & !0xf) as u64;
     context
 }

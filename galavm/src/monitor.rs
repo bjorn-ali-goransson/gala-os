@@ -11,23 +11,43 @@
 //! - `sendkey <key>[-<key>...]`, `mouse_move <dx> <dy> [<dz>]`,
 //!   `mouse_button <mask>`: input, as QEMU's commands of those names. Each
 //!   waits for the guest to listen and answers once it has read it all.
+//! - `memsave <address> <size> <file>`: that much of the guest's memory at
+//!   a virtual address, as QEMU's: a desktop that no screen shows
+//!   (`presenter=test`) is read there.
+//! - `share`: a new invitation (`p2p`), its link in the answer; `share
+//!   <text>`: the reply or the code of whoever has it; `share?`: where the
+//!   session is.
+//! - `nmi`: an NMI to every processor, as QEMU's; the kernel answers with a
+//!   state dump in its log.
 
 use std::io::BufRead;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::input::{Input, key_named};
+use crate::p2p::Sharing;
+use crate::processors;
 use crate::screen::{self, Screen, Viewer};
 
 /// How long the guest may take to listen, or to read its input.
 const GUEST: Duration = Duration::from_secs(8);
 
 /// Reads commands until standard input ends, on a thread of its own.
-pub fn start(console: Option<(Arc<Screen>, Arc<Input>)>) -> Result<(), String> {
+pub fn start(
+    console: Option<(Arc<Screen>, Arc<Input>)>,
+    sharing: Option<Arc<Sharing>>,
+) -> Result<(), String> {
     let run = move || {
         let mut viewer = console.as_ref().map(|c| c.0.viewer());
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { return };
+            if let Some(rest) = line.trim().strip_prefix("share") {
+                match share(rest, sharing.as_deref()) {
+                    Ok(said) => eprintln!("ok {said}"),
+                    Err(e) => eprintln!("error: {e}"),
+                }
+                continue;
+            }
             let shown = console.as_ref().zip(viewer.as_mut());
             match command(line.trim(), shown.map(|((s, i), v)| (&**s, &**i, v))) {
                 Ok(said) => eprintln!("ok {said}"),
@@ -40,6 +60,15 @@ pub fn start(console: Option<(Arc<Screen>, Arc<Input>)>) -> Result<(), String> {
         .spawn(run)
         .map(drop)
         .map_err(|e| format!("starting the monitor: {e}"))
+}
+
+fn share(rest: &str, sharing: Option<&Sharing>) -> Result<String, String> {
+    let sharing = sharing.ok_or("the machine has no screen (--screen)")?;
+    match rest {
+        "" => sharing.invite(),
+        "?" => Ok(format!("{:?}", sharing.stage())),
+        text => sharing.hear(text).map(|()| "heard".into()),
+    }
 }
 
 /// Waits for the guest; false: it did not in `GUEST`.
@@ -80,8 +109,28 @@ fn send(input: &Input, name: &str, argument: &str) -> Result<String, String> {
     Ok(format!("{name} {argument}"))
 }
 
+/// `memsave`'s `<address> <size> <file>`, the file with or without quotes.
+fn save(argument: &str) -> Result<String, String> {
+    let parse = || -> Option<(u64, usize, &str)> {
+        let (address, rest) = argument.strip_prefix("0x")?.split_once(' ')?;
+        let (size, file) = rest.split_once(' ')?;
+        Some((u64::from_str_radix(address, 16).ok()?, size.parse().ok()?, file.trim_matches('"')))
+    };
+    let (address, size, file) = parse().ok_or(format!("memsave {argument}: unreadable"))?;
+    let data = processors::guest_memory(address, size, GUEST)?;
+    std::fs::write(file, data).map_err(|e| format!("{file}: {e}"))?;
+    Ok(format!("memsave {file}"))
+}
+
 fn command(line: &str, shown: Option<(&Screen, &Input, &mut Viewer)>) -> Result<String, String> {
     let (name, argument) = line.split_once(' ').unwrap_or((line, ""));
+    if name == "nmi" {
+        processors::ask_nmi();
+        return Ok("nmi".into());
+    }
+    if name == "memsave" {
+        return save(argument);
+    }
     if !matches!(name, "screendump" | "changes" | "sendkey" | "mouse_move" | "mouse_button") {
         return Err(format!("no command {name:?}"));
     }

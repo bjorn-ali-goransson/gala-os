@@ -55,12 +55,58 @@ pub(crate) fn session_id() -> u32 {
     unsafe { *((teb_read(TEB_PEB) + PEB_SESSION_ID) as *const u32) }
 }
 
+/// What a named object is looked up for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum For {
+    /// To be made if it is not there.
+    Creating,
+    /// To be opened, where it is made; `Fallback` where that has none.
+    Opening,
+    /// Opened among the session's.
+    Fallback,
+}
+
+/// Writes the NT path of the object `name` (UTF-16, NUL-terminated) into
+/// `path`; returns its length, or None if it does not fit. A program's are
+/// the session's, but those an app container's makes are its package's.
+pub(crate) fn object_path(name: *const u16, path: &mut [u16], what: For) -> Option<usize> {
+    match super::container::own_directory() {
+        Some(own) if what != For::Fallback => {
+            let whole = own.iter().chain(&[BACKSLASH]).chain(wide_slice(name));
+            let mut n = 0;
+            for &c in whole {
+                *path.get_mut(n)? = c;
+                n += 1;
+            }
+            Some(n)
+        }
+        _ => session_path(name, path),
+    }
+}
+
+/// Runs `f` with the path of `name` to open: in an app container, where its
+/// package has none of that name, that of the session's.
+pub(crate) fn opening<R>(
+    name: *const u16,
+    mut f: impl FnMut(&[u16]) -> (u32, R),
+) -> Result<(u32, R), u32> {
+    const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+    let mut path = [0u16; 300];
+    let n = object_path(name, &mut path, For::Opening).ok_or(ERROR_INVALID_PARAMETER)?;
+    let first = f(&path[..n]);
+    if first.0 != STATUS_OBJECT_NAME_NOT_FOUND || super::container::own_directory().is_none() {
+        return Ok(first);
+    }
+    let n = object_path(name, &mut path, For::Fallback).ok_or(ERROR_INVALID_PARAMETER)?;
+    Ok(f(&path[..n]))
+}
+
 /// Writes `<the session's BaseNamedObjects>\<name>` (UTF-16, `name`
 /// NUL-terminated) into `path`; returns its length, or None if it does
 /// not fit. Session 0's directory is `\BaseNamedObjects`, another
 /// session's `\Sessions\<n>\BaseNamedObjects`, as Windows' kernel32
 /// names them.
-pub(crate) fn session_path(name: *const u16, path: &mut [u16]) -> Option<usize> {
+fn session_path(name: *const u16, path: &mut [u16]) -> Option<usize> {
     let mut n = 0;
     let mut put = |c: u16, n: &mut usize| -> Option<()> {
         *path.get_mut(*n)? = c;
@@ -102,8 +148,8 @@ pub(crate) fn inheritable(attributes: *mut c_void) -> bool {
 const OBJ_INHERIT: u32 = 0x2;
 
 /// Runs `f` with OBJECT_ATTRIBUTES naming `name` (UTF-16, NUL-terminated)
-/// in the session's object directory (none for a null name), with
-/// OBJ_INHERIT if `inherit`.
+/// to create it (`object_path`; none for a null name), with OBJ_INHERIT if
+/// `inherit`.
 pub(crate) fn with_name<R>(
     name: *const u16,
     inherit: bool,
@@ -143,7 +189,7 @@ fn with_name_and_descriptor<R>(
         return Ok(f(&oa));
     }
     let mut path = [0u16; 300];
-    let n = session_path(name, &mut path).ok_or(ERROR_INVALID_PARAMETER)?;
+    let n = object_path(name, &mut path, For::Creating).ok_or(ERROR_INVALID_PARAMETER)?;
     let us = UnicodeString {
         length: (n * 2) as u16,
         maximum_length: (n * 2) as u16,
@@ -222,14 +268,41 @@ fn open_named(
     access: u32,
     open: unsafe extern "system" fn(*mut Handle, u32, *const ObjectAttributes) -> u32,
 ) -> Handle {
+    open_object(name, access, false, open)
+}
+
+/// Opens the object called `name` with `open`, one of the services that take
+/// a handle, an access and OBJECT_ATTRIBUTES.
+pub(crate) fn open_object(
+    name: *const u16,
+    access: u32,
+    inherit: bool,
+    open: unsafe extern "system" fn(*mut Handle, u32, *const ObjectAttributes) -> u32,
+) -> Handle {
     if name.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
     }
-    let mut h = core::ptr::null_mut();
-    // SAFETY: valid output pointer and attributes.
-    match with_name(name, false, |oa| unsafe { open(&mut h, access, oa) }) {
-        Ok(STATUS_SUCCESS) => h,
-        Ok(status) => fail(status, core::ptr::null_mut()),
+    let opened = opening(name, |path| {
+        let us = UnicodeString {
+            length: size_of_val(path) as u16,
+            maximum_length: size_of_val(path) as u16,
+            buffer: path.as_ptr(),
+        };
+        let oa = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: 0,
+            object_name: &us,
+            attributes: if inherit { OBJ_INHERIT } else { 0 },
+            security_descriptor: 0,
+            security_quality_of_service: 0,
+        };
+        let mut h = core::ptr::null_mut();
+        // SAFETY: valid output pointer and attributes.
+        (unsafe { open(&mut h, access, &oa) }, h)
+    });
+    match opened {
+        Ok((STATUS_SUCCESS, h)) => h,
+        Ok((status, _)) => fail(status, core::ptr::null_mut()),
         Err(e) => fail_with(e, core::ptr::null_mut()),
     }
 }

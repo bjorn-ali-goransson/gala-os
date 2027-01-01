@@ -959,14 +959,17 @@ pub fn flush(cause: Cause) {
     sync(cause);
 }
 
+/// Whether `after_call` has anything to look at (every system call asks).
+#[inline]
+pub fn to_do_after_call() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
+
 /// At the end of every system call: a writer that finds more than the
 /// dirty limit queued writes back before its call returns (throttling);
 /// on a volume without a data area (layout 1 or 2, whose records carry
 /// the data in memory) every call's changes are written as before.
 pub fn after_call() {
-    if !PENDING.load(Ordering::Acquire) {
-        return;
-    }
     if DATA_START.load(Ordering::Relaxed) == 0 {
         sync(Cause::OldLayout);
         return;

@@ -12,6 +12,8 @@ use core::fmt;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 pub const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+/// The optional header's Subsystem of a console program; a GUI one's is 2.
+pub const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
 const PE32_MAGIC: u16 = 0x10b;
 const PE32_PLUS_MAGIC: u16 = 0x20b;
 const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
@@ -697,9 +699,13 @@ pub fn relocated_pages(
     Ok(())
 }
 
-/// Applies the block at `block` to `out` (page `page_rva`) if it is this
-/// page's or the one before (entries crossing in); returns the next
-/// block's offset.
+/// Applies the block at `block` to `out` (page `page_rva`, its contents
+/// still unrelocated) if it is this page's or the one before (entries
+/// crossing in); returns the next block's offset.
+///
+/// An entry inside the page changes it in place. Only one that crosses
+/// the page's edge reads its value through `value`: a page of pointers
+/// has 512 entries, and a browser's start relocates thousands of pages.
 fn apply_block(
     image: &[u8],
     block: usize,
@@ -709,45 +715,63 @@ fn apply_block(
     out: &mut [u8; 4096],
     value: &ImageReader<'_>,
 ) -> Result<usize, PeError> {
-    let page_end = page_rva + out.len();
     let page = u32_at(image, block).map_err(|_| PeError::BadRelocation)? as usize;
     let size = u32_at(image, block + 4).map_err(|_| PeError::BadRelocation)? as usize;
     if size < 8 || block + size > end {
         return Err(PeError::BadRelocation);
     }
-    if page == page_rva || page + 4096 == page_rva {
-        for entry in (block + 8..block + size).step_by(2) {
-            let e = u16_at(image, entry).map_err(|_| PeError::BadRelocation)?;
-            let (kind, offset) = (e >> 12, usize::from(e & 0xfff));
-            let at = page + offset;
-            let bytes: [u8; 8] = match kind {
-                IMAGE_REL_BASED_ABSOLUTE => continue,
-                IMAGE_REL_BASED_HIGHLOW => {
-                    let mut v = [0u8; 4];
-                    value(at, &mut v)?;
-                    let mut b = [0u8; 8];
-                    b[..4].copy_from_slice(
-                        &u32::from_le_bytes(v).wrapping_add(delta as u32).to_le_bytes(),
-                    );
-                    b
+    if page != page_rva && page + PAGE != page_rva {
+        return Ok(block + size);
+    }
+    let entries = image.get(block + 8..block + size).ok_or(PeError::BadRelocation)?;
+    for entry in entries.as_chunks::<2>().0 {
+        let e = u16::from_le_bytes(*entry);
+        let (kind, offset) = (e >> 12, usize::from(e & 0xfff));
+        let width = match kind {
+            IMAGE_REL_BASED_ABSOLUTE => continue,
+            IMAGE_REL_BASED_HIGHLOW => 4,
+            IMAGE_REL_BASED_DIR64 => 8,
+            _ => return Err(PeError::BadRelocation),
+        };
+        if offset + width > PAGE {
+            crossing(page + offset, width, delta, page_rva, out, value)?;
+        } else if page == page_rva {
+            if width == 8 {
+                if let Some(v) = out[offset..].first_chunk_mut::<8>() {
+                    *v = u64::from_le_bytes(*v).wrapping_add(delta).to_le_bytes();
                 }
-                IMAGE_REL_BASED_DIR64 => {
-                    let mut v = [0u8; 8];
-                    value(at, &mut v)?;
-                    u64::from_le_bytes(v).wrapping_add(delta).to_le_bytes()
-                }
-                _ => return Err(PeError::BadRelocation),
-            };
-            let width = if kind == IMAGE_REL_BASED_DIR64 { 8 } else { 4 };
-            for (k, &b) in bytes[..width].iter().enumerate() {
-                let rva = at + k;
-                if (page_rva..page_end).contains(&rva) {
-                    out[rva - page_rva] = b;
-                }
+            } else if let Some(v) = out[offset..].first_chunk_mut::<4>() {
+                *v = u32::from_le_bytes(*v).wrapping_add(delta as u32).to_le_bytes();
             }
         }
     }
     Ok(block + size)
+}
+
+/// Bytes of an image's page.
+const PAGE: usize = 4096;
+
+/// An entry (`width` bytes at `at`) that reaches over a page's edge: its
+/// value read whole, and of the result the bytes in page `page_rva`
+/// written.
+#[cold]
+fn crossing(
+    at: usize,
+    width: usize,
+    delta: u64,
+    page_rva: usize,
+    out: &mut [u8; PAGE],
+    value: &ImageReader<'_>,
+) -> Result<(), PeError> {
+    let mut v = [0u8; 8];
+    value(at, &mut v[..width])?;
+    let moved = u64::from_le_bytes(v).wrapping_add(delta).to_le_bytes();
+    for (rva, b) in (at..).zip(&moved[..width]) {
+        if let Some(byte) = rva.checked_sub(page_rva).and_then(|i| out.get_mut(i)) {
+            *byte = *b;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -919,7 +943,8 @@ mod tests {
     fn relocating_a_page_at_a_time() {
         // Three pages of data, a relocation table after them: DIR64 entries
         // in page 0 and 2, one crossing from page 0 into page 1 (offset
-        // 0xffc), a HIGHLOW in page 1, padding (ABSOLUTE).
+        // 0xffc), a HIGHLOW in page 1 and one crossing into page 2, padding
+        // (ABSOLUTE).
         let mut image = vec![0u8; 0x4000];
         for (i, b) in image.iter_mut().enumerate().take(0x3000) {
             *b = (i * 7 + i / 256) as u8;
@@ -934,7 +959,7 @@ mod tests {
             }
         };
         block(0x0000, &[0xa010, 0xaffc]);
-        block(0x1000, &[0x3020, 0x0000]);
+        block(0x1000, &[0x3020, 0x3ffe, 0x0000, 0x0000]);
         block(0x2000, &[0xa7f8, 0xaff8]);
         image[0x3000..0x3000 + table.len()].copy_from_slice(&table);
         let reloc = DataDirectory { rva: 0x3000, size: table.len() as u32 };

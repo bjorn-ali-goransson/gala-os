@@ -8,6 +8,7 @@ use super::gdt::{KERNEL_CS, USER_CS, USER_SS, USER32_CS};
 use super::percpu::{self, KERNEL_RSP_OFFSET, USER_RSP_OFFSET};
 pub use crate::arch::x64_frames::{Gpr, SyscallFrame, UserRegs};
 use crate::arch::x64_frames::{USER_RFLAGS, USER_SETTABLE_FLAGS, syscall_regs};
+use crate::callcosts::{Part, Path};
 use crate::mm::paging::USER_END;
 use crate::personality::{Dispatchers, NO_DISPATCHER_RESULT, NoDispatcher, Personality};
 
@@ -191,6 +192,24 @@ extern "C" fn dispatch(frame: &mut SyscallFrame) {
         );
         frame.rax = NO_DISPATCHER_RESULT;
     }
+    if crate::callcosts::armed() { go_back::<true>(frame) } else { go_back::<false>(frame) }
+}
+
+/// The way back to user mode after a system call: through SYSRET, by
+/// returning from here, or through IRETQ. Compiled with and without
+/// `callcosts`' mark, as the NT layer's dispatcher is.
+fn go_back<const COSTS: bool>(frame: &mut SyscallFrame) {
+    let mut path = Path::<COSTS>::start();
+    // Nearly every return: nothing is asked of the thread, and SYSRET may
+    // take it there.
+    if !crate::sched::asked()
+        && frame.rip < USER_END - 0x1000
+        && !crate::sched::CHECK_USER_RETURN.load(Ordering::Relaxed)
+    {
+        path.mark(Part::Return);
+        frame.rflags &= !NEVER_USER_FLAGS;
+        return;
+    }
     // NtContinue: return with every register, through IRETQ. Only this
     // thread's request counts (another may have been preempted after
     // making one).
@@ -199,6 +218,7 @@ extern "C" fn dispatch(frame: &mut SyscallFrame) {
     let mut regs = pending.unwrap_or_else(|| syscall_regs(frame));
     // A system call always returns to 64-bit code.
     let changed = run_user_return_hook(&mut regs, false);
+    path.mark(Part::Return);
     // SYSRET to a non-canonical rip would fault in ring 0 with the user's
     // stack (Intel's SYSRET checks rcx after the switch): such a return
     // goes through IRETQ, whose own check of the registers is
@@ -327,9 +347,10 @@ static USER_RETURN_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// CS 0x23: a WOW64 thread); it returns true if it changed them.
 pub type UserReturnHook = fn(&mut UserRegs, bool) -> bool;
 
-/// Registers a function run on every return to user mode from a system
-/// call or interrupt, in kernel context (e.g. to act on a pending thread
-/// termination or suspension). It may not return.
+/// Registers a function run on the way back to user mode from a system
+/// call or interrupt, in kernel context, when something is asked of the
+/// thread (`sched::ask`: a pending termination or suspension). It may not
+/// return.
 pub fn set_user_return_hook(hook: UserReturnHook) {
     USER_RETURN_HOOK.store(hook as usize, Ordering::Release);
 }
@@ -339,10 +360,12 @@ pub(super) fn run_user_return_hook(regs: &mut UserRegs, compat: bool) -> bool {
     if raw == 0 {
         return false;
     }
-    // SAFETY: only `set_user_return_hook` stores non-zero values, and it
-    // stores `UserReturnHook`s.
-    let hook = unsafe { core::mem::transmute::<usize, UserReturnHook>(raw) };
-    let changed = hook(regs, compat);
+    let changed = crate::sched::asked() && crate::sched::take_asked() && {
+        // SAFETY: only `set_user_return_hook` stores non-zero values, and
+        // it stores `UserReturnHook`s.
+        let hook = unsafe { core::mem::transmute::<usize, UserReturnHook>(raw) };
+        hook(regs, compat)
+    };
     if crate::sched::CHECK_USER_RETURN.load(Ordering::Relaxed) {
         crate::sched::check_user_return();
     }

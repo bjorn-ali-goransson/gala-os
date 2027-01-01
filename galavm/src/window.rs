@@ -4,8 +4,8 @@
 //! says when to look, by a posted message: Windows' own timer messages, as
 //! its paint messages, come only once no input is left, so a moving mouse
 //! would hold the picture back. Closing the window
-//! ends the machine, as pulling a PC's plug does: nothing in it is saved
-//! (it has no disk yet).
+//! ends the machine, as pulling a PC's plug does: what the guest had not
+//! written to its disk is lost.
 //!
 //! While the window has the focus its keys are the guest's, Alt+F4 and
 //! F10 too; what Windows keeps for itself (Alt+Tab, Ctrl+Alt+Del) stays
@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::input::{self, Input};
+use crate::output;
 use crate::screen::{Pace, Screen, Viewer};
 
 /// Posted to the window: look at the screen.
@@ -92,14 +93,15 @@ pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
             }
         }
         let l = shown.look.borrow();
-        println!(
+        output::say(format_args!(
             "galavm: window closed, the machine ends: {} s, {} looks at the screen, {} with changes, {} pixels painted; input: {}",
             began.elapsed().as_secs(),
             l.looks,
             l.changed,
             l.pixels,
             shown.input.summary()
-        );
+        ));
+        output::flush();
         std::process::exit(0);
     };
     std::thread::Builder::new()
@@ -170,7 +172,7 @@ fn create(shown: &Shown) -> Result<(), String> {
             .spawn(ask)
             .map_err(|e| format!("starting the thread that paces the window: {e}"))?;
     }
-    println!("galavm: window: {}x{}", mode.width, mode.height);
+    output::say(format_args!("galavm: window: {}x{}", mode.width, mode.height));
     Ok(())
 }
 
@@ -186,7 +188,7 @@ impl Shown {
             Ok(u) => u,
             Err(e) => {
                 // `asked` stays set, so this is the last look.
-                println!("galavm: window: the screen is no longer followed: {e}");
+                output::say(format_args!("galavm: window: the screen is no longer followed: {e}"));
                 return;
             }
         };

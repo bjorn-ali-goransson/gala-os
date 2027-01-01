@@ -4,7 +4,7 @@
 
 use super::*;
 
-const NONE: Shadow = Shadow { reach: 0, drop: 0 };
+pub(super) const NONE: Shadow = Shadow { reach: 0, drop: 0 };
 
 fn title(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -192,6 +192,24 @@ fn named_actions_change_the_state_and_tell_the_program() {
     let b = no_size.create(5, 0, 0, 400, 300, &title("B"), 0).unwrap();
     no_size.show(b, 5, true).unwrap();
     assert_eq!(no_size.act(b, Action::Snap(SnapTo::Left)).err(), Some(NtStatus::NOT_SUPPORTED));
+}
+
+#[test]
+fn a_popup_takes_the_keys_only_as_the_foreground_window() {
+    let mut s = state();
+    let p = s.create(1, 0, 0, 300, 200, &title("P"), STYLE_POPUP).unwrap();
+    s.foreground(p, 1).unwrap();
+    assert_eq!(s.active, None); // hidden
+    s.show(p, 1, true).unwrap();
+    s.key_to_active(b'H', 0x23, false, true, false);
+    assert_eq!(messages(&mut s, 1), []);
+    assert_eq!(s.recent_input().last().map(|n| (n.window, n.x)), Some((0, i64::from(b'H'))));
+    assert_eq!(s.foreground(p, 2).err(), s.show(p, 2, true).err()); // not its owner
+    s.foreground(p, 1).unwrap();
+    s.key_to_active(b'H', 0x23, false, true, false);
+    assert_eq!(messages(&mut s, 1), [(p, WM_KEYDOWN, u64::from(b'H'), 1 | 0x23 << 16)]);
+    s.show(p, 1, false).unwrap();
+    assert_eq!(s.active, None);
 }
 
 #[test]

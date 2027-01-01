@@ -203,6 +203,9 @@ pub extern "system" fn GetCaretPos(point: *mut [i32; 2]) -> i32 {
 /// its owner fails without touching the last error (Windows leaves it as
 /// it was), and a thread with no caret fails with ERROR_ACCESS_DENIED.
 fn show_or_hide(hwnd: Hwnd, show: bool) -> i32 {
+    if hwnd != 0 && !crate::window::exists(hwnd) {
+        return 0;
+    }
     let thread = me();
     let answer = with(|carets| match carets.iter_mut().find(|c| c.thread == thread && c.exists) {
         Some(c) => {

@@ -52,6 +52,11 @@
 //! while it lasts is refused (generation still 0); once it ends the next
 //! one goes ahead (`handover_desk_assist`).
 //!
+//! With `altdesk` a desktop of its own (CreateDesktopW, as a sandbox
+//! makes one) is open when the first handover is asked for, which is
+//! refused; once it is closed the next goes ahead
+//! (`handover_desk_altdesk`).
+//!
 //! With `screen` (the desktop on the machine's framebuffer, the Console
 //! presenter) the frame is not read here: xtask's screen check reads the
 //! screen before and during the handover (`handover_desk_screen`). No
@@ -176,6 +181,15 @@ unsafe extern "system" {
 
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn CreateDesktopW(
+        name: *const u16,
+        device: *const u16,
+        mode: *const c_void,
+        flags: u32,
+        access: u32,
+        security: *const SecurityAttributes,
+    ) -> Handle;
+    fn CloseDesktop(desktop: Handle) -> Bool;
     fn RegisterClassExW(class: *const WndClassExW) -> u16;
     #[allow(clippy::too_many_arguments)]
     fn CreateWindowExW(
@@ -1007,6 +1021,9 @@ fn run() -> Result<bool, u32> {
     if assist {
         assisted_handover_refused(&c)?;
     }
+    if asked("altdesk") {
+        altdesk_handover_refused(&c)?;
+    }
     c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
     let refused = asked("refused");
     if refused {
@@ -1113,6 +1130,38 @@ fn assisted_handover_refused(c: &Checks) -> Result<(), u32> {
     let st = gala_session(SESSION_ASSIST, SESSION, 0, 0, 0);
     c.eq(st.into(), STATUS_SUCCESS.into())?;
     out(b"handover_desk_test: remote assistance ended\r\n");
+    Ok(())
+}
+
+/// `altdesk`: a desktop of its own (CreateDesktopW, as Chromium's
+/// sandbox makes one) and a handover asked for while its handle is open
+/// is refused; once it is closed (and so gone) the next one goes ahead.
+fn altdesk_handover_refused(c: &Checks) -> Result<(), u32> {
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    let name = w::<16>("handover-desk");
+    // SAFETY: a NUL-terminated name; no device, mode or attributes.
+    let desk = unsafe {
+        CreateDesktopW(
+            name.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            GENERIC_ALL,
+            core::ptr::null(),
+        )
+    };
+    c.ok(!desk.is_null(), last_error())?;
+    out(b"handover_desk_test: a desktop of its own made\r\n");
+    c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
+    // SAFETY: a plain call (the attempt is over within it).
+    unsafe { Sleep(5000) };
+    let (st, generation, _) = handover_pause();
+    c.eq(st.into(), STATUS_SUCCESS.into())?;
+    c.eq(generation, 0)?;
+    out(b"handover_desk_test: not handed over (a desktop of its own)\r\n");
+    // SAFETY: our handle.
+    c.ok(unsafe { CloseDesktop(desk) } != 0, last_error())?;
+    out(b"handover_desk_test: its desktop closed\r\n");
     Ok(())
 }
 

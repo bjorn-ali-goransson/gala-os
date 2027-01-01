@@ -252,6 +252,12 @@ impl Threads for Web {
     fn current() -> ThreadId {
         threads::current()
     }
+    fn set_object(object: Option<crate::nt::object::ObjectRef>) {
+        threads::set_object(object)
+    }
+    fn object() -> Option<crate::nt::object::ObjectRef> {
+        threads::object()
+    }
     fn exit() -> ! {
         threads::exit()
     }
@@ -282,11 +288,13 @@ impl Threads for Web {
         cpus::switches(id)
     }
     /// The time it held one of gala's processors (cpus.rs).
-    fn cpu_time_ns(id: ThreadId) -> u64 {
-        cpus::held_ns(id)
+    /// (All of it the program's: the page does not tell them apart.)
+    fn cpu_times(id: ThreadId) -> Option<crate::sched::Times> {
+        Some(crate::sched::Times { kernel: 0, user: cpus::held_ns(id) })
     }
-    fn cpu_load(cpu: usize) -> Option<(u64, u64)> {
-        cpus::load(cpu)
+    fn cpu_load(cpu: usize) -> Option<crate::sched::Load> {
+        let (busy, idle) = cpus::load(cpu)?;
+        Some(crate::sched::Load { idle, kernel: 0, user: busy })
     }
     fn current_cpu() -> u32 {
         cpus::current_cpu()

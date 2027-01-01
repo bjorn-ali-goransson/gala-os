@@ -151,10 +151,14 @@ pub mod tag {
     /// file. The next kernel verifies it and runs as that release.
     /// Optional: a reader that skips it runs as the boot's release.
     pub const RELEASE: u32 = 40;
+    /// The mitigation policies of the processes that have any
+    /// (nt::mitigation). REQUIRED, written only when one has: a reader
+    /// that skipped it would let a program do what it gave up.
+    pub const POLICIES: u32 = 41;
     // Desktops (ROADMAP R9 "Next" 2, RS B5; `handover::desktop` has their
     // formats). REQUIRED, written only when a session has a desktop with
     // windows, a window station or desktop object is carried, or a
-    // process is connected to one. 41 to 47 are left to the release
+    // process is connected to one. 42 to 47 are left to the release
     // sections next to RELEASE.
     /// Each session's window state: the window registry, the WinEvent
     /// hooks, the window state shasha shows (windows and their last

@@ -40,7 +40,7 @@
 //! install is used instead,
 //! logged and recorded in the ledger ([`select_installer`]).
 
-use crate::source::{Source, WINGET_SOURCE_ID};
+use crate::source::{Location, Source, WINGET_SOURCE_ID};
 use crate::winget::arp::{self, ArpRecord, MatchKind, Signature};
 use crate::winget::deps;
 use crate::winget::select::{self as wsel, CommandOptions, Machine, Mode};
@@ -1351,9 +1351,13 @@ struct Catalog<'a> {
 }
 
 impl deps::Catalog for Catalog<'_> {
-    fn versions(&self, id: &str) -> Vec<String> {
+    fn latest(&self, id: &str) -> Result<Option<String>, String> {
         let mut h = self.host.borrow_mut();
-        self.source.versions(&mut **h, id).unwrap_or_default()
+        match self.source.latest(&mut **h, id) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind == Kind::NotFound => Ok(None),
+            Err(e) => Err(e.message),
+        }
     }
     fn load(&self, id: &str, version: &str) -> Result<Package, String> {
         let mut h = self.host.borrow_mut();
@@ -1450,7 +1454,7 @@ fn install_inner(
     if let Some(i) = find_installed(host, req.id).ok().filter(|i| i.id.is_some()) {
         let want = match req.version {
             Some(v) => v.to_string(),
-            None => source.versions(host, req.id)?.remove(0),
+            None => source.latest(host, req.id)?,
         };
         if version::compare(&i.version, &want) == Ordering::Equal {
             host.log(&format!("already-installed id={} version={}", req.id, i.version));
@@ -1725,10 +1729,10 @@ pub fn list(host: &mut dyn Host, source: Option<&Source>) -> Vec<Listed> {
             let mut owned = None;
             if let Ok(s) = source_for(source, &row.installed, &mut owned)
                 && let Some(id) = row.id.clone()
-                && let Ok(versions) = s.versions(host, &id)
-                && arp::update_available(&row.installed.version, &versions[0])
+                && let Ok(latest) = s.latest(host, &id)
+                && arp::update_available(&row.installed.version, &latest)
             {
-                row.available = Some(versions[0].clone());
+                row.available = Some(latest);
             }
         } else if let Some((p, kind)) = correlate(&signatures, &arp_record(&row.installed)) {
             row.installed.version = arp::installed_version(&arp_record(&row.installed), &[p]);
@@ -1782,11 +1786,19 @@ fn find_for_upgrade(
         }));
     };
     let latest = s.find(host, what, None)?;
+    let id = latest.id.clone();
+    // Older versions' manifests may name the installed one better; from
+    // GitHub, each would be a listing of the few it answers.
     let mut versions = Vec::new();
-    for v in s.versions(host, &latest.id)? {
-        if let Ok(p) = s.manifest(host, &latest.id, &v) {
-            versions.push(p);
+    if !matches!(s.location, Location::GitHub { .. }) {
+        for v in s.versions(host, &id)? {
+            if let Ok(p) = s.manifest(host, &id, &v) {
+                versions.push(p);
+            }
         }
+    }
+    if versions.is_empty() {
+        versions.push(latest);
     }
     let records: Vec<(Installed, ArpRecord)> = installed(host)
         .into_iter()
@@ -1809,14 +1821,14 @@ fn find_for_upgrade(
     let Some((i, r, kind)) = best else {
         return Err(Error::not_found(format!(
             "no installed program matches {} (its name, publisher or product codes)",
-            latest.id
+            id
         )));
     };
-    host.log(&format!("matched key={} by={kind:?} package={}", i.key, latest.id));
+    host.log(&format!("matched key={} by={kind:?} package={}", i.key, id));
     let refs: Vec<&Package> = versions.iter().collect();
     let mut i = i.clone();
     i.version = arp::installed_version(r, &refs);
-    Ok((i, latest.id))
+    Ok((i, id))
 }
 
 /// `gala upgrade <id>`: the selected installer of the new version keeps
@@ -1837,7 +1849,7 @@ pub fn upgrade(
     let s = source_for(source, &i, &mut owned)?;
     let target = match version {
         Some(v) => v.to_string(),
-        None => s.versions(host, &id)?.remove(0),
+        None => s.latest(host, &id)?,
     };
     if version.is_none() && version::compare(&target, &i.version) != Ordering::Greater {
         host.log(&format!("up-to-date id={id} version={}", i.version));

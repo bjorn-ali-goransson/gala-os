@@ -531,6 +531,18 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["innosetup-7.1.1-x64.exe"],
         excludes: &[],
     },
+    // Chromium's own installer (mini_installer.exe: setup.exe and the
+    // browser in an archive), Hibbiki's stable build for 64-bit Windows,
+    // the package behind the Start menu's Chromium (`Hibbiki.Chromium`;
+    // the SHA-256 is winget-pkgs' manifest's). Not unpacked: `gala
+    // install` runs it (scenario pk_install_chromium); inside gala only.
+    Prebuilt {
+        name: "chromium-installer",
+        url: "https://github.com/Hibbiki/chromium-win64/releases/download/v159.0.8154.113-r1739869/mini_installer.exe",
+        checksum: "5bfbcf41450645a5927d6851c17bfaa730d259a5c190670df11359a9d14bfd9a",
+        members: &["mini_installer.exe"],
+        excludes: &[],
+    },
     // The Office Deployment Tool's setup.exe (officecdn.microsoft.com's
     // current one, 16.0.20527.20150, x86; the SHA-256 is the one we
     // measured: Microsoft replaces the file at this URL with each release,

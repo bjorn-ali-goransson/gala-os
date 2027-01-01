@@ -66,6 +66,9 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 /// FSCTL_PIPE_TRANSCEIVE (TransactNamedPipe).
 const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_c017;
 const FSCTL_PIPE_PEEK: u32 = 0x0011_400c;
+const FSCTL_PIPE_WAIT: u32 = 0x0011_0018;
+const FSCTL_PIPE_GET_PIPE_ATTRIBUTE: u32 = 0x0011_0028;
+const FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: u32 = 0x0011_0030;
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
 const HANDLE_FLAG_INHERIT: u32 = 1;
@@ -75,6 +78,7 @@ const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 2;
 static PIPE_SERIAL: AtomicU32 = AtomicU32::new(0);
 
 /// `\Device\NamedPipe\Win32Pipes.<pid>.<serial>` (hex, 8 digits each).
+/// An app container's program has its pipes below `LOCAL`.
 fn pipe_name(out: &mut [u16; 64]) -> usize {
     let mut at = 0;
     let mut put = |s: &[u8]| {
@@ -83,7 +87,11 @@ fn pipe_name(out: &mut [u16; 64]) -> usize {
             at += 1;
         }
     };
-    put(b"\\Device\\NamedPipe\\Win32Pipes.");
+    put(b"\\Device\\NamedPipe\\");
+    if super::container::own_directory().is_some() {
+        put(b"LOCAL\\");
+    }
+    put(b"Win32Pipes.");
     let hex8 = |v: u32| {
         let mut s = [0u8; 8];
         for (i, c) in s.iter_mut().enumerate() {
@@ -122,7 +130,7 @@ pub extern "system" fn CreatePipe(
         root_directory: 0,
         object_name: &unicode,
         attributes: OBJ_CASE_INSENSITIVE | if inherit { OBJ_INHERIT } else { 0 },
-        security_descriptor: 0,
+        security_descriptor: super::security_descriptor(attributes),
         security_quality_of_service: 0,
     };
     let (mut server, mut client) = (core::ptr::null_mut(), core::ptr::null_mut());
@@ -142,8 +150,8 @@ pub extern "system" fn CreatePipe(
             0, // byte read mode
             0, // blocking
             1, // one instance
-            size,
-            size,
+            if size == 0 { 4096 } else { size },
+            if size == 0 { 4096 } else { size },
             &timeout,
         )
     };
@@ -233,6 +241,7 @@ pub extern "system" fn CreateNamedPipeW(
         if inherit {
             object.attributes |= OBJ_INHERIT;
         }
+        object.security_descriptor = super::security_descriptor(attributes);
         let mut iosb = [0usize; 2];
         // SAFETY: valid output pointers and attributes.
         unsafe {
@@ -338,6 +347,179 @@ pub extern "system" fn GetNamedPipeHandleStateW(
         }
     }
     TRUE
+}
+
+/// GetNamedPipeInfo(pipe, flags, out_size, in_size, max_instances): which
+/// end the handle is (PIPE_SERVER_END), the pipe's type
+/// (PIPE_TYPE_MESSAGE), the buffer sizes as its creator asked for them and
+/// how many instances it may have (255: PIPE_UNLIMITED_INSTANCES).
+#[unsafe(no_mangle)]
+pub extern "system" fn GetNamedPipeInfo(
+    pipe: Handle,
+    flags: *mut u32,
+    out_size: *mut u32,
+    in_size: *mut u32,
+    max_instances: *mut u32,
+) -> Bool {
+    // FILE_PIPE_LOCAL_INFORMATION: NamedPipeType, ..., MaximumInstances,
+    // CurrentInstances, InboundQuota, ReadDataAvailable, OutboundQuota,
+    // WriteQuotaAvailable, NamedPipeState, NamedPipeEnd.
+    let mut info = [0u32; 10];
+    if let Err(e) = query_file(pipe, 24, &mut info) {
+        return fail_with(e, FALSE);
+    }
+    let values = [info[9] & 1 | info[0] << 2, info[6], info[4], info[2].min(255)];
+    for (out, value) in [flags, out_size, in_size, max_instances].into_iter().zip(values) {
+        if !out.is_null() {
+            // SAFETY: the caller's output.
+            unsafe { out.write(value) };
+        }
+    }
+    TRUE
+}
+
+/// The ULONG attribute `name` (NUL-terminated) of a pipe or its connection.
+fn attribute(pipe: Handle, code: u32, name: &[u8], value: *mut u32) -> Bool {
+    let mut iosb = [0usize; 2];
+    // SAFETY: our name and the caller's output.
+    let status = unsafe {
+        NtFsControlFile(
+            pipe,
+            0,
+            0,
+            0,
+            &mut iosb,
+            code,
+            name.as_ptr(),
+            name.len() as u32,
+            value.cast(),
+            4,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return fail(status, FALSE);
+    }
+    TRUE
+}
+
+/// GetNamedPipeServerProcessId: the process that created the instance.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetNamedPipeServerProcessId(pipe: Handle, id: *mut u32) -> Bool {
+    attribute(pipe, FSCTL_PIPE_GET_PIPE_ATTRIBUTE, b"ServerProcessId\0", id)
+}
+
+/// GetNamedPipeClientProcessId: the process that opened the client's end
+/// (ERROR_NOT_FOUND before one did and after DisconnectNamedPipe).
+#[unsafe(no_mangle)]
+pub extern "system" fn GetNamedPipeClientProcessId(pipe: Handle, id: *mut u32) -> Bool {
+    attribute(pipe, FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE, b"ClientProcessId\0", id)
+}
+
+/// WaitNamedPipeW(name, timeout): TRUE once an instance of
+/// `\\.\pipe\<name>` listens (another client may still take it first),
+/// ERROR_SEM_TIMEOUT when none did in `timeout` ms (NMPWAIT_USE_DEFAULT_WAIT,
+/// 0: the time the pipe was created with; NMPWAIT_WAIT_FOREVER),
+/// ERROR_FILE_NOT_FOUND without an instance. FSCTL_PIPE_WAIT on the pipes'
+/// directory.
+#[unsafe(no_mangle)]
+pub extern "system" fn WaitNamedPipeW(name: *const u16, timeout: u32) -> Bool {
+    const ERROR_BAD_NETPATH: u32 = 53;
+    const ERROR_BAD_PATHNAME: u32 = 161;
+    /// FILE_PIPE_WAIT_FOR_BUFFER before its name: the timeout, the name's
+    /// length in bytes, whether the timeout counts.
+    const HEAD: usize = 14;
+    /// `\\.\pipe\`, the longest a pipe's name may be with it.
+    const LONGEST: usize = 256;
+    if name.is_null() {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    // SAFETY: the caller's NUL-terminated name.
+    let name = unsafe { core::slice::from_raw_parts(name, wide_len(name)) };
+    let is = |a: &[u16], b: &[u8]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(&a, b)| {
+                u8::try_from(a)
+                    .is_ok_and(|a| a.eq_ignore_ascii_case(b) || (a == b'/' && *b == b'\\'))
+            })
+    };
+    // \\<computer>\pipe\<name>
+    let slash = |c: &u16| *c == u16::from(b'\\') || *c == u16::from(b'/');
+    let split = name
+        .split_at_checked(2)
+        .filter(|(head, _)| is(head, b"\\\\"))
+        .and_then(|(_, rest)| rest.iter().position(slash).map(|n| rest.split_at(n)))
+        .and_then(|(computer, rest)| rest.split_at_checked(6).map(|(p, name)| (computer, p, name)))
+        .filter(|(_, p, name)| is(p, b"\\pipe\\") && !name.is_empty());
+    let Some((computer, _, pipe)) = split else { return fail_with(ERROR_BAD_PATHNAME, FALSE) };
+    if !is(computer, b".") && !is(computer, b"?") {
+        unsupported(b"kernel32.dll!WaitNamedPipeW(another computer's)", 0);
+        return fail_with(ERROR_BAD_NETPATH, FALSE);
+    }
+    let mut request = [0u8; HEAD + 2 * LONGEST];
+    if pipe.len() > LONGEST {
+        return fail_with(ERROR_BAD_PATHNAME, FALSE);
+    }
+    let wait = if timeout == u32::MAX { i64::MIN } else { -10_000 * i64::from(timeout) };
+    request[..8].copy_from_slice(&wait.to_le_bytes());
+    request[8..12].copy_from_slice(&(2 * pipe.len() as u32).to_le_bytes());
+    request[12] = u8::from(timeout != 0);
+    for (to, c) in request[HEAD..].chunks_exact_mut(2).zip(pipe) {
+        to.copy_from_slice(&c.to_le_bytes());
+    }
+    let directory: [u16; 10] =
+        core::array::from_fn(|i| b"\\\\.\\pipe\\\0".get(i).map_or(0, |&b| u16::from(b)));
+    let mut device = core::ptr::null_mut();
+    let opened = with_object_attributes(directory.as_ptr(), |object| {
+        let mut iosb = [0usize; 2];
+        // SAFETY: valid output pointers and attributes.
+        unsafe {
+            NtOpenFile(
+                &mut device,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                object,
+                &mut iosb,
+                3, // FILE_SHARE_READ | FILE_SHARE_WRITE
+                FILE_SYNCHRONOUS_IO_NONALERT,
+            )
+        }
+    });
+    match opened {
+        Ok(STATUS_SUCCESS) => {}
+        Ok(status) => return fail(status, FALSE),
+        Err(e) => return fail_with(e, FALSE),
+    }
+    let mut iosb = [0usize; 2];
+    // SAFETY: our request; the directory just opened, closed after.
+    let status = unsafe {
+        let status = NtFsControlFile(
+            device,
+            0,
+            0,
+            0,
+            &mut iosb,
+            FSCTL_PIPE_WAIT,
+            request.as_ptr(),
+            (HEAD + 2 * pipe.len()) as u32,
+            core::ptr::null_mut(),
+            0,
+        );
+        NtClose(device);
+        status
+    };
+    if status != STATUS_SUCCESS {
+        return fail(status, FALSE);
+    }
+    TRUE
+}
+
+/// WaitNamedPipeA: WaitNamedPipeW with the name converted.
+#[unsafe(no_mangle)]
+pub extern "system" fn WaitNamedPipeA(name: *const u8, timeout: u32) -> Bool {
+    let mut wide = [0u16; 512];
+    if super::sync::ansi_to_wide(name, &mut wide[..511]).is_none() {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    WaitNamedPipeW(wide.as_ptr(), timeout)
 }
 
 /// NtQueryInformationFile of class `class` into `out` (ULONGs).
@@ -479,11 +661,10 @@ pub extern "system" fn SetHandleInformation(h: Handle, mask: u32, flags: u32) ->
 }
 
 /// CallNamedPipeW(name, in, in_size, out, out_size, read, timeout):
-/// connects to a message-type pipe (waiting up to `timeout` ms while every
-/// instance is busy: NMPWAIT_WAIT_FOREVER waits for ever,
-/// NMPWAIT_USE_DEFAULT_WAIT 50 ms), switches to message reads, writes one
-/// message, reads one, closes. A longer answer: ERROR_MORE_DATA with the
-/// part that fits.
+/// connects to a message-type pipe (WaitNamedPipeW with `timeout` while
+/// every instance is busy), switches to message reads, writes one message,
+/// reads one, closes. A longer answer: ERROR_MORE_DATA with the part that
+/// fits.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn CallNamedPipeW(
@@ -496,13 +677,7 @@ pub extern "system" fn CallNamedPipeW(
     timeout: u32,
 ) -> Bool {
     const ERROR_PIPE_BUSY: u32 = 231;
-    const ERROR_SEM_TIMEOUT: u32 = 121;
     const GENERIC_READ_WRITE: u32 = 0xc000_0000;
-    let wait = match timeout {
-        0 => 50,
-        t => t,
-    };
-    let mut waited = 0u32;
     let h = loop {
         let h = super::CreateFileW(
             name,
@@ -516,14 +691,9 @@ pub extern "system" fn CallNamedPipeW(
         if h != INVALID_HANDLE_VALUE {
             break h;
         }
-        if GetLastError() != ERROR_PIPE_BUSY {
+        if GetLastError() != ERROR_PIPE_BUSY || WaitNamedPipeW(name, timeout) == FALSE {
             return FALSE;
         }
-        if wait != u32::MAX && waited >= wait {
-            return fail_with(ERROR_SEM_TIMEOUT, FALSE);
-        }
-        super::Sleep(10);
-        waited += 10;
     };
     let mode = 2u32; // PIPE_READMODE_MESSAGE
     let ok = SetNamedPipeHandleState(h, &mode, core::ptr::null(), core::ptr::null()) != 0

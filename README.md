@@ -283,6 +283,21 @@ cargo xtask serve rdp               # gala's RDP server, FreeRDP to host port 33
 cargo xtask export-tests            # refresh the checked-in test binaries in user/bin
 ```
 
+gala in its own virtual machine, on Linux's KVM or the Windows Hypervisor
+Platform (`galavm/`; building `galavm.exe`: WORKFLOW "Building
+galavm.exe"; `<tree>` is an unpacked image, WORKFLOW's command table):
+
+```sh
+galavm --tree <tree> --window               # the desktop in a window (Windows)
+galavm --tree <tree> --rdp 0.0.0.0:3389     # for Remote Desktop clients
+galavm --tree <tree> --share                # one person, in their browser
+```
+
+`--share` needs no server: it prints a link to send to the other person
+(any way you trust), their page answers with a text to send back and paste,
+and each of you types the six digits the other reads out. The two computers
+then talk directly; where their networks do not allow that, both are told.
+
 A failed scenario's serial log is kept in `target/failed/<scenario>.log`
 with a triage block at its end; every run ends with the ledger (missing
 functions), an `nt:` line (time in system calls) and a `stats:` line
@@ -752,7 +767,10 @@ flowchart LR
 | `user/lx/` | Linux test programs and their expected (real Linux) transcripts |
 | `user/go_*`, `user/nginx`, `user/busybox`, `user/tcc`, `user/lua`, `user/sqlite`, `user/java`, `user/postgres`, `user/sshd`, ... | real programs: build scripts, test scripts, configuration, data |
 | `user/bin/` | the checked-in binaries (and `run-all.ps1` for Windows) |
+| `galavm/` | gala's own virtual machine program (KVM, Windows Hypervisor Platform): the screen in a window, over RDP, or shared with a browser |
+| `tools/share_test/` | the shared screen tried with real browsers |
 | `um/` | gala-um, the NT layer as a Linux process |
+| `galavm/` | galavm, gala's own virtual machine program (KVM on Linux, Windows Hypervisor Platform on Windows) |
 | `xtask/` | the build and test driver (`cargo xtask ...`) and the scenarios |
 | `docker/` | the Docker image for running the tests anywhere |
 | `fonts/`, `vendor/` | the fonts the screen uses; vendored, patched crates (`smoltcp`, `getrandom`) |

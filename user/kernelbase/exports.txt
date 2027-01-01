@@ -36,6 +36,11 @@ AllocateAndInitializeSid advapi32 all
 AllocateLocallyUniqueId advapi32 all
 AllocateUserPhysicalPages kernel32 all
 AllocateUserPhysicalPagesNuma kernel32 all
+AppContainerDeriveSidFromMoniker kernel32 all
+AppContainerFreeMemory kernel32 all
+AppContainerLookupMoniker kernel32 all
+AppContainerRegisterSid kernel32 all
+AppContainerUnregisterSid kernel32 all
 AppPolicyGetMediaFoundationCodecLoading kernel32 all
 AppPolicyGetProcessTerminationMethod kernel32 all
 AppPolicyGetShowDeveloperDiagnostic kernel32 all
@@ -90,6 +95,7 @@ CharUpperBuffW user32 all
 CharUpperW user32 all
 CheckGroupPolicyEnabled kernel32 all
 CheckRemoteDebuggerPresent kernel32 all
+CheckTokenCapability kernel32 all
 CheckTokenMembership advapi32 all
 CheckTokenMembershipEx kernel32 all
 ChrCmpIA shlwapi all
@@ -127,6 +133,7 @@ CopyFileW kernel32 all
 CopyMemoryNonTemporal kernel32 x64
 CopySid advapi32 all
 CreateActCtxW kernel32 all
+CreateAppContainerToken kernel32 all
 CreateBoundaryDescriptorW kernel32 all
 CreateConsoleScreenBuffer kernel32 all
 CreateDirectoryA kernel32 all
@@ -331,6 +338,7 @@ GetAcceptLanguagesA kernel32 all
 GetAcceptLanguagesW kernel32 all
 GetAce advapi32 all
 GetAclInformation advapi32 all
+GetAppContainerNamedObjectPath kernel32 all
 GetApplicationRestartSettings kernel32 all
 GetCPFileNameFromRegistry kernel32 all
 GetCPHashNode kernel32 all
@@ -586,6 +594,7 @@ GetThreadGroupAffinity kernel32 all
 GetThreadIOPendingFlag kernel32 all
 GetThreadId kernel32 all
 GetThreadIdealProcessorEx kernel32 all
+GetThreadInformation kernel32 all
 GetThreadLocale kernel32 all
 GetThreadPreferredUILanguages kernel32 all
 GetThreadPriority kernel32 all

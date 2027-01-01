@@ -17,7 +17,7 @@
 //! wrong password makes the next answer slower for everybody.
 
 mod credssp;
-mod der;
+pub(crate) mod der;
 pub mod identity;
 mod ntlm;
 mod pdu;
@@ -72,7 +72,7 @@ struct Server {
 }
 
 fn say(what: std::fmt::Arguments) {
-    println!("galavm: rdp: {what}");
+    crate::output::say(format_args!("galavm: rdp: {what}"));
 }
 
 /// A password for whoever gave none: 100 random bits, readable aloud.

@@ -19,7 +19,8 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::object::{GenericMapping, READ_CONTROL, STANDARD_RIGHTS_REQUIRED};
+use super::container::Container;
+use super::object::{GenericMapping, NamePin, READ_CONTROL, STANDARD_RIGHTS_REQUIRED};
 use super::status::NtStatus;
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
@@ -67,6 +68,8 @@ pub const SE_PRIVILEGE_USED_FOR_ACCESS: u32 = 0x8000_0000;
 
 /// SeChangeNotifyPrivilege's LUID: the one DISABLE_MAX_PRIVILEGE keeps.
 pub const SE_CHANGE_NOTIFY: u64 = 23;
+/// SeIncreaseWorkingSetPrivilege's: an app container's token keeps both.
+const SE_INCREASE_WORKING_SET: u64 = 33;
 
 // NtFilterToken flags.
 pub const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
@@ -74,6 +77,9 @@ pub const SANDBOX_INERT: u32 = 0x2;
 
 /// The logon session of the boot user (an interactive logon's LUID; the
 /// logon SID is S-1-5-5-0-LOGON_ID): its filtered token's.
+/// The logon session of what acts for nobody, and its user.
+const ANONYMOUS_LOGON: u64 = 0x3e6;
+pub const ANONYMOUS: Sid = Sid::new(5, &[7]);
 pub const LOGON_ID: u64 = 0x0002_a3b4;
 /// The logon session of the boot user's full token, linked to LOGON_ID's
 /// filtered one (an administrator's logon with UAC on makes two; both
@@ -81,7 +87,7 @@ pub const LOGON_ID: u64 = 0x0002_a3b4;
 pub const FULL_LOGON_ID: u64 = 0x0002_a3b5;
 
 /// A SID (revision 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Sid {
     authority: [u8; 6],
     count: u8,
@@ -157,6 +163,24 @@ impl Sid {
     fn is_label(&self) -> bool {
         self.authority == [0, 0, 0, 0, 0, 16] && self.count == 1
     }
+
+    /// Its sub-authorities, if it is the app package authority's (S-1-15).
+    fn of_packages(&self) -> Option<&[u32]> {
+        let subs = &self.subs[..usize::from(self.count).min(15)];
+        (self.authority == [0, 0, 0, 0, 0, 15]).then_some(subs)
+    }
+
+    /// What follows S-1-15-2 in it: seven sub-authorities are an app
+    /// container's package, eleven a child package's, one stands for many
+    /// packages.
+    pub fn packages(&self) -> Option<&[u32]> {
+        self.of_packages()?.strip_prefix(&[2])
+    }
+
+    /// Whether it is a capability's (S-1-15-3-...).
+    pub fn is_capability(&self) -> bool {
+        self.of_packages().is_some_and(|subs| subs.len() > 1 && subs[0] == 3)
+    }
 }
 
 /// The integrity level (the RID) of a mandatory label SID (S-1-16-x).
@@ -166,6 +190,8 @@ pub fn label_level(sid: &Sid) -> Option<u32> {
 
 /// SECURITY_MANDATORY_MEDIUM_RID: the level of what has no label.
 pub const MEDIUM_LEVEL: u32 = 0x2000;
+/// SECURITY_MANDATORY_LOW_RID: an app container's.
+const LOW_LEVEL: u32 = 0x1000;
 
 /// A SID with its attributes (SID_AND_ATTRIBUTES).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +244,13 @@ pub struct TokenData {
     /// of a process in that logon session may impersonate it fully
     /// (`may_impersonate`), as ImpersonateLoggedOnUser documents.
     pub logon_creator: u64,
+    /// The two values of the security attribute `TSA://ProcUnique`: other
+    /// ones for each process, whose token's copies keep them (a kernel
+    /// handover does not).
+    pub unique: [u64; 2],
+    /// An app container's token (NtCreateLowBoxToken); None: an ordinary
+    /// one.
+    pub container: Option<Container>,
 }
 
 /// A token object.
@@ -230,8 +263,8 @@ pub struct Token {
     /// without SeAssignPrimaryTokenPrivilege (nt::token::may_assign).
     pub origin: u64,
     pub data: IrqMutex<TokenData>,
-    /// What its groups, privileges and restricting SIDs take (fixed at
-    /// creation), and its dynamic part (TOKEN_STATISTICS.DynamicCharged:
+    /// What its groups, privileges, restricting SIDs and capabilities take
+    /// (fixed at creation), and its dynamic part (TOKEN_STATISTICS.DynamicCharged:
     /// what its default DACL may take, `dynamic_charge`): charged to the
     /// token's holder's paged pool quota (nt::quota), the dynamic part
     /// again when a larger default DACL is set.
@@ -249,9 +282,11 @@ pub fn dynamic_charge(dacl_len: usize) -> u64 {
 }
 
 impl TokenData {
-    /// What its groups, privileges and restricting SIDs take.
+    /// What its groups, privileges, restricting SIDs and capabilities take.
     fn fixed_bytes(&self) -> u64 {
-        ((1 + self.groups.len() + self.restricted.len()) * core::mem::size_of::<Group>()
+        let capabilities = self.container.as_ref().map_or(0, |c| c.capabilities.len());
+        ((1 + self.groups.len() + self.restricted.len() + capabilities)
+            * core::mem::size_of::<Group>()
             + self.privileges.len() * core::mem::size_of::<Privilege>()) as u64
     }
 }
@@ -271,12 +306,24 @@ pub fn for_new_process(
         Some(super::object::ObjectBody::Token(t)) => {
             let mut data = t.data.lock().try_clone()?;
             data.kind = TokenType::Primary;
+            data.unique = process_unique();
             Token::derived(data, t.origin)
         }
         _ => Token::new(TokenData::boot()?),
     };
     super::object::KObject::new(super::object::ObjectBody::Token(token))
         .map_err(|_| NtStatus::NO_MEMORY)
+}
+
+/// Makes an app container's new token a less privileged one's
+/// (PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY); an ordinary one
+/// stays what it is.
+pub fn opt_out_of_all_packages(token: &super::object::ObjectRef) {
+    if let super::object::ObjectBody::Token(t) = &token.body
+        && let Some(c) = &mut t.data.lock().container
+    {
+        c.less_privileged = true;
+    }
 }
 
 /// The TokenSessionId of token object `token` (the console session for
@@ -322,6 +369,12 @@ pub fn boot_account() -> &'static str {
     } else {
         "the boot user"
     }
+}
+
+/// `TokenData::unique` for another process: how many there were, and a LUID.
+pub fn process_unique() -> [u64; 2] {
+    static PROCESSES: AtomicU64 = AtomicU64::new(0);
+    [PROCESSES.fetch_add(1, Ordering::Relaxed) + 1, next_luid()]
 }
 
 static NEXT_LUID: AtomicU64 = AtomicU64::new(0x0010_0000);
@@ -406,7 +459,7 @@ const PRIVILEGES: [Privilege; 5] = [
     Privilege { luid: 34, attributes: 0 },
 ];
 
-fn copy<T: Copy>(from: &[T]) -> Result<Vec<T>, NtStatus> {
+pub(super) fn copy<T: Copy>(from: &[T]) -> Result<Vec<T>, NtStatus> {
     let mut v = Vec::new();
     v.try_extend_from_slice(from).map_err(|_| NtStatus::NO_MEMORY)?;
     Ok(v)
@@ -429,6 +482,17 @@ fn acl(aces: &[(u32, Sid)]) -> Result<Vec<u8>, NtStatus> {
         sid.write(&mut b[at + 8..]);
         at += len;
     }
+    Ok(b)
+}
+
+/// `list` (an ACL) with one more ACCESS_ALLOWED_ACE at its end.
+pub(super) fn acl_with(list: &[u8], mask: u32, sid: Sid) -> Result<Vec<u8>, NtStatus> {
+    let mut b = copy(list)?;
+    b.try_extend_from_slice(&acl(&[(mask, sid)])?[8..]).map_err(|_| NtStatus::NO_MEMORY)?;
+    let size = u16::try_from(b.len()).map_err(|_| NtStatus::INVALID_ACL)?;
+    let count = u16::from_le_bytes([b[4], b[5]]) + 1;
+    b[2..4].copy_from_slice(&size.to_le_bytes());
+    b[4..6].copy_from_slice(&count.to_le_bytes());
     Ok(b)
 }
 
@@ -677,6 +741,28 @@ impl TokenData {
             source: (*b"*SYSTEM*", 0),
             sandbox_inert: false,
             logon_creator: 0,
+            unique: process_unique(),
+            container: None,
+        })
+    }
+
+    /// The token a thread gets that acts for nobody
+    /// (ImpersonateAnonymousToken): user ANONYMOUS LOGON in its logon
+    /// session (0x3e6), Untrusted, in no group, Everyone neither, and
+    /// without privileges; at impersonation level.
+    pub fn anonymous() -> Result<TokenData, NtStatus> {
+        const ALL: u32 = 0x000f_01ff;
+        let groups = [Group {
+            sid: Sid::new(16, &[0]),
+            attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
+        }];
+        Ok(TokenData {
+            kind: TokenType::Impersonation(SECURITY_IMPERSONATION),
+            privileges: Vec::new(),
+            default_dacl: acl(&[(ALL, Sid::new(1, &[0])), (ALL, ANONYMOUS)])?,
+            session: 0,
+            source: ([0; 8], 0),
+            ..TokenData::standard_user(ANONYMOUS, ANONYMOUS_LOGON, &groups)?
         })
     }
 
@@ -711,6 +797,8 @@ impl TokenData {
             source: (*b"User32 \0", logon),
             sandbox_inert: false,
             logon_creator: 0,
+            unique: process_unique(),
+            container: None,
         })
     }
 
@@ -731,6 +819,8 @@ impl TokenData {
             source: self.source,
             sandbox_inert: self.sandbox_inert,
             logon_creator: self.logon_creator,
+            unique: self.unique,
+            container: self.container.as_ref().map(Container::try_clone).transpose()?,
         })
     }
 
@@ -846,6 +936,37 @@ impl Token {
             data.restricted = list;
         }
         data.sandbox_inert |= flags & SANDBOX_INERT != 0;
+        data.modified_id = next_luid();
+        Ok(Token::derived(data, self.origin))
+    }
+
+    /// NtCreateLowBoxToken's: a primary token for the programs of
+    /// `package`'s app container, with `capabilities`; it keeps
+    /// `directories`. It is this one at Low integrity, whatever that has,
+    /// with no privileges but the two every user holds and the package let
+    /// in by its default DACL (if there is one). A container's own token
+    /// makes none.
+    pub fn contained(
+        &self,
+        package: Sid,
+        capabilities: Vec<Group>,
+        directories: Vec<NamePin>,
+    ) -> Result<Token, NtStatus> {
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let mut data = self.data.lock().try_clone()?;
+        if data.level().is_some_and(|l| l < SECURITY_IMPERSONATION) {
+            return Err(NtStatus::BAD_IMPERSONATION_LEVEL);
+        }
+        if data.container.is_some() {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
+        data.container = Some(Container::new(package, capabilities, directories)?);
+        data.kind = TokenType::Primary;
+        data.set_integrity(Sid::new(16, &[LOW_LEVEL]))?;
+        data.privileges.retain(|p| matches!(p.luid, SE_CHANGE_NOTIFY | SE_INCREASE_WORKING_SET));
+        if !data.default_dacl.is_empty() {
+            data.default_dacl = acl_with(&data.default_dacl, GENERIC_ALL, package)?;
+        }
         data.modified_id = next_luid();
         Ok(Token::derived(data, self.origin))
     }
@@ -1006,6 +1127,38 @@ impl Out {
         self.sid_list(list)
     }
 
+    /// TOKEN_SECURITY_ATTRIBUTES_INFORMATION: a version, how many there are
+    /// and where, then each one's name (a UNICODE_STRING), type, flags,
+    /// number of values and where they are; the names and values after.
+    fn attributes(&mut self, list: &[(&str, u16, u32, &[u64])]) -> Result<(), NtStatus> {
+        const ENTRY: usize = 40;
+        self.u32(1)?;
+        self.u32(list.len() as u32)?;
+        self.u64(self.here() + 8)?;
+        let start = self.b.len();
+        for _ in list {
+            self.put(&[0; ENTRY])?;
+        }
+        for (i, &(name, kind, flags, values)) in list.iter().enumerate() {
+            let at = start + ENTRY * i;
+            let bytes = 2 * name.len() as u32;
+            self.set_u32(at, bytes << 16 | bytes);
+            self.set_u64(at + 8, self.here());
+            for c in name.encode_utf16() {
+                self.put(&c.to_le_bytes())?;
+            }
+            self.align(8)?;
+            self.set_u32(at + 16, kind.into());
+            self.set_u32(at + 20, flags);
+            self.set_u32(at + 24, values.len() as u32);
+            self.set_u64(at + 32, self.here());
+            for &v in values {
+                self.u64(v)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A pointer to the SID that follows it.
     fn sid_pointer(&mut self, sid: &Sid) -> Result<(), NtStatus> {
         let at = self.here() + 8;
@@ -1051,6 +1204,19 @@ pub const TOKEN_IS_APP_CONTAINER: u32 = 29;
 pub const TOKEN_CAPABILITIES: u32 = 30;
 pub const TOKEN_APP_CONTAINER_SID: u32 = 31;
 pub const TOKEN_APP_CONTAINER_NUMBER: u32 = 32;
+pub const TOKEN_SECURITY_ATTRIBUTES: u32 = 39;
+pub const TOKEN_IS_RESTRICTED: u32 = 40;
+pub const TOKEN_PROCESS_TRUST_LEVEL: u32 = 41;
+pub const TOKEN_PRIVATE_NAME_SPACE: u32 = 42;
+pub const TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER: u32 = 46;
+pub const TOKEN_IS_SANDBOXED: u32 = 47;
+pub const TOKEN_IS_APP_SILO: u32 = 48;
+
+/// Classes Windows has a name for and answers for no token of ours
+/// (TokenImpersonationLevel: a primary one).
+pub fn is_unanswered(class: u32) -> bool {
+    matches!(class, TOKEN_IMPERSONATION_LEVEL | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER)
+}
 
 /// The access a class needs (TOKEN_QUERY, TokenSource TOKEN_QUERY_SOURCE).
 pub fn query_access(class: u32) -> u32 {
@@ -1081,7 +1247,9 @@ pub fn query(id: u64, data: &TokenData, class: u32, base: u64) -> Result<Vec<u8>
             }
             o.groups(&logon)?
         }
-        TOKEN_CAPABILITIES => o.groups(&[])?,
+        TOKEN_CAPABILITIES => {
+            o.groups(data.container.as_ref().map_or(&[], |c| &c.capabilities[..]))?
+        }
         TOKEN_PRIVILEGES => {
             o.u32(data.privileges.len() as u32)?;
             privileges(&mut o, &data.privileges)?;
@@ -1157,16 +1325,41 @@ pub fn query(id: u64, data: &TokenData, class: u32, base: u64) -> Result<Vec<u8>
         TOKEN_SESSION_ID => return dword(data.session),
         TOKEN_SANDBOX_INERT => return dword(u32::from(data.sandbox_inert)),
         TOKEN_ELEVATION_TYPE => return dword(data.elevation_type),
-        TOKEN_HAS_RESTRICTIONS => return dword(u32::from(!data.restricted.is_empty())),
+        TOKEN_HAS_RESTRICTIONS => {
+            return dword(u32::from(!data.restricted.is_empty() || data.container.is_some()));
+        }
+        TOKEN_IS_RESTRICTED => return dword(u32::from(!data.restricted.is_empty())),
         TOKEN_ELEVATION => return dword(u32::from(data.elevated())),
         TOKEN_VIRTUALIZATION_ALLOWED
         | TOKEN_VIRTUALIZATION_ENABLED
         | TOKEN_UI_ACCESS
-        | TOKEN_IS_APP_CONTAINER
-        | TOKEN_APP_CONTAINER_NUMBER => return dword(0),
-        // TOKEN_MANDATORY_POLICY_NO_WRITE_UP | NEW_PROCESS_MIN.
-        TOKEN_MANDATORY_POLICY => return dword(3),
-        TOKEN_APP_CONTAINER_SID => o.u64(0)?,
+        | TOKEN_PRIVATE_NAME_SPACE
+        | TOKEN_IS_APP_SILO => return dword(0),
+        TOKEN_IS_APP_CONTAINER | TOKEN_IS_SANDBOXED => {
+            return dword(u32::from(data.container.is_some()));
+        }
+        TOKEN_APP_CONTAINER_NUMBER => {
+            return dword(data.container.as_ref().map_or(0, |c| c.package.number()));
+        }
+        // TOKEN_MANDATORY_POLICY_NO_WRITE_UP | NEW_PROCESS_MIN; a
+        // container's has the first alone.
+        TOKEN_MANDATORY_POLICY => return dword(if data.container.is_some() { 1 } else { 3 }),
+        TOKEN_APP_CONTAINER_SID => match &data.container {
+            Some(c) => o.sid_pointer(c.package.sid())?,
+            None => o.u64(0)?,
+        },
+        // No protected process's.
+        TOKEN_PROCESS_TRUST_LEVEL => o.u64(0)?,
+        TOKEN_SECURITY_ATTRIBUTES => {
+            const UINT64: u16 = 2;
+            const NON_INHERITABLE_AND_UNIQUE: u32 = 0x41;
+            let all: [(&str, u16, u32, &[u64]); 2] = [
+                ("TSA://ProcUnique", UINT64, NON_INHERITABLE_AND_UNIQUE, &data.unique),
+                ("WIN://NOALLAPPPKG", UINT64, 0, &[1]),
+            ];
+            let less = data.container.as_ref().is_some_and(|c| c.less_privileged);
+            o.attributes(&all[..if less { 2 } else { 1 }])?;
+        }
         TOKEN_INTEGRITY_LEVEL => {
             // TOKEN_MANDATORY_LABEL: the label with SE_GROUP_INTEGRITY |
             // SE_GROUP_INTEGRITY_ENABLED (0x60, as Windows 11 25H2 reports
@@ -1183,27 +1376,25 @@ pub fn query(id: u64, data: &TokenData, class: u32, base: u64) -> Result<Vec<u8>
     Ok(o.b)
 }
 
-/// The SIDs of a TOKEN_GROUPS-style list: `entries` is its bytes up to
-/// the end of its `count` SID_AND_ATTRIBUTES; `read(address, buffer)`
-/// reads the caller's memory (the SIDs may be anywhere in it).
+/// The SIDs of an array of SID_AND_ATTRIBUTES (a TOKEN_GROUPS' or alone)
+/// from its bytes, with their attributes; `read(address, buffer)` reads the
+/// caller's memory (the SIDs may be anywhere in it).
 pub fn parse_groups(
     entries: &[u8],
-    count: usize,
     read: impl Fn(u64, &mut [u8]) -> Result<(), NtStatus>,
-) -> Result<Vec<Sid>, NtStatus> {
-    let mut sids = Vec::new();
-    for i in 0..count {
-        let e = 8 + 16 * i;
-        let ptr = entries.get(e..e + 8).ok_or(NtStatus::INVALID_PARAMETER)?;
-        let ptr = u64::from_le_bytes(ptr.try_into().map_err(|_| NtStatus::INVALID_PARAMETER)?);
+) -> Result<Vec<Group>, NtStatus> {
+    let mut groups = Vec::new();
+    for e in entries.as_chunks::<16>().0 {
+        let ptr = u64::from_le_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
         let mut b = [0u8; 68];
         read(ptr, &mut b[..8])?;
         let n = 8 + 4 * usize::from(b[1].min(15));
         read(ptr + 8, &mut b[8..n])?;
         let sid = Sid::parse(&b[..n]).ok_or(NtStatus::INVALID_SID)?;
-        sids.try_push(sid).map_err(|_| NtStatus::NO_MEMORY)?;
+        let attributes = u32::from_le_bytes([e[8], e[9], e[10], e[11]]);
+        groups.try_push(Group { sid, attributes }).map_err(|_| NtStatus::NO_MEMORY)?;
     }
-    Ok(sids)
+    Ok(groups)
 }
 
 /// LUID_AND_ATTRIBUTES entries from their bytes.
@@ -1394,12 +1585,13 @@ mod tests {
             out.copy_from_slice(from);
             Ok(())
         };
-        let mut entries = [0u8; 8 + 16];
-        entries[0] = 1;
-        entries[8..16].copy_from_slice(&0x5000u64.to_le_bytes());
-        assert_eq!(parse_groups(&entries, 1, read).unwrap(), [Sid::new(1, &[0])]);
-        entries[8..16].copy_from_slice(&0x4000u64.to_le_bytes());
-        assert!(parse_groups(&entries, 1, read).is_err());
+        let mut entry = [0u8; 16];
+        entry[..8].copy_from_slice(&0x5000u64.to_le_bytes());
+        entry[8] = 7;
+        let everyone = Group { sid: Sid::new(1, &[0]), attributes: 7 };
+        assert_eq!(parse_groups(&entry, read).unwrap(), [everyone]);
+        entry[..8].copy_from_slice(&0x4000u64.to_le_bytes());
+        assert!(parse_groups(&entry, read).is_err());
         let p = parse_privileges(&[19, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0], 1).unwrap();
         assert_eq!(p, [Privilege { luid: 19, attributes: 2 }]);
     }

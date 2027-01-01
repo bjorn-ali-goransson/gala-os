@@ -95,6 +95,17 @@ pub enum Age {
     Old(Frame),
 }
 
+/// What a page's leaf holds (`UserSpace::look`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaf {
+    /// Nothing: not touched yet, or unmapped.
+    Absent,
+    /// A page, whatever access user mode has to it.
+    Mapped,
+    /// The page file's token for the page.
+    PagedOut,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageFlags {
     pub writable: bool,
@@ -775,6 +786,76 @@ impl<M: TableMemory, F: Format> Mapper<M, F> {
         Ok(())
     }
 
+    /// Maps `frames[i]`, where there is one, at the 4 KiB page `virt + i`
+    /// pages with `flags`, unless something is there already (a page, or
+    /// the page file's token): a fault's page, `frames[touched]`, and those
+    /// around it, all under one leaf table, for one walk. `mapped` is told
+    /// each frame that was mapped. Where code must be synced before it runs
+    /// (`TableMemory::sync_code`) an executable page alone is mapped: the
+    /// sync of another costs what its own fault would, if it ever came.
+    pub fn map_absent(
+        &mut self,
+        virt: u64,
+        frames: &[Option<Frame>],
+        touched: usize,
+        flags: PageFlags,
+        alloc: &mut impl FnMut() -> Option<Frame>,
+        mapped: &mut impl FnMut(Frame),
+    ) -> Result<(), MapError> {
+        let first = index(virt, 1);
+        if !F::valid_virt(virt) || !virt.is_multiple_of(PAGE_SIZE) || first + frames.len() > ENTRIES
+        {
+            return Err(MapError::BadAddress);
+        }
+        let mut table = self.root;
+        for level in (2..=4).rev() {
+            table = self.next_table(table, level, virt, flags.user, alloc)?;
+        }
+        let syncs = M::SYNCS_CODE && self.runs_code(flags);
+        for (i, frame) in frames.iter().enumerate() {
+            let Some(frame) = *frame else { continue };
+            if syncs && i != touched {
+                continue;
+            }
+            let phys = frame.start();
+            if phys & !F::ADDR_MASK != 0 {
+                return Err(MapError::BadAddress);
+            }
+            if self.mem.table(table).0[first + i].0 != Entry::EMPTY.0 {
+                continue;
+            }
+            if syncs {
+                self.mem.sync_code(phys, PAGE_SIZE);
+            }
+            let leaf = self.leaf(phys, flags, false);
+            self.mem.table(table).0[first + i] = Entry(leaf);
+            mapped(frame);
+        }
+        Ok(())
+    }
+
+    /// What the leaf for `virt` holds.
+    pub fn look(&mut self, virt: u64) -> Leaf {
+        if !F::valid_virt(virt) {
+            return Leaf::Absent;
+        }
+        let mut table = self.root;
+        for level in (1..=4).rev() {
+            let entry = self.mem.table(table).0[index(virt, level)];
+            if !F::present(entry.0) {
+                return match level == 1 && is_swapped::<F>(entry.0) {
+                    true => Leaf::PagedOut,
+                    false => Leaf::Absent,
+                };
+            }
+            if level == 1 || F::large(entry.0) {
+                return Leaf::Mapped;
+            }
+            table = Frame::containing(F::next_table(entry.0));
+        }
+        Leaf::Absent
+    }
+
     /// Maps `[virt, virt + len)` to `[phys, phys + len)`, using the largest
     /// pages that alignment allows. `virt`, `phys` and `len` must be 4 KiB
     /// aligned. Returns the number of pages mapped per size (4K, 2M, 1G).
@@ -1315,6 +1396,57 @@ mod tests {
         assert_eq!(m.next_mapped(0, USER_END), None);
         m.map(0x40_0000, 0x8000, PageSize::Size4K, user, &mut alloc).unwrap();
         assert_eq!(m.translate(0x40_0000).map(|t| t.phys), Some(0x8000));
+    }
+
+    /// A fault's page and those around it go in with one walk; what is
+    /// there stays: a page mapped before, and the page file's token.
+    #[test]
+    fn pages_around_a_fault_leave_what_is_there() {
+        let (mut m, mut alloc) = setup();
+        let user = PageFlags { user: true, global: false, ..PageFlags::KERNEL_RW };
+        let shown = PageFlags { borrowed: true, writable: false, ..user };
+        assert_eq!(m.look(0x40_0000), Leaf::Absent);
+        m.map(0x40_1000, 0x5000, PageSize::Size4K, user, &mut alloc).unwrap();
+        m.map(0x40_2000, 0x6000, PageSize::Size4K, user, &mut alloc).unwrap();
+        m.swap_out_4k(0x40_2000, 7 << 12);
+        assert_eq!(m.look(0x40_1fff), Leaf::Mapped);
+        assert_eq!(m.look(0x40_2000), Leaf::PagedOut);
+        let frame = |n| Some(Frame::from_number(n));
+        let frames = [frame(20), frame(21), frame(22), None, frame(24)];
+        let mut mapped = Vec::new();
+        let told = &mut |f: Frame| mapped.push(f.number());
+        m.map_absent(0x40_0000, &frames, 4, shown, &mut alloc, told).unwrap();
+        assert_eq!(mapped, [20, 24]);
+        let at = |m: &mut Mapper<_>, va| m.translate(va).map(|t| (t.phys >> 12, t.flags.borrowed));
+        assert_eq!(at(&mut m, 0x40_0000), Some((20, true)));
+        assert_eq!(at(&mut m, 0x40_1000), Some((5, false)));
+        assert_eq!(m.swapped_4k(0x40_2000), Some(7 << 12));
+        assert_eq!(m.look(0x40_3000), Leaf::Absent);
+        assert_eq!(at(&mut m, 0x40_4000), Some((24, true)));
+        // All under one leaf table, or nothing.
+        let past = m.map_absent(0x5f_f000, &frames, 0, shown, &mut alloc, &mut |_| {});
+        assert_eq!(past, Err(MapError::BadAddress));
+    }
+
+    /// Where code must be synced before it runs, only the page a program
+    /// is about to run is.
+    #[test]
+    fn code_around_a_fault_is_not_synced_ahead() {
+        let mut next = 100;
+        let mut alloc = move || {
+            next += 1;
+            Some(Frame::from_number(next))
+        };
+        let mut m: Mapper<SyncMemory> = Mapper::new(SyncMemory::default(), &mut alloc).unwrap();
+        let data = PageFlags { user: true, global: false, ..PageFlags::KERNEL_RW };
+        let code = PageFlags { executable: true, writable: false, ..data };
+        let frames = [Some(Frame::from_number(20)), Some(Frame::from_number(21))];
+        m.map_absent(0x40_0000, &frames, 1, code, &mut alloc, &mut |_| {}).unwrap();
+        assert_eq!(m.mem.1, [(21 << 12, 4096)]);
+        assert_eq!(m.look(0x40_0000), Leaf::Absent);
+        m.map_absent(0x40_2000, &frames, 1, data, &mut alloc, &mut |_| {}).unwrap();
+        assert_eq!(m.look(0x40_2000), Leaf::Mapped);
+        assert_eq!(m.mem.1.len(), 1);
     }
 
     #[test]

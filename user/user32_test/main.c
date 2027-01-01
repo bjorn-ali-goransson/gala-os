@@ -435,6 +435,10 @@ static void ole(void) {
     OleUninitialize();
 }
 
+static DWORD WINAPI send_to(void *window) {
+    return (DWORD)SendMessageW((HWND)window, WM_USER + 5, 0, 0);
+}
+
 static int timer_proc_calls;
 static UINT_PTR timer_proc_id;
 static void CALLBACK timer_proc(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
@@ -492,6 +496,19 @@ static void timers(void) {
     CHECK(PeekMessageW(&m, w, 0, 0, PM_REMOVE) && m.message == WM_USER + 3);
     SetEvent(ev);
     CHECK(MsgWaitForMultipleObjects(1, &ev, FALSE, 1000, QS_ALLINPUT) == WAIT_OBJECT_0);
+    ResetEvent(ev);
+    // A message another thread sends ends a wait that asks for it and is
+    // not handled in it, nor by GetQueueStatus: retrieving messages is
+    // what runs the procedure.
+    HANDLE sender = CreateThread(NULL, 0, send_to, w, 0, NULL);
+    CHECK(MsgWaitForMultipleObjects(1, &ev, FALSE, 100, QS_POSTMESSAGE) == WAIT_TIMEOUT);
+    CHECK(MsgWaitForMultipleObjects(1, &ev, FALSE, 5000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1);
+    CHECK(HIWORD(GetQueueStatus(QS_SENDMESSAGE)) == QS_SENDMESSAGE);
+    CHECK(WaitForSingleObject(sender, 20) == WAIT_TIMEOUT);
+    PeekMessageW(&m, w, 0, 0, PM_NOREMOVE);
+    CHECK(WaitForSingleObject(sender, 5000) == WAIT_OBJECT_0);
+    CHECK(HIWORD(GetQueueStatus(QS_SENDMESSAGE)) == 0);
+    CloseHandle(sender);
     start = GetTickCount();
     CHECK(SetTimer(w, 8, 30, NULL) == 8);
     CHECK(MsgWaitForMultipleObjects(0, NULL, FALSE, 5000, QS_TIMER) == WAIT_OBJECT_0);
@@ -1972,6 +1989,22 @@ static void style_bits(void) {
     h = CreateWindowExW(0, L"User32TestStyle", L"s4", WS_POPUP | WS_THICKFRAME, 10, 10, 200, 150,
                         NULL, NULL, c.hInstance, NULL);
     CHECK(GetWindowLongW(h, GWL_EXSTYLE) == (LONG)WS_EX_WINDOWEDGE);
+    DestroyWindow(h);
+
+    /* the visible and disabled bits are the window's state, whatever it
+       was created with; setting them sets it */
+    h = CreateWindowExW(0, L"User32TestStyle", L"state", WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0,
+                        30, 30, parent, NULL, c.hInstance, NULL);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)(WS_CHILD | WS_VISIBLE | WS_DISABLED));
+    ShowWindow(h, SW_HIDE);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)(WS_CHILD | WS_DISABLED));
+    EnableWindow(h, TRUE);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)WS_CHILD);
+    CHECK(SetWindowLongW(h, GWL_STYLE, WS_CHILD | WS_VISIBLE | WS_DISABLED) == (LONG)WS_CHILD);
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)(WS_CHILD | WS_VISIBLE | WS_DISABLED));
+    CHECK(!IsWindowEnabled(h));
+    CHECK(SetWindowLongW(h, GWL_STYLE, WS_CHILD) == (LONG)(WS_CHILD | WS_VISIBLE | WS_DISABLED));
+    CHECK(GetWindowLongW(h, GWL_STYLE) == (LONG)WS_CHILD && IsWindowEnabled(h));
     DestroyWindow(h);
 
     /* a child gains nothing, but earns the edge the same way */

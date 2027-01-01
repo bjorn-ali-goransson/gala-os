@@ -29,15 +29,21 @@
 //!                 keys whose release was sent), the pointer, the programs
 //!                 started from the start menu (names), the notification
 //!                 area's icons, what showed it (kind, width, height)
+//!   on            table of the windows' desktops (hwnd u64, the desktop
+//!                 object's id u32, 0 u32)
 //!   version 2 (`handover_next` only): the handovers the desktop came
 //!                 through (u32), marked must-understand to stand in for
 //!                 such a change
 //! WINDOW_STATIONS an entry per station or desktop object: id, session,
-//!                 station name, desktop name (empty: a station)
+//!                 station name, desktop name (empty: a station), 0 or 1
+//!                 and the owner's SID (68 bytes: a logon session's
+//!                 station, made for that user if the next kernel has not)
 //! WINSTA_CONNECTIONS an entry per process: pid, how its station was
 //!                 chosen (origin, its parent's pid), what it asked for,
-//!                 the inherited station's id, the resolution (0 none,
-//!                 1 station id and desktop id, 2 the status), its
+//!                 the inherited station's id and its handle's access,
+//!                 the resolution (0 none, 1 station id and desktop id,
+//!                 2 the status) and the access each grants, the station
+//!                 SetProcessWindowStation gave it (id, 0 none), its
 //!                 station and desktop handles, table of threads' desktops
 //! ```
 //!
@@ -49,6 +55,7 @@ use super::version;
 use crate::mm::heap::{AllocError, TryVec};
 use crate::nt::desktop::{CarriedIcon, CarriedShell};
 use crate::nt::status::NtStatus;
+use crate::nt::token::Sid;
 use crate::nt::window::{self, CarriedSent, CarriedSurface, INFO_SIZE, Info, Posted};
 use crate::nt::winevent;
 use crate::nt::winsta::{CarriedConnection, Named, Origin};
@@ -62,6 +69,10 @@ pub struct Desk<O> {
     pub windows: window::Carried<O>,
     pub hooks: winevent::Carried,
     pub shell: Option<CarriedShell<O>>,
+    /// The desktop each window is on (`window::Info::on`, the kernel's
+    /// own number, which the next kernel's desktops do not share), by
+    /// HWND: a window with none is on no desktop.
+    pub on: Vec<(u64, O)>,
     /// DESKTOPS version 2 (`handover_next`): the handovers it came
     /// through (0 from an older writer).
     pub handovers: u32,
@@ -144,6 +155,12 @@ pub fn write<O>(w: &mut Writer, d: &Desktops<O>, id: impl Fn(&O) -> u32) -> Resu
                 w.u32(1)?;
                 write_shell(w, s, &id)?;
             }
+        }
+        w.table(desk.on.len() as u32, 16)?;
+        for (hwnd, o) in &desk.on {
+            w.u64(*hwnd)?;
+            w.u32(id(o))?;
+            w.u32(0)?;
         }
         if version::writes(tag) >= 2 {
             w.u32(desk.handovers)?;
@@ -381,8 +398,12 @@ pub fn read(mut r: Reader<'_>) -> Result<Desktops<u32>, NtStatus> {
             0 => None,
             _ => Some(read_shell(&mut e)?),
         };
+        let mut on = Vec::new();
+        for mut row in e.table().iter() {
+            on.try_push((row.u64(), row.u32())).map_err(nomem)?;
+        }
         let handovers = if version >= 2 { e.u32() } else { 0 };
-        desks.try_push(Desk { session, windows, hooks, shell, handovers }).map_err(nomem)?;
+        desks.try_push(Desk { session, windows, hooks, shell, on, handovers }).map_err(nomem)?;
     }
     Ok(Desktops { next_hwnd, console, wallpaper, on_screen, desks })
 }
@@ -654,6 +675,13 @@ pub fn write_station(w: &mut Writer, id: u32, n: &Named) -> Result<(), AllocErro
     w.u32(u32::from(n.desktop.is_some()))?;
     w.wide(&n.station)?;
     w.wide(n.desktop.as_deref().unwrap_or(&[]))?;
+    match &n.owner {
+        None => w.u32(0)?,
+        Some(sid) => {
+            w.u32(1)?;
+            w.bytes(&sid.to_padded())?;
+        }
+    }
     w.end_entry(e)
 }
 
@@ -661,12 +689,18 @@ pub fn read_station(e: &mut Reader<'_>) -> Result<(u32, Named), AllocError> {
     let (id, session, is_desktop) = (e.u32(), e.u32(), e.u32() != 0);
     let station = wide_vec(e)?;
     let desktop = wide_vec(e)?;
-    Ok((id, Named { session, station, desktop: is_desktop.then_some(desktop) }))
+    let owner = match e.u32() {
+        0 => None,
+        _ => Sid::parse(&e.array::<68>()),
+    };
+    Ok((id, Named { session, station, desktop: is_desktop.then_some(desktop), owner }))
 }
 
 fn origin_code(o: Origin) -> (u32, u64) {
     match o {
         Origin::Logon => (0, 0),
+        Origin::OtherSession(pid) => (5, pid),
+        Origin::Shell => (6, 0),
         Origin::StartupInfo => (1, 0),
         Origin::Parent(pid) => (2, pid),
         Origin::Handle => (3, 0),
@@ -681,6 +715,8 @@ fn origin_of(code: u32, pid: u64) -> Option<Origin> {
         2 => Origin::Parent(pid),
         3 => Origin::Handle,
         4 => Origin::Set,
+        5 => Origin::OtherSession(pid),
+        6 => Origin::Shell,
         _ => return None,
     })
 }
@@ -696,26 +732,19 @@ pub fn write_connection<O>(
     w.u64(pid)?;
     let (origin, parent) = origin_code(c.origin);
     w.u32(origin)?;
-    w.u32(c.inherited.as_ref().map_or(0, &id))?;
+    w.u32(c.inherited.as_ref().map_or(0, |(o, _)| id(o)))?;
+    w.u32(c.inherited.as_ref().map_or(0, |(_, access)| *access))?;
     w.u64(parent)?;
     w.wide(&c.spec)?;
-    match &c.resolved {
-        None => {
-            w.u32(0)?;
-            w.u32(0)?;
-            w.u32(0)?;
-        }
-        Some(Ok((s, d))) => {
-            w.u32(1)?;
-            w.u32(id(s))?;
-            w.u32(id(d))?;
-        }
-        Some(Err(status)) => {
-            w.u32(2)?;
-            w.u32(status.0)?;
-            w.u32(0)?;
-        }
+    let (kind, a, b, (sa, da)) = match &c.resolved {
+        None => (0, 0, 0, (0, 0)),
+        Some(Ok(((s, sa), (d, da)))) => (1, id(s), id(d), (*sa, *da)),
+        Some(Err(status)) => (2, status.0, 0, (0, 0)),
+    };
+    for v in [kind, a, b, sa, da] {
+        w.u32(v)?;
     }
+    w.u32(c.station.as_ref().map_or(0, &id))?;
     w.u64(c.station_handle)?;
     w.u64(c.desktop_handle)?;
     w.table(c.threads.len() as u32, 24)?;
@@ -731,16 +760,17 @@ pub fn write_connection<O>(
 pub fn read_connection(e: &mut Reader<'_>) -> Result<(u64, CarriedConnection<u32>), NtStatus> {
     let nomem = |_| NtStatus::NO_MEMORY;
     let pid = e.u64();
-    let (origin, inherited, parent) = (e.u32(), e.u32(), e.u64());
+    let (origin, inherited, inherited_access, parent) = (e.u32(), e.u32(), e.u32(), e.u64());
     let origin = origin_of(origin, parent).ok_or(NtStatus::INVALID_PARAMETER)?;
     let spec = wide_vec(e).map_err(nomem)?;
-    let (kind, a, b) = (e.u32(), e.u32(), e.u32());
+    let (kind, a, b, sa, da) = (e.u32(), e.u32(), e.u32(), e.u32(), e.u32());
     let resolved = match kind {
         0 => None,
-        1 => Some(Ok((a, b))),
+        1 => Some(Ok(((a, sa), (b, da)))),
         2 => Some(Err(NtStatus(a))),
         _ => return Err(NtStatus::INVALID_PARAMETER),
     };
+    let station = e.u32();
     let (station_handle, desktop_handle) = (e.u64(), e.u64());
     let mut threads = Vec::new();
     for mut t in e.table().iter() {
@@ -751,8 +781,9 @@ pub fn read_connection(e: &mut Reader<'_>) -> Result<(u64, CarriedConnection<u32
         CarriedConnection {
             origin,
             spec,
-            inherited: (inherited != 0).then_some(inherited),
+            inherited: (inherited != 0).then_some((inherited, inherited_access)),
             resolved,
+            station: (station != 0).then_some(station),
             station_handle,
             desktop_handle,
             threads,

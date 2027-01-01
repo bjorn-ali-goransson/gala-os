@@ -22,6 +22,7 @@
 
 use alloc::vec::Vec;
 
+use super::container::{Container, names_a_package};
 use super::object::GenericMapping;
 use super::status::NtStatus;
 use super::token::{Sid, TokenData};
@@ -73,6 +74,9 @@ pub const INHERITED_ACE: u8 = 0x10;
 /// SUCCESSFUL_ACCESS_ACE_FLAG and FAILED_ACCESS_ACE_FLAG (audit ACEs):
 /// kept by inheritance.
 const AUDIT_FLAGS: u8 = 0xc0;
+/// "Critical": an access check that does not know the ACE's kind may not pass
+/// over it. An app container's folder has it on its package's.
+const CRITICAL_ACE_FLAG: u8 = 0x20;
 
 const ACL_REVISION: u8 = 2;
 
@@ -80,7 +84,7 @@ const ACL_REVISION: u8 = 2;
 pub const CREATOR_OWNER: Sid = Sid::new(3, &[0]);
 const CREATOR_GROUP: Sid = Sid::new(3, &[1]);
 
-const GENERIC_BITS: u32 = 0xf000_0000;
+pub const GENERIC_BITS: u32 = 0xf000_0000;
 
 /// A descriptor's parts. `dacl`/`sacl` are ACL bytes; a present NULL DACL
 /// is `SE_DACL_PRESENT` with `dacl` None.
@@ -147,14 +151,14 @@ fn aces(acl: &[u8]) -> impl Iterator<Item = (u8, u8, &[u8])> {
     })
 }
 
-/// The ACCESS_ALLOWED ACEs of an ACL: (mask, SID) each (what a device's
-/// descriptor grants, read back: nt::gpu's render node mode).
+/// The ACCESS_ALLOWED ACEs of an ACL that are for the object itself, not
+/// only for what inherits them: (mask, SID) each.
 pub fn allowed(acl: &[u8]) -> impl Iterator<Item = (u32, Sid)> + '_ {
-    aces(acl).filter_map(|(kind, _, ace)| {
-        if kind != 0 || ace.len() < 8 {
+    aces(acl).filter_map(|(kind, flags, ace)| {
+        if kind != 0 || flags & INHERIT_ONLY_ACE != 0 {
             return None;
         }
-        Some((u32_at(ace, 4)?, Sid::parse(&ace[8..])?))
+        Some((u32_at(ace, 4)?, Sid::parse(ace.get(8..)?)?))
     })
 }
 
@@ -239,7 +243,7 @@ pub fn inherited_aces(
             continue;
         }
         let inheritable = flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
-        let audit = flags & AUDIT_FLAGS;
+        let audit = flags & (AUDIT_FLAGS | CRITICAL_ACE_FLAG);
         // The effective ACE: generic rights mapped, creator SIDs replaced.
         let (changed, mask, sid) = if simple(kind) && ace.len() >= 8 {
             let mask = u32_at(ace, 4).unwrap_or(0);
@@ -300,6 +304,23 @@ pub fn label_acl(level: u32, policy: u32) -> Result<Vec<u8>, NtStatus> {
     build_acl(ACL_REVISION, &b, 1)
 }
 
+/// The descriptor of an object the system makes: Administrators its
+/// owner, SYSTEM its group, `aces` (mask, SID, flags) its DACL and, if
+/// given, a mandatory label of integrity level `label` with no-write-up.
+pub fn of_system(aces: &[(u32, Sid, u8)], label: Option<u32>) -> Result<Descriptor, NtStatus> {
+    let sacl = match label {
+        Some(level) => Some(label_acl(level, NO_WRITE_UP)?),
+        None => None,
+    };
+    Ok(Descriptor {
+        control: SE_DACL_PRESENT | if sacl.is_some() { SE_SACL_PRESENT } else { 0 },
+        owner: Some(Sid::new(5, &[32, 544])),
+        group: Some(super::token::LOCAL_SYSTEM),
+        dacl: Some(allow_acl(aces)?),
+        sacl,
+    })
+}
+
 /// The descriptor an object of a type that always has one (processes,
 /// threads, tokens) gets when created without one, as documented for
 /// CreateProcess, CreateThread and DuplicateTokenEx ("the ACLs in the
@@ -358,22 +379,28 @@ pub fn inherit_from(
     Ok(Descriptor { control, owner: Some(owner), group: Some(group), dacl, sacl: None })
 }
 
-/// The token's default DACL with generic rights mapped (what an object
-/// created without a DACL or inheritable ACEs gets).
-fn default_dacl(token: &TokenData, mapping: &GenericMapping) -> Result<Option<Vec<u8>>, NtStatus> {
-    let Some(acl) = valid_acl(&token.default_dacl) else { return Ok(None) };
+/// `acl` with generic rights mapped to the object type's own, as an object
+/// stores its list (Windows 11: events, sections, files, keys). An
+/// inherit-only ACE keeps them: they are for what inherits it.
+fn mapped_acl(acl: &[u8], mapping: &GenericMapping) -> Result<Vec<u8>, NtStatus> {
     let mut out = Vec::new();
     let mut count = 0;
     for (kind, flags, ace) in aces(acl) {
         let at = out.len();
         push_copy(&mut out, ace, flags)?;
-        if simple(kind) && ace.len() >= 8 {
+        if simple(kind) && ace.len() >= 8 && flags & INHERIT_ONLY_ACE == 0 {
             let mask = map_mask(u32_at(ace, 4).unwrap_or(0), mapping);
             out[at + 4..at + 8].copy_from_slice(&mask.to_le_bytes());
         }
         count += 1;
     }
-    Ok(Some(build_acl(acl[0], &out, count)?))
+    build_acl(acl[0], &out, count)
+}
+
+/// The token's default DACL with generic rights mapped (what an object
+/// created without a DACL or inheritable ACEs gets).
+fn default_dacl(token: &TokenData, mapping: &GenericMapping) -> Result<Option<Vec<u8>>, NtStatus> {
+    valid_acl(&token.default_dacl).map(|acl| mapped_acl(acl, mapping)).transpose()
 }
 
 /// Whether `owner` may be set by the holder of `token`: its user, or a
@@ -384,6 +411,107 @@ pub fn valid_owner(token: &TokenData, owner: &Sid) -> bool {
     *owner == token.user.sid
         || token.groups.iter().any(|g| g.sid == *owner && g.attributes & SE_GROUP_OWNER != 0)
         || token.privileges.iter().any(|p| p.luid == SE_RESTORE && p.attributes & 2 != 0)
+}
+
+/// The ACEs of `acl` that `keep` takes the kind of, back to back, and how
+/// many.
+fn chosen_aces(acl: &[u8], keep: impl Fn(u8) -> bool) -> Result<(Vec<u8>, usize), NtStatus> {
+    let (mut out, mut count) = (Vec::new(), 0);
+    for (_, _, ace) in aces(acl).filter(|a| keep(a.0)) {
+        out.try_extend_from_slice(ace).map_err(nomem)?;
+        count += 1;
+    }
+    Ok((out, count))
+}
+
+/// An object's integrity level and its label's policy: its SACL's label,
+/// one that is not only for what inherits it, else Medium with
+/// no-write-up.
+pub fn label(d: &Descriptor) -> (u32, u32) {
+    let label = d.sacl.as_deref().and_then(|sacl| {
+        aces(sacl).find_map(|(kind, flags, ace)| {
+            if kind != MANDATORY_LABEL_ACE || flags & INHERIT_ONLY_ACE != 0 {
+                return None;
+            }
+            Some((ace_level(ace)?, u32_at(ace, 4).unwrap_or(NO_WRITE_UP)))
+        })
+    });
+    label.unwrap_or((super::token::MEDIUM_LEVEL, NO_WRITE_UP))
+}
+
+/// The integrity level a SYSTEM_MANDATORY_LABEL_ACE names.
+fn ace_level(ace: &[u8]) -> Option<u32> {
+    super::token::label_level(&Sid::parse(ace.get(8..)?)?)
+}
+
+/// Whether the holder of `token` may give an object the label `ace`: not
+/// one above its own level, unless it has SeRelabelPrivilege enabled.
+fn may_label(token: &TokenData, ace: &[u8]) -> bool {
+    ace_level(ace).is_some_and(|l| l <= token.integrity_level()) || enabled(token, SE_RELABEL)
+}
+
+/// The SACL of a new object whose descriptor gives one (`control`: that
+/// descriptor's), and its control bits. A list of labels makes the first
+/// the object's, whose inheritance flags only a container keeps; a list
+/// with anything else in it, with nothing in it or a protected one is an
+/// audit list, which takes SeSecurityPrivilege (Windows 11: "S:", "S:P(ML
+/// ...)" and "S:(ML...)(AU...)" fail without it). Either is marked
+/// auto-inherited.
+fn given_sacl(
+    given: Option<Vec<u8>>,
+    control: u16,
+    container: bool,
+    token: &TokenData,
+) -> Result<(Option<Vec<u8>>, u16), NtStatus> {
+    let list = given.as_deref().unwrap_or(&[]);
+    let label = aces(list).next().filter(|_| {
+        control & SE_SACL_PROTECTED == 0 && aces(list).all(|a| a.0 == MANDATORY_LABEL_ACE)
+    });
+    let Some((_, flags, ace)) = label else {
+        if !enabled(token, SE_SECURITY) {
+            return Err(NtStatus::PRIVILEGE_NOT_HELD);
+        }
+        return Ok((given, control & SACL_BITS | SE_SACL_AUTO_INHERITED));
+    };
+    if !may_label(token, ace) {
+        return Err(NtStatus::PRIVILEGE_NOT_HELD);
+    }
+    let mut b = Vec::new();
+    push_copy(&mut b, ace, if container { flags & !INHERITED_ACE } else { 0 })?;
+    let acl = build_acl(ACL_REVISION, &b, 1)?;
+    Ok((Some(acl), SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED))
+}
+
+/// The SACL of a new object whose descriptor gives none, and its control
+/// bits: the label `parent`'s SACL passes on; else, made by a token below
+/// Medium, one of that token's level, or its maker could not write it
+/// again; else none, which counts as Medium.
+fn unlabelled_sacl(
+    parent: Option<&[u8]>,
+    container: bool,
+    token: &TokenData,
+    owner: &Sid,
+    group: &Sid,
+    mapping: &GenericMapping,
+) -> Result<(Option<Vec<u8>>, u16), NtStatus> {
+    if let Some(parent) = parent {
+        let (labels, n) = chosen_aces(parent, |kind| kind == MANDATORY_LABEL_ACE)?;
+        let labels = build_acl(ACL_REVISION, &labels, n)?;
+        let (passed, n) = inherited_aces(&labels, container, owner, group, mapping, true)?;
+        if n > 0 {
+            let acl = build_acl(ACL_REVISION, &passed, n)?;
+            // One above its maker's level it may not give, passed on or not
+            // (an untrusted container's program in its own Low folder).
+            if !aces(&acl).all(|(_, _, ace)| may_label(token, ace)) {
+                return Err(NtStatus::PRIVILEGE_NOT_HELD);
+            }
+            return Ok((Some(acl), SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED));
+        }
+    }
+    match token.integrity_level() {
+        super::token::MEDIUM_LEVEL.. => Ok((None, 0)),
+        level => Ok((Some(label_acl(level, NO_WRITE_UP)?), SE_SACL_PRESENT)),
+    }
 }
 
 /// The descriptor a new object gets (see the module comment).
@@ -437,7 +565,7 @@ pub fn assign(
         // the object's own children get marked ACEs.
         let kept = SE_DACL_PROTECTED | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERITED;
         control |= SE_DACL_PRESENT | (given.control & kept);
-        match given.dacl {
+        match given.dacl.map(|acl| mapped_acl(&acl, mapping)).transpose()? {
             Some(acl) if auto_inherit && !protected => {
                 // The given (non-inherited) ACEs, then the inherited ones.
                 let mut b = Vec::new();
@@ -468,9 +596,10 @@ pub fn assign(
         acl
     };
     let (sacl, sacl_control) = if given.control & SE_SACL_PRESENT != 0 {
-        (given.sacl, given.control & SACL_BITS)
+        given_sacl(given.sacl, given.control, container, token)?
     } else {
-        (None, 0)
+        let parent = parent.and_then(|p| p.sacl.as_deref());
+        unlabelled_sacl(parent, container, token, &owner, &group, mapping)?
     };
     Ok(Descriptor {
         control: control | sacl_control,
@@ -481,12 +610,41 @@ pub fn assign(
     })
 }
 
-/// NtSetSecurityObject's merge of `info`'s parts of `new` into `current`.
+/// Adds the entries `parent` passes on to a child (a container or not) after
+/// those of `d`'s DACL; whether there were any. A child everyone may do
+/// anything to (no list) stays so.
+pub fn add_inherited(
+    d: &mut Descriptor,
+    parent: &Descriptor,
+    container: bool,
+    mapping: &GenericMapping,
+) -> Result<bool, NtStatus> {
+    let (Some(theirs), Some(own)) = (&parent.dacl, &d.dacl) else { return Ok(false) };
+    let nobody = Sid::new(0, &[0]);
+    let (owner, group) = (d.owner.unwrap_or(nobody), d.group.unwrap_or(nobody));
+    let (more, count) = inherited_aces(theirs, container, &owner, &group, mapping, false)?;
+    if count == 0 {
+        return Ok(false);
+    }
+    let mut all = Vec::new();
+    let mut n = 0;
+    for (_, _, ace) in aces(own) {
+        all.try_extend_from_slice(ace).map_err(nomem)?;
+        n += 1;
+    }
+    all.try_extend_from_slice(&more).map_err(nomem)?;
+    d.dacl = Some(build_acl(own[0], &all, n + count)?);
+    Ok(true)
+}
+
+/// NtSetSecurityObject's merge of `info`'s parts of `new` into `current`,
+/// the descriptor of an object of `mapping`'s type.
 pub fn set(
     current: &mut Descriptor,
     info: u32,
     new: Descriptor,
     token: &TokenData,
+    mapping: &GenericMapping,
 ) -> Result<(), NtStatus> {
     if info & OWNER_SECURITY_INFORMATION != 0 {
         let owner = new.owner.ok_or(NtStatus::INVALID_OWNER)?;
@@ -502,16 +660,41 @@ pub fn set(
     }
     if info & DACL_SECURITY_INFORMATION != 0 {
         current.control = (current.control & !DACL_BITS) | (new.control & DACL_BITS);
-        current.dacl = if new.control & SE_DACL_PRESENT != 0 { new.dacl } else { None };
+        current.dacl = match new.dacl {
+            Some(acl) if new.control & SE_DACL_PRESENT != 0 => Some(mapped_acl(&acl, mapping)?),
+            _ => None,
+        };
         if info & PROTECTED_DACL_SECURITY_INFORMATION != 0 {
             current.control |= SE_DACL_PROTECTED;
         } else if info & UNPROTECTED_DACL_SECURITY_INFORMATION != 0 {
             current.control &= !SE_DACL_PROTECTED;
         }
     }
-    if info & SACL_SECURITY_INFORMATION != 0 {
-        current.control = (current.control & !SACL_BITS) | (new.control & SACL_BITS);
-        current.sacl = if new.control & SE_SACL_PRESENT != 0 { new.sacl } else { None };
+    let (audits, labels) =
+        (info & SACL_SECURITY_INFORMATION != 0, info & LABEL_SECURITY_INFORMATION != 0);
+    if audits || labels {
+        // The SACL has two parts, set apart: what is asked for comes from
+        // the new list, the rest stays.
+        let asked = |kind| if kind == MANDATORY_LABEL_ACE { labels } else { audits };
+        let given = if new.control & SE_SACL_PRESENT != 0 { new.sacl.as_deref() } else { None };
+        let list = given.unwrap_or(&[]);
+        let above =
+            |(kind, _, ace)| kind == MANDATORY_LABEL_ACE && asked(kind) && !may_label(token, ace);
+        if aces(list).any(above) {
+            return Err(NtStatus::INVALID_LABEL);
+        }
+        let (mut b, n) = chosen_aces(list, asked)?;
+        let (kept, m) = chosen_aces(current.sacl.as_deref().unwrap_or(&[]), |kind| !asked(kind))?;
+        b.try_extend_from_slice(&kept).map_err(nomem)?;
+        let bits = if audits {
+            new.control & SACL_BITS | if m > 0 { SE_SACL_PRESENT } else { 0 }
+        } else {
+            SE_SACL_PRESENT | new.control & SE_SACL_PROTECTED
+        };
+        current.control = (current.control & !SACL_BITS) | bits;
+        // Taking the label away leaves an empty list (Windows 11: "S:").
+        let list = given.is_some() || labels || m > 0;
+        current.sacl = if list { Some(build_acl(ACL_REVISION, &b, n + m)?) } else { None };
         if info & PROTECTED_SACL_SECURITY_INFORMATION != 0 {
             current.control |= SE_SACL_PROTECTED;
         } else if info & UNPROTECTED_SACL_SECURITY_INFORMATION != 0 {
@@ -883,7 +1066,8 @@ pub fn set_private(
 
 impl Descriptor {
     /// The self-relative form with the parts `info` asks for (all:
-    /// u32::MAX): header, owner, group, SACL, DACL.
+    /// u32::MAX): header, owner, group, SACL (its audit ACEs, its labels or
+    /// both), DACL.
     pub fn to_bytes(&self, info: u32) -> Result<Vec<u8>, NtStatus> {
         let mut b = Vec::new();
         b.try_extend_from_slice(&[0u8; 20]).map_err(nomem)?;
@@ -916,8 +1100,17 @@ impl Descriptor {
                 }
                 Ok(())
             };
-        if info & SACL_SECURITY_INFORMATION != 0 {
+        let (audits, labels) =
+            (info & SACL_SECURITY_INFORMATION != 0, info & LABEL_SECURITY_INFORMATION != 0);
+        if audits && labels {
             acl_part(&mut b, &self.sacl, 12)?;
+        } else if (audits || labels)
+            && let Some(sacl) = &self.sacl
+        {
+            let (part, n) = chosen_aces(sacl, |kind| (kind == MANDATORY_LABEL_ACE) == labels)?;
+            acl_part(&mut b, &Some(build_acl(ACL_REVISION, &part, n)?), 12)?;
+        }
+        if audits || labels {
             control |= self.control & SACL_BITS;
         }
         if info & DACL_SECURITY_INFORMATION != 0 {
@@ -1036,9 +1229,19 @@ pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
 // Privilege LUIDs.
 const SE_SECURITY: u64 = 8;
+/// SeRelabelPrivilege's.
+const SE_RELABEL: u64 = 32;
 const SE_TAKE_OWNERSHIP: u64 = 9;
 const SE_BACKUP: u64 = 17;
 const SE_RESTORE: u64 = 18;
+
+/// The privileges behind `Granted::by_privilege` without a backup intent.
+pub fn privileges_for(access: u32) -> [Option<u64>; 2] {
+    [
+        (access & ACCESS_SYSTEM_SECURITY != 0).then_some(SE_SECURITY),
+        (access & WRITE_OWNER != 0).then_some(SE_TAKE_OWNERSHIP),
+    ]
+}
 
 fn enabled(token: &TokenData, luid: u64) -> bool {
     token.privileges.iter().any(|p| p.luid == luid && p.attributes & 2 != 0)
@@ -1071,7 +1274,8 @@ fn matches(token: &TokenData, pass: Pass, sid: &Sid, deny: bool) -> bool {
 }
 
 /// One pass over the DACL: the rights it grants (wanting `wanted`,
-/// everything for MAXIMUM_ALLOWED), with the owner's implicit rights.
+/// everything for MAXIMUM_ALLOWED), with the owner's implicit rights;
+/// `entries` maps the generic rights its entries hold.
 fn evaluate(
     d: &Descriptor,
     token: &TokenData,
@@ -1079,6 +1283,7 @@ fn evaluate(
     wanted: u32,
     maximum: bool,
     mapping: &GenericMapping,
+    entries: &GenericMapping,
 ) -> u32 {
     let Some(acl) = d.dacl.as_deref().filter(|_| d.control & SE_DACL_PRESENT != 0) else {
         // No DACL, or a NULL one: everything.
@@ -1103,7 +1308,7 @@ fn evaluate(
         if !applies {
             continue;
         }
-        let mask = map_mask(u32_at(ace, 4).unwrap_or(0), mapping);
+        let mask = map_mask(u32_at(ace, 4).unwrap_or(0), entries);
         if deny {
             denied |= mask & !granted;
         } else {
@@ -1116,53 +1321,83 @@ fn evaluate(
     granted
 }
 
-/// AccessCheck (as documented): the rights `desired` (generic rights
-/// mapped through `mapping`; MAXIMUM_ALLOWED: all that can be granted)
-/// that the descriptor grants `token`. ACCESS_SYSTEM_SECURITY needs
-/// SeSecurityPrivilege; with `backup` (a backup-intent open) SeBackup
-/// grants reading and SeRestore writing; SeTakeOwnership grants
-/// WRITE_OWNER; the owner gets READ_CONTROL and WRITE_DAC (unless an
-/// OWNER RIGHTS ACE says otherwise); deny ACEs before an allowing one win;
-/// a restricted token must also be granted by its restricting SIDs.
+/// What the DACL grants an app container's program as such: the rights it
+/// allows the package, every package or a capability of the token's.
+/// Nothing denies them, being the owner gives none, and a descriptor
+/// without a list, which is everyone's, is not a container's.
+fn granted_to_container(d: &Descriptor, container: &Container, mapping: &GenericMapping) -> u32 {
+    allowed(own_dacl(d))
+        .filter(|(_, sid)| container.is(sid))
+        .fold(0, |granted, (mask, _)| granted | map_mask(mask, mapping))
+}
+
+/// Whether the DACL lets a package in, with whatever little. What does is
+/// kept from ordinary programs below Medium: the user's sandboxes are kept
+/// apart, whatever kind they are.
+fn is_for_a_package(d: &Descriptor) -> bool {
+    allowed(own_dacl(d)).any(|(_, sid)| names_a_package(&sid))
+}
+
+/// The DACL, empty if there is none.
+fn own_dacl(d: &Descriptor) -> &[u8] {
+    d.dacl.as_deref().filter(|_| d.control & SE_DACL_PRESENT != 0).unwrap_or(&[])
+}
+
 /// SYSTEM_MANDATORY_LABEL_ACE_TYPE and its policy bits.
 const MANDATORY_LABEL_ACE: u8 = 0x11;
-const NO_WRITE_UP: u32 = 1;
+pub const NO_WRITE_UP: u32 = 1;
 const NO_READ_UP: u32 = 2;
 const NO_EXECUTE_UP: u32 = 4;
 
-/// The rights the mandatory label bars `token` from: none at or above the
-/// object's level (its SACL's label, else Medium with no-write-up);
-/// below it, writing (the mapping's write rights, DELETE, WRITE_DAC,
-/// WRITE_OWNER; not READ_CONTROL or SYNCHRONIZE) and what the label's
-/// policy adds (reading, executing).
-fn mandatory_barred(d: &Descriptor, token: &TokenData, mapping: &GenericMapping) -> u32 {
-    let label = d.sacl.as_deref().and_then(|sacl| {
-        aces(sacl).find_map(|(kind, _, ace)| {
-            if kind != MANDATORY_LABEL_ACE || ace.len() < 8 {
-                return None;
-            }
-            let level = super::token::label_level(&Sid::parse(&ace[8..])?)?;
-            Some((level, u32_at(ace, 4).unwrap_or(NO_WRITE_UP)))
-        })
-    });
-    let (level, policy) = label.unwrap_or((super::token::MEDIUM_LEVEL, NO_WRITE_UP));
-    if token.integrity_level() >= level {
-        return 0;
+/// The rights the mandatory label leaves `token`: all at or above the
+/// object's level (`label`); below it only what the mapping reads and
+/// executes with, as far as the label's policy lets it, never anything
+/// else (whatever the policy says of writing). An app container counts as
+/// Medium at least, for what it is granted is said by packages.
+fn mandatory_allowed(d: &Descriptor, token: &TokenData, mapping: &GenericMapping) -> u32 {
+    use super::object::SYNCHRONIZE;
+    let (level, policy) = label(d);
+    let least = if token.container.is_some() { super::token::MEDIUM_LEVEL } else { 0 };
+    if token.integrity_level().max(least) >= level {
+        return u32::MAX;
     }
-    let keep = READ_CONTROL | super::object::SYNCHRONIZE;
-    let mut barred = 0;
-    if policy & NO_WRITE_UP != 0 {
-        barred |= (mapping.write | DELETE | WRITE_DAC | WRITE_OWNER) & !keep;
+    let mut allowed = 0;
+    if policy & NO_EXECUTE_UP == 0 {
+        allowed |= mapping.execute | SYNCHRONIZE;
     }
-    if policy & NO_READ_UP != 0 {
-        barred |= mapping.read & !keep;
-    }
-    if policy & NO_EXECUTE_UP != 0 {
-        barred |= mapping.execute & !keep;
-    }
-    barred
+    let reading = mapping.read | READ_CONTROL;
+    if policy & NO_READ_UP == 0 { allowed | reading } else { allowed & !(reading & !SYNCHRONIZE) }
 }
 
+/// Generic rights in a list's entries left as they are.
+const AS_WRITTEN: GenericMapping = GenericMapping {
+    read: 0x8000_0000,
+    write: 0x4000_0000,
+    execute: 0x2000_0000,
+    all: 0x1000_0000,
+};
+
+/// What `access_check` granted, and which of it only a privilege did.
+pub struct Granted {
+    pub access: u32,
+    pub by_privilege: u32,
+}
+
+/// The access check of a program's own descriptor (NtAccessCheck), whose
+/// entries' generic rights stay generic: Windows maps those when a
+/// descriptor is given to an object, not when it is asked, so an entry
+/// with GENERIC_ALL alone does not grant reading.
+pub fn check_as_written(
+    d: &Descriptor,
+    token: &TokenData,
+    desired: u32,
+    mapping: &GenericMapping,
+) -> Result<Granted, NtStatus> {
+    check(d, token, desired, mapping, &AS_WRITTEN, false)
+}
+
+/// The access check of an object's own descriptor (`check`), its entries'
+/// generic rights mapped as the object's kind says.
 pub fn access_check(
     d: &Descriptor,
     token: &TokenData,
@@ -1170,6 +1405,26 @@ pub fn access_check(
     mapping: &GenericMapping,
     backup: bool,
 ) -> Result<u32, NtStatus> {
+    check(d, token, desired, mapping, mapping, backup).map(|g| g.access)
+}
+
+/// AccessCheck (as documented): the rights `desired` (generic rights
+/// mapped through `mapping`; MAXIMUM_ALLOWED: all that can be granted)
+/// that the descriptor grants `token`. ACCESS_SYSTEM_SECURITY needs
+/// SeSecurityPrivilege; with `backup` (a backup-intent open) SeBackup
+/// grants reading and SeRestore writing; SeTakeOwnership grants
+/// WRITE_OWNER; the owner gets READ_CONTROL and WRITE_DAC (unless an
+/// OWNER RIGHTS ACE says otherwise); deny ACEs before an allowing one win;
+/// a restricted token must also be granted by its restricting SIDs, and an
+/// app container's as a container (`granted_to_container`).
+fn check(
+    d: &Descriptor,
+    token: &TokenData,
+    desired: u32,
+    mapping: &GenericMapping,
+    entries: &GenericMapping,
+    backup: bool,
+) -> Result<Granted, NtStatus> {
     let maximum = desired & MAXIMUM_ALLOWED != 0;
     let mut wanted = map_mask(desired & !MAXIMUM_ALLOWED, mapping);
     let mut privileged = 0;
@@ -1189,26 +1444,36 @@ pub fn access_check(
     if (wanted & WRITE_OWNER != 0 || maximum) && enabled(token, SE_TAKE_OWNERSHIP) {
         privileged |= WRITE_OWNER;
     }
-    // The mandatory label: a token below the object's level may not
-    // write (and, if the label says so, read or execute) it.
-    let barred = mandatory_barred(d, token, mapping);
-    if wanted & barred != 0 {
+    // The mandatory label: a token below the object's level may at most
+    // read and execute it.
+    let allowed = mandatory_allowed(d, token, mapping);
+    if wanted & !allowed != 0 {
         return Err(NtStatus::ACCESS_DENIED);
     }
     let remaining = wanted & !privileged;
-    let mut granted = evaluate(d, token, Pass::Normal, remaining, maximum, mapping) & !barred;
+    let mut granted =
+        evaluate(d, token, Pass::Normal, remaining, maximum, mapping, entries) & allowed;
     if !token.restricted.is_empty() {
-        granted &= evaluate(d, token, Pass::Restricted, remaining, maximum, mapping);
+        granted &= evaluate(d, token, Pass::Restricted, remaining, maximum, mapping, entries);
     }
-    let total = (granted | privileged) & (mapping.all | ACCESS_SYSTEM_SECURITY);
+    match &token.container {
+        Some(container) => granted &= granted_to_container(d, container, entries),
+        None if token.integrity_level() < super::token::MEDIUM_LEVEL && is_for_a_package(d) => {
+            granted = 0;
+        }
+        None => {}
+    }
+    let known = mapping.all | entries.read | entries.write | entries.execute | entries.all;
+    let total = (granted | privileged) & (known | ACCESS_SYSTEM_SECURITY);
     if total & wanted != wanted || (maximum && total == 0 && wanted == 0) {
         return Err(NtStatus::ACCESS_DENIED);
     }
-    Ok(if maximum {
+    let access = if maximum {
         total | wanted
     } else {
         wanted | privileged & (desired & ACCESS_SYSTEM_SECURITY)
-    })
+    };
+    Ok(Granted { access, by_privilege: access & privileged & !granted })
 }
 
 #[cfg(test)]
@@ -1477,15 +1742,105 @@ mod tests {
         let mut d = parent(&[(0x1f01ff, EVERYONE, 0)]);
         let mut new = parent(&[(0x120089, SYSTEM, 0)]);
         new.control = SE_DACL_PRESENT;
-        set(&mut d, DACL_SECURITY_INFORMATION, new, &token).unwrap();
+        set(&mut d, DACL_SECURITY_INFORMATION, new, &token, &FILE_MAPPING).unwrap();
         assert_eq!(d.control & SE_DACL_PROTECTED, 0);
         assert_eq!(ace_list(d.dacl.as_ref().unwrap()), [(0, 0, 0x120089, SYSTEM)]);
         let mut owner = parent(&[]);
         owner.owner = Some(EVERYONE);
         assert_eq!(
-            set(&mut d, OWNER_SECURITY_INFORMATION, owner, &token),
+            set(&mut d, OWNER_SECURITY_INFORMATION, owner, &token, &FILE_MAPPING),
             Err(NtStatus::INVALID_OWNER)
         );
+    }
+
+    /// The labels of `d`: (flags, policy, level) each; None without a SACL.
+    fn labels(d: &Descriptor) -> Option<Vec<(u8, u32, u32)>> {
+        let label = |(kind, flags, ace): (u8, u8, &[u8])| {
+            assert_eq!(kind, MANDATORY_LABEL_ACE);
+            (flags, u32_at(ace, 4).unwrap(), ace_level(ace).unwrap())
+        };
+        d.sacl.as_deref().map(|acl| aces(acl).map(label).collect())
+    }
+
+    /// A descriptor giving a SACL of these ACEs (kind, flags, mask, SID).
+    fn with_sacl(list: &[(u8, u8, u32, Sid)]) -> Descriptor {
+        let mut b = Vec::new();
+        for (kind, flags, mask, sid) in list {
+            push_ace(&mut b, *kind, *flags, *mask, sid).unwrap();
+        }
+        let sacl = Some(build_acl(ACL_REVISION, &b, list.len()).unwrap());
+        Descriptor { control: SE_SACL_PRESENT, owner: None, group: None, dacl: None, sacl }
+    }
+
+    #[test]
+    fn labels_of_new_objects() {
+        const LOW: Sid = Sid::new(16, &[0x1000]);
+        const HIGH: Sid = Sid::new(16, &[0x3000]);
+        let medium = TokenData::boot_user().unwrap();
+        let mut low = TokenData::boot_user().unwrap();
+        low.set_integrity(LOW).unwrap();
+        let new = |parent: Option<&Descriptor>, given, container, token: &TokenData| {
+            assign(parent, given, container, token, &FILE_MAPPING, true)
+        };
+        let ml = |flags, sid| with_sacl(&[(MANDATORY_LABEL_ACE, flags, NO_WRITE_UP, sid)]);
+        let auto = SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED;
+
+        // Its maker's, below Medium.
+        assert_eq!(labels(&new(None, None, false, &medium).unwrap()), None);
+        let d = new(None, None, false, &low).unwrap();
+        assert_eq!(labels(&d).unwrap(), [(0, NO_WRITE_UP, 0x1000)]);
+        assert_eq!(d.control & SACL_BITS, SE_SACL_PRESENT);
+        // The one given, up to the maker's own level; a container keeps
+        // its inheritance flags.
+        let d = new(None, Some(ml(3, LOW)), false, &medium).unwrap();
+        assert_eq!((labels(&d).unwrap()[0], d.control & SACL_BITS), ((0, 1, 0x1000), auto));
+        let d = new(None, Some(ml(3, LOW)), true, &medium).unwrap();
+        assert_eq!(labels(&d).unwrap(), [(3, NO_WRITE_UP, 0x1000)]);
+        let refused = Err(NtStatus::PRIVILEGE_NOT_HELD);
+        assert_eq!(new(None, Some(ml(0, HIGH)), false, &medium), refused);
+        assert_eq!(new(None, Some(with_sacl(&[])), false, &medium), refused);
+        let audit = with_sacl(&[(MANDATORY_LABEL_ACE, 0, 1, LOW), (2, 0x40, 1, EVERYONE)]);
+        assert_eq!(new(None, Some(audit), false, &medium), refused);
+        // The parent's, passed on.
+        let passed = |flags, container| {
+            let d = new(Some(&ml(flags, LOW)), None, container, &medium).unwrap();
+            labels(&d).map(|l| l[0].0)
+        };
+        assert_eq!((passed(3, false), passed(3, true)), (Some(0x10), Some(0x13)));
+        assert_eq!((passed(1, false), passed(1, true)), (Some(0x10), Some(0x19)));
+        assert_eq!((passed(7, false), passed(0, false)), (Some(0x10), None));
+        // One that is only for what inherits it does not count here.
+        let read_only = with_sacl(&[(MANDATORY_LABEL_ACE, 0x0b, 3, HIGH)]);
+        assert_eq!(mandatory_allowed(&read_only, &medium, &FILE_MAPPING), u32::MAX);
+    }
+
+    #[test]
+    fn setting_a_label() {
+        const LOW: Sid = Sid::new(16, &[0x1000]);
+        let token = TokenData::boot_user().unwrap();
+        let mut d = with_sacl(&[(2, 0x40, 1, EVERYONE)]);
+        let label = |sid| with_sacl(&[(MANDATORY_LABEL_ACE, 0, NO_WRITE_UP, sid)]);
+        let kinds = |b: Vec<u8>| -> Vec<u8> {
+            let sacl = Descriptor::parse(&b).unwrap().sacl;
+            aces(sacl.as_deref().unwrap_or(&[])).map(|a| a.0).collect()
+        };
+        // Beside the audit list, which stays; each is read by itself.
+        set(&mut d, LABEL_SECURITY_INFORMATION, label(LOW), &token, &FILE_MAPPING).unwrap();
+        assert_eq!(kinds(d.to_bytes(LABEL_SECURITY_INFORMATION).unwrap()), [0x11]);
+        assert_eq!(kinds(d.to_bytes(SACL_SECURITY_INFORMATION).unwrap()), [2]);
+        assert_eq!(kinds(d.to_bytes(u32::MAX).unwrap()), [0x11, 2]);
+        assert_eq!(kinds(d.to_bytes(DACL_SECURITY_INFORMATION).unwrap()), []);
+        // Another list leaves the label; one above the setter's is none.
+        set(&mut d, SACL_SECURITY_INFORMATION, with_sacl(&[]), &token, &FILE_MAPPING).unwrap();
+        assert_eq!(labels(&d).unwrap(), [(0, NO_WRITE_UP, 0x1000)]);
+        let above = label(Sid::new(16, &[0x3000]));
+        assert_eq!(
+            set(&mut d, LABEL_SECURITY_INFORMATION, above, &token, &FILE_MAPPING),
+            Err(NtStatus::INVALID_LABEL)
+        );
+        // Without one in the list it is gone, and the list is not.
+        set(&mut d, LABEL_SECURITY_INFORMATION, parent(&[]), &token, &FILE_MAPPING).unwrap();
+        assert_eq!((labels(&d).unwrap().len(), d.control & SACL_BITS), (0, SE_SACL_PRESENT));
     }
 
     #[test]
@@ -1519,7 +1874,54 @@ mod tests {
         let mut high = parent(&[(0x1f01ff, EVERYONE, 0)]);
         high.sacl = Some(build_acl(2, &label, 1).unwrap());
         assert!(access_check(&high, &token, 0x8000_0000, &FILE_MAPPING, false).is_err());
-        assert!(access_check(&high, &token, READ_CONTROL, &FILE_MAPPING, false).is_ok());
+        assert!(access_check(&high, &token, 0x0010_0020, &FILE_MAPPING, false).is_ok());
+    }
+
+    /// What Windows 11's AccessCheck gives a Low token of a Medium object
+    /// that lets everyone do everything, by the label's policy (none,
+    /// writing, reading, executing, and two or all of them) and the
+    /// mapping's read, write and execute rights.
+    #[test]
+    fn below_a_label() {
+        let mut low = TokenData::boot_user().unwrap();
+        low.set_integrity(Sid::new(16, &[0x1000])).unwrap();
+        const POLICIES: [u32; 7] = [0, 1, 2, 4, 3, 5, 7];
+        type Row = ([u32; 3], [u32; 7]);
+        const ROWS: [Row; 7] = [
+            ([1, 2, 4], [0x12_0005, 0x12_0005, 0x10_0004, 0x2_0001, 0x10_0004, 0x2_0001, 0]),
+            (
+                [0x2_0001, 0x2_0002, 0x2_0004],
+                [0x12_0005, 0x12_0005, 0x10_0004, 0x2_0001, 0x10_0004, 0x2_0001, 0],
+            ),
+            (
+                [0x12_0089, 0x12_0116, 0x12_00a0],
+                [0x12_00a9, 0x12_00a9, 0x10_0020, 0x12_0089, 0x10_0020, 0x12_0089, 0],
+            ),
+            (
+                [0x2_0019, 0x2_0006, 0x2_0019],
+                [0x12_0019, 0x12_0019, 0x10_0000, 0x2_0019, 0x10_0000, 0x2_0019, 0],
+            ),
+            ([1, 3, 2], [0x12_0003, 0x12_0003, 0x10_0002, 0x2_0001, 0x10_0002, 0x2_0001, 0]),
+            ([0, 0, 0], [0x12_0000, 0x12_0000, 0x10_0000, 0x2_0000, 0x10_0000, 0x2_0000, 0]),
+            (
+                [0x2_0410, 0x2_0bea, 0x12_1001],
+                [0x12_1411, 0x12_1411, 0x10_1001, 0x2_0410, 0x10_1001, 0x2_0410, 0],
+            ),
+        ];
+        for ([read, write, execute], want) in ROWS {
+            let mapping = GenericMapping { read, write, execute, all: 0x1f_ffff };
+            for (policy, want) in POLICIES.into_iter().zip(want) {
+                let mut d = parent(&[(0x1f_ffff, EVERYONE, 0)]);
+                d.sacl = Some(label_acl(0x2000, policy).unwrap());
+                d.control |= SE_SACL_PRESENT;
+                let most = access_check(&d, &low, MAXIMUM_ALLOWED, &mapping, false);
+                assert_eq!(most.unwrap_or(0), want, "{mapping:x?} with policy {policy}");
+                for bit in (0..21).map(|i| 1 << i) {
+                    let one = access_check(&d, &low, bit, &mapping, false);
+                    assert_eq!(one.is_ok(), want & bit != 0, "{bit:x}: {mapping:x?}, {policy}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1571,6 +1973,228 @@ mod tests {
         let r = restricted.data.lock();
         assert!(access_check(&d, &r, 0x8000_0000, &FILE_MAPPING, false).is_err());
         assert!(access_check(&d2, &r, 0x8000_0000, &FILE_MAPPING, false).is_ok());
+    }
+
+    /// (type, flags, rights, SID)
+    type Entry = (u8, u8, u32, Sid);
+
+    fn object(owner: Sid, dacl: Option<&[Entry]>, level: Option<u32>) -> Descriptor {
+        let dacl = dacl.map(|entries| {
+            let mut b = Vec::new();
+            for (kind, flags, mask, sid) in entries {
+                push_ace(&mut b, *kind, *flags, *mask, sid).unwrap();
+            }
+            build_acl(ACL_REVISION, &b, entries.len()).unwrap()
+        });
+        let sacl = level.map(|level| label_acl(level, NO_WRITE_UP).unwrap());
+        let control = SE_DACL_PRESENT | if sacl.is_some() { SE_SACL_PRESENT } else { 0 };
+        Descriptor { control, owner: Some(owner), group: Some(SYSTEM), dacl, sacl }
+    }
+
+    /// The most `token` may do with an object, which each request agrees
+    /// with.
+    fn most(d: &Descriptor, token: &Token) -> u32 {
+        let t = token.data.lock();
+        let ask = |rights| access_check(d, &t, rights, &FILE_MAPPING, false);
+        let most = ask(MAXIMUM_ALLOWED).unwrap_or(0);
+        for bit in (0..32).map(|i| 1 << i).filter(|bit| FILE_MAPPING.all & bit != 0) {
+            assert_eq!(
+                ask(bit),
+                if most & bit != 0 { Ok(bit) } else { Err(NtStatus::ACCESS_DENIED) }
+            );
+        }
+        most
+    }
+
+    /// A program's own descriptor keeps its generic rights as they are, an
+    /// object's have been mapped (user/appcontainer_test's rows).
+    #[test]
+    fn a_descriptor_is_asked_as_written() {
+        let token = Token::new(TokenData::boot_user().unwrap());
+        let t = token.data.lock();
+        let ask = |d: &Descriptor, wanted| {
+            check_as_written(d, &t, wanted, &FILE_MAPPING).map(|g| (g.access, g.by_privilege))
+        };
+        let all = object(SYSTEM, Some(&[(0, 0, 0x1000_0000, EVERYONE)]), None);
+        assert_eq!(ask(&all, 1), Err(NtStatus::ACCESS_DENIED));
+        assert_eq!(access_check(&all, &t, 1, &FILE_MAPPING, false), Ok(1));
+        let read = object(SYSTEM, Some(&[(0, 0, 0x8000_0000, EVERYONE)]), None);
+        assert_eq!(ask(&read, MAXIMUM_ALLOWED), Ok((0x8000_0000, 0)));
+        let plain = object(SYSTEM, Some(&[(0, 0, READ, EVERYONE)]), None);
+        assert_eq!(ask(&plain, MAXIMUM_ALLOWED | 1), Ok((READ, 0)));
+        assert_eq!(ask(&plain, ACCESS_SYSTEM_SECURITY), Err(NtStatus::PRIVILEGE_NOT_HELD));
+        assert_eq!(privileges_for(ACCESS_SYSTEM_SECURITY), [Some(SE_SECURITY), None]);
+        assert_eq!(privileges_for(WRITE_OWNER | READ), [None, Some(SE_TAKE_OWNERSHIP)]);
+    }
+
+    #[test]
+    fn a_parents_entries_come_after_a_childs_own() {
+        let parent = object(
+            SYSTEM,
+            Some(&[(0, 3, ALL, PACKAGE), (0, 0, READ, USER), (0, 1 | 8, READ, EVERYONE)]),
+            None,
+        );
+        let mut child = object(USER, Some(&[(0, 0, WRITE, USER)]), None);
+        assert_eq!(add_inherited(&mut child, &parent, false, &FILE_MAPPING), Ok(true));
+        assert_eq!(
+            ace_list(child.dacl.as_deref().unwrap()),
+            [(0, 0, WRITE, USER), (0, 0, ALL, PACKAGE), (0, 0, READ, EVERYONE)]
+        );
+        // Nothing to pass on, or a child without a list: as it was.
+        let quiet = object(SYSTEM, Some(&[(0, 0, READ, USER)]), None);
+        assert_eq!(add_inherited(&mut child, &quiet, false, &FILE_MAPPING), Ok(false));
+        let mut open = object(USER, None, None);
+        assert_eq!(add_inherited(&mut open, &parent, false, &FILE_MAPPING), Ok(false));
+        assert!(open.dacl.is_none());
+    }
+
+    const PACKAGE: Sid = Sid::new(15, &[2, 201, 2, 3, 4, 5, 6, 7]);
+    const CLIENT: Sid = Sid::new(15, &[3, 1]);
+    const ALL: u32 = FILE_MAPPING.all;
+    const READ: u32 = FILE_MAPPING.read;
+    const WRITE: u32 = FILE_MAPPING.write;
+
+    fn contained(from: &Token, package: Sid, capability: Option<u32>) -> Token {
+        let mut list = Vec::new();
+        list.extend(
+            capability.map(|attributes| super::super::token::Group { sid: CLIENT, attributes }),
+        );
+        from.contained(package, list, Vec::new()).unwrap()
+    }
+
+    /// The rows are Windows' answers (user/appcontainer_test has all of
+    /// them): an ordinary token, a container's, one with a capability, one
+    /// with the capability disabled, another package's, a restricted one
+    /// and one whose user is for denying only.
+    #[test]
+    fn a_container_is_granted_what_its_package_is_too() {
+        let base = Token::new(TokenData::boot_user().unwrap());
+        let limited = base.filter(0, &[], &[], &[USER, EVERYONE]).unwrap();
+        let without = base.filter(0, &[USER], &[], &[]).unwrap();
+        let who = [
+            base.duplicate(super::super::token::TokenType::Primary, false).unwrap(),
+            contained(&base, PACKAGE, None),
+            contained(&base, PACKAGE, Some(4)),
+            contained(&base, PACKAGE, Some(0)),
+            contained(&base, Sid::new(15, &[2, 202, 2, 3, 4, 5, 6, 7]), None),
+            contained(&limited, PACKAGE, None),
+            contained(&without, PACKAGE, None),
+        ];
+        let packages = super::super::container::ALL_PACKAGES;
+        let allow = |rights, sid| (0, 0, rights, sid);
+        let deny = |rights, sid| (1, 0, rights, sid);
+        const NO_WRITE: u32 = 0xd_00e9;
+        const OWNER: u32 = READ_CONTROL | WRITE_DAC;
+        type Row<'a> = (Sid, Option<&'a [Entry]>, [u32; 7]);
+        let rows: &[Row<'_>] = &[
+            (SYSTEM, Some(&[allow(ALL, EVERYONE)]), [ALL, 0, 0, 0, 0, 0, 0]),
+            (SYSTEM, Some(&[allow(ALL, PACKAGE)]), [0; 7]),
+            (
+                SYSTEM,
+                Some(&[allow(ALL, USER), allow(READ, PACKAGE)]),
+                [ALL, READ, READ, READ, 0, READ, 0],
+            ),
+            (
+                SYSTEM,
+                Some(&[allow(READ, USER), allow(ALL, PACKAGE)]),
+                [READ, READ, READ, READ, 0, READ, 0],
+            ),
+            (
+                SYSTEM,
+                Some(&[allow(ALL, EVERYONE), allow(READ, packages), allow(WRITE, PACKAGE)]),
+                [ALL, READ | WRITE, READ | WRITE, READ | WRITE, READ, READ | WRITE, READ | WRITE],
+            ),
+            (SYSTEM, Some(&[allow(ALL, USER), allow(READ, CLIENT)]), [ALL, 0, READ, 0, 0, 0, 0]),
+            // Nothing denies a package; the user can be denied.
+            (
+                SYSTEM,
+                Some(&[deny(WRITE, PACKAGE), allow(ALL, USER), allow(ALL, PACKAGE)]),
+                [ALL, ALL, ALL, ALL, 0, ALL, 0],
+            ),
+            (
+                SYSTEM,
+                Some(&[deny(WRITE, EVERYONE), allow(ALL, USER), allow(ALL, PACKAGE)]),
+                [NO_WRITE, NO_WRITE, NO_WRITE, NO_WRITE, 0, NO_WRITE, 0],
+            ),
+            // A list for everyone; the owner's rights.
+            (SYSTEM, None, [ALL, 0, 0, 0, 0, 0, 0]),
+            (USER, Some(&[]), [OWNER, 0, 0, 0, 0, 0, 0]),
+            (
+                USER,
+                Some(&[allow(READ, PACKAGE)]),
+                [OWNER, READ_CONTROL, READ_CONTROL, READ_CONTROL, 0, READ_CONTROL, 0],
+            ),
+        ];
+        for (n, (owner, dacl, want)) in rows.iter().enumerate() {
+            let d = object(*owner, *dacl, None);
+            assert_eq!(who.each_ref().map(|t| most(&d, t)), *want, "row {n}");
+        }
+        // For all packages is not for a less privileged one; for all
+        // restricted ones is.
+        let less = contained(&base, PACKAGE, None);
+        less.data.lock().container.as_mut().unwrap().less_privileged = true;
+        let one = object(SYSTEM, Some(&[allow(ALL, USER), allow(READ, packages)]), None);
+        assert_eq!((most(&one, &less), most(&one, &who[1])), (0, READ));
+        let restricted = super::super::container::ALL_RESTRICTED_PACKAGES;
+        let both = object(SYSTEM, Some(&[allow(ALL, USER), allow(READ, restricted)]), None);
+        assert_eq!((most(&both, &less), most(&both, &who[1])), (READ, READ));
+    }
+
+    /// A medium token, a low one, a container's and an untrusted
+    /// container's: labels are a container's as a medium program's, and
+    /// what is for a package is not for ordinary programs below medium.
+    #[test]
+    fn labels_and_packages() {
+        let base = Token::new(TokenData::boot_user().unwrap());
+        let at = |t: Token, level| {
+            t.data.lock().set_integrity(Sid::new(16, &[level])).unwrap();
+            t
+        };
+        let copy = || base.duplicate(super::super::token::TokenType::Primary, false).unwrap();
+        let who = [
+            copy(),
+            at(copy(), 0x1000),
+            contained(&base, PACKAGE, None),
+            at(contained(&base, PACKAGE, None), 0),
+        ];
+        const RX: u32 = FILE_MAPPING.read | FILE_MAPPING.execute;
+        let everyone = (0, 0, ALL, EVERYONE);
+        let odd = Sid::new(15, &[2, 1, 2, 3]);
+        let rows: &[(&[Entry], Option<u32>, [u32; 4])] = &[
+            (&[everyone, (0, 0, ALL, PACKAGE)], Some(0x1000), [ALL, 0, ALL, ALL]),
+            (&[everyone, (0, 0, ALL, PACKAGE)], None, [ALL, 0, ALL, ALL]),
+            (&[everyone, (0, 0, ALL, PACKAGE)], Some(0x3000), [RX, 0, RX, RX]),
+            (&[everyone], Some(0x1000), [ALL, ALL, 0, 0]),
+            (&[everyone, (0, 0, 0, PACKAGE)], None, [ALL, 0, 0, 0]),
+            (&[everyone, (0, INHERIT_ONLY_ACE, 1, PACKAGE)], None, [ALL, RX, 0, 0]),
+            (&[everyone, (1, 0, 1, PACKAGE)], None, [ALL, RX, 0, 0]),
+            (&[everyone, (0, 0, 1, odd)], None, [ALL, 0, 0, 0]),
+            (&[everyone, (0, 0, 1, super::super::container::ALL_PACKAGES)], None, [ALL, RX, 1, 1]),
+            (&[everyone, (0, 0, 1, CLIENT)], None, [ALL, RX, 0, 0]),
+        ];
+        for (n, (dacl, level, want)) in rows.iter().enumerate() {
+            let d = object(SYSTEM, Some(dacl), *level);
+            assert_eq!(who.each_ref().map(|t| most(&d, t)), *want, "row {n}");
+        }
+    }
+
+    #[test]
+    fn a_label_above_its_maker_is_not_inherited() {
+        let base = Token::new(TokenData::boot_user().unwrap());
+        let inside = contained(&base, PACKAGE, None);
+        let mut folder = object(USER, Some(&[(0, 3, ALL, USER), (0, 3, ALL, PACKAGE)]), None);
+        let mut label = Vec::new();
+        push_ace(&mut label, MANDATORY_LABEL_ACE, 3, NO_WRITE_UP, &Sid::new(16, &[0x1000]))
+            .unwrap();
+        folder.sacl = Some(build_acl(ACL_REVISION, &label, 1).unwrap());
+        folder.control |= SE_SACL_PRESENT;
+        let make = || {
+            let t = inside.data.lock();
+            assign(Some(&folder), None, false, &t, &FILE_MAPPING, true).map(|d| self::label(&d).0)
+        };
+        assert_eq!(make(), Ok(0x1000));
+        inside.data.lock().set_integrity(Sid::new(16, &[0])).unwrap();
+        assert_eq!(make(), Err(NtStatus::PRIVILEGE_NOT_HELD));
     }
 
     #[test]

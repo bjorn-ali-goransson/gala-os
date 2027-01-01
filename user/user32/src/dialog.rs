@@ -222,7 +222,7 @@ fn default_button(dlg: Hwnd) -> usize {
 /// destroys it).
 #[unsafe(no_mangle)]
 pub extern "system" fn EndDialog(hwnd: Hwnd, result: isize) -> i32 {
-    if !is_dialog(hwnd) {
+    if !a_dialog(hwnd) {
         return 0;
     }
     update(hwnd, |e| {
@@ -233,10 +233,24 @@ pub extern "system" fn EndDialog(hwnd: Hwnd, result: isize) -> i32 {
     1
 }
 
+/// Whether `hwnd` is a dialog of ours; if not, that is said, or that it is
+/// no window at all.
+fn a_dialog(hwnd: Hwnd) -> bool {
+    const ERROR_WINDOW_NOT_DIALOG: u32 = 1420;
+    if !crate::window::exists(hwnd) {
+        return false;
+    }
+    if !is_dialog(hwnd) {
+        crate::set_last_error(ERROR_WINDOW_NOT_DIALOG);
+        return false;
+    }
+    true
+}
+
 /// MapDialogRect: dialog units to pixels by the dialog's base units.
 #[unsafe(no_mangle)]
 pub extern "system" fn MapDialogRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> i32 {
-    let Some(e) = get(hwnd) else { return 0 };
+    let (true, Some(e)) = (a_dialog(hwnd), get(hwnd)) else { return 0 };
     if rect.is_null() {
         return 0;
     }

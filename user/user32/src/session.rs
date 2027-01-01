@@ -182,7 +182,10 @@ pub extern "system" fn UnregisterDeviceNotification(handle: usize) -> i32 {
 /// restricted on gala).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetWindowDisplayAffinity(hwnd: usize, affinity: *mut u32) -> i32 {
-    if hwnd == 0 || affinity.is_null() {
+    if !super::window::exists(hwnd) {
+        return 0;
+    }
+    if affinity.is_null() || hwnd == super::tree::DESKTOP {
         set_error(87);
         return 0;
     }
@@ -436,11 +439,7 @@ pub extern "system" fn DefRawInputProc(_input: *const usize, _count: i32, _heade
 /// restricted, so WDA_NONE is what holds; other values are kept by nobody).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetWindowDisplayAffinity(hwnd: usize, _affinity: u32) -> i32 {
-    if hwnd == 0 {
-        set_error(1400);
-        return 0;
-    }
-    1
+    i32::from(super::window::exists(hwnd))
 }
 
 /// WindowFromDC: the window of a DC GetDC, GetWindowDC or BeginPaint
@@ -455,7 +454,8 @@ pub extern "system" fn WindowFromDC(dc: usize) -> usize {
 //
 // A process-wide table of (window, name, value); a name is an atom (high
 // word 0) or a string, kept as a case-insensitive hash (FNV-1a of the
-// upper-cased UTF-16). Up to PROPS properties at once.
+// upper-cased UTF-16). Up to PROPS properties at once. A window's go with
+// it (`forget_props`).
 
 const PROPS: usize = 512;
 
@@ -521,8 +521,7 @@ pub extern "system" fn SetPropW(hwnd: usize, name: *const u16, value: usize) -> 
         set_error(87);
         return 0;
     };
-    if hwnd == 0 {
-        set_error(1400);
+    if !super::window::exists(hwnd) {
         return 0;
     }
     let ok = with_props(|props| {
@@ -544,27 +543,48 @@ pub extern "system" fn SetPropW(hwnd: usize, name: *const u16, value: usize) -> 
     i32::from(ok)
 }
 
-/// GetPropW(hWnd, lpString): the value, or NULL.
+/// No such property.
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// GetPropW(hWnd, lpString): the value, or NULL (ERROR_FILE_NOT_FOUND:
+/// the window has no such property).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPropW(hwnd: usize, name: *const u16) -> usize {
-    let Some(key) = prop_name(name) else { return 0 };
-    with_props(|props| {
-        props.iter().find(|p| p.hwnd == hwnd && p.name == key).map_or(0, |p| p.value)
+    if !super::window::exists(hwnd) {
+        return 0;
+    }
+    let found = prop_name(name).and_then(|key| {
+        with_props(|props| props.iter().find(|p| p.hwnd == hwnd && p.name == key).map(|p| p.value))
+    });
+    found.unwrap_or_else(|| {
+        set_error(ERROR_FILE_NOT_FOUND);
+        0
     })
 }
 
-/// RemovePropW(hWnd, lpString): the value, the property gone.
+/// RemovePropW(hWnd, lpString): the value, the property gone. Of a window
+/// that is none Windows says the same as of one without the property.
 #[unsafe(no_mangle)]
 pub extern "system" fn RemovePropW(hwnd: usize, name: *const u16) -> usize {
-    let Some(key) = prop_name(name) else { return 0 };
-    with_props(|props| match props.iter_mut().find(|p| p.hwnd == hwnd && p.name == key) {
-        Some(p) => {
-            let v = p.value;
-            *p = Prop { hwnd: 0, name: 0, value: 0 };
-            v
-        }
-        None => 0,
+    let removed = prop_name(name).filter(|_| hwnd != 0).and_then(|key| {
+        with_props(|props| {
+            let p = props.iter_mut().find(|p| p.hwnd == hwnd && p.name == key)?;
+            Some(core::mem::replace(p, Prop { hwnd: 0, name: 0, value: 0 }).value)
+        })
+    });
+    removed.unwrap_or_else(|| {
+        set_error(ERROR_FILE_NOT_FOUND);
+        0
     })
+}
+
+/// The window is gone, and its properties with it.
+pub(crate) fn forget_props(hwnd: usize) {
+    with_props(|props| {
+        for p in props.iter_mut().filter(|p| p.hwnd == hwnd) {
+            *p = Prop { hwnd: 0, name: 0, value: 0 };
+        }
+    });
 }
 
 // ---- Caret, beeps, cursor count, keyboard state, display modes ------------
@@ -736,12 +756,14 @@ pub extern "system" fn UnregisterClassA(name: *const u8, instance: usize) -> i32
 /// GetWindowRgn / GetWindowRgnBox: windows have no region on gala (ERROR,
 /// 0).
 #[unsafe(no_mangle)]
-pub extern "system" fn GetWindowRgn(_hwnd: usize, _rgn: usize) -> i32 {
+pub extern "system" fn GetWindowRgn(hwnd: usize, _rgn: usize) -> i32 {
+    super::window::exists(hwnd);
     0
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn GetWindowRgnBox(_hwnd: usize, _rect: *mut i32) -> i32 {
+pub extern "system" fn GetWindowRgnBox(hwnd: usize, _rect: *mut i32) -> i32 {
+    super::window::exists(hwnd);
     0
 }
 
@@ -966,6 +988,9 @@ pub extern "system" fn GetWindowPlacement(hwnd: usize, placement: *mut u8) -> i3
 /// SetWindowPlacement: the normal rectangle (SetWindowPos) and showCmd.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetWindowPlacement(hwnd: usize, placement: *const u8) -> i32 {
+    if !super::window::exists(hwnd) {
+        return 0;
+    }
     if placement.is_null() {
         set_error(87);
         return 0;
@@ -985,14 +1010,18 @@ pub extern "system" fn SetWindowPlacement(hwnd: usize, placement: *const u8) -> 
 /// RegisterHotKey / UnregisterHotKey: global hot keys are not delivered
 /// yet (reported; the registration is accepted).
 #[unsafe(no_mangle)]
-pub extern "system" fn RegisterHotKey(_hwnd: usize, id: i32, _modifiers: u32, vk: u32) -> i32 {
+pub extern "system" fn RegisterHotKey(hwnd: usize, id: i32, _modifiers: u32, vk: u32) -> i32 {
+    // (NULL: the thread's, whose message queue hears of it.)
+    if hwnd != 0 && !super::window::exists(hwnd) {
+        return 0;
+    }
     super::window::unsupported(b"user32.dll!RegisterHotKey", (id as u64) << 16 | u64::from(vk));
     1
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn UnregisterHotKey(_hwnd: usize, _id: i32) -> i32 {
-    1
+pub extern "system" fn UnregisterHotKey(hwnd: usize, _id: i32) -> i32 {
+    i32::from(hwnd == 0 || super::window::exists(hwnd))
 }
 
 /// SetCursorPos: moving the cursor from a program is not supported yet
@@ -1010,7 +1039,10 @@ pub extern "system" fn SetCursorPos(x: i32, y: i32) -> i32 {
 /// SetWindowRgn: window regions are not kept (reported; the call
 /// succeeds, the window stays rectangular).
 #[unsafe(no_mangle)]
-pub extern "system" fn SetWindowRgn(_hwnd: usize, _rgn: usize, _redraw: i32) -> i32 {
+pub extern "system" fn SetWindowRgn(hwnd: usize, _rgn: usize, _redraw: i32) -> i32 {
+    if !super::window::exists(hwnd) {
+        return 0;
+    }
     super::window::unsupported(b"user32.dll!SetWindowRgn", 0);
     1
 }

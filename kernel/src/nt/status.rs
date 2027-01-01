@@ -16,6 +16,7 @@ impl NtStatus {
     pub const OBJECT_NAME_INVALID: NtStatus = NtStatus(0xc000_0033);
     pub const OBJECT_NAME_NOT_FOUND: NtStatus = NtStatus(0xc000_0034);
     pub const OBJECT_NAME_COLLISION: NtStatus = NtStatus(0xc000_0035);
+    pub const OBJECT_PATH_INVALID: NtStatus = NtStatus(0xc000_0039);
     pub const OBJECT_PATH_NOT_FOUND: NtStatus = NtStatus(0xc000_003a);
     pub const OBJECT_PATH_SYNTAX_BAD: NtStatus = NtStatus(0xc000_003b);
     pub const PENDING: NtStatus = NtStatus(0x0000_0103);
@@ -148,14 +149,17 @@ impl NtStatus {
     pub const INVALID_SID: NtStatus = NtStatus(0xc000_0078);
     pub const BAD_IMPERSONATION_LEVEL: NtStatus = NtStatus(0xc000_00a5);
     pub const BAD_TOKEN_TYPE: NtStatus = NtStatus(0xc000_00a8);
+    pub const INVALID_PACKAGE_SID_LENGTH: NtStatus = NtStatus(0xc000_a202);
     // Security descriptors.
     pub const UNKNOWN_REVISION: NtStatus = NtStatus(0xc000_0058);
     pub const PRIVILEGE_NOT_HELD: NtStatus = NtStatus(0xc000_0061);
+    pub const INVALID_LABEL: NtStatus = NtStatus(0xc000_0446);
     pub const VARIABLE_NOT_FOUND: NtStatus = NtStatus(0xc000_0100);
     pub const NO_SUCH_LOGON_SESSION: NtStatus = NtStatus(0xc000_005f);
     pub const INVALID_OWNER: NtStatus = NtStatus(0xc000_005a);
     pub const INVALID_PRIMARY_GROUP: NtStatus = NtStatus(0xc000_005b);
     pub const INVALID_ACL: NtStatus = NtStatus(0xc000_0077);
+    pub const GENERIC_NOT_MAPPED: NtStatus = NtStatus(0xc000_00e6);
     pub const INVALID_SECURITY_DESCR: NtStatus = NtStatus(0xc000_0079);
     pub const PIPE_BROKEN: NtStatus = NtStatus(0xc000_014b);
     pub const INVALID_PARAMETER_2: NtStatus = NtStatus(0xc000_00f0);
@@ -178,6 +182,9 @@ impl NtStatus {
     pub const IMAGE_MACHINE_TYPE_MISMATCH: NtStatus = NtStatus(0x4000_000e);
     // Network (AFD) statuses.
     pub const NOT_SUPPORTED: NtStatus = NtStatus(0xc000_00bb);
+    // What a process gave up (nt::mitigation).
+    pub const DYNAMIC_CODE_BLOCKED: NtStatus = NtStatus(0xc000_0604);
+    pub const CHILD_PROCESS_BLOCKED: NtStatus = NtStatus(0xc000_049d);
     pub const INVALID_BUFFER_SIZE: NtStatus = NtStatus(0xc000_0206);
     pub const CANCELLED: NtStatus = NtStatus(0xc000_0120);
     pub const DEVICE_NOT_READY: NtStatus = NtStatus(0xc000_00a3);

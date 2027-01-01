@@ -14,6 +14,8 @@
 //! it already left); FSCTL_PIPE_DISCONNECT ends the connection: the
 //! queued bytes go, the client's end is left disconnected
 //! (STATUS_PIPE_DISCONNECTED) and the instance can listen again.
+//! FSCTL_PIPE_WAIT (WaitNamedPipe), on the device itself, waits until an
+//! instance of a name listens (`wait_for_instance`).
 //!
 //! A connection holds a byte queue per direction (bounded by the
 //! creator's inbound and outbound quotas) and, for a message-type pipe,
@@ -58,12 +60,14 @@ use super::object::ObjectRef;
 use super::platform::{self, ThreadId};
 use super::process::Process;
 use super::status::NtStatus;
-use super::wait::Dispatcher;
+use super::wait::{Dispatcher, Timeout};
 use crate::mm::heap::{KArc, TryVec};
 use crate::sync::IrqMutex;
 
-/// Quota used when the creator asks for none (CreatePipe's nSize 0).
+/// Quota used when the creator asks for less, or for none.
 const DEFAULT_QUOTA: usize = 4096;
+/// DefaultTimeout when the creator gives none (50 ms, CreateNamedPipe's).
+pub const DEFAULT_WAIT: i64 = -500_000;
 
 /// Numbers pipes for the event stream.
 static NEXT_PIPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -100,6 +104,24 @@ pub struct Pipe {
     /// MAX_CHARGED_BUFFERS): charged to the server end's creator
     /// (nt::quota).
     buffer_bytes: usize,
+    /// The inbound and outbound quotas as its creator asked for them, which
+    /// is what FilePipeLocalInformation reports (the queues hold at least
+    /// DEFAULT_QUOTA).
+    asked: [u32; 2],
+    /// How long FSCTL_PIPE_WAIT waits when it names no time (an NT timeout).
+    default_wait: i64,
+    /// The process that created the instance.
+    server_process: u32,
+    /// Who may open the client end and make more instances, self-relative
+    /// (None: an anonymous pipe's, which has no name to open).
+    security: IrqMutex<Option<Vec<u8>>>,
+}
+
+impl Pipe {
+    /// Its descriptor, copied.
+    fn security(&self) -> Result<Option<Vec<u8>>, NtStatus> {
+        self.security.lock().as_deref().map(super::security::copy_bytes).transpose()
+    }
 }
 
 /// The most of an instance's buffers charged to its creator's quota: the
@@ -139,6 +161,9 @@ struct State {
     server_open: bool,
     /// Numbers the connections: a client end belongs to one.
     generation: u64,
+    /// The process that opened the client's end, until the disconnect (0:
+    /// none).
+    client_process: u32,
     /// Threads waiting for data, space, a client or a close.
     waiters: Vec<ThreadId>,
     /// Requests of asynchronous ends waiting for the same.
@@ -230,6 +255,7 @@ impl Drop for PipeEnd {
         if self.end == 0 {
             // No client can connect to a closed instance any more.
             INSTANCES.lock().retain(|i| !KArc::ptr_eq(&i.pipe, &self.pipe));
+            instances_changed();
         }
         {
             let mut s = self.pipe.state.lock();
@@ -292,6 +318,69 @@ struct Instance {
 /// Every server instance, oldest first.
 static INSTANCES: IrqMutex<Vec<Instance>> = IrqMutex::new(Vec::new());
 
+/// The events of the threads in `wait_for_instance`: set when an instance
+/// comes to listen, is created or goes (each looks for its own name again).
+static AWAITING: IrqMutex<Vec<ObjectRef>> = IrqMutex::named("pipe.awaiting", Vec::new());
+
+fn instances_changed() {
+    let mut i = 0;
+    loop {
+        // One at a time: setting one takes the dispatcher's lock.
+        let Some(event) = AWAITING.lock().get(i).cloned() else { return };
+        super::wait::set_signal(&event, 1);
+        i += 1;
+    }
+}
+
+/// FSCTL_PIPE_WAIT (WaitNamedPipe): returns once an instance of `name`
+/// listens (a client that opens it next may still find it taken);
+/// STATUS_IO_TIMEOUT when none did in `timeout`, the time the name's oldest
+/// instance was created with if None; STATUS_OBJECT_NAME_NOT_FOUND without
+/// an instance, also when the last one goes meanwhile.
+pub fn wait_for_instance(name: &[u16], timeout: Option<Timeout>) -> NtStatus {
+    let key = match upper(name) {
+        Ok(key) => key,
+        Err(e) => return e,
+    };
+    /// Takes the wait's event off the list however the wait ends.
+    struct Listed(ObjectRef);
+    impl Drop for Listed {
+        fn drop(&mut self) {
+            AWAITING.lock().retain(|e| !KArc::ptr_eq(e, &self.0));
+        }
+    }
+    let event = super::object::Event {
+        kind: super::object::EventType::Synchronization,
+        dispatcher: Dispatcher::new(0),
+    };
+    let Ok(event) = super::object::KObject::new(super::object::ObjectBody::Event(event)) else {
+        return NtStatus::NO_MEMORY;
+    };
+    if AWAITING.lock().try_push(event.clone()).is_err() {
+        return NtStatus::NO_MEMORY;
+    }
+    let listed = Listed(event);
+    let mut until = timeout;
+    loop {
+        // Listed before each look, so a change after it is not missed.
+        let mut default_wait = None;
+        for i in INSTANCES.lock().iter().filter(|i| i.name == key) {
+            default_wait.get_or_insert(i.pipe.default_wait);
+            let s = i.pipe.state.lock();
+            if s.conn == Conn::Listening && s.server_open {
+                return NtStatus::SUCCESS;
+            }
+        }
+        let Some(default_wait) = default_wait else { return NtStatus::OBJECT_NAME_NOT_FOUND };
+        let until = *until.get_or_insert_with(|| Timeout::from_nt(Some(default_wait)));
+        match super::wait::wait_for(core::slice::from_ref(&listed.0), false, until) {
+            NtStatus::SUCCESS => {}
+            NtStatus::TIMEOUT => return NtStatus::IO_TIMEOUT,
+            other => return other,
+        }
+    }
+}
+
 fn upper(name: &[u16]) -> Result<Vec<u16>, NtStatus> {
     let mut v = Vec::new();
     v.try_reserve_exact(name.len()).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -316,10 +405,30 @@ pub struct ServerOptions {
     /// CreateDisposition FILE_CREATE: the first instance only.
     pub first: bool,
     pub synchronous: bool,
+    /// DefaultTimeout (an NT timeout), for FSCTL_PIPE_WAIT.
+    pub default_wait: i64,
+    /// The calling process's id.
+    pub process: u32,
 }
 
-/// Creates an instance of pipe `name` and returns its server end.
-pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatus> {
+/// The descriptor of the pipe called `name`: its oldest instance's, which
+/// those after it have too.
+pub fn security_of(name: &[u16]) -> Result<Option<Vec<u8>>, NtStatus> {
+    let key = upper(name)?;
+    let pipe = INSTANCES.lock().iter().find(|i| i.name == key).map(|i| i.pipe.clone());
+    pipe.map_or(Ok(None), |p| p.security())
+}
+
+/// Creates an instance of pipe `name` and returns its server end. The
+/// caller has looked whether the name is there: `security` is its
+/// descriptor if `new`, else what `security_of` said and the caller was
+/// checked against; None if that is no longer so (look again).
+pub fn create_server(
+    name: &[u16],
+    o: &ServerOptions,
+    security: &[u8],
+    new: bool,
+) -> Result<Option<PipeEnd>, NtStatus> {
     if o.max_instances == 0 || (o.message_reads && !o.message_type) {
         return Err(NtStatus::INVALID_PARAMETER);
     }
@@ -333,6 +442,9 @@ pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatu
     for i in instances.iter().filter(|i| i.name == key) {
         count += 1;
         max = i.max;
+    }
+    if new != (count == 0) {
+        return Ok(None);
     }
     if count > 0 && o.first {
         return Err(NtStatus::ACCESS_DENIED);
@@ -360,6 +472,10 @@ pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatu
         client_token: IrqMutex::new(None),
         name: given,
         buffer_bytes: (quotas[0] + quotas[1]).min(MAX_CHARGED_BUFFERS),
+        asked: [o.inbound, o.outbound],
+        default_wait: o.default_wait,
+        server_process: o.process,
+        security: IrqMutex::new(Some(super::security::copy_bytes(security)?)),
         state: IrqMutex::new(State {
             id,
             put: [0; 2],
@@ -371,6 +487,7 @@ pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatu
             conn: Conn::Listening,
             server_open: true,
             generation: 0,
+            client_process: 0,
             waiters: Vec::new(),
             pending: Vec::new(),
         }),
@@ -380,7 +497,8 @@ pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatu
         .try_push(Instance { name: key, max, pipe: pipe.clone() })
         .map_err(|_| NtStatus::NO_MEMORY)?;
     drop(instances);
-    Ok(PipeEnd::new(pipe, 0, 0, o.synchronous, o.message_reads, dispatcher))
+    instances_changed();
+    Ok(Some(PipeEnd::new(pipe, 0, 0, o.synchronous, o.message_reads, dispatcher)))
 }
 
 /// The signal of a new end's file object.
@@ -388,38 +506,52 @@ fn new_dispatcher() -> Result<KArc<Dispatcher>, NtStatus> {
     KArc::try_new(Dispatcher::new(1)).map_err(|_| NtStatus::NO_MEMORY)
 }
 
-/// Opens a client end of pipe `name` (its oldest listening instance).
+/// Opens a client end of pipe `name` (its oldest listening instance) for
+/// process `process`, if `check` lets it by the instance's descriptor.
 pub fn open_client(
     name: &[u16],
     synchronous: bool,
     client_token: Option<ObjectRef>,
+    process: u32,
+    check: impl Fn(&[u8]) -> Result<(), NtStatus>,
 ) -> Result<PipeEnd, NtStatus> {
     let key = upper(name)?;
     // Allocated before connecting: a failure after it left the server
     // connected to a client end that did not exist.
     let dispatcher = new_dispatcher()?;
-    let instances = INSTANCES.lock();
-    let mut found = false;
-    for i in instances.iter().filter(|i| i.name == key) {
-        found = true;
-        let mut s = i.pipe.state.lock();
-        if s.conn != Conn::Listening || !s.server_open {
+    let listens = |s: &State| s.conn == Conn::Listening && s.server_open;
+    loop {
+        // The check takes the caller's token, not under the pipes' locks: of
+        // an instance someone else took meanwhile, another is looked for.
+        let mut busy = None;
+        let mut free = None;
+        for i in INSTANCES.lock().iter().filter(|i| i.name == key) {
+            let of = if listens(&i.pipe.state.lock()) { &mut free } else { &mut busy };
+            of.get_or_insert_with(|| i.pipe.clone());
+        }
+        let Some(pipe) = free.as_ref().or(busy.as_ref()) else {
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+        };
+        if let Some(security) = pipe.security()? {
+            check(&security)?;
+        }
+        let Some(pipe) = free else { return Err(NtStatus::PIPE_NOT_AVAILABLE) };
+        let mut s = pipe.state.lock();
+        if !listens(&s) {
             continue;
         }
         s.conn = Conn::Connected;
+        s.client_process = process;
         let generation = s.generation;
         event("pipe connect", s.id, format_args!(r#""generation":{generation}"#));
         try_complete(&mut s);
         wake_all(&mut s);
         drop(s);
-        let pipe = i.pipe.clone();
-        drop(instances);
         report(&pipe);
         *pipe.client_token.lock() = client_token;
         // A client starts in byte read mode.
         return Ok(PipeEnd::new(pipe, 1, generation, synchronous, false, dispatcher));
     }
-    Err(if found { NtStatus::PIPE_NOT_AVAILABLE } else { NtStatus::OBJECT_NAME_NOT_FOUND })
 }
 
 /// What a request (of end `end`, connection `generation`) gets now, or
@@ -880,6 +1012,7 @@ impl PipeEnd {
                 Conn::Listening => {}
             }
         }
+        instances_changed();
         self.run(Op::Listen, request)
     }
 
@@ -898,6 +1031,7 @@ impl PipeEnd {
             let dropped = s.inbox[0].len() + s.inbox[1].len();
             event("pipe disconnect", s.id, format_args!(r#""unread":{dropped}"#));
             s.generation += 1;
+            s.client_process = 0;
             for e in 0..2 {
                 s.inbox[e].clear();
                 s.messages[e].clear();
@@ -1037,18 +1171,26 @@ impl PipeEnd {
     }
 
     /// FSCTL_PIPE_PEEK: (NamedPipeState, bytes available, messages, the
-    /// length of the first message, a copy of up to `max` bytes).
+    /// length of the first message, a copy of up to `max` bytes). What the
+    /// other end left is there to see once it is gone; then the pipe is
+    /// broken, as for a read.
     pub fn peek(&self, max: usize) -> Result<(u32, usize, usize, usize, Vec<u8>), NtStatus> {
         let s = self.pipe.state.lock();
+        if self.end == 0 && matches!(s.conn, Conn::Listening | Conn::Disconnected) {
+            return Err(NtStatus::INVALID_PIPE_STATE);
+        }
         s.check_connected(self.end, self.generation)?;
         let inbox = &s.inbox[self.end];
+        let peer_open = if self.end == 0 { s.conn == Conn::Connected } else { s.server_open };
         let mut copy = Vec::new();
         let message = s.messages[self.end].front().copied().unwrap_or(0);
         let limit = if s.message_type && message > 0 { message } else { inbox.len() };
         let n = max.min(limit);
         copy.try_reserve_exact(n).map_err(|_| NtStatus::NO_MEMORY)?;
         copy.extend(inbox.iter().take(n));
-        let peer_open = if self.end == 0 { s.conn == Conn::Connected } else { s.server_open };
+        if !peer_open && inbox.is_empty() && s.messages[self.end].is_empty() {
+            return Err(NtStatus::PIPE_BROKEN);
+        }
         let state = if peer_open { FILE_PIPE_CONNECTED_STATE } else { FILE_PIPE_CLOSING_STATE };
         Ok((state, inbox.len(), s.messages[self.end].len(), message, copy))
     }
@@ -1072,8 +1214,9 @@ impl PipeEnd {
     /// FilePipeLocalInformation: NamedPipeType, NamedPipeConfiguration
     /// (full duplex), MaximumInstances, CurrentInstances (of the name),
     /// InboundQuota, ReadDataAvailable (for this end), OutboundQuota,
-    /// WriteQuotaAvailable (room in the other end's inbox),
-    /// NamedPipeState, NamedPipeEnd (0 client, 1 server).
+    /// WriteQuotaAvailable (what is left of the quota towards the other
+    /// end), NamedPipeState, NamedPipeEnd (0 client, 1 server). The quotas
+    /// are the ones asked for, 0 included.
     pub fn local_information(&self) -> [u32; 10] {
         const FILE_PIPE_FULL_DUPLEX: u32 = 2;
         let (max, current) = {
@@ -1093,15 +1236,16 @@ impl PipeEnd {
         let state = self.state();
         let s = self.pipe.state.lock();
         let peer = 1 - self.end;
-        let room = s.quota[peer].saturating_sub(s.inbox[peer].len());
+        let asked = self.pipe.asked;
+        let room = (asked[peer] as usize).saturating_sub(s.inbox[peer].len());
         [
             u32::from(s.message_type),
             FILE_PIPE_FULL_DUPLEX,
             max,
             current,
-            s.quota[0] as u32,
+            asked[0],
             s.inbox[self.end].len() as u32,
-            s.quota[1] as u32,
+            asked[1],
             room as u32,
             state,
             u32::from(self.end == 0),
@@ -1126,6 +1270,19 @@ impl PipeEnd {
             Conn::Closing => FILE_PIPE_CLOSING_STATE,
             Conn::Disconnected => FILE_PIPE_DISCONNECTED_STATE,
         }
+    }
+
+    /// The process that created the instance (the pipe's attribute
+    /// ServerProcessId).
+    pub fn server_process(&self) -> u32 {
+        self.pipe.server_process
+    }
+
+    /// The process that opened the client's end (the connection's attribute
+    /// ClientProcessId): None before a client came and after the disconnect.
+    pub fn client_process(&self) -> Option<u32> {
+        let id = self.pipe.state.lock().client_process;
+        (id != 0).then_some(id)
     }
 
     /// Cancels this end's pending requests of `process` whose status
@@ -1185,6 +1342,13 @@ pub struct Carried {
     pub generation: u64,
     pub inbox: [Vec<u8>; 2],
     pub messages: [Vec<u64>; 2],
+    /// Pipe::asked and Pipe::default_wait (0, which no pipe has, in a record
+    /// of a kernel that did not write them).
+    pub asked: [u32; 2],
+    pub default_wait: i64,
+    /// The processes at its ends (0: none, or not written).
+    pub server_process: u32,
+    pub client_process: u32,
 }
 
 /// What a kernel handover carries of a pipe end.
@@ -1239,6 +1403,10 @@ pub fn carry(pipe: &KArc<Pipe>) -> Result<Carried, Option<&'static str>> {
         generation: s.generation,
         inbox,
         messages,
+        asked: pipe.asked,
+        default_wait: pipe.default_wait,
+        server_process: pipe.server_process,
+        client_process: s.client_process,
     })
 }
 
@@ -1267,10 +1435,20 @@ pub fn adopt(c: Carried) -> Result<KArc<Pipe>, NtStatus> {
     given.try_reserve_exact(c.name.len()).map_err(|_| NtStatus::NO_MEMORY)?;
     given.try_extend_from_slice(&c.name).map_err(|_| NtStatus::NO_MEMORY)?;
     let quotas = [quota(c.quota[0])?, quota(c.quota[1])?];
+    let (asked, default_wait) = if c.default_wait == 0 {
+        (quotas.map(|q| q as u32), DEFAULT_WAIT)
+    } else {
+        (c.asked, c.default_wait)
+    };
     let pipe = KArc::try_new(Pipe {
         client_token: IrqMutex::new(None),
         name: given,
         buffer_bytes: quotas[0].saturating_add(quotas[1]).min(MAX_CHARGED_BUFFERS),
+        asked,
+        default_wait,
+        server_process: c.server_process,
+        // Its server end's, once that object has it again (`set_security`).
+        security: IrqMutex::new(None),
         state: IrqMutex::new(State {
             id: NEXT_PIPE_ID.fetch_add(1, Ordering::Relaxed),
             put: [0; 2],
@@ -1282,6 +1460,7 @@ pub fn adopt(c: Carried) -> Result<KArc<Pipe>, NtStatus> {
             conn,
             server_open: c.server_open,
             generation: c.generation,
+            client_process: c.client_process,
             waiters: Vec::new(),
             pending: Vec::new(),
         }),
@@ -1294,6 +1473,18 @@ pub fn adopt(c: Carried) -> Result<KArc<Pipe>, NtStatus> {
             .map_err(|_| NtStatus::NO_MEMORY)?;
     }
     Ok(pipe)
+}
+
+impl PipeEnd {
+    /// The pipe's descriptor, whichever end it is asked of.
+    pub fn security(&self) -> Result<Option<Vec<u8>>, NtStatus> {
+        self.pipe.security()
+    }
+
+    /// Sets it, for whoever opens the pipe next.
+    pub fn set_security(&self, security: Vec<u8>) {
+        *self.pipe.security.lock() = Some(security);
+    }
 }
 
 /// An end of a pipe `adopt` rebuilt.

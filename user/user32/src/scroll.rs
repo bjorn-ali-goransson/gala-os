@@ -204,11 +204,11 @@ pub extern "system" fn GetScrollRange(hwnd: Hwnd, which: i32, min: *mut i32, max
 /// ShowScrollBar(hwnd, bar, show): TRUE (bars are not drawn yet).
 #[unsafe(no_mangle)]
 pub extern "system" fn ShowScrollBar(hwnd: Hwnd, _which: i32, _show: i32) -> i32 {
-    crate::window::IsWindow(hwnd)
+    i32::from(crate::window::exists(hwnd))
 }
 
 /// EnableScrollBar(hwnd, bar, arrows): TRUE (bars are not drawn yet).
 #[unsafe(no_mangle)]
 pub extern "system" fn EnableScrollBar(hwnd: Hwnd, _which: u32, _arrows: u32) -> i32 {
-    crate::window::IsWindow(hwnd)
+    i32::from(crate::window::exists(hwnd))
 }

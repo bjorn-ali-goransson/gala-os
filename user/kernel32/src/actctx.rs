@@ -10,13 +10,19 @@
 //! in Windows' layouts). FindActCtxSectionString/Guid look a key up in
 //! the active context, then in the process's default context: the
 //! executable's own manifest (RT_MANIFEST 1, else `<exe>.manifest`),
-//! read on first use. QueryActCtxW answers every documented class from
-//! the model. gala's loader does not redirect DLL loads or window
-//! classes through a context, `loadFrom` paths included: programs that
-//! ask see what Windows would tell them, and load what they ask for.
+//! read on first use, or by the loader before the program starts if it
+//! names assemblies or files. QueryActCtxW answers every documented class
+//! from the model.
+//!
+//! The loader follows the contexts: a DLL's bare name is the file they
+//! name for it (`redirected`), a DLL with a manifest of its own has its
+//! imports bound and its DllMain run in its own context, and a program
+//! whose context cannot be made does not start. ntdll asks through the
+//! routines registered here (`register`). Window classes are not
+//! redirected: user32 asks no context.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::buf::Buf;
 use super::{Bool, FALSE, Handle, TRUE, fail_with};
@@ -203,15 +209,17 @@ fn read_pe_manifest(path: *const u16, id: u32, out: &mut Buf<u8>) -> bool {
 /// manifest's trustInfo (ACTCTX_REQUESTED_RUN_LEVEL: 0 none, 1
 /// asInvoker, 2 highestAvailable, 3 requireAdministrator), read as
 /// CreateProcess reads it: the image's RT_MANIFEST resource 1, else the
-/// manifest file `<path>.manifest` beside it. 0 when it has neither, and
-/// when the manifest does not parse: the program then starts as its
-/// caller's, and its own default context, which reads the same
-/// manifest, records the refusal.
-pub(crate) fn requested_run_level(path: &[u16]) -> u32 {
+/// manifest file `<path>.manifest` beside it; 0 when it has neither. An
+/// error when the program's activation context cannot be made
+/// (ERROR_SXS_CANT_GEN_ACTCTX: an assembly it depends on is not there, or
+/// the manifest is none): CreateProcess then fails with it, as Windows'.
+pub(crate) fn requested_run_level(path: &[u16]) -> Result<u32, u32> {
     let stem = &path[..path.len().saturating_sub(1)];
     let mut bytes = Buf::<u8>::new();
+    let mut arch = manifest::CURRENT_ARCH;
     let embedded = super::mapping::map_image_file(path.as_ptr()).is_ok_and(|base| {
         let found = module_manifest(base, super::resource::Key::Id(1), 0, &mut bytes).is_ok();
+        arch = architecture_of(base);
         super::mapping::unmap_image_file(base);
         found
     });
@@ -224,18 +232,56 @@ pub(crate) fn requested_run_level(path: &[u16]) -> u32 {
             || super::GetFileAttributesW(file.as_slice().as_ptr()) == u32::MAX
             || !read_file(file.as_slice().as_ptr(), &mut bytes)
         {
-            return 0;
+            return Ok(0);
         }
     }
     let source = if embedded { stem } else { &file.as_slice()[..file.len() - 1] };
     let mut text = Buf::<u16>::new();
     if !manifest::decode(bytes.as_slice(), &mut text) {
-        return 0;
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
     let mut model = Model::new();
-    match model.parse(text.as_slice(), source, directory_of(source), None) {
-        Ok(()) => model.assemblies.as_slice().first().map_or(0, |a| a.run_level),
-        Err(_) => 0,
+    model.arch = arch;
+    model.appdir = model.keep(directory_of(source)).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    build(&mut model, text.as_slice(), source)?;
+    Ok(model.assemblies.as_slice().first().map_or(0, |a| a.run_level))
+}
+
+/// Reads the manifest `text`, which is at `source`, into `model`, with
+/// the assemblies it depends on; the error is the last error to set, its
+/// reason is recorded.
+fn build(model: &mut Model, text: &[u16], source: &[u16]) -> Result<(), u32> {
+    let built =
+        model.parse(text, source, &[], None).and_then(|()| model.resolve(directory_of(source)));
+    built.map_err(|refused| {
+        note_refused(refused.reason, refused.at);
+        if refused.reason == b"no memory" {
+            ERROR_NOT_ENOUGH_MEMORY
+        } else {
+            ERROR_SXS_CANT_GEN_ACTCTX
+        }
+    })
+}
+
+/// The architecture the program mapped at `base` runs as, in a manifest's
+/// words: its own, which may not be its starter's; an IL-only .NET program
+/// that does not require 32 bits is the system's.
+fn architecture_of(base: usize) -> &'static [u8] {
+    let rd = |at: usize| {
+        // SAFETY: the headers of an image the kernel took and mapped.
+        unsafe { ((base + at) as *const u32).read_unaligned() }
+    };
+    let nt = rd(0x3c) as usize;
+    match rd(nt + 4) & 0xffff {
+        0x8664 => b"amd64",
+        0xaa64 => b"arm64",
+        0x14c => {
+            // The CLI header (data directory 14 of a PE32 optional header),
+            // its Flags at +16: COMIMAGE_FLAGS_ILONLY, _32BITREQUIRED.
+            let cli = rd(nt + 24 + 96 + 14 * 8) as usize;
+            if cli != 0 && rd(cli + 16) & 3 == 1 { manifest::NATIVE_ARCH } else { b"x86" }
+        }
+        _ => manifest::CURRENT_ARCH,
     }
 }
 
@@ -425,35 +471,13 @@ fn create(c: &ActCtx) -> Result<*mut Context, u32> {
     if !manifest::decode(bytes.as_slice(), &mut text) {
         return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
-    let built = model
-        .parse(text.as_slice(), full, &[], None)
-        .and_then(|()| model.resolve(directory_of(full)));
-    if let Err(refused) = built {
-        note_refused(refused.reason, refused.at);
-        return Err(if refused.reason == b"no memory" {
-            ERROR_NOT_ENOUGH_MEMORY
-        } else {
-            ERROR_SXS_CANT_GEN_ACTCTX
-        });
-    }
+    build(&mut model, text.as_slice(), full)?;
     if model.skipped != 0 {
         // Content read but without sections yet (typelibs, proxy/stubs,
         // CLR classes, WinRT classes): its lookups find nothing.
         super::unsupported(
             b"kernel32.dll!CreateActCtxW(manifest sections not built)",
             model.skipped.into(),
-        );
-    }
-    // The section hands these paths out, but gala's loader does
-    // not follow them: a program that asks and loads the file itself
-    // gets what Windows would give it, one that leaves the load to the
-    // loader gets the file beside the assembly instead.
-    let redirected =
-        model.files.as_slice().iter().filter(|f| !f.load_from.is_empty()).count() as u32;
-    if redirected != 0 {
-        super::unsupported(
-            b"kernel32.dll!CreateActCtxW(loadFrom paths the loader does not follow)",
-            redirected.into(),
         );
     }
     static SEED: AtomicU32 = AtomicU32::new(0x9e37_79b9);
@@ -572,14 +596,29 @@ pub extern "system" fn ReleaseActCtx(ctx: Handle) {
     }
 }
 
-/// The process's default context: the executable's manifest, made on
-/// first use (0: it has none, or it was refused: recorded). Never freed.
-fn process_default() -> usize {
-    const NONE: usize = 1;
-    static DEFAULT: AtomicUsize = AtomicUsize::new(0);
+/// The process's default context (0: not made yet; `NO_DEFAULT`: it has
+/// none).
+static DEFAULT: AtomicUsize = AtomicUsize::new(0);
+const NO_DEFAULT: usize = 1;
+
+/// The process's default context if it has been made (0: it has not, or
+/// there is none).
+fn default_made() -> usize {
     let d = DEFAULT.load(Ordering::Acquire);
-    if d != 0 {
-        return if d == NONE { 0 } else { d };
+    if d == NO_DEFAULT { 0 } else { d }
+}
+
+/// The process's default context (0: none), made on first use.
+fn process_default() -> usize {
+    make_default().unwrap_or(0)
+}
+
+/// The process's default context: the executable's manifest, made on
+/// first use and never freed (0: it has none). An error, once, if it is
+/// refused, which is recorded: it has none then.
+fn make_default() -> Result<usize, u32> {
+    if DEFAULT.load(Ordering::Acquire) != 0 {
+        return Ok(default_made());
     }
     let exe = super::mapping::image_base();
     let made = if super::resource::find_resource(
@@ -626,82 +665,256 @@ fn process_default() -> usize {
             create(&c)
         })
     };
-    let value = match made {
-        Some(Ok(p)) => p as usize,
+    let (value, refused) = match made {
+        Some(Ok(p)) => (p as usize, None),
         Some(Err(e)) => {
-            // Windows would not have started the process.
             super::note(b"kernel32.dll!process default activation context refused", e.into());
-            NONE
+            (NO_DEFAULT, Some(e))
         }
-        None => NONE,
+        None => (NO_DEFAULT, None),
     };
-    match DEFAULT.compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {
-            if value == NONE {
-                0
-            } else {
-                value
-            }
-        }
-        Err(other) => {
-            if value != NONE {
-                ReleaseActCtx(value as Handle);
-            }
-            if other == NONE { 0 } else { other }
-        }
+    if DEFAULT.compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire).is_err()
+        && value != NO_DEFAULT
+    {
+        // Another thread's is the one.
+        ReleaseActCtx(value as Handle);
     }
+    refused.map_or_else(|| Ok(default_made()), Err)
 }
 
-/// The activation stacks: per thread (by id), up to 16 contexts with the
-/// cookie of each activation.
-const THREADS: usize = 64;
-const DEPTH: usize = 16;
-
-/// One thread's stack: its id, depth and (context, cookie) entries.
-type Stack = (u32, usize, [(usize, usize); DEPTH]);
-
-struct Stacks {
-    lock: AtomicBool,
-    stacks: core::cell::UnsafeCell<[Stack; THREADS]>,
+/// One activation on a thread. A thread's are a list, the innermost first,
+/// from TEB.ActivationContextStackPointer; each holds a reference on its
+/// context. (The fields before the cookie are those of Windows'
+/// RTL_ACTIVATION_CONTEXT_STACK_FRAME.)
+#[repr(C)]
+struct Frame {
+    previous: *mut Frame,
+    context: usize,
+    flags: u32,
+    cookie: usize,
 }
 
-// SAFETY: `stacks` is only touched with `lock` held.
-unsafe impl Sync for Stacks {}
-
-static STACKS: Stacks = Stacks {
-    lock: AtomicBool::new(false),
-    stacks: core::cell::UnsafeCell::new([(0, 0, [(0, 0); DEPTH]); THREADS]),
-};
 static NEXT_COOKIE: AtomicUsize = AtomicUsize::new(1);
 
-/// `f` on this thread's stack: (depth, entries).
-fn with_stack<R>(f: impl FnOnce(&mut usize, &mut [(usize, usize); DEPTH]) -> R) -> Option<R> {
-    let me = super::GetCurrentThreadId();
-    while STACKS
-        .lock
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    // SAFETY: the lock is held.
-    let stacks = unsafe { &mut *STACKS.stacks.get() };
-    let slot = stacks
-        .iter()
-        .position(|s| s.0 == me)
-        .or_else(|| stacks.iter().position(|s| s.0 == 0 || s.1 == 0));
-    let r = slot.map(|i| {
-        let s = &mut stacks[i];
-        s.0 = me;
-        f(&mut s.1, &mut s.2)
-    });
-    STACKS.lock.store(false, Ordering::Release);
-    r
+/// This thread's innermost activation (NULL: none).
+fn innermost() -> *mut Frame {
+    super::teb_read(super::TEB_ACTIVATION_CONTEXT_STACK) as *mut Frame
 }
 
 /// The innermost active context of this thread (0: none).
 fn active() -> usize {
-    with_stack(|depth, entries| if *depth == 0 { 0 } else { entries[*depth - 1].0 }).unwrap_or(0)
+    let frame = innermost();
+    // SAFETY: a frame of this thread's, which it alone takes off.
+    if frame.is_null() { 0 } else { unsafe { (*frame).context } }
+}
+
+/// Activates `ctx` on this thread, whose frame takes the caller's
+/// reference on it: the activation's cookie, None without memory.
+fn push(ctx: usize) -> Option<usize> {
+    let bytes = core::mem::size_of::<Frame>();
+    let frame = super::heap::HeapAlloc(super::heap::GetProcessHeap(), 0, bytes).cast::<Frame>();
+    if frame.is_null() {
+        return None;
+    }
+    let cookie = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: fresh memory of a frame's size and alignment.
+    unsafe { frame.write(Frame { previous: innermost(), context: ctx, flags: 0, cookie }) };
+    super::teb_write(super::TEB_ACTIVATION_CONTEXT_STACK, frame as usize);
+    Some(cookie)
+}
+
+/// Takes this thread's innermost activation off, with its reference; false
+/// if there is none.
+fn pop() -> bool {
+    let frame = innermost();
+    if frame.is_null() {
+        return false;
+    }
+    // SAFETY: a frame of this thread's, off its list before it is freed.
+    let (previous, ctx) = unsafe { ((*frame).previous, (*frame).context) };
+    super::teb_write(super::TEB_ACTIVATION_CONTEXT_STACK, previous as usize);
+    super::heap::HeapFree(super::heap::GetProcessHeap(), 0, frame.cast());
+    ReleaseActCtx(ctx as Handle);
+    true
+}
+
+/// The context a thread this one makes starts in, referenced for it: this
+/// one's active context (0: none).
+pub(crate) fn inherited() -> usize {
+    let ctx = active();
+    AddRefActCtx(ctx as Handle);
+    ctx
+}
+
+/// A thread that was to start in the context `ctx` is not made.
+pub(crate) fn not_inherited(ctx: usize) {
+    ReleaseActCtx(ctx as Handle);
+}
+
+/// This thread starts in the context `ctx` (`inherited`).
+pub(crate) fn thread_starts(ctx: usize) {
+    if ctx != 0 && push(ctx).is_none() {
+        super::unsupported(b"kernel32.dll!CreateThread(no memory for its context)", 0);
+        ReleaseActCtx(ctx as Handle);
+    }
+}
+
+/// This thread ends: what it left active goes.
+pub(crate) fn thread_ends() {
+    while pop() {}
+}
+
+/// The file the active contexts name for a DLL asked for by its bare name,
+/// as a full path without a NUL: this thread's active context first, then
+/// the process's default one. None: they name none, or name a DLL of one
+/// of Microsoft's assemblies, which is gala's own in System32. The default
+/// context counts once it is made; the loader has it made before a program
+/// starts whose manifest names files (`loader_start`). Whether the file is
+/// there is not looked at: a name a context has is that file's or nobody's.
+pub(crate) fn redirected(name: &[u16]) -> Result<Option<Buf<u16>>, u32> {
+    for h in [active(), default_made()] {
+        let Some(c) = context(h) else { continue };
+        let m = &c.model;
+        let named = m.files.as_slice().iter().find(|f| manifest::eq_ci(m.str(f.name), name));
+        let Some(file) = named else { continue };
+        let assembly = &m.assemblies.as_slice()[file.assembly as usize];
+        if assembly.provided {
+            return Ok(None);
+        }
+        let mut place = Buf::<u16>::new();
+        let from = m.str(file.load_from);
+        let ok = if from.is_empty() {
+            // Beside the assembly's manifest.
+            place.push_all(directory_of(m.str(assembly.manifest))) && place.push_all(name)
+        } else {
+            // The file itself, or with a separator at its end its directory.
+            expand(from, &mut place)
+                && (place.as_slice().last() != Some(&u16::from(b'\\')) || place.push_all(name))
+        };
+        let mut path = Buf::<u16>::new();
+        if !(ok && place.push(0) && full_path(place.as_slice().as_ptr(), &mut path)) {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        path.pop(); // its NUL
+        return Ok(Some(path));
+    }
+    Ok(None)
+}
+
+/// `text`, which a NUL follows (the model's strings), with its environment
+/// variables' values for `%names%`, in `out`.
+fn expand(text: &[u16], out: &mut Buf<u16>) -> bool {
+    if !text.contains(&u16::from(b'%')) {
+        return out.push_all(text);
+    }
+    let need = super::ExpandEnvironmentStringsW(text.as_ptr(), core::ptr::null_mut(), 0) as usize;
+    if need == 0 || !(0..need).all(|_| out.push(0)) {
+        return false;
+    }
+    let to = out.as_mut_slice().as_mut_ptr();
+    // Its NUL comes off; the value cannot have grown meanwhile unless
+    // another thread sets the variable, and then the text is cut.
+    super::ExpandEnvironmentStringsW(text.as_ptr(), to, need as u32) as usize == need
+        && out.pop().is_some()
+}
+
+/// What ntdll's loader asks (`contexts.rs` there): each is called under the
+/// loader lock.
+#[repr(C)]
+struct LoaderRoutines {
+    start: extern "system" fn() -> u32,
+    redirect: extern "system" fn(*const u16, usize, *mut u16, usize) -> usize,
+    enter: extern "system" fn(usize, *mut usize) -> u32,
+    leave: extern "system" fn(usize),
+    forget: extern "system" fn(usize),
+}
+
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn GalaSetContextRoutines(routines: *const LoaderRoutines);
+}
+
+/// Gives the loader its routines (from DllMain).
+pub(crate) fn register() {
+    let routines = LoaderRoutines {
+        start: loader_start,
+        redirect: loader_redirect,
+        enter: loader_enter,
+        leave: loader_leave,
+        forget: loader_forget,
+    };
+    // SAFETY: the structure ntdll copies.
+    unsafe { GalaSetContextRoutines(&routines) };
+}
+
+const STATUS_SXS_CANT_GEN_ACTCTX: u32 = 0xc015_0002;
+const STATUS_NO_MEMORY: u32 = 0xc000_0017;
+
+/// The status for a context that was not made.
+fn not_made(error: u32) -> u32 {
+    if error == ERROR_NOT_ENOUGH_MEMORY { STATUS_NO_MEMORY } else { STATUS_SXS_CANT_GEN_ACTCTX }
+}
+
+/// Before a program whose manifest names files or assemblies has its
+/// imports bound: its default context is made.
+extern "system" fn loader_start() -> u32 {
+    make_default().map_or_else(not_made, |_| 0)
+}
+
+extern "system" fn loader_redirect(
+    name: *const u16,
+    len: usize,
+    path: *mut u16,
+    room: usize,
+) -> usize {
+    // SAFETY: ntdll's name of `len` units.
+    match redirected(unsafe { core::slice::from_raw_parts(name, len) }) {
+        Ok(None) => 0,
+        Ok(Some(found)) => {
+            let found = found.as_slice();
+            if found.len() <= room {
+                // SAFETY: ntdll's buffer of `room` units.
+                unsafe { core::ptr::copy_nonoverlapping(found.as_ptr(), path, found.len()) };
+            }
+            found.len()
+        }
+        Err(_) => usize::MAX,
+    }
+}
+
+/// A DLL with a manifest of its own (resource 2) is loaded: its context is
+/// made and activated for its imports and its DllMain.
+extern "system" fn loader_enter(base: usize, cookie: *mut usize) -> u32 {
+    let ctx = match module_context(base) {
+        Ok(ctx) => ctx,
+        Err(e) => return not_made(e),
+    };
+    AddRefActCtx(ctx as Handle);
+    let Some(pushed) = push(ctx) else {
+        ReleaseActCtx(ctx as Handle);
+        return STATUS_NO_MEMORY;
+    };
+    // SAFETY: ntdll's variable.
+    unsafe { *cookie = pushed };
+    0
+}
+
+extern "system" fn loader_leave(cookie: usize) {
+    DeactivateActCtx(0, cookie);
+}
+
+/// The DLL at `base` goes: another may be mapped there, and is not to have
+/// its context.
+extern "system" fn loader_forget(base: usize) {
+    if let Some((module, ctx)) = MODULES.iter().find(|(m, _)| m.load(Ordering::Acquire) == base) {
+        let ctx = ctx.swap(0, Ordering::AcqRel);
+        module.store(0, Ordering::Release);
+        ReleaseActCtx(ctx as Handle);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -709,20 +922,11 @@ pub extern "system" fn ActivateActCtx(ctx: Handle, cookie: *mut usize) -> Bool {
     if cookie.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
-    let value = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed);
-    let pushed = with_stack(|depth, entries| {
-        if *depth == DEPTH {
-            return false;
-        }
-        entries[*depth] = (ctx as usize, value);
-        *depth += 1;
-        true
-    });
-    if pushed != Some(true) {
-        super::unsupported(b"kernel32.dll!ActivateActCtx(stack full)", DEPTH as u64);
-        return fail_with(8, FALSE);
-    }
     AddRefActCtx(ctx);
+    let Some(value) = push(ctx as usize) else {
+        ReleaseActCtx(ctx);
+        return fail_with(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    };
     // SAFETY: the caller's output.
     unsafe { *cookie = value };
     TRUE
@@ -731,22 +935,19 @@ pub extern "system" fn ActivateActCtx(ctx: Handle, cookie: *mut usize) -> Bool {
 /// DeactivateActCtx: pops the activation `cookie` (and any above it).
 #[unsafe(no_mangle)]
 pub extern "system" fn DeactivateActCtx(_flags: u32, cookie: usize) -> Bool {
-    let mut released = [0usize; DEPTH];
-    let popped = with_stack(|depth, entries| {
-        let Some(at) = entries[..*depth].iter().position(|e| e.1 == cookie) else { return 0 };
-        let n = *depth - at;
-        for (i, e) in entries[at..*depth].iter().enumerate() {
-            released[i] = e.0;
-        }
-        *depth = at;
-        n
-    })
-    .unwrap_or(0);
-    if popped == 0 {
+    // How many activations it ends (0: it is none of this thread's).
+    let (mut frame, mut ends) = (innermost(), 1);
+    // SAFETY: this thread's frames, which it alone takes off.
+    while !frame.is_null() && unsafe { (*frame).cookie } != cookie {
+        // SAFETY: as above.
+        frame = unsafe { (*frame).previous };
+        ends += 1;
+    }
+    if frame.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
-    for &ctx in &released[..popped] {
-        ReleaseActCtx(ctx as Handle);
+    for _ in 0..ends {
+        pop();
     }
     TRUE
 }
@@ -907,7 +1108,8 @@ fn query_target(flags: u32, actctx: Handle, class: u32) -> Result<usize, u32> {
         {
             return Err(ERROR_MOD_NOT_FOUND);
         }
-        let ctx = module_context(base as usize);
+        // One that is refused has been recorded, and answers as none.
+        let ctx = module_context(base as usize).unwrap_or(0);
         return Ok(if ctx == 0 && class != 1 { process_default() } else { ctx });
     }
     if actctx.is_null() {
@@ -916,18 +1118,22 @@ fn query_target(flags: u32, actctx: Handle, class: u32) -> Result<usize, u32> {
     Ok(actctx as usize)
 }
 
+/// The contexts made for modules: (base, context, 0 for one that has
+/// none), until the module goes (`loader_forget`).
+const SLOTS: usize = 64;
+static MODULES: [(AtomicUsize, AtomicUsize); SLOTS] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; SLOTS];
+
 /// A loaded module's own context: a DLL's manifest resource 2
 /// (ISOLATIONAWARE_MANIFEST_RESOURCE_ID), made on first use; 0 for the
-/// executable (the process default) and a DLL without one.
-fn module_context(base: usize) -> usize {
-    const SLOTS: usize = 64;
-    static MODULES: [(AtomicUsize, AtomicUsize); SLOTS] =
-        [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; SLOTS];
+/// executable (the process default) and a DLL without one, an error for
+/// one whose manifest is refused.
+fn module_context(base: usize) -> Result<usize, u32> {
     if base == super::mapping::image_base() as usize {
-        return 0;
+        return Ok(0);
     }
     if let Some((_, c)) = MODULES.iter().find(|(m, _)| m.load(Ordering::Acquire) == base) {
-        return c.load(Ordering::Acquire);
+        return Ok(c.load(Ordering::Acquire));
     }
     let key = super::resource::Key::Id(2);
     let made = if super::resource::find_resource(base, super::resource::Key::Id(24), key, 0).is_ok()
@@ -947,7 +1153,7 @@ fn module_context(base: usize) -> usize {
             Ok(p) => p as usize,
             Err(e) => {
                 super::note(b"kernel32.dll!a DLL's activation context refused", e.into());
-                0
+                return Err(e);
             }
         }
     } else {
@@ -959,17 +1165,17 @@ fn module_context(base: usize) -> usize {
     for (m, c) in &MODULES {
         if m.compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             c.store(made, Ordering::Release);
-            return made;
+            return Ok(made);
         }
         if m.load(Ordering::Acquire) == base {
             if made != 0 {
                 ReleaseActCtx(made as Handle);
             }
-            return c.load(Ordering::Acquire);
+            return Ok(c.load(Ordering::Acquire));
         }
     }
     super::unsupported(b"kernel32.dll!QueryActCtxW(module contexts table full)", SLOTS as u64);
-    made
+    Ok(made)
 }
 
 /// QueryActCtxW(flags, actctx, subinstance, class, buffer, size,

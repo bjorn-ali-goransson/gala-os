@@ -281,7 +281,9 @@ fn mapping(hwnd: Hwnd) -> Option<Mapped> {
 /// GetDC of another process's top-level window: a DC over its surface
 /// (mapped here) that accumulates what it draws (SetBoundsRect), or null.
 pub(crate) fn foreign_dc(hwnd: Hwnd) -> Handle {
-    let Some(info) = crate::foreign::query(hwnd) else { return core::ptr::null_mut() };
+    let Some(info) = crate::foreign::query(hwnd) else {
+        return crate::window::no_window(core::ptr::null_mut());
+    };
     if info.parent != 0 {
         missing(b"user32.dll!GetDC(another process's child window)", 0);
         return core::ptr::null_mut();

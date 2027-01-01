@@ -7,19 +7,30 @@
 //! Khronos Vulkan loader verifies registered drivers through it (and
 //! adds none without it), Chromium's GPU process lists adapters with it.
 //! Its EnumAdapters/EnumAdapters1 find none (DXGI_ERROR_NOT_FOUND), so
-//! Chromium still takes the machine as having no GPU. What a factory
-//! cannot do without an adapter (swap chains, software adapters,
-//! IDXGIFactory2 and later) fails and is in the ledger
-//! (`dxgi.dll!<what>`). DXVK's dxgi.dll, beside a program that ships it,
+//! Chromium still takes the machine as having no GPU. A factory makes
+//! swap chains for DirectComposition over gala's software Direct3D 11
+//! (`chain`); what it cannot do without an adapter (swap chains for a
+//! window, software adapters, IDXGIFactory3 and later) fails and is in
+//! the ledger (`dxgi.dll!<what>`). DXVK's dxgi.dll, beside a program that ships it,
 //! is that program's instead (ARCHITECTURE "Software 3D (G2)").
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+extern crate alloc;
+
+mod chain;
+#[path = "../../com_common.rs"]
+mod com;
+
+use gala_heap as _;
+
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 include!("../../gpu_common.rs");
+
+const DLL: &[u8] = b"dxgi.dll";
 
 const S_OK: i32 = 0;
 const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
@@ -40,12 +51,13 @@ const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 }
 
 /// The interfaces a factory has (dxgi.h): IUnknown, IDXGIObject,
-/// IDXGIFactory, IDXGIFactory1.
-const INTERFACES: [[u8; 16]; 4] = [
+/// IDXGIFactory, IDXGIFactory1, IDXGIFactory2.
+const INTERFACES: [[u8; 16]; 5] = [
     guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]),
     guid(0xaec2_2fb8, 0x76f3, 0x4639, [0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e]),
     guid(0x7b71_66ec, 0x21c7, 0x44ae, [0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69]),
     guid(0x770a_ae78, 0xf26f, 0x4dba, [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87]),
+    guid(0x50c8_3a1c, 0xe072, 0x4c48, [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0]),
 ];
 
 /// The IID at `iid` is one of INTERFACES; otherwise it is in the ledger
@@ -94,6 +106,41 @@ struct Vtbl {
     create_software_adapter: extern "system" fn(This, *mut c_void, *mut *mut c_void) -> i32,
     enum_adapters1: extern "system" fn(This, u32, *mut *mut c_void) -> i32,
     is_current: extern "system" fn(This) -> i32,
+    /// IDXGIFactory2's.
+    is_stereo: extern "system" fn(This) -> i32,
+    for_hwnd: extern "system" fn(
+        This,
+        *mut c_void,
+        usize,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32,
+    rest: [*const (); 8],
+    for_composition: extern "system" fn(
+        This,
+        *mut c_void,
+        *const chain::Desc1,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32,
+}
+
+// SAFETY: function addresses only, never written.
+unsafe impl Sync for Vtbl {}
+
+mod factory2 {
+    crate::unimplemented_methods! { "IDXGIFactory2":
+        CreateSwapChainForCoreWindow(a, b, c, d, e),
+        GetSharedResourceAdapterLuid(a, b),
+        RegisterStereoStatusWindow(a, b, c),
+        RegisterStereoStatusEvent(a, b),
+        UnregisterStereoStatus(a),
+        RegisterOcclusionStatusWindow(a, b, c),
+        RegisterOcclusionStatusEvent(a, b),
+        UnregisterOcclusionStatus(a),
+    }
 }
 
 static VTBL: Vtbl = Vtbl {
@@ -111,9 +158,22 @@ static VTBL: Vtbl = Vtbl {
     create_software_adapter,
     enum_adapters1: enum_adapters,
     is_current,
+    is_stereo,
+    for_hwnd,
+    rest: [
+        factory2::CreateSwapChainForCoreWindow as *const (),
+        factory2::GetSharedResourceAdapterLuid as *const (),
+        factory2::RegisterStereoStatusWindow as *const (),
+        factory2::RegisterStereoStatusEvent as *const (),
+        factory2::UnregisterStereoStatus as *const (),
+        factory2::RegisterOcclusionStatusWindow as *const (),
+        factory2::RegisterOcclusionStatusEvent as *const (),
+        factory2::UnregisterOcclusionStatus as *const (),
+    ],
+    for_composition,
 };
 
-/// Factories live in a fixed pool (no heap in this DLL); a slot whose
+/// Factories live in a fixed pool; a slot whose
 /// references reach 0 is free again.
 const FACTORIES: usize = 64;
 
@@ -263,6 +323,39 @@ extern "system" fn create_software_adapter(
 /// Nothing about the adapters ever changes.
 extern "system" fn is_current(_f: This) -> i32 {
     1
+}
+
+/// No stereo pictures.
+extern "system" fn is_stereo(_f: This) -> i32 {
+    0
+}
+
+/// A swap chain for a window: ROADMAP GPU G4.
+extern "system" fn for_hwnd(
+    _f: This,
+    device: *mut c_void,
+    hwnd: usize,
+    desc: *mut c_void,
+    _fullscreen: *mut c_void,
+    _output: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    clear(out);
+    if device.is_null() || hwnd == 0 || desc.is_null() || out.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    unsupported(b"dxgi.dll!IDXGIFactory2::CreateSwapChainForHwnd");
+    DXGI_ERROR_UNSUPPORTED
+}
+
+extern "system" fn for_composition(
+    _f: This,
+    device: *mut c_void,
+    desc: *const chain::Desc1,
+    _output: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    chain::for_composition(device, desc, out)
 }
 
 /// CreateDXGIFactory(riid, ppFactory).

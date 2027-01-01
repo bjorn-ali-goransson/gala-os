@@ -40,7 +40,7 @@ pub struct NtThread {
     /// Signaled when the thread has exited.
     pub dispatcher: Dispatcher,
     exit_status: IrqMutex<Option<NtStatus>>,
-    suspend_count: IrqMutex<u32>,
+    suspend_count: IrqMutex<Suspend>,
     /// Its last suspension or resume: who asked, where from and when
     /// (`SuspendMark`). A suspended thread is in no wait and runs
     /// nothing, so the count alone says nothing about the cause; every
@@ -70,6 +70,9 @@ pub struct NtThread {
     /// NT times (ThreadTimes); exit time 0 while running.
     pub create_time: u64,
     pub exit_time: IrqMutex<u64>,
+    /// How long it ran, once it has ended: its scheduler's record, which
+    /// has it until then, goes away.
+    ran: IrqMutex<Option<platform::CpuTimes>>,
     /// (Priority, BasePriority) as reported; stored, not yet used by the
     /// scheduler.
     pub priority: IrqMutex<(i32, i32)>,
@@ -79,6 +82,9 @@ pub struct NtThread {
     /// the completion routines of I/O requests in progress
     /// (`notify::Reserved`). Each carries who queued it (`ApcBy`).
     apcs: IrqMutex<crate::mm::heap::ReservedVec<UserApc>>,
+    /// How many of them are special, changed with the queue's lock held:
+    /// every system call asks on its way back, without the lock.
+    special_apcs: AtomicU32,
     /// The last user APC this thread was given, kept after it has left
     /// the queue: what a crash report of an exception the APC raised
     /// names the deciding thread by (`last_apc`).
@@ -107,7 +113,7 @@ pub struct NtThread {
     /// While it is inside a system call: its user registers at the
     /// `syscall` (the context Windows reports for a thread suspended while
     /// blocked in one).
-    in_syscall: IrqMutex<Option<(u32, UserRegs)>>,
+    in_syscall: InSyscall,
     /// While it is inside a Linux system call (`lx::dispatch`): the call,
     /// for the state dump only. Kept apart from `in_syscall`, which
     /// handover and hot swap read as an NT call to make again.
@@ -140,6 +146,13 @@ pub struct NtThread {
     /// at the process's next processor in turn (`default_ideal`); not
     /// carried across a kernel handover (it starts there again).
     ideal: AtomicU32,
+    /// ThreadDynamicCodePolicy: it makes code though its process gave
+    /// that up but for such threads (nt::mitigation).
+    makes_code: core::sync::atomic::AtomicBool,
+    /// Its base priority was set as such (ThreadActualBasePriority), not
+    /// by an increment: 1 and 15 are then not the saturated ones.
+    pub base_as_such: core::sync::atomic::AtomicBool,
+    pub hints: super::hints::Hints,
     /// NtContinue's account: how many contexts it has resumed, the last
     /// address it resumed at, and how many resumes in a row went there.
     /// `notes` above sees only the exceptions the kernel delivered. An
@@ -209,17 +222,46 @@ pub enum Resume {
 /// returns to user mode waits on the way (`hold_for_handover`).
 static HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The user state of a thread parked by suspension.
+/// Why a thread stays out of user mode.
+#[derive(Clone, Copy, Default)]
+struct Suspend {
+    /// NtSuspendThread's count, what NtResumeThread lowers.
+    count: u32,
+    /// Callers that keep it still just while they read or set its registers
+    /// (`Stopped`): no suspension, so no program sees it in a count.
+    held: u32,
+    /// One of them, waiting for it to park (`NtThread::await_parked`).
+    watcher: Option<ThreadId>,
+}
+
+impl Suspend {
+    fn stops(self) -> bool {
+        self.count > 0 || self.held > 0
+    }
+}
+
+/// The user state of a thread that stands: parked on its way to user mode,
+/// or in a system call with a context set for when it returns.
 #[derive(Clone)]
 pub struct Parked {
     pub regs: UserRegs,
     pub fx: platform::XState,
     /// Set by NtSetContextThread: resume with `regs`/`fx`.
     pub changed: bool,
+    /// Of a thread in a system call, which takes it when the call returns:
+    /// `fx` is not the thread's own state (`fx_set`: one set for it).
+    pub early: bool,
+    pub fx_set: bool,
     /// Stopped in 32-bit code (a WOW64 thread interrupted in compatibility
     /// mode): `regs` are its 32-bit registers, zero-extended, and it goes on
     /// at CS 0x23. Otherwise in 64-bit code (a WOW64 thread's is wow64.dll's).
     pub compat: bool,
+}
+
+impl Parked {
+    fn new(regs: UserRegs, fx: platform::XState, compat: bool) -> Self {
+        Self { regs, fx, changed: false, early: false, fx_set: false, compat }
+    }
 }
 
 /// The most a thread can be suspended (MAXIMUM_SUSPEND_COUNT).
@@ -342,15 +384,13 @@ fn note(t: &NtThread, why: Why, count: u32) {
     let caller = asker.as_ref().map(as_thread);
     // The caller's registers at its `syscall` give the return address
     // above the stub, which is what a thread dump names a wait's caller
-    // by. The guard ends with the statement: what follows copies user
-    // memory, which waits for a page that is not there, and no lock may
-    // be held across a wait. A WOW64 thread's 64-bit registers are
+    // by. No lock is held here: this copies user memory, which waits for
+    // a page that is not there. A WOW64 thread's 64-bit registers are
     // wow64.dll's, not the program's, so it gets no address (as the
     // thread dump gives it none).
     let from = match caller.filter(|c| c.teb32 == 0) {
         Some(c) => {
-            let in_syscall = *c.in_syscall.lock();
-            let regs = in_syscall.map(|(_, regs)| regs);
+            let regs = c.in_syscall.get().map(|(_, regs)| regs);
             regs.and_then(|regs| super::abi::stub_return_address(&c.process, &regs)).unwrap_or(0)
         }
         None => 0,
@@ -518,17 +558,24 @@ pub fn base_priority(increment: i32) -> Option<i32> {
 
 /// The ThreadBasePriority increment a base priority was set from (its
 /// inverse): what THREAD_BASIC_INFORMATION.BasePriority reports. The
-/// saturated bases (15, 1) give the increments that set them (15, -15);
-/// what Windows reports for those is not measured.
-pub fn base_increment(base: i32) -> i32 {
+/// saturated bases (15, 1) give the increments that set them (15, -15),
+/// but where the base was set `as_such` (`procinfo_test`).
+pub fn base_increment(base: i32, as_such: bool) -> i32 {
     match base {
-        15 => 15,
-        1 => -15,
+        15 if !as_such => 15,
+        1 if !as_such => -15,
         base => base - PROCESS_BASE_PRIORITY,
     }
 }
 
 impl NtThread {
+    /// Counts the special APCs in its queue afresh, after some were taken
+    /// out of it unseen; `apcs` is the queue, locked.
+    fn count_special(&self, apcs: &[UserApc]) {
+        let special = apcs.iter().filter(|a| a.special).count();
+        self.special_apcs.store(special as u32, Ordering::Release);
+    }
+
     pub fn affinity(&self) -> u64 {
         self.affinity.load(core::sync::atomic::Ordering::Relaxed)
     }
@@ -577,6 +624,28 @@ impl NtThread {
         tid.is_some_and(|tid| platform::set_user_debug_regs(tid, debug))
     }
 
+    /// Waits for the thread, which was asked to stop, to park, until
+    /// `deadline` (ns) at the latest: it may block in a system call or end
+    /// instead, which the caller looks for again. The thread wakes one
+    /// waiter (`stand`); a second one sleeps its time out.
+    fn await_parked(&self, deadline: u64) {
+        let me = platform::current();
+        {
+            let mut suspend = self.suspend_count.lock();
+            suspend.watcher.get_or_insert(me);
+            platform::prepare_wait(Some(deadline));
+        }
+        // It parked before it could know of this waiter.
+        if self.parked.lock().is_some() {
+            platform::wake(me);
+        }
+        platform::wait();
+        let mut suspend = self.suspend_count.lock();
+        if suspend.watcher == Some(me) {
+            suspend.watcher = None;
+        }
+    }
+
     /// SYSTEM_THREAD_INFORMATION's ThreadState (KTHREAD_STATE: 2
     /// Running, 1 Ready, 5 Waiting, 4 Terminated), from the scheduler;
     /// Waiting for a thread whose scheduler record is gone, which is
@@ -586,11 +655,14 @@ impl NtThread {
         tid.map_or(5, platform::thread_state)
     }
 
-    /// Nanoseconds it has run on a processor (0 once its scheduler
-    /// record is gone, or kept from before a handover).
-    pub fn cpu_time_ns(&self) -> u64 {
+    /// How long it has run on a processor, in the kernel and in its
+    /// program (since the last kernel handover, if there was one).
+    pub fn cpu_times(&self) -> platform::CpuTimes {
+        if let Some(ran) = *self.ran.lock() {
+            return ran;
+        }
         let tid = *self.sched_id.lock();
-        tid.map_or(0, platform::cpu_time_ns)
+        tid.and_then(platform::cpu_times).unwrap_or_default()
     }
 
     /// ExitStatus as reported by NtQueryInformationThread.
@@ -610,6 +682,16 @@ impl NtThread {
     /// ThreadIdealProcessor.
     pub fn ideal_processor(&self) -> u32 {
         self.ideal.load(Ordering::Relaxed)
+    }
+
+    /// ThreadDynamicCodePolicy.
+    pub fn makes_code(&self) -> bool {
+        self.makes_code.load(Ordering::Relaxed)
+    }
+
+    /// Sets ThreadDynamicCodePolicy (allowed by the caller).
+    pub fn set_makes_code(&self, on: bool) {
+        self.makes_code.store(on, Ordering::Relaxed);
     }
 
     /// Sets ThreadIdealProcessor (validated by the caller); the previous one.
@@ -664,84 +746,33 @@ pub(in crate::nt) fn arm_debug_regs(
     (armed, refused)
 }
 
-/// Each NT thread's object by its scheduler id (the index): `current`
-/// finds the caller's at once. Scanning every thread of every process on
-/// each system call took 36% of a Chromium run (its hundreds of threads;
-/// `bench`'s null_syscall_200_threads).
-static BY_SCHED: IrqMutex<Vec<Option<ObjectRef>>> = IrqMutex::new(Vec::new());
-
-/// Scheduler ids beyond this are not indexed (`current` scans for them).
-const BY_SCHED_MAX: usize = 1 << 16;
-
-/// Records `object` as the NT thread of scheduler thread `id`. Only the
-/// thread itself does (in `thread_entry`): its creator binding it after
-/// the spawn raced the thread's own exit, leaving a stale reference that
-/// kept its process alive. Out of memory it is not indexed and `current`
-/// finds it by a scan.
-fn bind_sched(id: ThreadId, object: &ObjectRef) {
-    let i = id.index();
-    if i >= BY_SCHED_MAX {
-        return;
-    }
-    let mut table = BY_SCHED.lock();
-    if table.len() <= i {
-        let more = i + 1 - table.len();
-        if table.try_reserve(more).is_err() {
-            return;
-        }
-        table.resize(i + 1, None);
-    }
-    table[i] = Some(object.clone());
-}
-
-/// Forgets `object` as the NT thread of scheduler thread `id`.
-fn unbind_sched(id: ThreadId, object: &ObjectRef) {
-    let mut table = BY_SCHED.lock();
-    if let Some(slot) = table.get_mut(id.index())
-        && slot.as_ref().is_some_and(|o| KArc::ptr_eq(o, object))
-    {
-        *slot = None;
-    }
-}
-
-/// A fault of the running thread made `page` (or found it): an image page
-/// stays among its last ones (`section::FaultHolds`). Nothing for a
-/// kernel thread. Called with no lock held but the fault's own.
-pub fn hold_fault_page(page: &super::section::SectionPage) {
+/// A fault of the running thread brought an image page in: it stays while
+/// it is among the thread's last ones (`section::FaultHolds`). Nothing for
+/// a kernel thread. Called with no lock held.
+pub fn hold_fault_page(page: super::section::Hold) {
     if let Some(me) = current() {
         let let_go = page.hold_in(&mut as_thread(&me).image_holds.lock());
         drop(let_go);
     }
 }
 
-/// The NT thread object of the running thread (None for kernel threads).
+/// The NT thread object of the running thread (None for kernel threads,
+/// and for a thread past its exit). The thread itself gives it to the
+/// platform where it begins (`thread_entry`) and takes it back where it
+/// ends (`exit_current`): its creator doing the first raced the thread's
+/// own exit, leaving a stale reference that kept its process alive. Every
+/// system call asks for it: no lock and no search (`platform::object`).
+#[inline]
 pub fn current() -> Option<ObjectRef> {
-    let me = platform::current();
-    // An entry is checked: a scheduler id is reused once its thread is
-    // gone, and an exit that missed `unbind_sched` must not name another
-    // thread.
-    let indexed = BY_SCHED.lock().get(me.index()).cloned().flatten();
-    if let Some(o) = indexed
-        && *as_thread(&o).sched_id.lock() == Some(me)
-    {
-        return Some(o);
-    }
-    THREADS.lock().iter().find(|o| *as_thread(o).sched_id.lock() == Some(me)).cloned()
+    platform::object()
 }
 
 /// The process and thread ids of the thread the scheduler knows as
 /// `sched` (its `ThreadId::as_usize`), for the task manager's per-thread
 /// statistics; None for a thread of the kernel's own, which belongs to
-/// no process. The id is checked against the object found, since a
-/// scheduler slot is reused once its thread is gone.
+/// no process.
 pub fn ids_of_sched(sched: usize) -> Option<(u64, u64)> {
-    let id = ThreadId::from_raw(sched);
-    let indexed = BY_SCHED.lock().get(id.index()).cloned().flatten();
-    let object = match indexed {
-        Some(o) if *as_thread(&o).sched_id.lock() == Some(id) => Some(o),
-        _ => THREADS.lock().iter().find(|o| *as_thread(o).sched_id.lock() == Some(id)).cloned(),
-    };
-    let object = object?;
+    let object = platform::object_of(ThreadId::from_raw(sched))?;
     let t = as_thread(&object);
     Some((t.process.id, t.id))
 }
@@ -954,7 +985,10 @@ fn create_inner(
         affinity: core::sync::atomic::AtomicU64::new(platform::online_mask()),
         dispatcher: Dispatcher::new(0),
         exit_status: IrqMutex::new(None),
-        suspend_count: IrqMutex::named("thread.suspend_count", u32::from(suspended)),
+        suspend_count: IrqMutex::named(
+            "thread.suspend_count",
+            Suspend { count: u32::from(suspended), ..Suspend::default() },
+        ),
         suspend_mark: IrqMutex::named("thread.suspend_mark", None),
         notes: IrqMutex::named("thread.notes", None),
         suspends: AtomicU32::new(0),
@@ -966,14 +1000,16 @@ fn create_inner(
         name: IrqMutex::named("thread.name", Vec::new()),
         create_time: platform::system_time(),
         exit_time: IrqMutex::named("thread.exit_time", 0),
+        ran: IrqMutex::named("thread.ran", None),
         priority: IrqMutex::new((PROCESS_BASE_PRIORITY, PROCESS_BASE_PRIORITY)),
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::new()),
+        special_apcs: AtomicU32::new(0),
         apc_mark: IrqMutex::named("thread.apc_mark", None),
         alertable: core::sync::atomic::AtomicBool::new(false),
         wait_reason: core::sync::atomic::AtomicU8::new(NOT_WAITING),
         owned_mutants: IrqMutex::new(Vec::new()),
         parked: IrqMutex::new(None),
-        in_syscall: IrqMutex::new(None),
+        in_syscall: InSyscall::none(),
         lx_call: IrqMutex::new(None),
         impersonation: IrqMutex::new(None),
         ordinal,
@@ -984,6 +1020,9 @@ fn create_inner(
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(ordinal)),
+        makes_code: core::sync::atomic::AtomicBool::new(false),
+        base_as_such: core::sync::atomic::AtomicBool::new(false),
+        hints: super::hints::Hints::new(process.hints.memory_priority()),
         continues: AtomicU64::new(0),
         continued_at: AtomicU64::new(0),
         same_continues: AtomicU64::new(0),
@@ -1072,8 +1111,11 @@ fn allocate_teb(
 fn thread_entry(id: usize) {
     let Some(object) = by_id(id as u64) else { platform::exit() };
     let t = as_thread(&object);
+    // Its id first: whoever asks something of it from now on finds it by
+    // the id (`platform::ask`), and what was asked before is looked for
+    // below, before its program is entered.
     *t.sched_id.lock() = Some(platform::current());
-    bind_sched(platform::current(), &object);
+    platform::set_object(Some(object.clone()));
     t.apply_affinity();
     // A watchpoint the kernel armed goes on every user thread
     // (`nt::watch`), installed here because every one of them begins
@@ -1119,27 +1161,15 @@ fn thread_entry(id: usize) {
             // Stopped in user mode by a handover: parked as a suspended
             // thread is (NtGetContextThread sees it while it stays
             // suspended), then on with every register.
-            *t.parked.lock() = Some(Parked { regs, fx, changed: false, compat: false });
+            *t.parked.lock() = Some(Parked::new(regs, fx, false));
         }
         Some(Resume::Start { regs: start }) => regs = start,
         None => {}
     }
-    // Stay here while suspended; `resume` wakes us.
-    loop {
-        let count = t.suspend_count.lock();
-        if *count == 0 || t.terminate_request.lock().is_some() {
-            break;
-        }
-        platform::prepare_wait(None);
-        if t.terminate_request.lock().is_some() {
-            platform::wake(platform::current()); // see `wake_if_terminating`
-        }
-        drop(count);
-        platform::wait();
-    }
+    // Stay here while suspended; `resume` wakes us. (Who looks at it
+    // meanwhile parks its start itself: `parked_state`.)
+    let parked = stand(t, || None);
     let pending = *t.terminate_request.lock();
-    let parked = t.parked.lock().take();
-    t.entered.store(true, Ordering::SeqCst);
     drop(object);
     if let Some(status) = pending {
         exit_current(status);
@@ -1171,18 +1201,18 @@ fn enter_user(guest: super::abi::Guest, regs: &platform::UserRegs) -> ! {
 /// NtResumeThread: returns the previous suspend count.
 pub fn resume(object: &ObjectRef) -> u32 {
     let ObjectBody::Thread(t) = &object.body else { return 0 };
-    let mut count = t.suspend_count.lock();
-    let previous = *count;
-    if *count > 0 {
-        *count -= 1;
-        if *count == 0
+    let mut suspend = t.suspend_count.lock();
+    let previous = suspend.count;
+    if previous > 0 {
+        suspend.count -= 1;
+        if !suspend.stops()
             && let Some(tid) = *t.sched_id.lock()
         {
             platform::wake(tid);
         }
     }
-    let now = *count;
-    drop(count);
+    let now = suspend.count;
+    drop(suspend);
     note(t, if previous == 0 { Why::Stray } else { Why::Resumed }, now);
     previous
 }
@@ -1194,8 +1224,20 @@ pub fn request_termination(object: &ObjectRef, status: NtStatus) {
         return;
     }
     t.ended_by_other.store(true, Ordering::Relaxed);
-    t.terminate_request.lock().get_or_insert(status);
-    if let Some(tid) = *t.sched_id.lock() {
+    // Asked before anyone can see the request: a wait ends for it
+    // (`is_terminating`), and a thread back from its wait and not asked
+    // yet would go on with its program, into its exit, and be ended there
+    // with the loader lock (`tls_limits`). Its id is read after the
+    // request is stored: a thread that has none yet looks for the request
+    // once it has (`thread_entry`).
+    let mut request = t.terminate_request.lock();
+    request.get_or_insert(status);
+    let tid = *t.sched_id.lock();
+    if let Some(tid) = tid {
+        platform::ask(tid);
+    }
+    drop(request);
+    if let Some(tid) = tid {
         platform::wake(tid);
         platform::interrupt(tid);
     }
@@ -1222,6 +1264,7 @@ pub fn remove_timer_apcs(object: &ObjectRef, serial: u64) -> usize {
     let mut apcs = t.apcs.lock();
     let before = apcs.len();
     apcs.retain(|a| a.timer != serial);
+    t.count_special(&apcs);
     before - apcs.len()
 }
 
@@ -1255,8 +1298,7 @@ fn queued_by() -> ApcBy {
     let caller = asker.as_ref().map(as_thread);
     let from = match caller.filter(|c| c.teb32 == 0) {
         Some(c) => {
-            let in_syscall = *c.in_syscall.lock();
-            let regs = in_syscall.map(|(_, regs)| regs);
+            let regs = c.in_syscall.get().map(|(_, regs)| regs);
             regs.and_then(|regs| super::abi::stub_return_address(&c.process, &regs)).unwrap_or(0)
         }
         None => 0,
@@ -1282,6 +1324,9 @@ fn queue_apc(object: &ObjectRef, apc: UserApc, reserved: bool) -> Result<(), NtS
         }
         let mut apcs = t.apcs.lock();
         let pushed = if reserved { apcs.push_reserved(apc) } else { apcs.try_push(apc) };
+        if apc.special && pushed.is_ok() {
+            t.special_apcs.fetch_add(1, Ordering::Release);
+        }
         drop(apcs);
         pushed.map_err(|_| NtStatus::NO_MEMORY)?;
         if t.alertable.load(Ordering::SeqCst)
@@ -1347,9 +1392,11 @@ pub fn has_user_apc() -> bool {
     current().is_some_and(|o| !as_thread(&o).apcs.lock().is_empty())
 }
 
-/// Whether it has a special one, which every return to user mode runs.
-pub fn has_special_user_apc() -> bool {
-    current().is_some_and(|o| as_thread(&o).apcs.lock().iter().any(|a| a.special))
+/// Whether thread `t` has a special one, which every system call's return
+/// runs.
+#[inline]
+pub fn has_special_user_apc(t: &NtThread) -> bool {
+    t.special_apcs.load(Ordering::Acquire) != 0
 }
 
 /// Takes the current thread's next user APC; `special_only` takes the
@@ -1360,6 +1407,9 @@ pub fn take_user_apc(special_only: bool) -> Option<UserApc> {
     let mut apcs = t.apcs.lock();
     let at = if special_only { apcs.iter().position(|a| a.special)? } else { 0 };
     let apc = (!apcs.is_empty()).then(|| apcs.remove(at))?;
+    if apc.special {
+        t.special_apcs.fetch_sub(1, Ordering::Release);
+    }
     drop(apcs);
     // Kept after it has left the queue: an exception the routine raises
     // is reported with who queued it (`last_apc`).
@@ -1511,7 +1561,9 @@ pub fn wake_if_terminating() {
     }
 }
 
-/// Runs on every return to user mode: acts on a pending termination.
+/// Runs on the way back to user mode of a thread that has been asked to
+/// look (`platform::ask`): acts on a pending termination, a suspension, a
+/// handover's hold. Whoever leaves one of them stores it, then asks.
 fn on_user_return(regs: &mut UserRegs, compat: bool) -> bool {
     let Some(object) = current() else { return false };
     let t = as_thread(&object);
@@ -1528,25 +1580,16 @@ fn on_user_return(regs: &mut UserRegs, compat: bool) -> bool {
             exit_current(status);
         }
     }
-    if *t.suspend_count.lock() == 0 {
+    // A 32-bit program's thread between its registers and the place
+    // wow64.dll keeps them at goes on, and stops at its next interrupt.
+    let between = |w: &super::wow64::Wow64Process| !compat && w.between(regs.ip());
+    if t.process.wow64.as_ref().is_some_and(between) {
+        platform::ask(platform::current());
         return false;
     }
     // Suspended: wait here, with the user state where other threads can
     // read and change it, until resumed (or terminated).
-    *t.parked.lock() = Some(Parked { regs: *regs, fx: platform::xsave(), changed: false, compat });
-    loop {
-        let count = t.suspend_count.lock();
-        if *count == 0 || t.terminate_request.lock().is_some() {
-            break;
-        }
-        platform::prepare_wait(None);
-        if t.terminate_request.lock().is_some() {
-            platform::wake(platform::current()); // see `wake_if_terminating`
-        }
-        drop(count);
-        platform::wait();
-    }
-    let parked = t.parked.lock().take();
+    let parked = stand(t, || Some(Parked::new(*regs, platform::xsave(), compat)));
     let terminate = *t.terminate_request.lock();
     if let Some(status) = terminate {
         drop(object);
@@ -1555,10 +1598,54 @@ fn on_user_return(regs: &mut UserRegs, compat: bool) -> bool {
     match parked {
         Some(p) if p.changed => {
             *regs = p.regs;
-            platform::xrstor(&p.fx);
+            if !p.early || p.fx_set {
+                platform::xrstor(&p.fx);
+            }
             true
         }
         _ => false,
+    }
+}
+
+/// Keeps the calling thread here, on its way to user mode, while it is
+/// suspended or somebody looks at its registers (`Stopped`), and until it
+/// is to end. What `park` gives is what they see meanwhile, unless a state
+/// was set already (while it was in its system call, or before it first
+/// ran). Returns the state it is left with, taken under the lock that
+/// decides that it goes on: whoever stops it after that finds none, and
+/// waits for the one it parks with next.
+fn stand(t: &NtThread, park: impl Fn() -> Option<Parked>) -> Option<Parked> {
+    let mut parked = false;
+    loop {
+        let suspend = t.suspend_count.lock();
+        if !suspend.stops() || t.terminate_request.lock().is_some() {
+            t.entered.store(true, Ordering::SeqCst);
+            return t.parked.lock().take();
+        }
+        if !parked {
+            drop(suspend);
+            parked = true;
+            let state = park();
+            {
+                let mut kept = t.parked.lock();
+                if kept.is_none() {
+                    *kept = state;
+                }
+            }
+            // Woken under the lock: a watcher that gave up takes it before
+            // it goes on, so the wake cannot reach its next wait.
+            let mut suspend = t.suspend_count.lock();
+            if let Some(watcher) = suspend.watcher.take() {
+                platform::wake(watcher);
+            }
+            continue;
+        }
+        platform::prepare_wait(None);
+        if t.terminate_request.lock().is_some() {
+            platform::wake(platform::current()); // see `wake_if_terminating`
+        }
+        drop(suspend);
+        platform::wait();
     }
 }
 
@@ -1567,7 +1654,7 @@ fn on_user_return(regs: &mut UserRegs, compat: bool) -> bool {
 /// (`snapshot`). Nothing is held here: the system call or interrupt is
 /// over, so the thread is at a safe point.
 fn hold(t: &NtThread, regs: &UserRegs, compat: bool) {
-    *t.held.lock() = Some(Parked { regs: *regs, fx: platform::xsave(), changed: false, compat });
+    *t.held.lock() = Some(Parked::new(*regs, platform::xsave(), compat));
     loop {
         if !HOLD.load(Ordering::SeqCst) || t.terminate_request.lock().is_some() {
             break;
@@ -1587,6 +1674,7 @@ fn hold(t: &NtThread, regs: &UserRegs, compat: bool) {
 /// call returns); with false the held threads go on.
 pub fn hold_for_handover(on: bool) {
     HOLD.store(on, Ordering::SeqCst);
+    platform::ask_all(on);
     // Under the list's lock: nothing to allocate, so none is left held.
     for object in THREADS.lock().iter() {
         let t = as_thread(object);
@@ -1603,10 +1691,11 @@ pub fn hold_for_handover(on: bool) {
 /// From an NMI (a hot swap asked for at a resumed machine's first
 /// instruction, `crate::hotswap`): every thread returning to user mode waits
 /// on the way, as `hold_for_handover(true)` makes them, without waking
-/// anyone (one store, nothing locked). The hot swap then calls
+/// anyone (two stores, nothing locked). The hot swap then calls
 /// `hold_for_handover` itself, from a thread that may take locks.
 pub fn hold_from_nmi() {
     HOLD.store(true, Ordering::SeqCst);
+    platform::ask_all(true);
 }
 
 /// NtSuspendThread: raises the suspend count (the thread stops on its way
@@ -1615,10 +1704,10 @@ pub fn suspend(object: &ObjectRef) -> Result<u32, NtStatus> {
     let ObjectBody::Thread(t) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
     // Checked under the suspend count, which the thread's exit marks it
     // under (`exit_current`): no suspension is counted once it began.
-    let mut count = t.suspend_count.lock();
+    let mut suspend = t.suspend_count.lock();
     let refusal = if t.has_exited() || t.terminate_request.lock().is_some() {
         Some(NtStatus::THREAD_IS_TERMINATING)
-    } else if *count >= MAXIMUM_SUSPEND_COUNT {
+    } else if suspend.count >= MAXIMUM_SUSPEND_COUNT {
         Some(NtStatus::SUSPEND_COUNT_EXCEEDED)
     } else {
         None
@@ -1626,19 +1715,56 @@ pub fn suspend(object: &ObjectRef) -> Result<u32, NtStatus> {
     // The count's guard ends before the record: it names the process,
     // whose lock is not taken under this one anywhere else.
     if let Some(status) = refusal {
-        drop(count);
+        drop(suspend);
         refused("suspension", Some(object), 0, status);
         return Err(status);
     }
-    let previous = *count;
-    *count += 1;
-    drop(count);
-    // A thread running user code stops at its next pass through the hook.
-    if let Some(tid) = *t.sched_id.lock() {
-        platform::interrupt(tid);
-    }
+    let previous = suspend.count;
+    suspend.count += 1;
+    drop(suspend);
+    stop_soon(t);
     note(t, Why::Suspended, previous + 1);
     Ok(previous)
+}
+
+/// A thread running user code stops at its next pass through the hook, one
+/// in a system call when that returns.
+fn stop_soon(t: &NtThread) {
+    if let Some(tid) = *t.sched_id.lock() {
+        platform::ask(tid);
+        platform::interrupt(tid);
+    }
+}
+
+/// A thread kept out of user mode while its registers are read or set,
+/// whether it is suspended or not (NtGetContextThread and
+/// NtSetContextThread, for which Windows interrupts a running thread). It
+/// goes on when this is dropped.
+pub struct Stopped<'a>(&'a NtThread);
+
+/// Keeps thread `object` still (`Stopped`). None: not a thread.
+pub fn stop(object: &ObjectRef) -> Option<Stopped<'_>> {
+    let ObjectBody::Thread(t) = &object.body else { return None };
+    let mut suspend = t.suspend_count.lock();
+    let stood = suspend.stops();
+    suspend.held += 1;
+    drop(suspend);
+    if !stood {
+        stop_soon(t);
+    }
+    Some(Stopped(t))
+}
+
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        let mut suspend = self.0.suspend_count.lock();
+        suspend.held -= 1;
+        if !suspend.stops()
+            && let Some(tid) = *self.0.sched_id.lock()
+        {
+            platform::wake(tid);
+        }
+    }
 }
 
 /// The deadline a reissued system call keeps (a kernel handover): taken by
@@ -1686,8 +1812,8 @@ pub fn snapshot(object: &ObjectRef) -> Option<Snapshot> {
     let ObjectBody::Thread(t) = &object.body else { return None };
     // One lock at a time (see `dump`).
     let sched = *t.sched_id.lock();
-    let in_syscall = *t.in_syscall.lock();
-    let suspended = *t.suspend_count.lock();
+    let in_syscall = t.in_syscall.get();
+    let suspended = t.suspend_count.lock().count;
     let terminating = t.terminate_request.lock().is_some();
     let apcs = t.apcs.lock().len();
     let impersonating = t.impersonation.lock().is_some();
@@ -1787,7 +1913,10 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         affinity: core::sync::atomic::AtomicU64::new(affinity),
         dispatcher: Dispatcher::new(i32::from(!live)),
         exit_status: IrqMutex::new(a.exited.map(|e| e.0)),
-        suspend_count: IrqMutex::named("thread.suspend_count", a.suspend),
+        suspend_count: IrqMutex::named(
+            "thread.suspend_count",
+            Suspend { count: a.suspend, ..Suspend::default() },
+        ),
         // A handover carries the count, not who asked: a thread suspended
         // across it says so (`dump`).
         suspend_mark: IrqMutex::named("thread.suspend_mark", None),
@@ -1801,14 +1930,16 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         name: IrqMutex::named("thread.name", Vec::new()),
         create_time: a.create_time,
         exit_time: IrqMutex::named("thread.exit_time", a.exited.map_or(0, |e| e.1)),
+        ran: IrqMutex::named("thread.ran", None),
         priority: IrqMutex::new(a.priority),
+        special_apcs: AtomicU32::new(a.apcs.iter().filter(|a| a.special).count() as u32),
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::from_vec(a.apcs)),
         apc_mark: IrqMutex::named("thread.apc_mark", None),
         alertable: core::sync::atomic::AtomicBool::new(false),
         wait_reason: core::sync::atomic::AtomicU8::new(NOT_WAITING),
         owned_mutants: IrqMutex::new(Vec::new()),
         parked: IrqMutex::new(None),
-        in_syscall: IrqMutex::new(None),
+        in_syscall: InSyscall::none(),
         lx_call: IrqMutex::new(None),
         impersonation: IrqMutex::new(None),
         ordinal: a.ordinal,
@@ -1819,6 +1950,9 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(a.ordinal)),
+        makes_code: core::sync::atomic::AtomicBool::new(false),
+        base_as_such: core::sync::atomic::AtomicBool::new(false),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         continues: AtomicU64::new(0),
         continued_at: AtomicU64::new(0),
         same_continues: AtomicU64::new(0),
@@ -1861,18 +1995,83 @@ pub fn note_owner(owner: &ObjectRef, mutant: &ObjectRef) -> Result<(), NtStatus>
     t.owned_mutants.lock().try_push(mutant.clone()).map_err(|_| NtStatus::NO_MEMORY)
 }
 
-/// Records (or clears) the current thread's user registers while it is in
-/// a system call (the dispatcher calls this around every service).
-pub fn set_in_syscall(object: &ObjectRef, regs: Option<(u32, UserRegs)>) {
-    let t = as_thread(object);
+/// The running thread `t` begins system call `number`, made with `regs`
+/// (the dispatcher calls this and `left_syscall` around every service).
+#[inline]
+pub fn entered_syscall(t: &NtThread, number: u32, regs: &UserRegs) {
+    t.in_syscall.enter(number, regs);
+}
+
+/// The running thread `t` has its service behind it.
+#[inline]
+pub fn left_syscall(t: &NtThread) {
     // A system call that ends is progress for the hang watchdog (a thread
     // that calls the kernel in a loop is mostly in kernel code).
-    if regs.is_none()
-        && let Some(id) = *t.sched_id.lock()
-    {
-        crate::flight::progress(id.as_usize());
+    crate::flight::progress(platform::current().as_usize());
+    t.in_syscall.leave();
+}
+
+/// The system call a thread is in and the registers it made it with. The
+/// thread itself writes it, twice a call; a dump, a handover, whoever asks
+/// for its context reads it, seldom. So the writer takes no lock and never
+/// waits, and a reader that meets a write in progress takes the thread as
+/// being in no call: it is at the very start of one, and nothing of it has
+/// happened yet.
+struct InSyscall {
+    /// Odd while `enter` writes.
+    version: AtomicU32,
+    /// The call's number plus one; 0: in none.
+    number: AtomicU64,
+    regs: [AtomicU64; UserRegs::WORDS],
+}
+
+impl InSyscall {
+    const fn none() -> Self {
+        Self {
+            version: AtomicU32::new(0),
+            number: AtomicU64::new(0),
+            regs: [const { AtomicU64::new(0) }; UserRegs::WORDS],
+        }
     }
-    *t.in_syscall.lock() = regs;
+
+    #[inline]
+    fn enter(&self, number: u32, regs: &UserRegs) {
+        // One writer: a load and a store are enough.
+        let version = self.version.load(Ordering::Relaxed);
+        self.version.store(version.wrapping_add(1), Ordering::Relaxed);
+        // The odd version is seen before anything written after it.
+        core::sync::atomic::fence(Ordering::Release);
+        for (word, value) in self.regs.iter().zip(regs.to_words()) {
+            word.store(value, Ordering::Relaxed);
+        }
+        self.number.store(u64::from(number) + 1, Ordering::Relaxed);
+        self.version.store(version.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn leave(&self) {
+        self.number.store(0, Ordering::Release);
+    }
+
+    fn get(&self) -> Option<(u32, UserRegs)> {
+        // A thread that makes calls faster than they can be read is in one
+        // and out of it by turns: a few tries, then "in none", which is as
+        // true.
+        for _ in 0..8 {
+            let version = self.version.load(Ordering::Acquire);
+            let number = self.number.load(Ordering::Acquire).checked_sub(1)?;
+            if version % 2 == 1 {
+                return None;
+            }
+            let words = core::array::from_fn(|i| self.regs[i].load(Ordering::Relaxed));
+            // What was read is no newer than the version read next.
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.version.load(Ordering::Relaxed) == version {
+                return Some((number as u32, UserRegs::from_words(&words)));
+            }
+        }
+        None
+    }
 }
 
 /// A Linux system call a thread is in: its number (the architecture's
@@ -1893,54 +2092,60 @@ pub fn set_in_linux_call(object: &ObjectRef, call: Option<LxCall>) {
     *as_thread(object).lx_call.lock() = call;
 }
 
-/// The user state of a suspended thread: parked on its way to user mode,
-/// its start registers if it was created suspended and has not run yet,
-/// or, while it is inside a system call (blocked in a wait, say), its
-/// registers at the `syscall` with the default floating-point state.
-/// Waits for one of the two, as Windows does (up to 30 s: a thread just
+/// The user state of a thread, of any process, which is stopped for it if
+/// it runs (`stop`): parked on its way to user mode, its start registers if
+/// it has not run yet, or, while it is inside a system call (blocked in a
+/// wait, say), its registers at the `syscall` with the default
+/// floating-point state, or the context set since (`set_parked_state`).
+/// Waits for one of them, as Windows does (up to 30 s: a thread just
 /// created or held back by a loaded host may take long to get there; a
 /// one-second limit failed context_test's GetThreadContext under load
-/// with STATUS_UNSUCCESSFUL).
+/// with STATUS_UNSUCCESSFUL). STATUS_UNSUCCESSFUL for one that has ended.
 pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
     let ObjectBody::Thread(t) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
+    let _stopped = stop(object);
     let give_up = platform::monotonic_ns().saturating_add(30_000_000_000);
-    while platform::monotonic_ns() < give_up {
+    loop {
+        // Looked at first: a thread that is not on a processor now, with
+        // the stop asked for, does not get to its program without parking,
+        // so what the rest finds stays true. One that is may be leaving its
+        // system call this moment, and its registers there with it.
+        let runs = {
+            let sched = *t.sched_id.lock();
+            sched.is_some_and(|id| platform::thread_state(id) == THREAD_STATE_RUNNING)
+        };
         if let Some(p) = t.parked.lock().clone() {
             return Ok(p);
         }
-        // Created suspended and not run yet: its start (as Windows reports
-        // a new thread's context), parked where NtSetContextThread changes
-        // it and the thread's first entry finds it.
-        if !t.entered.load(Ordering::SeqCst) && *t.suspend_count.lock() > 0 {
-            let mut parked = t.parked.lock();
-            let p = parked.get_or_insert_with(|| Parked {
-                regs: t.start,
-                fx: default_fx(t.process.guest),
-                changed: false,
-                compat: false,
-            });
-            return Ok(p.clone());
-        }
-        if *t.suspend_count.lock() == 0 || t.has_exited() {
+        if t.has_exited() {
             break;
         }
-        if let Some((_, mut regs)) = *t.in_syscall.lock() {
+        // Not run yet: its start (as Windows reports a new thread's
+        // context), parked where NtSetContextThread changes it and the
+        // thread's first entry finds it.
+        if !t.entered.load(Ordering::SeqCst) {
+            let mut parked = t.parked.lock();
+            let start = || Parked::new(t.start, default_fx(t.process.guest), false);
+            return Ok(parked.get_or_insert_with(start).clone());
+        }
+        if !runs && let Some((_, mut regs)) = t.in_syscall.get() {
             // In a system call: the 64-bit code that made it, as it will
             // return (the result register 0, as `syscalls::caller_regs`).
             regs.set_syscall_result(0);
-            return Ok(Parked {
-                regs,
-                fx: default_fx(t.process.guest),
-                changed: false,
-                compat: false,
-            });
+            let state = Parked::new(regs, default_fx(t.process.guest), false);
+            return Ok(Parked { early: true, ..state });
         }
-        platform::sleep_ms(1);
+        let now = platform::monotonic_ns();
+        if now >= give_up {
+            break;
+        }
+        t.await_parked(now + 1_000_000);
     }
-    // TODO: the context of a thread that is not suspended (Windows
-    // interrupts it with a kernel APC).
     Err(NtStatus::UNSUCCESSFUL)
 }
+
+/// KTHREAD_STATE's Running (`platform::thread_state`).
+const THREAD_STATE_RUNNING: u32 = 2;
 
 /// ` name "..."` for a named thread (SetThreadDescription), else nothing.
 struct NameField<'a>(&'a [u16]);
@@ -2012,13 +2217,13 @@ pub fn dump() {
     );
     for object in threads.iter() {
         let t = as_thread(object);
-        let in_syscall = *t.in_syscall.lock();
+        let in_syscall = t.in_syscall.get();
         let lx_call = *t.lx_call.lock();
         // One lock at a time (format arguments' guards would live to the
         // end of the statement: sched_id held while taking suspend_count,
         // the inverse of `resume`'s order).
         let sched = *t.sched_id.lock();
-        let suspended = *t.suspend_count.lock();
+        let suspended = t.suspend_count.lock().count;
         {
             // The name's guard ends with the line it prints: what follows
             // copies user memory, which waits for a page that is not
@@ -2349,22 +2554,30 @@ fn default_fx(guest: super::abi::Guest) -> platform::XState {
     }
 }
 
-/// Replaces the parked user state of a suspended thread (applied when it
-/// resumes).
+/// Replaces the user state of a thread: applied when it resumes, or for one
+/// in a system call when that returns. (Who reads the state, changes it and
+/// sets it here keeps the thread still over all of it: `stop`.)
 pub fn set_parked_state(
     object: &ObjectRef,
     regs: UserRegs,
     fx: Option<platform::XState>,
 ) -> Result<(), NtStatus> {
     let ObjectBody::Thread(t) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
-    parked_state(object)?;
+    let _stopped = stop(object);
+    let state = parked_state(object)?;
     let mut parked = t.parked.lock();
-    let p = parked.as_mut().ok_or(NtStatus::UNSUCCESSFUL)?;
+    let p = parked.get_or_insert(state);
     p.regs = regs;
     if let Some(fx) = fx {
         p.fx = fx;
+        p.fx_set = true;
     }
     p.changed = true;
+    drop(parked);
+    // One in a system call looks for it on its way back.
+    if let Some(tid) = *t.sched_id.lock() {
+        platform::ask(tid);
+    }
     Ok(())
 }
 
@@ -2389,7 +2602,9 @@ pub fn exit_current(status: NtStatus) -> ! {
         wait::with_dispatcher_lock(|| {
             let _count = t.suspend_count.lock();
             t.exit_status.lock().get_or_insert(status);
-            t.apcs.lock().clear();
+            let mut apcs = t.apcs.lock();
+            apcs.clear();
+            t.count_special(&apcs);
         });
         // A timer it set with a routine is cancelled, its state kept
         // (SetWaitableTimer).
@@ -2429,11 +2644,12 @@ pub fn exit_current(status: NtStatus) -> ! {
         // A desktop handle it was set to (SetThreadDesktop) may be closed.
         t.process.ui.thread_ended(t.id);
         THREADS.lock().retain(|o| !KArc::ptr_eq(o, &object));
-        // Its CPU time stays with the process (the task manager's).
-        t.process.cpu_ended_ns.fetch_add(t.cpu_time_ns(), core::sync::atomic::Ordering::Relaxed);
-        if let Some(id) = *t.sched_id.lock() {
-            unbind_sched(id, &object);
-        }
+        // Its CPU time stays with it, and with the process, which adds it
+        // to its own when it takes the thread out (`remove_thread`).
+        let ran = t.cpu_times();
+        *t.ran.lock() = Some(ran);
+        // From here the thread is one of the kernel's own (`current`).
+        platform::set_object(None);
         let process = t.process.clone();
         let (teb, teb32) = (t.teb, t.teb32);
         // Ended by another thread (TerminateThread): its stack stays, as
@@ -2492,6 +2708,7 @@ fn release_user_memory(process: &Process, teb: u64, teb32: u64, user_stack: u64)
 pub fn exit_current_on_return(status: NtStatus) {
     if let Some(object) = current() {
         as_thread(&object).terminate_request.lock().get_or_insert(status);
+        platform::ask(platform::current());
     }
 }
 
@@ -2504,6 +2721,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_call_is_read_whole_or_not_at_all() {
+        let call = InSyscall::none();
+        assert!(call.get().is_none());
+        let regs = |n: u64| UserRegs::from_words(&core::array::from_fn(|i| n * 100 + i as u64));
+        call.enter(0, &regs(3));
+        let (number, read) = call.get().expect("in a call");
+        assert_eq!((number, read.to_words()), (0, regs(3).to_words()));
+        call.leave();
+        assert!(call.get().is_none());
+        // Read while it is written: every word is of the call whose number
+        // it comes with. Most calls end at once; each 64th lasts until the
+        // reader has looked twice more, so once from start to end within
+        // it: that look finds it, however the two are scheduled.
+        let (looks, met) = (AtomicU32::new(0), AtomicU32::new(0));
+        let done = core::sync::atomic::AtomicBool::new(false);
+        const LONG: u32 = 1000;
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    let found = call.get();
+                    if let Some((number, read)) = &found {
+                        assert_eq!(read.to_words(), regs(u64::from(*number)).to_words());
+                        met.fetch_add(1, Ordering::Relaxed);
+                    }
+                    looks.fetch_add(1, Ordering::Release);
+                    if found.is_some() {
+                        std::thread::yield_now(); // the writer may wait for the look
+                    }
+                }
+            });
+            for n in 1..=LONG * 64 {
+                call.enter(n, &regs(u64::from(n)));
+                if n % 64 == 0 {
+                    let from = looks.load(Ordering::Acquire);
+                    while looks.load(Ordering::Acquire) < from + 2 && !reader.is_finished() {
+                        std::thread::yield_now();
+                    }
+                }
+                call.leave();
+            }
+            done.store(true, Ordering::Release);
+        });
+        let met = met.into_inner();
+        assert!(met >= LONG, "{met} of {LONG} calls in progress were found");
+    }
+
+    #[test]
     fn base_priority_increments() {
         assert_eq!(base_priority(0), Some(8));
         assert_eq!(base_priority(2), Some(10));
@@ -2512,7 +2776,8 @@ mod tests {
         assert_eq!(base_priority(-15), Some(1));
         assert_eq!(base_priority(3), None);
         for increment in [-15, -2, -1, 0, 1, 2, 15] {
-            assert_eq!(base_priority(increment).map(base_increment), Some(increment));
+            let base = base_priority(increment).unwrap();
+            assert_eq!(base_increment(base, false), increment);
         }
     }
 

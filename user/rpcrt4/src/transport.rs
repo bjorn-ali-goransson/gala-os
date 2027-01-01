@@ -7,7 +7,7 @@
 //!
 //! A server keeps a listening instance at all times: the listener creates
 //! the next instance before it waits on the current one, so a client
-//! never finds the name without one (gala has no WaitNamedPipe).
+//! never finds the name without one, nor has to wait for one.
 
 use alloc::vec::Vec;
 

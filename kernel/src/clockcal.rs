@@ -130,6 +130,21 @@ pub fn choose(measured: u64, cpuid: Option<u64>) -> (u64, bool) {
     }
 }
 
+/// A confirming sample's bracket may be this wide (1/200 of its TSC
+/// interval, 0.5%): it is short, and asked only whether a rate is within
+/// [`CPUID_AGREE_PPM`].
+pub const CONFIRM_BRACKET_LIMIT: u64 = 200;
+
+/// Whether the sample `s` agrees with a TSC and a LAPIC timer rate that
+/// CPUID states: then both can be used without being measured.
+pub fn confirms(s: &Sample, reference_hz: u64, tsc_hz: u64, timer_hz: u64) -> bool {
+    s.tsc > 0
+        && s.reference > 0
+        && s.bracket.saturating_mul(CONFIRM_BRACKET_LIMIT) <= s.tsc
+        && near(rate(s.tsc, s.reference, reference_hz), tsc_hz, CPUID_AGREE_PPM)
+        && near(rate(s.timer, s.reference, reference_hz), timer_hz, CPUID_AGREE_PPM)
+}
+
 /// When an RTC second began, as seen by polling: after the TSC read
 /// before the last poll that still showed the old second, before the TSC
 /// read after the first poll that showed the new one.
@@ -272,6 +287,21 @@ mod tests {
         odd.timer *= 2;
         let e = estimate(&[odd, sample(0, 10), sample(0, 10), sample(0, 10)], REF_HZ).unwrap();
         assert_eq!((e.used, e.outliers), (3, 1));
+    }
+
+    #[test]
+    fn a_short_sample_confirms_what_cpuid_states() {
+        let confirms = |s: Sample| confirms(&s, REF_HZ, TSC_HZ, TIMER_HZ);
+        assert!(confirms(sample(0, 1000)));
+        assert!(confirms(sample(-9_000, 100_000)));
+        // The TSC does not run at what was said, or the timer alone.
+        assert!(!confirms(sample(11_000, 1000)));
+        let mut s = sample(0, 1000);
+        s.timer *= 2;
+        assert!(!confirms(s));
+        // The processor paused while it read the clocks; nothing measured.
+        assert!(!confirms(sample(0, TSC_HZ / 100 / 199)));
+        assert!(!confirms(Sample::default()));
     }
 
     #[test]

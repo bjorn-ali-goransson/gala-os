@@ -2,7 +2,7 @@
 //! kernel's token services (docs/SECURITY.md, phase S1), as advapi32 is on
 //! Windows: NtOpenProcessToken, NtOpenThreadToken,
 //! NtQueryInformationToken, NtAdjustPrivilegesToken, NtDuplicateToken,
-//! NtFilterToken, NtPrivilegeCheck and NtSetInformationThread
+//! NtFilterToken, NtPrivilegeCheck, NtAccessCheck and NtSetInformationThread
 //! (ThreadImpersonationToken).
 
 use core::ffi::c_void;
@@ -51,6 +51,17 @@ unsafe extern "system" {
         new: *mut usize,
     ) -> u32;
     fn NtPrivilegeCheck(token: usize, set: *mut u8, result: *mut u8) -> u32;
+    fn NtImpersonateAnonymousToken(thread: usize) -> u32;
+    fn NtAccessCheck(
+        descriptor: *const u8,
+        token: usize,
+        access: u32,
+        mapping: *const u32,
+        set: *mut u8,
+        length: *mut u32,
+        granted: *mut u32,
+        status: *mut u32,
+    ) -> u32;
     fn NtSetInformationThread(thread: usize, class: u32, buf: *const u8, len: u32) -> u32;
     fn NtClose(h: usize) -> u32;
     fn RtlNtStatusToDosError(status: u32) -> u32;
@@ -76,8 +87,6 @@ const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_IMPERSONATION: u32 = 2;
 const THREAD_IMPERSONATION_TOKEN: u32 = 5;
 
-const TOKEN_USER: u32 = 1;
-const TOKEN_GROUPS: u32 = 2;
 const TOKEN_TYPE: u32 = 8;
 const TOKEN_RESTRICTED_SIDS: u32 = 11;
 
@@ -85,10 +94,6 @@ const STATUS_NOT_ALL_ASSIGNED: u32 = 0x0000_0106;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_NO_IMPERSONATION_TOKEN: u32 = 1309;
-
-const SE_GROUP_ENABLED: u32 = 0x4;
-const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
 
 /// OBJECT_ATTRIBUTES.
 #[repr(C)]
@@ -253,6 +258,13 @@ pub extern "system" fn SetThreadToken(thread: *mut usize, token: usize) -> i32 {
     set_thread_token(thread, token)
 }
 
+/// ImpersonateAnonymousToken(ThreadHandle): the thread acts for nobody.
+#[unsafe(no_mangle)]
+pub extern "system" fn ImpersonateAnonymousToken(thread: usize) -> i32 {
+    // SAFETY: a plain call.
+    result(unsafe { NtImpersonateAnonymousToken(thread) })
+}
+
 /// RevertToSelf: the calling thread stops impersonating.
 #[unsafe(no_mangle)]
 pub extern "system" fn RevertToSelf() -> i32 {
@@ -410,97 +422,12 @@ pub extern "system" fn IsTokenRestricted(token: usize) -> i32 {
     }
 }
 
-/// Whether `sid` is in the TOKEN_GROUPS at `p`, with attributes passing
-/// `ok`.
-fn in_groups(p: *const u8, sid: *const u8, ok: impl Fn(u32) -> bool) -> bool {
-    // SAFETY: a TOKEN_GROUPS from the kernel: count, then SID_AND_ATTRIBUTES.
-    unsafe {
-        let count = p.cast::<u32>().read() as usize;
-        (0..count).any(|i| {
-            let e = group(p, i);
-            ok(e.attributes) && super::EqualSid(e.sid, sid) != 0
-        })
-    }
-}
-
-/// CheckTokenMembership(TokenHandle, SidToCheck, *IsMember): whether the
-/// SID is the user or an enabled group (not deny-only) of an impersonation
-/// token, and among the restricting SIDs of a restricted one. A null
-/// token is the caller's: its thread token or else a copy of its process
-/// token.
+/// CheckTokenMembership(TokenHandle, SidToCheck, *IsMember): kernel32's
+/// CheckTokenMembershipEx without flags.
 #[unsafe(no_mangle)]
 pub extern "system" fn CheckTokenMembership(token: usize, sid: *const u8, member: *mut i32) -> i32 {
-    if sid.is_null() || member.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, 0);
-    }
-    let mut own = 0;
-    let token = if token != 0 {
-        let mut kind = 0u32;
-        let mut n = 0;
-        // SAFETY: our 4-byte output.
-        let status = unsafe {
-            NtQueryInformationToken(token, TOKEN_TYPE, (&raw mut kind).cast(), 4, &mut n)
-        };
-        if status != 0 {
-            return result(status);
-        }
-        if kind != TOKEN_IMPERSONATION {
-            return fail(ERROR_NO_IMPERSONATION_TOKEN, 0);
-        }
-        token
-    } else {
-        // SAFETY: our output.
-        if unsafe { NtOpenThreadToken(CURRENT_THREAD, TOKEN_QUERY, 1, &mut own) } != 0 {
-            let mut process = 0;
-            if OpenProcessToken(CURRENT_PROCESS, TOKEN_DUPLICATE, &mut process) == 0 {
-                return 0;
-            }
-            let r = DuplicateToken(process, 1, &mut own);
-            // SAFETY: ours.
-            unsafe { NtClose(process) };
-            if r == 0 {
-                return 0;
-            }
-        }
-        own
-    };
-    let parts = (
-        query_alloc(token, TOKEN_USER),
-        query_alloc(token, TOKEN_GROUPS),
-        query_alloc(token, TOKEN_RESTRICTED_SIDS),
-    );
-    let r = match parts {
-        (Ok(user), Ok(groups), Ok(restricted)) => {
-            let usable = |a: u32| a & SE_GROUP_USE_FOR_DENY_ONLY == 0;
-            let enabled = |a: u32| a & SE_GROUP_ENABLED != 0 && a & SE_GROUP_USE_FOR_DENY_ONLY == 0;
-            // SAFETY: TOKEN_USER: a SID_AND_ATTRIBUTES.
-            let SidAndAttributes { sid: user_sid, attributes: user_attrs } =
-                unsafe { user.cast::<SidAndAttributes>().read_unaligned() };
-            let mut yes = (usable(user_attrs) && super::EqualSid(user_sid, sid) != 0)
-                || in_groups(groups, sid, enabled);
-            // SAFETY: TOKEN_GROUPS' count.
-            if yes && unsafe { restricted.cast::<u32>().read() } != 0 {
-                yes = in_groups(restricted, sid, |_| true);
-            }
-            // SAFETY: the caller's output.
-            unsafe { *member = i32::from(yes) };
-            1
-        }
-        _ => {
-            let status =
-                [&parts.0, &parts.1, &parts.2].iter().find_map(|p| p.err()).unwrap_or(0xc000_0017);
-            result(status)
-        }
-    };
-    for p in [parts.0, parts.1, parts.2].into_iter().flatten() {
-        // SAFETY: from query_alloc.
-        unsafe { LocalFree(p.cast()) };
-    }
-    if own != 0 {
-        // SAFETY: ours.
-        unsafe { NtClose(own) };
-    }
-    r
+    // SAFETY: the caller's SID and output.
+    unsafe { super::CheckTokenMembershipEx(token, sid, 0, member) }
 }
 
 /// SaferComputeTokenFromLevel's copy of a token (the caller's process
@@ -778,6 +705,87 @@ pub extern "system" fn CreateProcessAsUserW(
     )
 }
 
+/// Whether the process's token holds `privilege` (enabled or not).
+fn holds_privilege(privilege: u32) -> bool {
+    const TOKEN_PRIVILEGES: u32 = 3;
+    /// PrivilegeCount, then LUID_AND_ATTRIBUTES of 12 bytes each.
+    const ENTRY: usize = 12;
+    let mut token = 0;
+    if OpenProcessToken(usize::MAX, TOKEN_QUERY, &mut token) == 0 {
+        return false;
+    }
+    let mut held = [0u8; 4 + 64 * ENTRY];
+    let mut n = 0;
+    // SAFETY: our buffer; the token just opened, closed after.
+    let status = unsafe {
+        let status = NtQueryInformationToken(
+            token,
+            TOKEN_PRIVILEGES,
+            held.as_mut_ptr().cast(),
+            held.len() as u32,
+            &mut n,
+        );
+        NtClose(token);
+        status
+    };
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    status == 0
+        && held[4..]
+            .chunks_exact(ENTRY)
+            .take(word(&held) as usize)
+            .any(|e| word(e) == privilege && word(&e[4..]) == 0)
+}
+
+/// CreateProcessWithTokenW(token, flags, ...): a process under another
+/// user's token, for a caller that holds SeImpersonatePrivilege
+/// (ERROR_PRIVILEGE_NOT_HELD without it). Windows' Secondary Logon service
+/// starts it for the caller; here the caller does itself, as with
+/// CreateProcessAsUserW, which asks for SeAssignPrimaryTokenPrivilege: a
+/// caller that may impersonate but not that fails there. The token's profile
+/// is not loaded (LOGON_WITH_PROFILE: recorded).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn CreateProcessWithTokenW(
+    token: usize,
+    logon_flags: u32,
+    application: *const u16,
+    command_line: *mut u16,
+    flags: u32,
+    environment: *mut c_void,
+    directory: *const u16,
+    startup: *const u8,
+    info: *mut usize,
+) -> i32 {
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    const ERROR_LOGON_FAILURE: u32 = 1326;
+    const SE_IMPERSONATE_PRIVILEGE: u32 = 29;
+    if token == 0 {
+        return fail(ERROR_LOGON_FAILURE, 0);
+    }
+    if !holds_privilege(SE_IMPERSONATE_PRIVILEGE) {
+        return fail(ERROR_PRIVILEGE_NOT_HELD, 0);
+    }
+    if logon_flags != 0 {
+        super::missing_detail(
+            b"advapi32.dll!CreateProcessWithTokenW(logon flags)",
+            u64::from(logon_flags),
+        );
+    }
+    CreateProcessAsUserW(
+        token,
+        application,
+        command_line,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        0,
+        flags,
+        environment,
+        directory,
+        startup,
+        info,
+    )
+}
+
 /// CreateProcessAsUserA: kernel32's (see CreateProcessAsUserW), looked up
 /// process creation service), looked up at run time: an import of the
 /// same name would bind to this function itself.
@@ -888,4 +896,33 @@ pub extern "system" fn AllocateLocallyUniqueId(luid: *mut u64) -> i32 {
 pub extern "system" fn LsaNtStatusToWinError(status: u32) -> u32 {
     // SAFETY: a plain call.
     unsafe { RtlNtStatusToDosError(status) }
+}
+
+/// AccessCheck(pSecurityDescriptor, ClientToken, DesiredAccess,
+/// GenericMapping, *PrivilegeSet, *PrivilegeSetLength, *GrantedAccess,
+/// *AccessStatus): TRUE when the question was answered; *AccessStatus is
+/// the answer, with the reason of a refusal as the last error.
+#[unsafe(no_mangle)]
+pub extern "system" fn AccessCheck(
+    descriptor: *const u8,
+    token: usize,
+    access: u32,
+    mapping: *const u32,
+    set: *mut u8,
+    length: *mut u32,
+    granted: *mut u32,
+    allowed: *mut i32,
+) -> i32 {
+    let mut answer = 0u32;
+    // SAFETY: the caller's buffers, which the kernel checks; our answer.
+    let status = unsafe {
+        NtAccessCheck(descriptor, token, access, mapping, set, length, granted, &mut answer)
+    };
+    if status != 0 {
+        return result(status);
+    }
+    let yes = result(answer);
+    // SAFETY: the caller's output.
+    unsafe { *allowed = yes };
+    1
 }

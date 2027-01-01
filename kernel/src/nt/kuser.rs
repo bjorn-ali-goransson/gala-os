@@ -128,6 +128,22 @@ pub fn catch_up() {
     }
 }
 
+/// Shows at least the interrupt time `ns` (a monotonic time that has
+/// come) on the page. A wait until a time of its own, not a tick's, may
+/// end between two ticks: the program then reads the clock of the tick
+/// before, and finds its wait ended early (gpu_test).
+pub fn reach(ns: u64) {
+    // Not while recording or replaying, as in `catch_up`.
+    if crate::replay::on() {
+        return;
+    }
+    if let Some(page) = PAGE.lock().as_ref()
+        && platform::monotonic_ns() >= ns
+    {
+        update_page(page, platform::ticks());
+    }
+}
+
 /// Runs `change` (a clock-control request) and shows its effect on the
 /// page at once, under the page's lock.
 pub fn refresh_after<R>(change: impl FnOnce() -> R) -> R {

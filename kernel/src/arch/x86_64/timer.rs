@@ -28,6 +28,7 @@ pub fn calibrate(info: &BootInfo, stall: bool, carried: Option<(u64, u64)>) -> C
         pm_timer: info.clock_tables.pm_timer.map(|t| (t.port, t.bits32)),
         stall,
         carried,
+        again: false,
     };
     match apic::init_bsp(inputs) {
         Ok(c) => Calibration(c),
@@ -91,9 +92,10 @@ impl Calibration {
         self.0.tsc_hz = counter_hz;
     }
 
-    /// Whether enough good samples agreed (else the best one was used).
+    /// Whether enough good samples agreed, or one with what CPUID states
+    /// (else the best one was used).
     pub fn reliable(&self) -> bool {
-        self.0.report.estimate.is_some()
+        self.0.report.estimate.is_some() || self.0.report.confirmed
     }
 
     /// What it was measured against.
@@ -116,7 +118,7 @@ impl Calibration {
         let (c, r) = (&self.0, &self.0.report);
         let source = if r.cpuid_used { "CPUID" } else { r.reference.name() };
         let stall = if r.stalls > 0 { " (calstall: stalls injected)" } else { "" };
-        if r.estimate.is_some() || r.reference == refclock::Kind::Carried {
+        if self.reliable() || r.reference == refclock::Kind::Carried {
             crate::info!(
                 "tsc: {} from {source} ({} kHz; measured {}), {}; APIC timer {} kHz{stall}",
                 Mhz(c.tsc_hz),
@@ -159,16 +161,17 @@ impl Calibration {
             crate::events::Category::Clock,
             "clock_cal",
             format_args!(
-                r#""source":{},"ref_hz":{},"tsc_hz":{},"measured_tsc_hz":{},"timer_hz":{},"samples":{},"used":{used},"paused":{wide},"outliers":{outliers},"spread_ppm":{spread},"cpuid_hz":{},"cpuid_used":{},"reliable":{}"#,
+                r#""source":{},"ref_hz":{},"tsc_hz":{},"measured_tsc_hz":{},"timer_hz":{},"samples":{},"used":{used},"paused":{wide},"outliers":{outliers},"spread_ppm":{spread},"cpuid_hz":{},"cpuid_used":{},"confirmed":{},"reliable":{}"#,
                 crate::events::Str(r.reference.name()),
                 r.reference_hz,
                 c.tsc_hz,
                 r.measured_tsc_hz,
                 c.timer_hz,
                 r.samples,
-                r.cpuid.map_or(0, |x| x.0),
+                r.cpuid.map_or(0, |x| x.tsc_hz),
                 r.cpuid_used,
-                r.estimate.is_some()
+                r.confirmed,
+                self.reliable()
             ),
         );
     }
@@ -192,15 +195,17 @@ impl fmt::Display for How<'_> {
                     e.used, r.samples, e.wide, e.outliers
                 )
             }
+            None if r.confirmed => write!(f, "one short sample, which agrees with CPUID"),
             None => {
                 write!(f, "UNRELIABLE: too few good samples of {}, the best one used", r.samples)
             }
         }?;
         match r.cpuid {
-            Some((hz, leaf)) => write!(
+            Some(stated) => write!(
                 f,
-                "; {leaf} says {} ({})",
-                Mhz(hz),
+                "; {} says {} ({})",
+                stated.leaf,
+                Mhz(stated.tsc_hz),
                 if r.cpuid_used { "used" } else { "disagrees, not used" }
             ),
             None => write!(f, "; CPUID: no TSC rate"),

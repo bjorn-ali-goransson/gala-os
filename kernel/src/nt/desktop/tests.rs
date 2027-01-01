@@ -1631,6 +1631,24 @@ fn a_handover_refuses_while_remote_assistance_is_active() {
     assert!(one.carry().unwrap().is_some());
 }
 
+/// A window's composition layers (DirectComposition: Chromium's GPU
+/// process) are not carried: the handover refuses while one is there,
+/// and goes ahead once it has gone.
+#[test]
+fn a_handover_refuses_a_windows_composition_layers() {
+    use crate::nt::winstate::layers::{Level, Part};
+    let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    let px = [0xffu8; 4 * 4];
+    let part = Part { w: 2, h: 2, r: Rect { x: 0, y: 0, w: 2, h: 2 }, bytes: &px, stride: 8 };
+    one.d.lock().s.compose(0x10010, 9, Level::Above, &part).unwrap();
+    let why = carry_refusal(&one.d.lock());
+    assert!(why.is_some_and(|w| w.starts_with("a program's composition layers")), "{why:?}");
+    assert_eq!(one.carry().err(), why);
+    one.d.lock().s.drop_layers(|_, _, _| true);
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert!(one.carry().unwrap().is_some());
+}
+
 /// A bare desktop (nothing can show it: the server profile, no screen and
 /// no `presenter=`) is the window state alone:
 /// windows are made, shown, placed, retitled and painted, the clock runs,

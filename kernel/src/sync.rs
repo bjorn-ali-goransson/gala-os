@@ -81,17 +81,28 @@ impl<T> IrqMutex<T> {
         // Debug builds: an order that contradicts one seen before panics
         // here, before the deadlock it could cause.
         let class = lockdep::acquire(self.class_name(), true);
-        let guard = loop {
-            if let Some(guard) = self.inner.try_lock() {
-                break guard;
-            }
+        let (guard, waited) = match self.inner.try_lock() {
+            Some(guard) => (guard, 0),
+            None => self.wait_for(),
+        };
+        self.note_taken();
+        IrqGuard { guard: Some(guard), restore, class, waited, lock: self }
+    }
+
+    /// Spins until the lock is free: its guard, and how long that took
+    /// (`contention`; at least 1, 0 being a lock nobody held).
+    #[cold]
+    fn wait_for(&self) -> (spin::MutexGuard<'_, T>, u64) {
+        let from = contention::now();
+        loop {
             // The holder may be waiting for this CPU (interrupts off) to
             // flush its TLB.
             cpu::lock_contended();
             core::hint::spin_loop();
-        };
-        self.note_taken();
-        IrqGuard { guard: Some(guard), restore, class, owner: &self.owner }
+            if let Some(guard) = self.inner.try_lock() {
+                return (guard, contention::now().wrapping_sub(from).max(1));
+            }
+        }
     }
 }
 
@@ -108,7 +119,8 @@ impl<T> IrqMutex<T> {
                     guard: Some(guard),
                     restore,
                     class: lockdep::acquire(self.class_name(), false),
-                    owner: &self.owner,
+                    waited: 0,
+                    lock: self,
                 })
             }
             None => {
@@ -133,7 +145,7 @@ impl<T> IrqMutex<T> {
         match self.inner.try_lock() {
             Some(guard) => {
                 self.note_taken();
-                Some(IrqGuard { guard: Some(guard), restore, class: 0, owner: &self.owner })
+                Some(IrqGuard { guard: Some(guard), restore, class: 0, waited: 0, lock: self })
             }
             None => {
                 if restore {
@@ -150,8 +162,11 @@ pub struct IrqGuard<'a, T> {
     restore: bool,
     /// The lock's class while lockdep tracks it (0: untracked).
     class: u16,
-    /// The lock's holder field, cleared before the lock is released.
-    owner: &'a AtomicU32,
+    /// How long it was waited for (0: it was free), counted once the lock
+    /// is released: counting it before would keep the others waiting.
+    waited: u64,
+    /// The lock, whose holder field is cleared before it is released.
+    lock: &'a IrqMutex<T>,
 }
 
 /// The CPU a holder is recorded as. Host builds and gala-um hold locks on
@@ -185,10 +200,13 @@ impl<T> Drop for IrqGuard<'_, T> {
     fn drop(&mut self) {
         // Forget the holder before releasing, so the next CPU to take the
         // lock never reads the last one as its holder.
-        self.owner.store(0, Ordering::Relaxed);
+        self.lock.owner.store(0, Ordering::Relaxed);
         // Release the lock before re-enabling interrupts.
         self.guard = None;
         lockdep::release(self.class);
+        if self.waited != 0 {
+            contention::add(self.lock.class_name(), self.waited);
+        }
         if self.restore {
             // Only the outermost lock turns interrupts back on; released
             // before an inner one, it would leave that one held with
@@ -247,6 +265,197 @@ mod host_cpu {
         // The browser: the holder is another Worker, running.
         #[cfg(feature = "web")]
         core::hint::spin_loop();
+    }
+}
+
+/// Locks waited for, by class (`IrqMutex::named`, else the type a lock
+/// protects). Always counted: a lock that is free when it is wanted, which
+/// is nearly every one, passes nothing of this. A lock many processors
+/// want shows here with the time they stood at it, interrupts off
+/// (`stats: locks waited for: ...` at the end of a run); what its holders
+/// did meanwhile is the sampling profiler's to say.
+pub mod contention {
+    use core::fmt;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// Classes kept, the first ones waited for; the rest count in `OTHERS`.
+    const CLASSES: usize = 96;
+    /// Classes the end-of-run line names.
+    const SHOWN: usize = 8;
+
+    struct Class {
+        /// The name's address, which is what tells classes apart (0: free).
+        key: AtomicUsize,
+        name: spin::Once<&'static str>,
+        waits: AtomicU64,
+        time: AtomicU64,
+        longest: AtomicU64,
+    }
+
+    impl Class {
+        const fn new() -> Self {
+            Class {
+                key: AtomicUsize::new(0),
+                name: spin::Once::new(),
+                waits: AtomicU64::new(0),
+                time: AtomicU64::new(0),
+                longest: AtomicU64::new(0),
+            }
+        }
+
+        fn add(&self, time: u64) {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            self.time.fetch_add(time, Ordering::Relaxed);
+            self.longest.fetch_max(time, Ordering::Relaxed);
+        }
+    }
+
+    static TABLE: [Class; CLASSES] = [const { Class::new() }; CLASSES];
+    static OTHERS: Class = Class::new();
+
+    /// The counter waits are timed with: cycles, as a clock read (whose
+    /// division costs more than most waits) would lengthen what it times.
+    #[cfg(all(metal, not(test)))]
+    pub(super) fn now() -> u64 {
+        crate::arch::cpu::cycles()
+    }
+    /// Host builds: waits are counted, not timed.
+    #[cfg(not(all(metal, not(test))))]
+    pub(super) fn now() -> u64 {
+        0
+    }
+
+    #[cfg(all(metal, not(test)))]
+    fn to_ns(time: u64) -> u64 {
+        crate::time::cycles_to_ns(time)
+    }
+    #[cfg(not(all(metal, not(test))))]
+    fn to_ns(time: u64) -> u64 {
+        time
+    }
+
+    /// Counts one wait of `time` for a lock of class `name`.
+    pub(super) fn add(name: &'static str, time: u64) {
+        class(name).add(time);
+    }
+
+    fn class(name: &'static str) -> &'static Class {
+        let key = name.as_ptr() as usize;
+        let start = ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize;
+        for k in 0..CLASSES {
+            let c = &TABLE[(start + k) % CLASSES];
+            let found = match c.key.load(Ordering::Acquire) {
+                0 => c.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire),
+                k => Err(k),
+            };
+            match found {
+                // This CPU alone claimed the slot, so nobody else is in
+                // the `call_once` it would then wait for.
+                Ok(_) => {
+                    c.name.call_once(|| name);
+                    return c;
+                }
+                Err(k) if k == key => return c,
+                Err(_) => {}
+            }
+        }
+        &OTHERS
+    }
+
+    /// The classes waited for longest (`info!("stats: locks waited for:
+    /// {}", Summary)`).
+    pub struct Summary;
+
+    impl fmt::Display for Summary {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            // (name, waits, time, longest); one type's name may have
+            // several addresses, a class each.
+            let mut rows = [("", 0u64, 0u64, 0u64); CLASSES];
+            let mut n = 0;
+            let (mut waits, mut time) = (0, 0);
+            for c in TABLE.iter().chain([&OTHERS]) {
+                let (w, t) = (c.waits.load(Ordering::Relaxed), c.time.load(Ordering::Relaxed));
+                (waits, time) = (waits + w, time + t);
+                let Some(&name) = c.name.get().filter(|_| w != 0) else { continue };
+                let longest = c.longest.load(Ordering::Relaxed);
+                match rows[..n].iter_mut().find(|r| r.0 == name) {
+                    Some(r) => (r.1, r.2, r.3) = (r.1 + w, r.2 + t, r.3.max(longest)),
+                    None => {
+                        rows[n] = (name, w, t, longest);
+                        n += 1;
+                    }
+                }
+            }
+            write!(f, "{waits} waits, {} us", to_ns(time) / 1000)?;
+            rows[..n].sort_unstable_by_key(|r| core::cmp::Reverse(r.2));
+            for (i, (name, w, t, longest)) in rows[..n].iter().take(SHOWN).enumerate() {
+                f.write_str(if i == 0 { ": " } else { "; " })?;
+                write_short(f, name)?;
+                write!(
+                    f,
+                    " {w} in {} us (longest {} us)",
+                    to_ns(*t) / 1000,
+                    to_ns(*longest) / 1000
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A type's name without its modules: `Option<Scheduler>` of
+    /// `core::option::Option<kernel::sched::Scheduler>`.
+    fn write_short(f: &mut dyn fmt::Write, name: &str) -> fmt::Result {
+        let mut rest = name;
+        while !rest.is_empty() {
+            let word = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
+            let (word, after) = rest.split_at(word);
+            if let Some(after) = after.strip_prefix("::") {
+                rest = after;
+                continue;
+            }
+            f.write_str(word)?;
+            let mut after = after.chars();
+            if let Some(c) = after.next() {
+                f.write_char(c)?;
+            }
+            rest = after.as_str();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn short(name: &str) -> String {
+            let mut out = String::new();
+            write_short(&mut out, name).unwrap();
+            out
+        }
+
+        #[test]
+        fn a_class_is_named_without_its_modules() {
+            assert_eq!(
+                short("core::option::Option<kernel::sched::Scheduler>"),
+                "Option<Scheduler>"
+            );
+            assert_eq!(short("(alloc::vec::Vec<u8>, usize)"), "(Vec<u8>, usize)");
+            assert_eq!(short("callcosts.unit"), "callcosts.unit");
+            assert_eq!(short(""), "");
+        }
+
+        #[test]
+        fn waits_are_counted_by_class() {
+            static NAMES: [&str; 2] = ["contention.first", "contention.second"];
+            add(NAMES[0], 5);
+            add(NAMES[1], 7);
+            add(NAMES[0], 1);
+            let (a, b) = (class(NAMES[0]), class(NAMES[1]));
+            assert_eq!(a.waits.load(Ordering::Relaxed), 2);
+            assert_eq!((a.time.load(Ordering::Relaxed), a.longest.load(Ordering::Relaxed)), (6, 5));
+            assert_eq!(b.waits.load(Ordering::Relaxed), 1);
+            assert!(Summary.to_string().contains("contention.second 1 in"));
+        }
     }
 }
 

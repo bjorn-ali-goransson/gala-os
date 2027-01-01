@@ -662,10 +662,11 @@ fn undo(done: &[Done]) {
 /// Writes `bytes` over code at `va` (copy-on-write: the image's shared
 /// pages are left as they are).
 fn write_code(process: &Process, va: u64, bytes: &[u8]) -> Result<(), &'static str> {
-    let (old, _, _) = vm::protect(process, va, bytes.len() as u64, vad::PAGE_EXECUTE_READWRITE)
-        .map_err(|_| "its page cannot be made writable")?;
+    let (old, _, _) =
+        vm::protect(process, va, bytes.len() as u64, vad::PAGE_EXECUTE_READWRITE, true)
+            .map_err(|_| "its page cannot be made writable")?;
     let written = process.write(va, bytes).map_err(|_| "the write faulted");
-    let _ = vm::protect(process, va, bytes.len() as u64, old);
+    let _ = vm::protect(process, va, bytes.len() as u64, old, true);
     written
 }
 
@@ -1432,7 +1433,7 @@ fn map_blob(image: &ImagePlan, t: &Target) -> Result<u64, &'static str> {
         .and_then(|()| {
             let code = u64::from(image.data_off).min(size);
             if code > 0 {
-                vm::protect(p, at, code, vad::PAGE_EXECUTE_READ)
+                vm::protect(p, at, code, vad::PAGE_EXECUTE_READ, true)
                     .map(drop)
                     .map_err(|_| "its code could not be made executable")
             } else {

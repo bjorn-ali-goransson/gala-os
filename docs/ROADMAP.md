@@ -216,7 +216,7 @@ has a section under "Open items".
 | Virtual memory: VAD, demand-zero paging, allocate/free/protect/query, guard pages and stack growth, copy-on-write | `vm_test`, `guard_test`, `cow_test`, `vmcycle_test`, `commit_test` |
 | Objects, handles, names, symbolic links; pool and handle quotas | `object_test`, `symlink_test`, `quota_test` |
 | Waits, events, mutants, semaphores, keyed events, timers | `wait_test`, `sync_test`, `keyed_event_test`, `timer_test`, `smpsem_test`, `smprace_test` |
-| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test` (a thread that ends itself takes the stack it was created with, as on Windows), `threadinfo_test`, `context_test`, `kuser_test`, `peb_test`, `startup_test` |
+| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test` (a thread that ends itself takes the stack it was created with, as on Windows), `threadinfo_test`, `context_test`, `otherthread_test` (those of another process, also of a 32-bit one), `kuser_test`, `peb_test`, `startup_test` |
 | Sections, image sections, memory-mapped files | `section_test`, `image_test`, `filemap_test` |
 | Files, directories, async I/O, APCs, IOCP, file locks, change notification, reparse points and NT symbolic links | `file_test`, `dir_test`, `async_test`, `apc_test`, `ioapc_test`, `iocp_test`, `lock_test`, `dirchange_test`, `reparse_test` |
 | User-mode exceptions, SEH and unwinding, C++ exceptions, x87/SSE | `exception_test`, `seh_test`, `cxx_eh_test`, `cxx_throw`, `fpu_test`, `safepoint_test`; watchpoints in the debug registers, a program's own and the kernel's (`watch=`) `watch_test` |
@@ -1001,7 +1001,14 @@ them from, GDI's two fakes among them (`gdi32_test`'s
    embedded beside Selawik would make them scalable faces like the rest,
    and is what a program laying out a monospaced run at a size between
    the baked ones wants.
-3. Later: resizing windows by the frame, keyboard focus per window
+3. Text in more scripts. DirectWrite has fonts for Latin, Greek,
+   Cyrillic, Arabic, Hebrew and Thai (ARCHITECTURE "DirectWrite"); there
+   is none for Chinese, Japanese, Korean or emoji (tens of megabytes in
+   Noto's files: a download on demand, like Windows' optional fonts,
+   rather than a part of every image). gdi32 and the kernel's captions
+   draw Latin alone, and a DirectWrite text layout does not join Arabic
+   letters or set right to left (Chromium shapes for itself).
+4. Later: resizing windows by the frame, keyboard focus per window
    (SH's step 1 needs it); the shell itself leaves the kernel in item SH.
 
 **Design**: ARCHITECTURE "Windows on the screen".
@@ -1015,7 +1022,18 @@ apps that are not installed yet: a click installs them through
 installed program. The first: Microsoft Office (`Microsoft.Office`, the
 Office Deployment Tool: item OF), FileZilla (`TimKosse.FileZilla.Client`),
 .NET (`Microsoft.DotNet.SDK.9`), Python (`Python.Python.3.13`), Chromium
-(`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`).
+(`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`). Chromium's
+tile installs it from the internet on galavm and starts it (a click, 135 MB
+at the line's speed, 9 s of installing). Its graphics process then starts
+six times in 0.4 s, once for each way Chromium knows to draw (Direct3D 11,
+its software device, none), before it draws without a GPU: gala lists no
+display adapter and its software Direct3D 11 is feature level 9_1
+(ARCHITECTURE "DirectComposition"), and ANGLE, inside chrome.dll, starts on
+neither ("Initialization of all (1) EGL display types failed"). Open: a
+Direct3D 11 device ANGLE takes, or its Vulkan backend on lavapipe. To see
+the graphics process's own log, which its sandbox keeps from a console:
+`--enable-logging --log-file=C:\tmp\gpu.log --no-sandbox` and `dump=` of
+the file, in a run that ends by itself (`--headless --dump-dom`).
 
 **Done**: steps 1 and 2, and the Command Prompt's prompt. The start menu lists gala's Command Prompt
 (System32's cmd.exe, else C:\gala's) and the catalog: each entry a name,
@@ -1347,6 +1365,11 @@ patterns and read their state, so one test runs on Windows and on gala
    LegacyIAccessible, RangeValue and Text patterns; HWND_BROADCAST,
    SMTO_ERRORONEXIT, IsHungAppWindow, owned windows destroyed and
    hidden with their owner, minimized windows moved to -32000,-32000.
+6. The client area of another program's window (GetClientRect,
+   ClientToScreen, ScreenToClient, MapWindowPoints, which fail with a
+   ledger row): the window record's 4 reserved bytes have room for the
+   frame's insets, the sides' and the top's as two 16-bit numbers.
+   Chromium's graphics process asks for it once it draws with a GPU.
 
 **Design**: ARCHITECTURE "UI Automation", "Plan: windows across
 processes"; WORKFLOW "FlaUI".
@@ -1598,7 +1621,9 @@ already have (mstsc, the Windows App, FreeRDP).
   Open/CloseWindowStation, SetProcessWindowStation, EnumWindowStationsW,
   GetThreadDesktop, SetThreadDesktop, OpenDesktop, OpenInputDesktop,
   CloseDesktop, EnumDesktopsW, GetUserObjectInformationW/A over gala
-  calls (`winsta_test`, `winsta_service`).
+  calls (`winsta_test`, `winsta_service`); CreateWindowStation and
+  CreateDesktop with descriptors, access checks and windows of the
+  desktop's own (`altdesk_test`, also through WOW64).
 - B3a, presenters (`desktop/present.rs`, GalaSession): every session's
   desktop keeps its windows and their pixels whether or not anything
   shows it (a session-2 window kept while not shown, `presenter_test`);
@@ -1689,11 +1714,8 @@ already have (mstsc, the Windows App, FreeRDP).
    a switch without a screen (`presenter=test`), held keys released with
    WM_KEYUP. The presenter seam is also where the compositor later
    leaves the kernel (SH step 4).
-   Window stations' open ends: DACLs on stations and desktops;
-   CreateWindowStationW and CreateDesktopW stay unsupported until BR
-   stage 3 (Chromium's sandbox) needs them, with SwitchDesktop and
-   desktops with windows of their own; UOI_USER_SID; atoms per station
-   (the clipboard is the station's: LD step 3).
+   Window stations' open ends: SwitchDesktop (a made desktop is never
+   shown); atoms per station (the clipboard is the station's: LD step 3).
 2. B3b's rest (ARCHITECTURE "The RDP server", its limits), in this
    order: mstsc and the Windows App on real Windows, the reference
    (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
@@ -1922,7 +1944,12 @@ AMD's RDNA 4 cards (item AMD).
    with DXVK: vkd3d-shader's HLSL compiler (Wine's d3dcompiler is built
    on it) behind this DLL's exports, PREBUILT.
 3. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
-   composes; then BR stage 5.
+   composes; then BR stage 5. In software they are there for
+   DirectComposition (ARCHITECTURE "Direct3D 11 in software"). Left of
+   that: CreateSwapChainForHwnd, IDXGIDevice and IDXGISurface of a device,
+   and a feature level above 9.1. **Stopgap**: a program that does not
+   list 9.1 gets no device, which is how Chromium's ANGLE falls back to
+   its software path; it goes with a device that has shaders.
 4. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
    until there is spare capacity). Hardware partitioning of a host's GPU
    between guests (SR-IOV, mediated devices) is out of scope; a whole
@@ -2121,8 +2148,8 @@ in ARCHITECTURE "AMD compute driver"):
 - Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm.
 
 **Development**: one card passed through (VFIO) to a gala VM under QEMU
-on the Linux host on the Threadripper (galavm has no PCI devices or
-VFIO), the other card left to the host's amdgpu, where Linux's
+on the Linux host on the Threadripper (galavm passes no host device
+through), the other card left to the host's amdgpu, where Linux's
 reference results come from. The `amd_*` scenarios run where the host
 names a card and are skipped otherwise, so CI stays green; a
 self-hosted runner on that host runs them on main. QEMU cannot save a
@@ -2712,24 +2739,24 @@ samples).
    `api-ms-win-appmodel-runtime-l1-1-2.dll` (looked up, absent),
    `NtQueryInformationToken` class 39, `CoGetClassObject` of an
    unregistered class. The goal of the stage: `chrome.exe --headless
-   --no-sandbox --disable-gpu
    --dump-dom file:///C:/gala/page.html` prints the DOM (done; and an
    `https://` page from the guest's nginx); then a page from the host
    network. Needs: Mojo IPC over named pipes, many threads, large
-   virtual memory (V8's reservations, the commit charge), DirectWrite or
-   Chromium's font fallback, CNG, Winsock, the JIT (add to
+   virtual memory (V8's reservations, the commit charge), DirectWrite with
+   its font fallback, CNG, Winsock, the JIT (add to
    `SINGLE_THREAD_TCG`).
-2. Headful with software rendering (`--disable-gpu`; scenario
-   `chromium_window`: a page's colours checked on the screen, then
+2. Headful, started with no switch that turns anything of it off
+   (scenario `chromium_window`: a page's colours checked on the screen, then
    Alt+F4). Done: the GPU stubs (GPU G0; the GPU process crashed on
    dxgi.dll's delay import), the renderer's font proxy (DirectWrite
    custom collections over the system's fonts: the renderer found no
    font and ended in `FontCache::CrashWithFontInfo`), the GPU process
    drawing into the browser's window (shared window surfaces, GetDC of
    another process's window; CreateDIBSection over a file mapping).
-   Glyph run analysis and outlines (DirectWrite: Skia's text). With
-   `--disable-direct-composition` (a stopgap: "Known issues and
-   stopgaps"). Chromium's own frame (WM_NCCALCSIZE, custom frames);
+   Glyph run analysis and outlines (DirectWrite: Skia's text). Its
+   pictures go through Direct3D 11 textures, a DXGI swap chain and
+   DirectComposition, all in software (ARCHITECTURE "DirectComposition").
+   Chromium's own frame (WM_NCCALCSIZE, custom frames);
    foreign DCs present only what they drew (GetBoundsRect) and keep
    their mapping: whole-window presents per spinner frame starved the
    renderer. Window activation (WM_ACTIVATE gives the focus: Chromium's
@@ -2801,10 +2828,28 @@ samples).
    the ledger lines behind them. Run by a sub-agent, widened as the
    speed allows; Acid3 and Speedometer/JetStream alongside (performance
    only with KVM or a release kernel).
-3. The sandbox: renderers in restricted, low-integrity and
-   AppContainer/LowBox tokens, job objects, process mitigation policies,
-   handle inheritance lists, desktop and window station checks (RS);
-   `--no-sandbox` dropped.
+3. The sandbox, `--no-sandbox` dropped (scenario `chromium_sandbox`).
+   Done: the hidden window station and desktop the children start on
+   (`altdesk_test`), mandatory labels set, passed on and given to what a
+   low program makes (`label_test`), what the broker and Crashpad's
+   handler do to another process's threads: suspend, resume, context,
+   impersonation token (`otherthread_test`), the jobs the children
+   run in, with their messages, limits and nesting (`job_test`), the
+   attributes they are started with (`startattr_test`), the abilities
+   they give up for good (`mitigation_test`), and app containers, which
+   the network service runs in (`appcontainer_test`), and ntdll's system
+   call stubs in the layout the broker compares before it patches them
+   (`thunk_test`), and what its processes ask of files, handles and
+   ntdll's C functions (`ntdll_test`, `procinfo_test`): `chromium_sandbox`
+   passes, and `pk_install_chromium` runs the installed browser so, its
+   network service in the app container the installer grants the folder.
+   Left:
+   - the renderer's life without window and drawing calls: the policy is
+     kept, the kernel does not hold a program to it yet, and user32 and
+     gdi32 do not load then on Windows.
+   Not needed by it: CreatePipe's pipes without a name (Windows' have
+   none, and NtQueryObject answers STATUS_OBJECT_PATH_INVALID for them;
+   kernel32 gives them `Win32Pipes.<pid>.<n>`).
 4. Stock Edge: the offline enterprise MSI (PK stage 5) or the standalone
    setup, installed as on Windows (updater and elevation service may stay
    off), the first-run experience, sign-in off; then WebView2 programs.
@@ -8828,9 +8873,9 @@ wow64.dll converts 32-bit system calls in user mode).
    the System32 programs a 32-bit program may start by their System32
    path (cmd.exe and the rest: redirected to SysWOW64, where gala has
    none yet); nested exceptions and collided unwinds in the x86
-   dispatcher; ThreadWow64Context for 64-bit debuggers. Stage 2's
-   leftovers, each in the ledger: the job information classes,
-   CONTEXT_FLOATING_POINT on NtSetContextThread.
+   dispatcher. Stage 2's leftovers, each in the ledger: the job
+   information classes, CONTEXT_FLOATING_POINT on a thread's own
+   NtSetContextThread.
    The 32-bit advapi32's own gaps: its service SIDs load bcrypt, which
    has no 32-bit build yet (LoadLibrary fails: NT SERVICE names do not
    resolve in a 32-bit process); its exports include ntrt's runtime
@@ -8850,7 +8895,12 @@ wow64.dll converts 32-bit system calls in user mode).
    NtCreateThread. So: NtCreateThreadEx in the kernel (the kernel
    allocates the stack and TEB, and the thread starts at ntdll's
    RtlUserThreadStart), kernel32 moved onto it (64-bit too, as Windows
-   does), then NtCreateThread refused for WOW64 and `wow64_thread_test`
+   does) with CreateRemoteThread (a thread in another process, one that
+   has not run yet included), a new program's first thread shown as
+   Windows shows it (ip at RtlUserThreadStart, rcx or eax the entry
+   point, rdx or ebx the PEB), the stack's guard region as large as
+   Windows' (three pages for x64, two for x86, where gala has one: a
+   program may skip a page), then NtCreateThread refused for WOW64 and `wow64_thread_test`
    creating its thread with NtCreateThreadEx (checking CS, TEB, TID and
    stack bounds from inside the thread). **testdll32's static TLS** is
    never set up on Windows: no TLS callback, `_tls_index` never written,
@@ -9313,7 +9363,10 @@ handover refuse cleanly with the reason.
    "Refused"), in this order: open registry keys (Task Manager,
    Explorer) -- what keeps a typical desktop from being carried today;
    the clipboard; a Linux program's windows (the
-   Wayland server's connections); the Wi-Fi agent's state; remote
+   Wayland server's connections); the Wi-Fi agent's state; window
+   stations and desktops a program made (a sandbox's: Chromium's;
+   `handover_desk_altdesk`) and a
+   window's composition layers (DirectComposition); remote
    assistance under way (`handover_desk_assist`: the helper's frame and
    banner; galaremote's UDP socket and rdpsrv's TCP connection already
    cross a handover, their DTLS and SCTP state is the programs'
@@ -10119,15 +10172,14 @@ among the slowest hand-offs.
    commands on `events_ipc`, each standard query against known
    answers. Its follow-ups, which make the data worth querying: a
    metrics registry in the kernel (counters and histograms kept at the
-   source, OBSERVABILITY "Volume", instead of derived from events) and
-   kernel time accounting (TM's statistics; ThreadTimes returns zeros
-   today); a failure becoming span status wherever it happens, as
+   source, OBSERVABILITY "Volume", instead of derived from events); a
+   failure becoming span status wherever it happens, as
    system calls' NTSTATUS does. After that a live view (`cargo xtask
    observe --stack`: streaming OTLP into a collector and Grafana's stack with
    provisioned dashboards: overview, system (Task Manager's Performance
    tab: per-CPU user, kernel and interrupt time, per-process CPU and
-   memory, from kernel time accounting that ThreadTimes and
-   NtQuerySystemInformation also return), hot paths, impact table,
+   memory, from the times ThreadTimes and NtQuerySystemInformation
+   return too), hot paths, impact table,
    service map; volume bounded per signal: metrics aggregated, traces
    sampled per transaction at the root and at its end by sampling rules
    (matching name, type, process, status, duration; OBSERVABILITY
@@ -10572,8 +10624,9 @@ tests in `nt::tasks`, `nt::desktop` and `cargo test -p taskmgr`):
    stacks (the state dump's walker), its open handles or fds, and
    "Create dump file" through the crash report's writer.
 2. Images: `taskmgr.exe` in System32 of every desktop image (it ships
-   per scenario now, as `wsl.exe`), and ProcessTimes/GetSystemTimes
-   from the same CPU accounting.
+   per scenario now, as `wsl.exe`); its CPU figures divided into kernel
+   and user time, which the kernel counts (ARCHITECTURE "Processor
+   time").
 3. The statistics the kernel does not count yet, in the same view and
    the same histograms (step 5 built the primitive and the view; these
    are rows it cannot fill, each ledgered under `tasks`):
@@ -10919,8 +10972,8 @@ machine together. It reads the image tree's limine.conf, checks every
 file's BLAKE2B as Limine does, loads the kernel and its modules and
 enters the kernel in the Limine protocol's state; the machine is RAM,
 local APICs (the hypervisor's), ACPI tables and the few I/O ports the
-kernel touches. gala's drivers poll, so no interrupt controller is
-modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
+kernel touches, and virtio disks and a network card. They raise no
+interrupt (the drivers poll), so no interrupt controller is modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
 runners have KVM) and WHP on Windows.
 
 **Steps** (each test first):
@@ -10972,7 +11025,11 @@ runners have KVM) and WHP on Windows.
    protocol, one more viewer of the same screen, sharing it; FreeRDP
    connects, sees and drives it. Open there: Unicode input, the client's
    window size, the clipboard. Sessions of their own are RS's B3b,
-   inside gala.
+   inside gala. A visitor from a browser without a server (`--share`,
+   ARCHITECTURE "galavm", "Sharing with a browser"). Open there: a
+   dialog in the window instead of the terminal; the first picture of a
+   photograph on a slow line (lossless: 4 s at 4 Mbit/s, 15 s at 1, and
+   nothing shows before: JPEG, or in bands); the page in Arabic; coming back after a broken connection, the clipboard.
 4. A disk (virtio-blk on a file) and the network (virtio-net, the host's
    network through a user-mode stack); the installed disk boots.
 5. More than one processor (the MADT lists them, the kernel starts
@@ -11501,27 +11558,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   profile-hotspots item: the start-up's kernel share, fewer page
   faults); then the capability goes. Item BR.
 
-- **`--no-sandbox` in the Chromium scenarios**: Chromium's renderers
-  normally run in a sandbox (restricted, low-integrity and
-  AppContainer/LowBox tokens, job objects, process mitigation
-  policies, handle inheritance lists, an alternate desktop); gala lacks
-  parts of it (CreateDesktopW, LowBox tokens, mitigation policies), so
-  sandbox set-up would fail and no renderer would start. The switch,
-  Chromium's own, runs every Chromium process on the user's ordinary
-  token (the browser shows its "unsupported command-line flag" bar).
-  Structural fix: BR stage 3, the sandbox's pieces; then the switch
-  goes.
-
-- **`--disable-direct-composition` in `chromium_window`**: on Windows 11
-  22H2 and later Chromium draws even software frames through a D3D11
-  DXGI swap chain under DirectComposition (`kRemoveRedirectionBitmap`),
-  which gala's GPU stubs refuse (its GPU process then CHECKs for
-  E_ACCESSDENIED, session 0's answer). The switch, Chromium's own, keeps
-  its GDI path (GetDC and BitBlt into the window), which every Windows
-  also has. Structural fix: DXGI swap chains and DirectComposition
-  surfaces that shasha composes (GPU G2 for the device, G4 for
-  presentation); then the switch goes. Item BR stage 2.
-
 - **`--ipc-connection-timeout=120` in `chromium_window`**: a Chromium
   child process ends itself when its browser has not answered its first
   ping within 15 s ("Terminating current process after 15 seconds with
@@ -11557,6 +11593,36 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
+- **Windows programs are always at the same addresses** (open): images
+  go to their preferred base where it is free, and stacks, heaps and
+  views are placed by the address space's own order, the same at each
+  start. gala says so (GetProcessMitigationPolicy's ASLR shows
+  randomisation as off, even to a program that asked for it), but an
+  attacker who knows a build knows where everything is. Fix: a random
+  start for the allocator per process, images moved per boot as Windows
+  does (relocated pages are shared by base already: `ImageLayout`), and
+  the policy's bits then held to. Costs to look at first: pages of moved
+  images are built twice, and a kernel handover must keep the places.
+- **A program that asks for strict handles is not stopped by a bad one**
+  (open): with the policy StrictHandleCheckPolicy on, Windows raises
+  STATUS_INVALID_HANDLE as an exception in many services when a value is
+  not in the table (not for NULL, pseudo handles, a handle of the wrong
+  type, CloseHandle or DuplicateHandle's source); gala keeps the flag,
+  writes a ledger row and answers with the error as before. Fix: raise it
+  where a service looks the handle up, one rule per service as measured.
+- **No sparse files** (open): FSCTL_SET_SPARSE is refused and the volume
+  says it has none (`VOLUME_ATTRIBUTES`); a program that writes far
+  beyond a file's end takes the memory or disk for all of it.
+- **A child's standard handles are the parent's, at its values, always**
+  (open). On Windows: with STARTF_USESTDHANDLES and handles inherited the
+  values are passed as they are (and are valid only if really inherited),
+  without inheriting they become NULL. Without the flag a console program
+  on the same console gets duplicates (new values, the same inherit flag)
+  when nothing is inherited or a handle list is given, and the bare
+  values when all are; a program with windows gets the bare values only
+  when all are inherited; a detached one gets NULL, one with a new hidden
+  console that console's where its own would be NULL. Fix: the rule in
+  `gala_create_process`, with the flags kernel32 already has.
 - **A laptop's battery and lid answer with errors** (open, HW step 5):
   their `_BST`, `_PSR` and `_LID` read the embedded controller's
   operation region, which gala refuses (no EC driver), so on such a
@@ -11962,19 +12028,19 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   devices over them.
 - **Smaller gaps with no item yet** (each stated as a limit in its
   ARCHITECTURE section; cross-cutting ones in its "Known limits"):
-  - Scheduler: processor time accounting (thread times are 0,
-    GetSystemTimes reports all idle); thread priorities are not
-    scheduled on.
+  - Scheduler: thread priorities are not scheduled on; a process has no
+    affinity of its own (SetProcessAffinityMask); Linux programs' clocks
+    of processor time (clock_gettime's 2 and 3, getrusage) are refused
+    although the times are counted.
   - Loader and threads: relocating an executable whose preferred base
     is taken (`process::map_image`); LOAD_WITH_ALTERED_SEARCH_PATH's
     dependency search; NtCreateThread applying FltSave beyond MxCsr and
     the XSTATE area; SEH's nested exceptions and collided unwinds.
   - Waits: wait-all satisfied only when all objects are signaled at its
-    re-check; an atomic SignalObjectAndWait; the thread pool's
+    re-check; the thread pool's
     persistent callbacks (TP_CALLBACK_ENVIRON's Persistent, recorded)
     and ntdll's Tp* exports (gala's pool is kernel32's).
-  - Pipes: WaitNamedPipe, TransactNamedPipe, PIPE_NOWAIT, pipe
-    security, asynchronous writes that pend.
+  - Pipes: PIPE_NOWAIT, pipe security.
   - Access checks for processes, threads, pipes, devices and traversal;
     labels on objects a low-integrity token creates; SetSecurityInfo's
     inheritance propagation; auditing.
@@ -11982,9 +12048,9 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
     process groups, READCONSOLE_CONTROL wake-up keys, the scroll bar,
     rewrap on resize; ConPTY rendering of cell-based console APIs into
     VT, OSC 0 titles, mouse, bracketed paste, VT input.
-  - Resources: job limit messages,
-    charging copy-on-write section views, limits on kernel commits;
-    nested jobs, job time accounting and the other job limits.
+  - Resources: charging copy-on-write section views, limits on kernel
+    commits; the job limits that are kept and not enforced (working sets,
+    processor time and rate, affinity, priority).
   - Files: directory notification filters for attributes and times.
   - DLLs: msvcrt printing inf/nan as `inf`/`nan` instead of `1.#INF00`;
     ncrypt's persistent named keys, ECDSA, key generation and export;

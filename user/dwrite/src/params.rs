@@ -36,6 +36,8 @@ const PIXEL_GEOMETRY_LAST: u32 = 2;
 const RENDERING_MODE_DEFAULT: u32 = 0;
 /// The last DWRITE_RENDERING_MODE (OUTLINE).
 const RENDERING_MODE_LAST: u32 = 6;
+/// DWRITE_GRID_FIT_MODE_ENABLED.
+const GRID_FIT_LAST: u32 = 2;
 /// DWRITE_GRID_FIT_MODE_DEFAULT.
 const GRID_FIT_DEFAULT: u32 = 0;
 /// The largest gamma DirectWrite takes (measured: 256 is accepted,
@@ -129,6 +131,49 @@ pub extern "system" fn factory_CreateCustomRenderingParams(
     mode: u32,
     out: *mut *const c_void,
 ) -> HResult {
+    let contrasts = (contrast, SYSTEM.grayscale_contrast);
+    custom((gamma, contrasts, cleartype_level), (geometry, mode, SYSTEM.grid_fit), out)
+}
+
+/// IDWriteFactory1::CreateCustomRenderingParams: the grayscale contrast
+/// after the other one.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn factory1_CreateCustomRenderingParams(
+    _this: *const c_void,
+    gamma: f32,
+    contrast: f32,
+    grayscale_contrast: f32,
+    cleartype_level: f32,
+    geometry: u32,
+    mode: u32,
+    out: *mut *const c_void,
+) -> HResult {
+    let contrasts = (contrast, grayscale_contrast);
+    custom((gamma, contrasts, cleartype_level), (geometry, mode, SYSTEM.grid_fit), out)
+}
+
+/// IDWriteFactory2::CreateCustomRenderingParams: the grid fit mode last.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn factory2_CreateCustomRenderingParams(
+    _this: *const c_void,
+    gamma: f32,
+    contrast: f32,
+    grayscale_contrast: f32,
+    cleartype_level: f32,
+    geometry: u32,
+    mode: u32,
+    grid_fit: u32,
+    out: *mut *const c_void,
+) -> HResult {
+    let contrasts = (contrast, grayscale_contrast);
+    custom((gamma, contrasts, cleartype_level), (geometry, mode, grid_fit), out)
+}
+
+fn custom(
+    (gamma, (contrast, grayscale_contrast), cleartype_level): (f32, (f32, f32), f32),
+    (geometry, mode, grid_fit): (u32, u32, u32),
+    out: *mut *const c_void,
+) -> HResult {
     if out.is_null() {
         return E_POINTER;
     }
@@ -139,24 +184,19 @@ pub extern "system" fn factory_CreateCustomRenderingParams(
         || gamma > GAMMA_MAX
         || contrast.is_nan()
         || contrast < 0.0
+        || grayscale_contrast.is_nan()
+        || grayscale_contrast < 0.0
         || cleartype_level.is_nan()
         || cleartype_level < 0.0
         || geometry > PIXEL_GEOMETRY_LAST
-        || mode > RENDERING_MODE_LAST;
+        || mode > RENDERING_MODE_LAST
+        || grid_fit > GRID_FIT_LAST;
     if refused {
         answered(b"IDWriteFactory::CreateCustomRenderingParams", E_INVALIDARG);
         return E_INVALIDARG;
     }
     let r = make(
-        Values {
-            gamma,
-            contrast,
-            grayscale_contrast: SYSTEM.grayscale_contrast,
-            cleartype_level,
-            geometry,
-            mode,
-            grid_fit: SYSTEM.grid_fit,
-        },
+        Values { gamma, contrast, grayscale_contrast, cleartype_level, geometry, mode, grid_fit },
         out,
     );
     answered(b"IDWriteFactory::CreateCustomRenderingParams", r);

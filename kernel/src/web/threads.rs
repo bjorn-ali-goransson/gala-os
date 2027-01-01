@@ -23,10 +23,13 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::mm::heap::KArcCell;
+use crate::nt::object::{KObject, ObjectRef};
 use crate::sched::{SpawnError, ThreadId, WakeReason};
 
 use super::{cpus, js};
@@ -139,6 +142,10 @@ static STACKS_LOST: AtomicU64 = AtomicU64::new(0);
 
 std::thread_local! {
     static CURRENT: core::cell::Cell<Option<ThreadId>> = const { core::cell::Cell::new(None) };
+    /// The thread's NT object (`Threads::set_object`), taken out by the
+    /// thread's exit: its storage is freed without running a destructor.
+    static OBJECT: ManuallyDrop<KArcCell<KObject>> =
+        const { ManuallyDrop::new(KArcCell::empty()) };
 }
 
 fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize, program: bool) -> ThreadId {
@@ -219,6 +226,18 @@ pub fn current() -> ThreadId {
             id
         }
     })
+}
+
+/// Sets what the calling thread is to the NT layer.
+pub fn set_object(object: Option<ObjectRef>) {
+    let _before = OBJECT.with(|o| o.replace(object));
+}
+
+/// What it is.
+pub fn object() -> Option<ObjectRef> {
+    // SAFETY: the cell is this thread's alone, and it is not replacing it:
+    // it is here.
+    OBJECT.with(|o| unsafe { o.get() })
 }
 
 /// The calling thread's id, if it has one (no new id is made).

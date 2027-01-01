@@ -4,7 +4,7 @@
 //! STATUS_INVALID_INFO_CLASS and are recorded in the ledger
 //! (`wow64.dll!NtQueryInformationProcess(class)`).
 
-use crate::generic::{self, K, Us64};
+use crate::generic::{self, K, Slot, Us64};
 use crate::mem::{self, Res, Scratch, set32, u32_at, u64_at};
 use crate::{
     Args, NtStatus, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
@@ -31,6 +31,7 @@ pub const NT_SET_INFORMATION_JOB_OBJECT: u32 = 0x7f0c;
 pub const NT_QUERY_INFORMATION_JOB_OBJECT: u32 = 0x7f0d;
 pub const NT_QUERY_INFORMATION_TOKEN: u32 = 0x7f1a;
 pub const NT_FILTER_TOKEN: u32 = 0x7f1d;
+pub const NT_CREATE_LOW_BOX_TOKEN: u32 = 0x7f57;
 pub const NT_SET_INFORMATION_TOKEN: u32 = 0x7f23;
 
 /// The services this module converts, with their argument counts.
@@ -52,6 +53,7 @@ pub static SERVICES: &[(u32, usize)] = &[
     (NT_QUERY_INFORMATION_JOB_OBJECT, 5),
     (NT_QUERY_INFORMATION_TOKEN, 5),
     (NT_FILTER_TOKEN, 6),
+    (NT_CREATE_LOW_BOX_TOKEN, 9),
     (NT_SET_INFORMATION_TOKEN, 4),
 ];
 
@@ -73,11 +75,10 @@ pub fn call(number: u32, a: &Args) -> NtStatus {
         NT_QUERY_INFORMATION_TOKEN => query_token(a),
         NT_SET_INFORMATION_TOKEN => set_token(a),
         NT_FILTER_TOKEN => filter_token(a),
-        _ => {
-            // The job classes hold SIZE_Ts, ULONG_PTRs and handles.
-            crate::unsupported_service(number, b"job information");
-            Ok(STATUS_INVALID_INFO_CLASS)
-        }
+        NT_CREATE_LOW_BOX_TOKEN => create_low_box_token(a),
+        NT_SET_INFORMATION_JOB_OBJECT => set_job(a),
+        NT_QUERY_INFORMATION_JOB_OBJECT => query_job(a),
+        _ => Ok(STATUS_INVALID_INFO_CLASS),
     };
     result.unwrap_or_else(|e| e)
 }
@@ -276,8 +277,9 @@ fn query_process(a: &Args) -> Res<NtStatus> {
             },
             convert_name,
         ),
-        // Laid out alike: IO_COUNTERS, KERNEL_USER_TIMES, ULONGs.
-        2 | 4 | 12 | 18 | 20 | 24 | 29 | 31 | 34 | 36 => {
+        // Laid out alike: IO_COUNTERS, KERNEL_USER_TIMES, ULONGs,
+        // PROCESS_MITIGATION_POLICY_INFORMATION, the throttling state.
+        2 | 4 | 12 | 18 | 20 | 24 | 29 | 31 | 34 | 36 | 39 | 52 | 58 | 77 => {
             pass(NT_QUERY_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U, K::U])
         }
         _ => no_class(b"wow64.dll!NtQueryInformationProcess(class)", class),
@@ -286,10 +288,124 @@ fn query_process(a: &Args) -> Res<NtStatus> {
 
 fn set_process(a: &Args) -> Res<NtStatus> {
     match a.u(1) {
-        // PROCESS_PRIORITY_CLASS, ULONGs.
-        12 | 18 | 29 | 34 => pass(NT_SET_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U]),
+        // PROCESS_PRIORITY_CLASS, ULONGs,
+        // PROCESS_MITIGATION_POLICY_INFORMATION, the throttling state.
+        12 | 18 | 29 | 34 | 39 | 52 | 77 => {
+            pass(NT_SET_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U])
+        }
         class => no_class(b"wow64.dll!NtSetInformationProcess(class)", class),
     }
+}
+
+/// The fields of JOBOBJECT_EXTENDED_LIMIT_INFORMATION that differ:
+/// (offset in x86's, in x64's, 4 bytes in both). The two times before them
+/// are alike and at 0; the I/O counters between the halves are not used.
+/// The basic class is the first half.
+const JOB_LIMITS: [(usize, usize, bool); 11] = [
+    (16, 16, true),    // LimitFlags
+    (20, 24, false),   // MinimumWorkingSetSize
+    (24, 32, false),   // MaximumWorkingSetSize
+    (28, 40, true),    // ActiveProcessLimit
+    (32, 48, false),   // Affinity
+    (36, 56, true),    // PriorityClass
+    (40, 60, true),    // SchedulingClass
+    (96, 112, false),  // ProcessMemoryLimit
+    (100, 120, false), // JobMemoryLimit
+    (104, 128, false), // PeakProcessMemoryUsed
+    (108, 136, false), // PeakJobMemoryUsed
+];
+
+/// The two classes of limits: their sizes in x86 and x64.
+fn job_limits(class: u32) -> Option<(usize, usize)> {
+    match class {
+        2 => Some((48, 64)),
+        9 => Some((112, 144)),
+        _ => None,
+    }
+}
+
+fn set_job(a: &Args) -> Res<NtStatus> {
+    let (job, class, buffer, length) = (a.h(0), a.u(1), a.p(2), a.u(3));
+    let set = |info: &[u8]| {
+        let args = [job, class.into(), info.as_ptr() as u64, info.len() as u64];
+        syscall(NT_SET_INFORMATION_JOB_OBJECT, &args)
+    };
+    if let Some((size32, size64)) = job_limits(class) {
+        if length as usize != size32 {
+            return Ok(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        let (mut from, mut to) = ([0u8; 112], [0u8; 144]);
+        mem::read(buffer, &mut from[..size32])?;
+        to[..16].copy_from_slice(&from[..16]);
+        for (at32, at64, _) in JOB_LIMITS.into_iter().filter(|l| l.0 < size32) {
+            set32(&mut to, at64, u32_at(&from, at32));
+        }
+        return Ok(set(&to[..size64]));
+    }
+    match class {
+        // JOBOBJECT_ASSOCIATE_COMPLETION_PORT: a pointer and a handle.
+        7 => {
+            if length != 8 {
+                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let (key, port) = (mem::get32(buffer)?, mem::get32(buffer + 4)? as i32);
+            let mut to = [0u8; 16];
+            to[..8].copy_from_slice(&u64::from(key).to_le_bytes());
+            to[8..].copy_from_slice(&i64::from(port).to_le_bytes());
+            Ok(set(&to))
+        }
+        // ULONGs and times (those that are none are refused there).
+        _ => pass(NT_SET_INFORMATION_JOB_OBJECT, a, &[K::H, K::U, K::U, K::U]),
+    }
+}
+
+fn query_job(a: &Args) -> Res<NtStatus> {
+    let (job, class, buffer, length, ret) = (a.h(0), a.u(1), a.p(2), a.u(3), a.p(4));
+    if let Some((size32, size64)) = job_limits(class) {
+        if length as usize != size32 {
+            return Ok(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        let (mut from, mut to) = ([0u8; 144], [0u8; 112]);
+        let args = [job, class.into(), from.as_mut_ptr() as u64, size64 as u64, 0];
+        let status = syscall(NT_QUERY_INFORMATION_JOB_OBJECT, &args);
+        if status != STATUS_SUCCESS {
+            return Ok(status);
+        }
+        to[..16].copy_from_slice(&from[..16]);
+        for (at32, at64, word) in JOB_LIMITS.into_iter().filter(|l| l.0 < size32) {
+            let value = if word { u32_at(&from, at64).into() } else { u64_at(&from, at64) };
+            set32(&mut to, at32, value.min(u32::MAX.into()) as u32);
+        }
+        return reply(buffer, length, ret, &to[..size32]);
+    }
+    if class != 3 {
+        // ULONGs and times.
+        return pass(NT_QUERY_INFORMATION_JOB_OBJECT, a, &[K::H, K::U, K::U, K::U, K::U]);
+    }
+    // JOBOBJECT_BASIC_PROCESS_ID_LIST: two ULONGs and ULONG_PTRs. With room
+    // for some ids only, the error and nothing else, as on Windows.
+    if length < 12 {
+        return Ok(STATUS_INFO_LENGTH_MISMATCH);
+    }
+    let fit = (length as usize - 8) / 4;
+    let mut s = Scratch::new(8 + 8 * fit)?;
+    let args = [job, class.into(), s.addr(), s.len() as u64, 0];
+    let status = syscall(NT_QUERY_INFORMATION_JOB_OBJECT, &args);
+    if status != STATUS_SUCCESS {
+        return Ok(status);
+    }
+    let from = s.bytes();
+    let count = u32_at(from, 4) as usize;
+    // Each id moves down: the list is converted in place.
+    for i in 0..count {
+        let id = u32_at(from, 8 + 8 * i);
+        set32(from, 8 + 4 * i, id);
+    }
+    mem::write(buffer, &from[..8 + 4 * count])?;
+    if ret != 0 {
+        mem::put32(ret, 8 + 4 * count as u32)?;
+    }
+    Ok(STATUS_SUCCESS)
 }
 
 /// The 64-bit TEB of this thread.
@@ -386,10 +502,14 @@ fn query_thread(a: &Args) -> Res<NtStatus> {
             Ok(STATUS_SUCCESS)
         }
         // KERNEL_USER_TIMES, ULONGs (ThreadAmILastThread, ThreadIsIoPending,
-        // ThreadIsTerminated), PROCESSOR_NUMBER (ThreadIdealProcessorEx).
-        1 | 12 | 16 | 20 | 33 => {
+        // ThreadIsTerminated, ThreadPagePriority, ThreadActualBasePriority,
+        // ThreadDynamicCodePolicy), PROCESSOR_NUMBER
+        // (ThreadIdealProcessorEx).
+        1 | 12 | 16 | 20 | 24 | 25 | 33 | 42 => {
             pass(NT_QUERY_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U, K::U])
         }
+        // ThreadPowerThrottlingState: Windows' WOW64 only sets it.
+        49 => Ok(STATUS_INVALID_INFO_CLASS),
         _ => no_class(b"wow64.dll!NtQueryInformationThread(class)", class),
     }
 }
@@ -420,8 +540,11 @@ fn set_thread(a: &Args) -> Res<NtStatus> {
         }
         // KPRIORITY, ULONGs (ThreadIdealProcessor: the previous one is the
         // status, passed back as it is), PROCESSOR_NUMBER
-        // (ThreadIdealProcessorEx) and ThreadHideFromDebugger (no data).
-        2 | 3 | 13 | 17 | 33 => pass(NT_SET_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U]),
+        // (ThreadIdealProcessorEx), ThreadHideFromDebugger (no data) and
+        // the throttling state.
+        2 | 3 | 13 | 17 | 24 | 25 | 33 | 42 | 49 => {
+            pass(NT_SET_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U])
+        }
         _ => no_class(b"wow64.dll!NtSetInformationThread(class)", class),
     }
 }
@@ -528,12 +651,13 @@ fn query_system(a: &Args) -> Res<NtStatus> {
             |b, l, r| syscall(NT_QUERY_SYSTEM_INFORMATION, &[5, b, l.into(), r]),
             convert_processes,
         ),
-        // Laid out alike: performance, time of day, the performance
-        // counter's flags, gala's network interfaces and sessions, and
+        // Laid out alike: performance, time of day, the processors' times,
+        // the performance counter's flags, gala's network interfaces and
+        // sessions, and
         // SYSTEM_FIRMWARE_TABLE_INFORMATION (76, kernel32's
         // GetSystemFirmwareTable), four ULONGs and the table after them in
         // both worlds, read and written in place.
-        2 | 3 | 76 | 124 | 0x6761_0001 | 0x6761_0002 => {
+        2 | 3 | 8 | 76 | 124 | 0x6761_0001 | 0x6761_0002 => {
             pass(NT_QUERY_SYSTEM_INFORMATION, a, &[K::U, K::U, K::U, K::U])
         }
         _ => no_class(b"wow64.dll!NtQuerySystemInformation(class)", class),
@@ -611,7 +735,13 @@ fn query_object(a: &Args) -> Res<NtStatus> {
         |b: u64, l: u32, r: u64| syscall(NT_QUERY_OBJECT, &[handle, class.into(), b, l.into(), r]);
     match class {
         // OBJECT_NAME_INFORMATION: a UNICODE_STRING and the name.
-        1 => variable(length, buffer, ret, STATUS_INFO_LENGTH_MISMATCH, query, convert_name),
+        1 => {
+            // Room for the UNICODE_STRING but not for the name is another
+            // status.
+            let too_small =
+                if length < 8 { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_BUFFER_OVERFLOW };
+            variable(length, buffer, ret, too_small, query, convert_name)
+        }
         // OBJECT_TYPE_INFORMATION: TypeName, then ULONGs (0x58 bytes in
         // both), then the name.
         2 => variable(length, buffer, ret, STATUS_INFO_LENGTH_MISMATCH, query, |d, b64, o, b32| {
@@ -816,6 +946,10 @@ enum Shape {
     SidAndAttributes,
     /// TOKEN_GROUPS: GroupCount, then SID_AND_ATTRIBUTES.
     Groups,
+    /// TOKEN_SECURITY_ATTRIBUTES_INFORMATION: Version, Reserved,
+    /// AttributeCount, a pointer to that many of {Name (a UNICODE_STRING),
+    /// ValueType, Reserved, Flags, ValueCount, a pointer to the values}.
+    Attributes,
 }
 
 fn convert_token(shape: Shape, d: &[u8], b64: u64, o: &mut [u8], b32: u64) -> usize {
@@ -837,18 +971,37 @@ fn convert_token(shape: Shape, d: &[u8], b64: u64, o: &mut [u8], b32: u64) -> us
                 }
             })
         }
+        Shape::Attributes => {
+            let n = u32_at(d, 4) as usize;
+            let (hdr64, hdr32) = (16 + 40 * n, 12 + 24 * n);
+            let moved = |p: u64| rebase(p, b64, hdr64, b32, hdr32);
+            shift(d, o, hdr64, hdr32, |h| {
+                h[..8].copy_from_slice(&d[..8]);
+                set32(h, 8, if n == 0 { 0 } else { (b32 + 12) as u32 });
+                for (e, h) in d[16..].chunks(40).zip(h[12..].chunks_mut(24)) {
+                    h[..4].copy_from_slice(&e[..4]);
+                    set32(h, 4, moved(u64_at(e, 8)));
+                    h[8..20].copy_from_slice(&e[16..28]);
+                    set32(h, 20, moved(u64_at(e, 32)));
+                }
+            })
+        }
     }
 }
 
 fn query_token(a: &Args) -> Res<NtStatus> {
     let (token, class, buffer, length, ret) = (a.h(0), a.u(1), a.p(2), a.u(3), a.p(4));
     let shape = match class {
-        4 | 5 | 6 | 31 => Shape::Pointer,
+        4 | 5 | 6 | 31 | 41 => Shape::Pointer,
         1 | 25 => Shape::SidAndAttributes,
         2 | 11 | 28 | 30 => Shape::Groups,
+        39 => Shape::Attributes,
+        // TokenIsRestricted: Windows' WOW64 has no answer to it.
+        40 => return Ok(STATUS_INVALID_INFO_CLASS),
         // Laid out alike: privileges, source, type, levels, statistics,
         // ULONGs.
-        3 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 20 | 21 | 23 | 24 | 26 | 27 | 29 | 32 => {
+        3 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 20 | 21 | 23 | 24 | 26 | 27 | 29 | 32 | 42 | 46
+        | 47 | 48 => {
             return pass(NT_QUERY_INFORMATION_TOKEN, a, &[K::H, K::U, K::U, K::U, K::U]);
         }
         // TOKEN_LINKED_TOKEN: a HANDLE (x64 8 bytes, x86 4).
@@ -909,6 +1062,58 @@ fn set_token(a: &Args) -> Res<NtStatus> {
     }
 }
 
+/// `n` of the caller's SID_AND_ATTRIBUTES at `at`, as the 64-bit ones at `out`.
+fn sids_in(at: u64, n: usize, out: &mut [u8]) -> Res<()> {
+    for (g, o) in out.chunks_exact_mut(16).enumerate().take(n) {
+        let sid = u64::from(mem::get32(at + 8 * g as u64)?);
+        o[..8].copy_from_slice(&sid.to_le_bytes());
+        set32(o, 8, mem::get32(at + 4 + 8 * g as u64)?);
+    }
+    Ok(())
+}
+
+/// NtCreateLowBoxToken(*NewToken, Token, Access, ObjectAttributes,
+/// PackageSid, CapabilityCount, Capabilities, HandleCount, Handles): the
+/// capabilities and handles are converted (a missing array is the kernel's
+/// to refuse). NewToken is written whatever the result, as on Windows.
+fn create_low_box_token(a: &Args) -> Res<NtStatus> {
+    let (count, capabilities) = (a.u(5) as usize, a.p(6));
+    let (handle_count, handles) = (a.u(7) as usize, a.p(8));
+    let mut sids = None;
+    if count != 0 && capabilities != 0 {
+        if count > 0x1_0000 {
+            return Ok(crate::STATUS_INVALID_PARAMETER);
+        }
+        let mut s = Scratch::new(16 * count)?;
+        sids_in(capabilities, count, s.bytes())?;
+        sids = Some(s);
+    }
+    // More than it takes are as many too many.
+    let mut wide = [0u64; 11];
+    if handles != 0 {
+        for (i, h) in wide.iter_mut().enumerate().take(handle_count) {
+            *h = mem::get32(handles + 4 * i as u64)? as i32 as i64 as u64;
+        }
+    }
+    let mut slot = Slot::default();
+    let attributes = generic::oa_in(a.p(3), &mut slot)?;
+    let mut new = 0u64;
+    let args = [
+        &raw mut new as u64,
+        a.h(1),
+        a.p(2),
+        attributes,
+        a.p(4),
+        count as u64,
+        sids.as_ref().map_or(0, Scratch::addr),
+        handle_count.min(wide.len()) as u64,
+        if handles == 0 { 0 } else { wide.as_ptr() as u64 },
+    ];
+    let status = syscall(NT_CREATE_LOW_BOX_TOKEN, &args);
+    mem::put32(a.p(0), new as u32)?;
+    Ok(status)
+}
+
 /// NtFilterToken(Token, Flags, SidsToDisable, PrivilegesToDelete,
 /// RestrictedSids, *NewToken): the TOKEN_PRIVILEGES pass; the
 /// TOKEN_GROUPS are converted.
@@ -926,12 +1131,7 @@ fn filter_token(a: &Args) -> Res<NtStatus> {
         let mut s = Scratch::new(8 + 16 * n)?;
         let b = s.bytes();
         set32(b, 0, n as u32);
-        for g in 0..n {
-            let sid = u64::from(mem::get32(at + 4 + 8 * g as u64)?);
-            let attributes = mem::get32(at + 8 + 8 * g as u64)?;
-            b[8 + 16 * g..16 + 16 * g].copy_from_slice(&sid.to_le_bytes());
-            set32(b, 16 + 16 * g, attributes);
-        }
+        sids_in(at + 4, n, &mut b[8..])?;
         groups[i] = s.addr();
         scratch[i] = Some(s);
     }

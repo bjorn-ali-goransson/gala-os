@@ -10,6 +10,11 @@
 //! (an error says which): Quantum, cabinets spanning several files (a
 //! folder continued from or into another cabinet).
 //!
+//! Two ways in: [`Cabinet`] reads one that is in memory, whole folders at
+//! a time; the pieces it is made of ([`Header`], [`Reserve`], [`Folder`],
+//! [`Entry`], [`Block`], [`Unpacker`]) serve one that is read bit by bit
+//! (gala's cabinet.dll, whose callers do the reading).
+//!
 //! Untrusted input: sizes are checked against the file and against each
 //! other before anything is allocated (a folder's output is the sum of
 //! its blocks' sizes, at most 32 KiB each); errors give the offset, the
@@ -32,6 +37,18 @@ pub enum Error {
     Damaged(String),
     /// A buffer of this many bytes could not be allocated.
     OutOfMemory(u64),
+}
+
+impl Error {
+    /// The error with where it was found put before what it says.
+    fn at(self, place: fmt::Arguments<'_>) -> Error {
+        match self {
+            Error::Corrupt(what) => Error::Corrupt(alloc::format!("{place}: {what}")),
+            Error::Unsupported(what) => Error::Unsupported(alloc::format!("{place}: {what}")),
+            Error::Damaged(what) => Error::Damaged(alloc::format!("{place}: {what}")),
+            Error::OutOfMemory(n) => Error::OutOfMemory(n),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -67,13 +84,257 @@ pub enum Compression {
     Other(u16),
 }
 
+/// The part every cabinet's header has (CFHEADER up to its optional
+/// fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// The cabinet's bytes.
+    pub size: u32,
+    /// The offset of the first file entry.
+    pub files_at: u32,
+    /// The format's version, `major << 8 | minor`.
+    pub version: u16,
+    pub folders: u16,
+    pub files: u16,
+    pub flags: u16,
+    /// The cabinet's set id and index (for spanning sets).
+    pub set_id: u16,
+    pub index: u16,
+}
+
+impl Header {
+    pub const SIZE: usize = 36;
+    /// The flags: names of the previous and of the next cabinet of the set
+    /// follow; areas are reserved ([`Reserve`]).
+    pub const PREVIOUS: u16 = 1;
+    pub const NEXT: u16 = 2;
+    pub const RESERVES: u16 = 4;
+
+    /// The header at the start of `b`.
+    pub fn parse(b: &[u8]) -> Result<Header, Error> {
+        if b.get(..4) != Some(b"MSCF") {
+            return Err(corrupt!("no MSCF signature at offset 0"));
+        }
+        Ok(Header {
+            size: u32_at(b, 8)?,
+            files_at: u32_at(b, 16)?,
+            version: u16_at(b, 24)?,
+            folders: u16_at(b, 26)?,
+            files: u16_at(b, 28)?,
+            flags: u16_at(b, 30)?,
+            set_id: u16_at(b, 32)?,
+            index: u16_at(b, 34)?,
+        })
+    }
+
+    /// Whether it is the version there is, the one Windows takes.
+    pub fn known_version(&self) -> bool {
+        self.version == 0x0103
+    }
+}
+
+/// The bytes set aside for programs: in the header, in each folder's entry
+/// and in each data block (behind the header when its flags say so).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reserve {
+    pub header: u16,
+    pub folder: u8,
+    pub block: u8,
+}
+
+impl Reserve {
+    pub const SIZE: usize = 4;
+
+    pub fn parse(b: [u8; Self::SIZE]) -> Reserve {
+        Reserve { header: u16::from_le_bytes([b[0], b[1]]), folder: b[2], block: b[3] }
+    }
+}
+
 /// A folder: a run of data blocks compressed as one stream.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Folder {
     /// The offset of its first data block.
     pub data_offset: u32,
     pub blocks: u16,
     pub compression: Compression,
+}
+
+impl Folder {
+    /// The bytes of its entry, before the reserved ones.
+    pub const SIZE: usize = 8;
+
+    pub fn parse(b: [u8; Self::SIZE]) -> Folder {
+        let ty = u16::from_le_bytes([b[6], b[7]]);
+        let compression = match ty & 0x000f {
+            0 => Compression::None,
+            1 => Compression::MsZip,
+            2 => Compression::Quantum,
+            3 => Compression::Lzx(((ty >> 8) & 0x1f) as u8),
+            _ => Compression::Other(ty),
+        };
+        Folder {
+            data_offset: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            blocks: u16::from_le_bytes([b[4], b[5]]),
+            compression,
+        }
+    }
+}
+
+/// A file's entry without its name (a NUL-terminated string behind it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub size: u32,
+    /// The offset in its folder's uncompressed data.
+    pub offset: u32,
+    /// The folder's index, or from [`Entry::CONTINUED`] on: the file goes on
+    /// from or into another cabinet of the set.
+    pub folder: u16,
+    /// MS-DOS date and time.
+    pub date: u16,
+    pub time: u16,
+    pub attributes: u16,
+}
+
+impl Entry {
+    pub const SIZE: usize = 16;
+    pub const CONTINUED: u16 = 0xfffd;
+
+    pub fn parse(b: [u8; Self::SIZE]) -> Entry {
+        let word = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        Entry {
+            size: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            offset: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            folder: word(8),
+            date: word(10),
+            time: word(12),
+            attributes: word(14),
+        }
+    }
+}
+
+/// A data block's head (CFDATA before the reserved bytes and the data).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    checksum: u32,
+    /// The bytes of its data, and what they become.
+    pub packed: u16,
+    pub unpacked: u16,
+}
+
+impl Block {
+    pub const SIZE: usize = 8;
+
+    pub fn parse(b: [u8; Self::SIZE]) -> Block {
+        Block {
+            checksum: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            packed: u16::from_le_bytes([b[4], b[5]]),
+            unpacked: u16::from_le_bytes([b[6], b[7]]),
+        }
+    }
+
+    /// Whether the block's data is what its checksum was made of (0: there
+    /// is none). `head` is the block's head with the reserved bytes.
+    pub fn check(&self, head: &[u8], data: &[u8]) -> Result<(), Error> {
+        if self.checksum == 0 {
+            return Ok(());
+        }
+        let c = checksum(head.get(4..).unwrap_or_default(), checksum(data, 0));
+        if c != self.checksum {
+            return Err(Error::Damaged(alloc::format!(
+                "checksum {c:#010x}, stored {:#010x}",
+                self.checksum
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One folder's decompression, block after block.
+pub struct Unpacker {
+    compression: Compression,
+    lzx: Option<crate::lzx::Decoder>,
+}
+
+impl Unpacker {
+    /// How far back a block's data may reach into what the blocks before it
+    /// became, whatever the compression.
+    pub const HISTORY: usize = MAX_BLOCK;
+
+    /// An unpacker for a folder compressed so.
+    pub fn new(compression: Compression) -> Result<Unpacker, Error> {
+        let lzx = match compression {
+            Compression::None | Compression::MsZip => None,
+            Compression::Lzx(w) if (15..=21).contains(&w) => {
+                Some(crate::lzx::Decoder::new(w).map_err(|e| match e {
+                    crate::lzx::Error::OutOfMemory(n) => Error::OutOfMemory(n),
+                    e => corrupt!("{e}"),
+                })?)
+            }
+            Compression::Lzx(w) => {
+                return Err(corrupt!("LZX window 2^{w} (cabinets allow 2^15 to 2^21)"));
+            }
+            Compression::Quantum => {
+                return Err(Error::Unsupported("Quantum compression".into()));
+            }
+            Compression::Other(t) => {
+                return Err(Error::Unsupported(alloc::format!("compression type {t:#x}")));
+            }
+        };
+        Ok(Unpacker { compression, lzx })
+    }
+
+    /// Whether a block of these sizes can be the folder's.
+    pub fn accepts(&self, block: &Block) -> Result<(), Error> {
+        let (packed, unpacked) = (usize::from(block.packed), usize::from(block.unpacked));
+        if unpacked > MAX_BLOCK {
+            return Err(corrupt!("{unpacked} uncompressed bytes (most 32768)"));
+        }
+        match self.compression {
+            Compression::MsZip if packed < 2 && unpacked > 0 => {
+                Err(corrupt!("{packed} bytes cannot hold an MSZIP block"))
+            }
+            Compression::None if packed != unpacked => {
+                Err(corrupt!("stored, but {packed} bytes become {unpacked}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Appends what the block's `data` becomes, `size` bytes, to `out`,
+    /// which ends with (at least) the last [`Unpacker::HISTORY`] bytes the
+    /// folder's blocks before this one became.
+    pub fn block(&mut self, data: &[u8], size: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+        out.try_reserve(size).map_err(|_| Error::OutOfMemory(size as u64))?;
+        if let Some(d) = &mut self.lzx {
+            return d.frame(data, size, out).map_err(|e| match e {
+                crate::lzx::Error::OutOfMemory(n) => Error::OutOfMemory(n),
+                e => Error::Damaged(alloc::format!("{e}")),
+            });
+        }
+        if self.compression == Compression::None {
+            out.extend_from_slice(data);
+            return Ok(());
+        }
+        if data.get(..2) != Some(b"CK") {
+            return Err(corrupt!("no MSZIP signature CK"));
+        }
+        let pos = out.len();
+        out.resize(pos + size, 0);
+        let mut state = DecompressorOxide::new();
+        let (status, _, written) = decompress(
+            &mut state,
+            &data[2..],
+            &mut out[..pos + size],
+            pos,
+            inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        );
+        if status != TINFLStatus::Done || written != size {
+            return Err(Error::Damaged(alloc::format!(
+                "MSZIP inflate {status:?} after {written} of {size} bytes"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// A file in the cabinet.
@@ -115,6 +376,13 @@ fn u16_at(b: &[u8], at: usize) -> Result<u16, Error> {
         .ok_or_else(|| corrupt!("cut short at offset {at} ({} bytes)", b.len()))
 }
 
+/// The `N` bytes at `at`.
+fn array_at<const N: usize>(b: &[u8], at: usize) -> Result<[u8; N], Error> {
+    b.get(at..at.wrapping_add(N))
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt!("cut short at offset {at} ({} bytes)", b.len()))
+}
+
 fn u32_at(b: &[u8], at: usize) -> Result<u32, Error> {
     b.get(at..at.wrapping_add(4))
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -147,107 +415,91 @@ pub fn checksum(data: &[u8], seed: u32) -> u32 {
     csum ^ ul
 }
 
-const FLAG_PREV_CABINET: u16 = 1;
-const FLAG_NEXT_CABINET: u16 = 2;
-const FLAG_RESERVE_PRESENT: u16 = 4;
 /// Largest uncompressed data block.
 const MAX_BLOCK: usize = 32768;
 
 impl<'a> Cabinet<'a> {
     /// Reads the header, the folders and the file list of `data`.
     pub fn open(data: &'a [u8]) -> Result<Cabinet<'a>, Error> {
-        if data.get(..4) != Some(b"MSCF") {
-            return Err(corrupt!("no MSCF signature at offset 0"));
-        }
-        let cb_cabinet = u32_at(data, 8)? as usize;
-        if cb_cabinet > data.len() {
+        let header = Header::parse(data)?;
+        let size = header.size as usize;
+        if size > data.len() {
             return Err(corrupt!(
-                "the header says {cb_cabinet} bytes (offset 8), the file has {}",
+                "the header says {size} bytes (offset 8), the file has {}",
                 data.len()
             ));
         }
-        let data = &data[..cb_cabinet];
-        let coff_files = u32_at(data, 16)? as usize;
-        let (minor, major) = (data.get(24).copied(), data.get(25).copied());
-        if major != Some(1) {
+        let data = &data[..size];
+        if !header.known_version() {
             return Err(Error::Unsupported(alloc::format!(
                 "format version {}.{} (want 1.3)",
-                major.unwrap_or(0),
-                minor.unwrap_or(0)
+                header.version >> 8,
+                header.version & 0xff
             )));
         }
-        let folders = u16_at(data, 26)?;
-        let files = u16_at(data, 28)?;
-        let flags = u16_at(data, 30)?;
-        let set_id = u16_at(data, 32)?;
-        let index = u16_at(data, 34)?;
-        let mut at = 36;
-        let (mut folder_reserve, mut data_reserve) = (0usize, 0usize);
-        if flags & FLAG_RESERVE_PRESENT != 0 {
-            let header_reserve = usize::from(u16_at(data, 36)?);
-            folder_reserve = usize::from(*data.get(38).ok_or_else(|| corrupt!("cut short at 38"))?);
-            data_reserve = usize::from(*data.get(39).ok_or_else(|| corrupt!("cut short at 39"))?);
-            at = 40 + header_reserve;
+        let mut at = Header::SIZE;
+        let mut reserve = Reserve::default();
+        if header.flags & Header::RESERVES != 0 {
+            reserve = Reserve::parse(array_at(data, at)?);
+            at += Reserve::SIZE + usize::from(reserve.header);
         }
-        if flags & FLAG_PREV_CABINET != 0 {
+        if header.flags & Header::PREVIOUS != 0 {
             at = cstr(data, at, "the previous cabinet's name")?.1;
             at = cstr(data, at, "the previous disk's name")?.1;
         }
-        if flags & FLAG_NEXT_CABINET != 0 {
+        if header.flags & Header::NEXT != 0 {
             at = cstr(data, at, "the next cabinet's name")?.1;
             at = cstr(data, at, "the next disk's name")?.1;
         }
-        let mut fv = Vec::new();
-        fv.try_reserve_exact(usize::from(folders))
-            .map_err(|_| Error::OutOfMemory(folders.into()))?;
-        for i in 0..folders {
-            let data_offset = u32_at(data, at)?;
-            let blocks = u16_at(data, at + 4)?;
-            let ty = u16_at(data, at + 6)?;
-            let compression = match ty & 0x000f {
-                0 => Compression::None,
-                1 => Compression::MsZip,
-                2 => Compression::Quantum,
-                3 => Compression::Lzx(((ty >> 8) & 0x1f) as u8),
-                _ => Compression::Other(ty),
-            };
-            if data_offset as usize > data.len() {
+        let mut folders = Vec::new();
+        folders
+            .try_reserve_exact(usize::from(header.folders))
+            .map_err(|_| Error::OutOfMemory(header.folders.into()))?;
+        for i in 0..header.folders {
+            let folder = Folder::parse(array_at(data, at)?);
+            if folder.data_offset as usize > data.len() {
                 return Err(corrupt!(
-                    "folder {i} (offset {at}): data at {data_offset}, past the end ({} bytes)",
+                    "folder {i} (offset {at}): data at {}, past the end ({} bytes)",
+                    folder.data_offset,
                     data.len()
                 ));
             }
-            fv.push(Folder { data_offset, blocks, compression });
-            at += 8 + folder_reserve;
+            folders.push(folder);
+            at += Folder::SIZE + usize::from(reserve.folder);
         }
-        let mut list = Vec::new();
-        list.try_reserve_exact(usize::from(files)).map_err(|_| Error::OutOfMemory(files.into()))?;
-        let mut at = coff_files;
-        for i in 0..files {
-            let size = u32_at(data, at)?;
-            let offset = u32_at(data, at + 4)?;
-            let folder = u16_at(data, at + 8)?;
-            let date = u16_at(data, at + 10)?;
-            let time = u16_at(data, at + 12)?;
-            let attributes = u16_at(data, at + 14)?;
-            let (raw, next) = cstr(data, at + 16, "a file name")?;
+        let mut files = Vec::new();
+        files
+            .try_reserve_exact(usize::from(header.files))
+            .map_err(|_| Error::OutOfMemory(header.files.into()))?;
+        let mut at = header.files_at as usize;
+        for i in 0..header.files {
+            let entry = Entry::parse(array_at(data, at)?);
+            let (raw, next) = cstr(data, at + Entry::SIZE, "a file name")?;
+            let Entry { size, offset, folder, date, time, attributes } = entry;
             let name = if attributes & CabFile::NAME_IS_UTF != 0 || raw.is_ascii() {
                 String::from_utf8_lossy(raw).into_owned()
             } else {
                 raw.iter().map(|&c| char::from(c)).collect()
             };
-            if folder >= 0xfffd {
+            if folder >= Entry::CONTINUED {
                 return Err(Error::Unsupported(alloc::format!(
                     "file {i} ({name}) continues from or into another cabinet (folder {folder:#x})"
                 )));
             }
-            if folder >= folders {
-                return Err(corrupt!("file {i} ({name}): folder {folder} of {folders}"));
+            if folder >= header.folders {
+                return Err(corrupt!("file {i} ({name}): folder {folder} of {}", header.folders));
             }
-            list.push(CabFile { name, size, offset, folder, date, time, attributes });
+            files.push(CabFile { name, size, offset, folder, date, time, attributes });
             at = next;
         }
-        Ok(Cabinet { data, data_reserve, folders: fv, files: list, set_id, index })
+        Ok(Cabinet {
+            data,
+            data_reserve: reserve.block.into(),
+            folders,
+            files,
+            set_id: header.set_id,
+            index: header.index,
+        })
     }
 
     /// The uncompressed data of folder `index`, all its blocks.
@@ -255,25 +507,8 @@ impl<'a> Cabinet<'a> {
         let Some(f) = self.folders.get(index) else {
             return Err(corrupt!("folder {index} of {}", self.folders.len()));
         };
-        match f.compression {
-            Compression::None | Compression::MsZip => {}
-            Compression::Lzx(w) if (15..=21).contains(&w) => {}
-            Compression::Lzx(w) => {
-                return Err(corrupt!(
-                    "folder {index}: LZX window 2^{w} (cabinets allow 2^15 to 2^21)"
-                ));
-            }
-            Compression::Quantum => {
-                return Err(Error::Unsupported(alloc::format!(
-                    "folder {index}: Quantum compression"
-                )));
-            }
-            Compression::Other(t) => {
-                return Err(Error::Unsupported(alloc::format!(
-                    "folder {index}: compression type {t:#x}"
-                )));
-            }
-        }
+        let mut unpacker =
+            Unpacker::new(f.compression).map_err(|e| e.at(format_args!("folder {index}")))?;
         // First pass: the blocks' places and sizes, all checked.
         let mut blocks = Vec::new();
         blocks
@@ -282,89 +517,33 @@ impl<'a> Cabinet<'a> {
         let mut at = f.data_offset as usize;
         let mut total = 0usize;
         for b in 0..f.blocks {
-            let csum = u32_at(self.data, at)?;
-            let cb_data = usize::from(u16_at(self.data, at + 4)?);
-            let cb_uncomp = usize::from(u16_at(self.data, at + 6)?);
-            let start = at + 8 + self.data_reserve;
-            let end = start + cb_data;
-            if end > self.data.len() {
-                return Err(corrupt!(
-                    "folder {index} block {b} (offset {at}): {cb_data} bytes past the end ({} bytes)",
-                    self.data.len()
-                ));
-            }
-            if cb_uncomp > MAX_BLOCK {
-                return Err(corrupt!(
-                    "folder {index} block {b} (offset {at}): {cb_uncomp} uncompressed bytes (most 32768)"
-                ));
-            }
-            if f.compression == Compression::MsZip && cb_data < 2 && cb_uncomp > 0 {
-                return Err(corrupt!(
-                    "folder {index} block {b} (offset {at}): {cb_data} bytes cannot hold an MSZIP block"
-                ));
-            }
-            if f.compression == Compression::None && cb_uncomp != cb_data {
-                return Err(corrupt!(
-                    "folder {index} block {b} (offset {at}): stored, but {cb_data} bytes become {cb_uncomp}"
-                ));
-            }
-            if csum != 0 {
-                let c = checksum(&self.data[start..end], 0);
-                let c = checksum(&self.data[at + 4..at + 8 + self.data_reserve], c);
-                if c != csum {
-                    return Err(Error::Damaged(alloc::format!(
-                        "folder {index} block {b} (offset {at}): checksum {c:#010x}, stored {csum:#010x}"
-                    )));
-                }
-            }
-            blocks.push((at, start, end, cb_uncomp));
-            total += cb_uncomp;
+            let block = Block::parse(array_at(self.data, at)?);
+            let start = at + Block::SIZE + self.data_reserve;
+            let end = start + usize::from(block.packed);
+            let whole = (|| {
+                let (Some(head), Some(data)) =
+                    (self.data.get(at..start), self.data.get(start..end))
+                else {
+                    return Err(corrupt!(
+                        "{} bytes past the end ({} bytes)",
+                        block.packed,
+                        self.data.len()
+                    ));
+                };
+                unpacker.accepts(&block)?;
+                block.check(head, data)
+            })();
+            whole.map_err(|e| e.at(format_args!("folder {index} block {b} (offset {at})")))?;
+            blocks.push((at, start, end, usize::from(block.unpacked)));
+            total += usize::from(block.unpacked);
             at = end;
         }
         let mut out = Vec::new();
         out.try_reserve_exact(total).map_err(|_| Error::OutOfMemory(total as u64))?;
-        let mut lzx = match f.compression {
-            Compression::Lzx(w) => Some(crate::lzx::Decoder::new(w).map_err(|e| match e {
-                crate::lzx::Error::OutOfMemory(n) => Error::OutOfMemory(n),
-                e => corrupt!("folder {index}: {e}"),
-            })?),
-            _ => None,
-        };
-        for (b, &(at, start, end, cb_uncomp)) in blocks.iter().enumerate() {
-            let input = &self.data[start..end];
-            if let Some(d) = &mut lzx {
-                d.frame(input, cb_uncomp, &mut out).map_err(|e| match e {
-                    crate::lzx::Error::OutOfMemory(n) => Error::OutOfMemory(n),
-                    e => Error::Damaged(alloc::format!(
-                        "folder {index} block {b} (offset {at}): {e}"
-                    )),
-                })?;
-                continue;
-            }
-            if f.compression == Compression::None {
-                out.extend_from_slice(input);
-                continue;
-            }
-            if input.get(..2) != Some(b"CK") {
-                return Err(corrupt!(
-                    "folder {index} block {b} (offset {at}): no MSZIP signature CK"
-                ));
-            }
-            let pos = out.len();
-            out.resize(pos + cb_uncomp, 0);
-            let mut state = DecompressorOxide::new();
-            let (status, _, written) = decompress(
-                &mut state,
-                &input[2..],
-                &mut out[..pos + cb_uncomp],
-                pos,
-                inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-            );
-            if status != TINFLStatus::Done || written != cb_uncomp {
-                return Err(Error::Damaged(alloc::format!(
-                    "folder {index} block {b} (offset {at}): MSZIP inflate {status:?} after {written} of {cb_uncomp} bytes"
-                )));
-            }
+        for (b, &(at, start, end, size)) in blocks.iter().enumerate() {
+            unpacker
+                .block(&self.data[start..end], size, &mut out)
+                .map_err(|e| e.at(format_args!("folder {index} block {b} (offset {at})")))?;
         }
         Ok(out)
     }

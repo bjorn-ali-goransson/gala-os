@@ -171,6 +171,16 @@ pub fn saved_arg(guest: Guest, regs: &UserRegs, i: usize) -> ArgSlot {
     by_guest!(guest, native::saved_arg(regs, i), x64::saved_arg(&from_carrier(regs), i))
 }
 
+/// `regs` as if the call had been made without its first argument, the
+/// second first and so on (register arguments only).
+pub fn without_first_arg(guest: Guest, regs: &UserRegs) -> UserRegs {
+    by_guest!(
+        guest,
+        native::without_first_arg(regs),
+        to_carrier(&x64::without_first_arg(&from_carrier(regs)))
+    )
+}
+
 /// Where the system call stub a thread of `process` is in was called from.
 pub fn stub_return_address(process: &Process, regs: &UserRegs) -> Option<u64> {
     by_guest!(
@@ -251,6 +261,28 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
         call.process.guest,
         native::nt_set_context_thread(call),
         x64::nt_set_context_thread(call)
+    )
+}
+
+/// ThreadWow64Context: the x86 CONTEXT of a WOW64 program's thread, for
+/// any caller (Wow64GetThreadContext, and wow64.dll for its own program).
+/// `at` is the caller's buffer, its length and where the length written
+/// goes (0: nowhere). STATUS_INVALID_PARAMETER for any other thread.
+pub(in crate::nt) fn wow64_context(
+    call: &Call<'_>,
+    object: &crate::nt::object::ObjectRef,
+    at: (u64, u64, u64),
+    set: bool,
+) -> NtStatus {
+    use crate::nt::object::ObjectBody;
+    let ObjectBody::Thread(t) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    if t.process.wow64.is_none() {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    by_guest!(
+        t.process.guest,
+        native::wow64_context(call, object, at, set),
+        x64::wow64_context(call, object, at, set)
     )
 }
 

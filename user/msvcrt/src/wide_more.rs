@@ -1,6 +1,7 @@
 //! What FileZilla's DLLs (wxWidgets, libfilezilla, GnuTLS, libstdc++)
 //! import beyond the rest, as msvcrt.dll documents it: the wide character
-//! classes (iswalpha...) and case mapping, wcstol/wcstoul/_wtoi, a few
+//! classes (iswalpha...) and case mapping, wcstol/wcstoul/_wtoi and
+//! _wcstoi64/_wcstoui64, a few
 //! string functions in the C locale (wcspbrk, wcscoll, wcsxfrm, strxfrm,
 //! strncat), wcsftime, the wide environment (_wgetenv, _wputenv), wide
 //! file functions (_wrename, _wremove, _wstat64, _wutime64, _wfullpath,
@@ -263,6 +264,41 @@ pub extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, base: i32) -> u32 {
         return u32::MAX;
     }
     if negative { (v as u32).wrapping_neg() } else { v as u32 }
+}
+
+/// Runs a narrow parser over the wide string `s` (its ASCII; anything
+/// else ends the number) and maps its end back: `f(text, &mut end)`.
+pub(crate) fn via_ascii<R>(
+    s: *const u16,
+    end: *mut *mut u16,
+    f: impl FnOnce(*const u8, *mut *mut u8) -> R,
+) -> R {
+    let mut text = [0u8; 512];
+    // SAFETY: the caller's NUL-terminated string.
+    let n = unsafe { wlen(s) }.min(text.len() - 1);
+    for i in 0..n {
+        // SAFETY: inside the string.
+        let c = unsafe { *s.add(i) };
+        text[i] = if c < 0x80 { c as u8 } else { 0x01 };
+    }
+    let mut stop: *mut u8 = null_mut();
+    let r = f(text.as_ptr(), &mut stop);
+    if !end.is_null() {
+        let used = (stop as usize).saturating_sub(text.as_ptr() as usize);
+        // SAFETY: `used` <= n, inside the caller's string.
+        unsafe { *end = s.add(used).cast_mut() };
+    }
+    r
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _wcstoi64(s: *const u16, end: *mut *mut u16, base: i32) -> i64 {
+    via_ascii(s, end, |t, e| crate::misc::_strtoi64(t, e, base))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _wcstoui64(s: *const u16, end: *mut *mut u16, base: i32) -> u64 {
+    via_ascii(s, end, |t, e| crate::misc::_strtoui64(t, e, base))
 }
 
 #[unsafe(no_mangle)]

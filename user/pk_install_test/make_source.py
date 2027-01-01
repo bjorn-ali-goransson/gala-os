@@ -3,9 +3,10 @@
 a winget-pkgs tree with gala's test packages and the zips they install
 (the `installers` mirror), and user/pk_install_test/served, the files
 the in-guest Nginx serves for the download test (pk_install_https:
-GalaTest.PkHttps, whose installer is not in the mirror). The tree also holds copies of real winget-pkgs
-manifests (manifests/b and manifests/j, MIT, THIRD_PARTY.md), which this
-script leaves alone. Run from the repository root:
+GalaTest.PkHttps, whose installer is not in the mirror). The tree also
+holds copies of real winget-pkgs manifests (manifests/b, manifests/h and
+manifests/j, MIT, THIRD_PARTY.md), which this script leaves alone. Run
+from the repository root:
 
     python3 -I user/pk_install_test/make_source.py
 
