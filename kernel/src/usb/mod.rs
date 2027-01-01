@@ -568,7 +568,10 @@ mod kernel {
                 // lets the gone ones go.
                 SERIAL_GENERATION.fetch_add(1, Ordering::AcqRel);
             }
-            if ser || activity & xhci::ACTIVITY_SERIAL != 0 {
+            if activity & xhci::ACTIVITY_SERIAL != 0 {
+                crate::nt::serial::arrived();
+            }
+            if ser {
                 crate::nt::serial::kick();
             }
         }

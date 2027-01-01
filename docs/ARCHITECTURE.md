@@ -13522,7 +13522,8 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 - **Forwarding** (`net::forward` decides and rewrites, without a stack in
   it; `net::router` is the stack's side, `net::neighbour` the ARP table;
   host tests in the first and the last, 300 000 broken and random packets
-  among them; `lx_forward`): what comes in by one interface goes on by
+  among them; `lx_forward`; through a network card with `share=`:
+  `lx_share`, `lx_share_usb`): what comes in by one interface goes on by
   another, and an interface shares its address with what stands behind the
   others (source NAT): a TUN interface's peers, a virtual machine's or a
   container's network, other computers on a second card. Two switches per
@@ -13536,7 +13537,9 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   off there is no `Router` and packets go to the sockets as if this were
   not there. With one on, `Stack::poll_side` shows each packet to
   `Forwarder::take` first; what is for gala itself goes on to the sockets
-  unchanged.
+  unchanged. A packet that a program writes to its TUN interface is sent on
+  before the write returns, without the `net` thread: it is woken only for
+  what the sockets got (`Stack::ingress_written`).
   - A packet is dropped and counted (`Counts`) when it is broken (length,
     header checksum, options that choose a way), from an address that is
     gala's or not behind the interface it came by, or has nowhere to go.
@@ -13752,10 +13755,11 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   finishing on another card are dropped. The next kernel finds a USB
   adapter again by enumeration. Not followed: a virtio-net card's
   removal.
-- A `net` kernel thread polls them all: every millisecond while a card
-  exists (no device interrupts yet), otherwise only when smoltcp's
-  timers ask or when kicked (`net::kick`, after every socket call that
-  queued something). After each poll it compares every socket's
+- A `net` kernel thread polls them all: when smoltcp's timers ask or when
+  kicked (`net::kick`: after every socket call that queued something, and
+  when frames came by a USB adapter or gala-um's `--card=`), and every
+  millisecond while a card exists (a virtio-net card raises no interrupt
+  yet, and a link's loss nobody says). After each poll it compares every socket's
   readiness with the previous poll and calls the notify hook with the
   socket's token for each change; `nt::afd` uses it to signal the
   endpoint (so blocked callers re-check).
@@ -15161,6 +15165,7 @@ privacy addresses.
 | `winsock_test` | a Windows program: loopback checks, then, with `serve`, an echo server on port 7 |
 | `udp_test` | loopback datagram checks (also in gala-um) |
 | `udp_echo` | `udp_test serve`: `udp_client` sends datagrams of 1-1400 bytes through the UDP forward, resending until each is echoed, then `dns example.com` resolves through QEMU's DNS (an address is required when the host resolves the name; skipped and logged when the host has no DNS) |
+| `lx_share`, `lx_share_usb` | `forward_test card` behind its own TUN interface, with `share=eth0`: 200 kB by TCP to a server of xtask's through the card's shared address and 1 MB back (`share_client`), every byte and checksum compared, while the program's own UDP socket on the same address hears the server's port; with a virtio-net card and with a USB adapter |
 | `afd_poll_test`, `winsock_async_test`, `iphlpapi_test` | independent polls on one helper handle; overlapped Winsock with a completion port as Go uses it (AcceptEx, ConnectEx, packets); the interface tables |
 
 Scenarios in xtask's `HOST_PAGE_SCENARIOS` (`hostnet`: user/hostnet_test
@@ -15981,10 +15986,13 @@ off and on again so the UART raises a fresh edge (counted as "raised
 again"). Then it wakes the port's waiters and the `serial` kernel
 thread, which reports what the interrupt saw (the log lines and events
 below, outside the interrupt) and completes the pending requests it
-made ready. A USB adapter's port is not woken by the controller's
-interrupt yet (ROADMAP Known issues "USB serial adapters are polled"):
-the thread takes each open adapter's completed transfers every
-millisecond. With
+made ready. A USB adapter's bytes come with the controller's interrupt
+too: the `usb` thread takes them into the port's queue and wakes its
+waiters (`serial::arrived`; in gala-um `hosted::arrival` for its
+`--serial=` lines), and wakes the `serial` thread only for a pending
+request or an adapter that is gone. While an adapter's port is open the
+`serial` thread also looks every millisecond (ROADMAP Known issues "USB
+serial adapters are polled"). With
 nothing to poll the thread sleeps on an event until a port is opened,
 an interrupt or a request needs it, or the earliest pending request's
 deadline. Either way, up to 256 bytes at a time go into the port's

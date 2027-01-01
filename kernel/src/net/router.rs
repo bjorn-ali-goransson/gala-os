@@ -62,6 +62,18 @@ type Cards = [Option<Box<Nic>>; MAX_CARDS];
 /// The most packets of a card's in one turn of its.
 const TURN: usize = 64;
 
+/// What a card's turn came to.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Turn {
+    /// A packet came.
+    pub(super) busy: bool,
+    /// One was the sockets'.
+    sockets: bool,
+    /// The turn ended with the card perhaps not empty, or with the
+    /// connections' table full (`tend_router` says so).
+    more: bool,
+}
+
 /// An Ethernet frame's header, and IPv4's and ARP's types.
 const HEAD: usize = 14;
 const IPV4: [u8; 2] = [8, 0];
@@ -135,27 +147,46 @@ impl Stack {
     }
 
     /// Every packet that came in by card `n`, each forwarded or given to
-    /// the sockets. Whether there was any.
-    pub(super) fn ingress_routed(&mut self, n: usize) -> bool {
-        let Some(mut router) = self.router.take() else { return false };
+    /// the sockets.
+    pub(super) fn ingress_routed(&mut self, n: usize) -> Turn {
+        let mut turn = Turn::default();
+        let Some(mut router) = self.router.take() else { return turn };
         let ways = self.ways();
         let at = time::monotonic_ns();
-        let mut busy = false;
         // A flood has to let the others have the stack.
-        for _ in 0..TURN {
+        for left in (0..TURN).rev() {
             let Some(mut rx) = self.card_mut(n).and_then(|c| c.iface.dev.take(now())) else {
                 break;
             };
-            busy = true;
+            turn.busy = true;
+            turn.more = left == 0;
             if self.route(&mut router, &ways, n, &mut rx, at) == Verdict::Local {
+                turn.sockets = true;
                 if let Some(c) = self.card_mut(n) {
                     c.iface.ingress_taken(rx);
                 }
                 self.tend_all();
             }
         }
+        turn.more |= router.engine.connections() >= super::forward::MOST;
         self.router = Some(router);
-        busy
+        turn
+    }
+
+    /// A program wrote a packet to its interface `n`. Whether the net
+    /// thread has something left to do: not for a packet that was only
+    /// sent on, which changed no socket and no timer. (Waking it for each
+    /// would cost more than the forwarding, and have it contend for the
+    /// stack with the program.)
+    pub(super) fn ingress_written(&mut self, n: usize) -> bool {
+        if self.router.is_some() {
+            let turn = self.ingress_routed(n);
+            if !turn.sockets {
+                return turn.more;
+            }
+        }
+        self.poll_side(Side::Card(n as u8));
+        true
     }
 
     fn route(
@@ -376,5 +407,69 @@ pub fn share(interface: &str, seed: u64) -> Result<(), Fail> {
             Ok(())
         }
         done => done,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tcp::testing::{end, kicked, loopback_stack, turn};
+    use super::super::tcp::{Addr, Owner};
+    use super::super::tun::{self, Link, write};
+    use super::super::{Ip, udp};
+    use super::*;
+    use crate::mm::heap::KArc;
+    use crate::unix::Waiters;
+
+    const PHONE: [u8; 4] = [10, 1, 0, 2];
+    const FAR: [u8; 4] = [10, 2, 0, 2];
+    const OWN: [u8; 4] = [10, 1, 0, 1];
+
+    fn side(name: &[u8], address: [u8; 4]) -> KArc<Link> {
+        let (link, name) =
+            tun::make(name, 0, &KArc::try_new(Waiters::default()).unwrap(), 1).unwrap();
+        tun::set_address(&name, Some(address)).unwrap();
+        tun::set_prefix(&name, 24).unwrap();
+        tun::set_up(&name, true, 0).unwrap();
+        link
+    }
+
+    /// A UDP packet without a checksum (0: none made).
+    fn datagram(to: [u8; 4]) -> Vec<u8> {
+        let mut p = vec![0x45, 0, 0, 32, 0, 1, 0, 0, 64, 17, 0, 0];
+        p.extend_from_slice(&PHONE);
+        p.extend_from_slice(&to);
+        p.extend_from_slice(&[0, 7, 0x13, 0x88, 0, 12, 0, 0, 1, 2, 3, 4]);
+        super::super::forward::seal(&mut p[..20]);
+        p
+    }
+
+    /// The net thread is woken for what the sockets got, and not for a
+    /// packet that was only sent on; either is dealt with when the write
+    /// returns.
+    #[test]
+    fn a_forwarded_packet_wakes_nobody_else() {
+        let _turn = turn();
+        loopback_stack();
+        let socket = udp::bind(Addr { ip: Ip::V4([0; 4]), port: 5000 }, Owner::default()).unwrap();
+        let (phone, far) = (side(b"in0", OWN), side(b"out0", [10, 2, 0, 1]));
+        // Off: every packet is the sockets' interface's affair.
+        kicked();
+        write(&phone, datagram(FAR)).unwrap();
+        assert!(kicked());
+        assert_eq!(far.counts().1, 0);
+        set_all(true, 1).unwrap();
+        kicked();
+        for _ in 0..3 {
+            write(&phone, datagram(FAR)).unwrap();
+        }
+        assert!(!kicked());
+        assert_eq!(far.counts().1, 3);
+        let sent_on = far.take().unwrap();
+        assert_eq!((sent_on[8], &sent_on[16..20]), (63, &FAR[..]));
+        write(&phone, datagram(OWN)).unwrap();
+        assert!(kicked());
+        let mut buf = [0; 16];
+        assert_eq!(udp::recv_from(socket, &mut buf, false).unwrap().copied, 4);
+        end();
     }
 }

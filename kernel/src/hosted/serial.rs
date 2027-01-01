@@ -44,6 +44,7 @@ pub fn configure(paths: &[String]) -> Result<(), String> {
             "gala-um: the host's serial line {path} is USB serial adapter {}",
             lines.len()
         );
+        super::arrival::watch(file.as_raw_fd(), crate::nt::serial::arrived);
         lines.push(file);
     }
     LINES.set(lines).map_err(|_| String::from("--serial= was set already"))

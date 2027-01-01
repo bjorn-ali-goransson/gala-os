@@ -1018,7 +1018,7 @@ impl Forwarder {
 }
 
 /// Makes the header's checksum.
-fn seal(header: &mut [u8]) {
+pub(super) fn seal(header: &mut [u8]) {
     put(header, 10, &[0, 0]);
     let check = !(sum(header) as u16);
     put(header, 10, &check.to_be_bytes());

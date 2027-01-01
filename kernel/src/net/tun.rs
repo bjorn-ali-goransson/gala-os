@@ -543,7 +543,7 @@ pub fn gone(link: &KArc<Link>) {
 /// A packet the program wrote: the stack has dealt with it, and what it
 /// answers is in the queue, when this returns.
 pub fn write(link: &KArc<Link>, packet: Vec<u8>) -> Result<(), Fail> {
-    with_stack(|s| {
+    let more = with_stack_quiet(|s| {
         let Some(n) = slot_of(s, link) else { return Ok(Err(Fail::NoDevice)) };
         if !s.card(n).is_some_and(|c| c.link) {
             return Ok(Err(Fail::Down));
@@ -555,9 +555,12 @@ pub fn write(link: &KArc<Link>, packet: Vec<u8>) -> Result<(), Fail> {
         // Room was reserved.
         t.arrived.push_back(packet);
         t.written += 1;
-        s.poll_side(Side::Card(n as u8));
-        Ok(Ok(()))
-    })?
+        Ok(Ok(s.ingress_written(n)))
+    })??;
+    if more {
+        super::tcp::kick();
+    }
+    Ok(())
 }
 
 /// Changes the TUN interface `name` by `change`.

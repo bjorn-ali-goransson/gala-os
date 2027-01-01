@@ -2,9 +2,9 @@
 //! CDC-ECM/NCM adapter (`usb::cdc`, driven by `usb::xhci`) or a program's
 //! TUN interface (`tun`), as one smoltcp `Device` (the stack has one per
 //! card, `tcp::Nic`); and the frame counters the real ones keep together.
-//! Neither of those raises an interrupt the stack waits on: the `net`
-//! thread polls every millisecond while one is there
-//! (`tcp::Stack::poll_delay_ms`).
+//! The `net` thread polls every millisecond while one of those is there
+//! (`tcp::Stack::poll_delay_ms`): a virtio-net card raises no interrupt;
+//! a USB adapter's frames wake it at once.
 
 use super::tun::Tun;
 use super::virtio_net::{self, VirtioNet};

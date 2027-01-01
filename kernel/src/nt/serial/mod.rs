@@ -758,6 +758,21 @@ impl Port {
         (events, changed != 0 || events != 0)
     }
 
+    /// What a USB adapter received, into the queue, its readers woken; what
+    /// there is to report is the `serial` thread's.
+    fn take_received(&mut self) {
+        // A fast adapter has more than one poll takes. Again only while
+        // the queue has room: what the adapter still holds is not lost,
+        // what a full queue gets is.
+        for _ in 0..POLL_ROUNDS {
+            let polled = self.poll();
+            self.unreported.merge(&polled);
+            if (polled.received as usize) < POLL_BYTES || self.rx.free() < POLL_BYTES {
+                break;
+            }
+        }
+    }
+
     /// One poll: what came, the line errors and the modem lines. Returns
     /// what to report once the lock is let go.
     fn poll(&mut self) -> Polled {
@@ -2222,17 +2237,45 @@ fn on_interrupt(hw: usize) {
     }
 }
 
+/// Bytes came from a USB adapter (the platform's thread that hears of it
+/// calls this, with no lock held): into the ports' queues at once, so that
+/// a reader wakes without the `serial` thread's turn before its own. That
+/// thread is woken when a request pends, which it completes, or an adapter
+/// is gone; the rest it finds at its next look.
+pub fn arrived() {
+    let wake = {
+        let mut ports = PORTS.lock();
+        let mut wake = false;
+        for port in ports.iter_mut() {
+            if port.owner.is_none() || port.gone || port.tr().interrupt_driven() {
+                continue;
+            }
+            port.take_received();
+            wake |= port.unreported.gone || !port.pending.is_empty();
+        }
+        wake
+    };
+    if wake {
+        kick();
+    }
+}
+
 /// The `serial` thread: names the USB adapters that come and lets go of
-/// those that leave; polls each open USB adapter's port every
-/// millisecond (until its transfers wake the port: ROADMAP "Known
-/// issues"); logs what the UARTs' interrupts saw; completes the pending
-/// requests that ended, waking at the next one's timeout. Asleep on
-/// KICK otherwise: an open, an adapter coming or going, an interrupt
-/// with something for it (`Port::dirty`), a request that pended.
+/// those that leave; looks at each open USB adapter's port every
+/// millisecond for what nothing says (ROADMAP "Known issues"; the bytes
+/// that come are in its queue by then: `arrived`); logs what the UARTs'
+/// interrupts saw; completes the pending requests that ended, waking at
+/// the next one's timeout. Asleep on KICK otherwise: an open, an adapter
+/// coming or going, an interrupt with something for it (`Port::dirty`),
+/// a request that pended.
 fn poll_thread(seen: usize) {
     let Some(kick) = KICK.lock().clone() else { return };
     let mut seen = seen as u32;
     loop {
+        // lint(event-reset): cleared before the look at the ports: what
+        // was there before the kick is seen by this look, and what comes
+        // during it signals KICK again and ends the wait below at once.
+        wait::set_signal(&kick, 0);
         // USB adapters that came or went.
         seen = follow_usb(seen);
         let mut polling = false;
@@ -2246,16 +2289,7 @@ fn poll_thread(seen: usize) {
                 port.dirty = false;
                 if !port.gone && !port.tr().interrupt_driven() {
                     polling = true;
-                    // A fast adapter has more than one poll takes. Again
-                    // only while the queue has room: what the adapter
-                    // still holds is not lost, what a full queue gets is.
-                    for _ in 0..POLL_ROUNDS {
-                        let polled = port.poll();
-                        port.unreported.merge(&polled);
-                        if (polled.received as usize) < POLL_BYTES || port.rx.free() < POLL_BYTES {
-                            break;
-                        }
-                    }
+                    port.take_received();
                 }
                 let mut done = Done::new(index, port.name);
                 if let Some(at) = port.service_pending(platform::ticks(), &mut done) {
@@ -2292,7 +2326,13 @@ fn poll_thread(seen: usize) {
             report_poll(report);
         }
         if polling {
-            platform::sleep_ms(1);
+            let _ = wait::wait_for_alertable(
+                core::slice::from_ref(&kick),
+                false,
+                Timeout::Tick(platform::ticks() + 1),
+                false,
+                WaitReason::Executive,
+            );
             continue;
         }
         // Nothing to poll: sleep until KICK or the next timeout. Reset

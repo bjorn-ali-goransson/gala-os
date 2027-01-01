@@ -1957,6 +1957,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_tun_pie", "user/lx/bin/tun_test-pie", "lx"),
     ("lx_forward", "user/lx/bin/forward_test", "lx"),
     ("lx_forward_pie", "user/lx/bin/forward_test-pie", "lx"),
+    ("lx_share", "user/lx/bin/forward_test", "lx"),
+    ("lx_share_usb", "user/lx/bin/forward_test", "lx"),
     ("lx_timerfd", "user/lx/bin/timerfd_test", "lx"),
     ("lx_timerfd_pie", "user/lx/bin/timerfd_test-pie", "lx"),
     ("lx_caps", "user/lx/bin/caps_test", "lx"),
@@ -8026,6 +8028,9 @@ enum NetClient {
     Tls,
     /// GETs `/` and expects a 200 whose body contains all of these.
     Contains(&'static [&'static str]),
+    /// A connection from behind the guest's shared address
+    /// (`share_client`).
+    Share,
     /// Nothing: the guest only connects out (the card and QEMU's NAT to
     /// the host's network are what the scenario needs).
     Outbound,
@@ -8130,6 +8135,8 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("afd_slow_serve", "winsock_test: listening on port 7", NetClient::Echo),
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
+    ("lx_share", "forward_test: listening on port 7", NetClient::Share),
+    ("lx_share_usb", "forward_test: listening on port 7", NetClient::Share),
     ("handover_net", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("handover_net_uefi", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("go_http", "go_http: listening on port 7", NetClient::Http(GO_HTTP_PAGE)),
@@ -8565,6 +8572,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_netif",
     "lx_tun",
     "lx_forward",
+    "lx_share",
     "lx_timerfd",
     "lx_caps",
     "lx_fdioctl",
@@ -20445,6 +20453,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/forward_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // forward_test's `card`: a host behind the program's interface
+        // takes 200 kB to a server of xtask's and 1 MB back, by TCP
+        // through the address of the network card that `share=` shares
+        // (`share_client`); the program's own socket on the same address
+        // hears the server's port.
+        name: "lx_share",
+        cmdline: "qemu_exit as=system share=eth0 lxrun=/lx/forward_test lxargs=./forward_test%20card",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: eth0 shares its address",
+            "forward_test: card ok",
+            "xtask: net client: share ok",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // lx_share with a USB Ethernet adapter (USB_NET_SCENARIOS).
+        name: "lx_share_usb",
+        cmdline: "qemu_exit as=system share=eth0 lxrun=/lx/forward_test lxargs=./forward_test%20card",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: usb CDC-ECM",
+            "net: eth0 shares its address",
+            "forward_test: card ok",
+            "xtask: net client: share ok",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/timerfd_test (LD: Ubuntu 26.04's glycin waits with one in
         // epoll): timerfds on the monotonic, real-time and boot clocks, a
         // blocking read, poll, epoll, interval and absolute timers and the
@@ -23427,6 +23464,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
     ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("lx_share", "needs a network card and QEMU's user network, with a server of xtask's"),
+    ("lx_share_usb", "needs xHCI and a USB network adapter"),
     ("usb_hub_net", "needs xHCI, QEMU's usb-hub and a USB network adapter"),
     ("usb_msi", "needs xHCI and a USB network adapter"),
     ("usb_poll", "needs xHCI and a USB network adapter"),
@@ -25429,6 +25468,7 @@ fn run_vm_once(
                     NetClient::Wpt => wpt::client(port, &serve_log, &monitor),
                     NetClient::HandoverNet => handover_net_client(port),
                     NetClient::Udp => udp_client(port),
+                    NetClient::Share => share_client(port),
                     NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
                     NetClient::Rdp => rdp_client_check(port, "check"),
                     NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
@@ -25633,6 +25673,7 @@ fn run_vm_once(
                     NetClient::Ftp => "ftp",
                     NetClient::HandoverNet => "handover",
                     NetClient::Udp => "udp",
+                    NetClient::Share => "share",
                     NetClient::WebDriver => "webdriver",
                     NetClient::Wpt => "wpt",
                     NetClient::Kiosk(_) => "kiosk",
@@ -31071,6 +31112,7 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
 const USB_NET_SCENARIOS: &[&str] = &[
     "usb_net",
+    "lx_share_usb",
     "usb_dhcp_link",
     "nic_hotplug_test",
     "amd_iommu_usb",
@@ -34696,6 +34738,46 @@ fn udp_client(port: u16) -> Result {
     if ask(b"bye", Some(b"bye"), 10).is_err() {
         eprintln!("xtask: udp_echo: no answer to bye (the guest may have ended after a lost one)");
     }
+    Ok(())
+}
+
+/// The host side of `lx_share` (user/lx/forward_test's `card`): a TCP
+/// server on the host's loopback, which the guest's network knows as
+/// 10.0.2.2. Its port is said to the guest's UDP port 7 until a connection
+/// comes; that brings 200,000 bytes, and takes 1,000,000 back.
+fn share_client(port: u16) -> Result {
+    use std::io::{Read, Write};
+    let text = |e: std::io::Error| e.to_string();
+    let server = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(text)?;
+    server.set_nonblocking(true).map_err(text)?;
+    let mine = server.local_addr().map_err(text)?.port().to_string();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").map_err(text)?;
+    udp.connect(("127.0.0.1", port)).map_err(text)?;
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut guest = loop {
+        let _ = udp.send(mine.as_bytes());
+        thread::sleep(Duration::from_millis(200));
+        match server.accept() {
+            Ok((s, _)) => break s,
+            Err(_) if Instant::now() < until => continue,
+            Err(e) => return Err(format!("no connection from behind the shared address: {e}")),
+        }
+    };
+    guest.set_nonblocking(false).map_err(text)?;
+    guest.set_read_timeout(Some(Duration::from_secs(60))).map_err(text)?;
+    guest.set_write_timeout(Some(Duration::from_secs(60))).map_err(text)?;
+    // forward_test's `pattern`.
+    let byte = |i: usize| (i * 31 + (i >> 8) * 17 + (i >> 16)) as u8;
+    let mut there = vec![0; 200_000];
+    guest.read_exact(&mut there).map_err(|e| format!("what comes: {e}"))?;
+    if let Some(i) = (0..there.len()).find(|&i| there[i] != byte(i)) {
+        return Err(format!("byte {i} that came is another one"));
+    }
+    let back: Vec<u8> = (0..1_000_000).map(|i| !byte(i)).collect();
+    guest.write_all(&back).map_err(|e| format!("what goes back: {e}"))?;
+    guest.shutdown(std::net::Shutdown::Write).map_err(text)?;
+    // Its end, or its reset: it has all, as it says itself.
+    let _ = guest.read(&mut [0; 1]);
     Ok(())
 }
 

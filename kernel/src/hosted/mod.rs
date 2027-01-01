@@ -15,6 +15,7 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+mod arrival;
 mod check;
 pub mod entry;
 pub mod memory;
@@ -612,6 +613,7 @@ fn start_layer(
     if let Some(interface) = SHARE.get() {
         crate::lx::sysctl::share(interface);
     }
+    arrival::start();
     for (directory, file, contents) in modules {
         // `--module=registry/<file>`: a scenario's registry keys, as the
         // kernel's `registry` boot modules.

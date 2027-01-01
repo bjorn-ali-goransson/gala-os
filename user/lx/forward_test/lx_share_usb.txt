@@ -1,0 +1,4 @@
+conf/eth0/share_address = 2 "1\n"
+forward_test: listening on port 7
+forward_test: card ok
+-- exit status 0

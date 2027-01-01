@@ -1508,7 +1508,7 @@ impl Stack {
         loop {
             if let (Side::Card(n), Some(_)) = (side, &self.router) {
                 // Each packet is forwarded or the sockets'.
-                busy |= self.ingress_routed(usize::from(n));
+                busy |= self.ingress_routed(usize::from(n)).busy;
                 break;
             }
             let took = match side {
@@ -3456,6 +3456,11 @@ pub(super) mod testing {
         })
         .unwrap();
         changed
+    }
+
+    /// Whether the net thread was woken since this was last asked.
+    pub fn kicked() -> bool {
+        KICKED.swap(false, Ordering::AcqRel)
     }
 
     /// A USB adapter with `id` and `mac`, link up.

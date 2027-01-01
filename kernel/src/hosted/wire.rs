@@ -40,6 +40,7 @@ pub fn configure(name: &str) -> Result<(), String> {
         return Err(alloc::format!("--card={name}: {e}"));
     }
     crate::info!("gala-um: the host's interface {name} is at the card's other end");
+    super::arrival::watch(file.as_raw_fd(), crate::net::tcp::kick);
     *CARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
     Ok(())
 }

@@ -22,7 +22,13 @@
  *
  * "forward_test speed [packets]" prints no transcript: it has UDP packets
  * forwarded through the shared address, and back, and says how many a
- * second. */
+ * second.
+ *
+ * "forward_test card" prints none either, and is for Gala booted with
+ * share=eth0 on a machine with a network card (lx_share): a host behind the
+ * program's interface has 200 kB taken to a server beyond the card and
+ * 1 MB brought back, by TCP. The server says its port to UDP port 7, which
+ * is the program's own socket on the same shared address. */
 #define _GNU_SOURCE
 #include "../common/lx.h"
 #include "../common/more.h"
@@ -526,9 +532,167 @@ static void speed(int packets, int size)
 	end_line();
 }
 
+#define GATE 0x0a000202u /* 10.0.2.2: QEMU's network's host */
+enum { THERE = 200000, BACK = 1000000, WINDOW = 60000, PART = 1300 };
+
+static u8 pattern(unsigned i)
+{
+	return i * 31 + (i >> 8) * 17 + (i >> 16);
+}
+
+/* A TCP segment of PHONE's to the server. */
+static void tcp(int port, unsigned seq, unsigned ack, int flags, int from, int n)
+{
+	u8 *t = packet + 20;
+	int head = flags & 2 ? 24 : 20;
+	set(t, 2, 40000);
+	set(t + 2, 2, port);
+	set(t + 4, 4, seq);
+	set(t + 8, 4, ack);
+	t[12] = head << 2;
+	t[13] = flags;
+	set(t + 14, 2, WINDOW);
+	set(t + 16, 4, 0);
+	if (flags & 2)
+		set(t + 20, 4, 0x02040000 | 1460);
+	for (int i = 0; i < n; i++)
+		t[head + i] = pattern(from + i);
+	n = make(6, PHONE, GATE, head + n);
+	sys3(SYS_write, in, packet, n);
+}
+
+static void fail(const char *why, i64 n)
+{
+	put("forward_test: card: ");
+	say_ret(why, n);
+	exit_group(1);
+}
+
+/* The next segment of the server's, its TCP header's place; 0: none came
+ * for `ms`. */
+static u8 *heard(int ms, int *size)
+{
+	i64 until = now_ns(1) + ms * 1000000LL;
+	for (;;) {
+		i64 left = (until - now_ns(1)) / 1000000;
+		struct lx_pollfd p = { in, EV_IN, 0 };
+		if (left < 0 || sys3(SYS_poll, &p, 1, left) != 1)
+			return 0;
+		i64 n = sys3(SYS_read, in, packet, sizeof packet);
+		u8 *t = packet + 20;
+		if (n < 40 || packet[9] != 6 || get(packet + 12, 4) != GATE)
+			continue;
+		if (get(packet + 16, 4) != PHONE || get(t + 2, 2) != 40000)
+			fail("not for the one behind", get(t + 2, 2));
+		if (get(packet + 6, 2) & 0x3fff)
+			fail("a piece", n);
+		if (add_up(packet, 20, 0) != 0xffff || segment_sum(packet, n - 20) != 0xffff)
+			fail("a bad sum", n);
+		if (t[13] & 4)
+			fail("reset", n);
+		*size = n - 20 - (t[12] >> 4) * 4;
+		return t;
+	}
+}
+
+static void rate(const char *what, int bytes, i64 from, int again)
+{
+	put("measured: ");
+	put(what);
+	put_dec(bytes);
+	put(" bytes, ");
+	put_dec(bytes * 1000000LL / (now_ns(1) - from + 1));
+	put(" kB/s, ");
+	put_dec(again);
+	put(" times out of order or again");
+	end_line();
+}
+
+static void card(void)
+{
+	char buf[64];
+	int n, port = 0, again = 0;
+	i64 s = udp(0);
+	if (bind_to(s, 0, 7) != 0 || write_file(DIR "ip_forward", "1") != 1)
+		fail("no start", 0);
+	/* As long as the card's: QEMU's user network keeps to no segment size
+	 * that a SYN asks for, and would have its segments cut in pieces. */
+	in = tun("in0", IN, 1500);
+	show(DIR "conf/eth0/share_address");
+	say_text("forward_test: listening on port 7");
+	n = readable(s) ? sys3(SYS_read, s, buf, sizeof buf) : 0;
+	for (int i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++)
+		port = port * 10 + buf[i] - '0';
+	if (!port)
+		fail("nobody said a port", n);
+
+	unsigned una = 1001, next = 1001, got = 0;
+	u8 *t = 0;
+	for (int i = 0; i < 20 && !t; i++) {
+		tcp(port, 1000, 0, 2, 0, 0);
+		t = heard(500, &n);
+	}
+	if (!t || (t[13] & 18) != 18)
+		fail("no connection", port);
+	unsigned theirs = get(t + 4, 4) + 1;
+	tcp(port, una, theirs, 16, 0, 0);
+
+	i64 from = now_ns(1);
+	while (una - 1001 < THERE) {
+		while (next - 1001 < THERE && next - una + PART <= 30 * PART) {
+			int part = THERE - (next - 1001);
+			part = part < PART ? part : PART;
+			tcp(port, next, theirs, 24, next - 1001, part);
+			next += part;
+		}
+		t = heard(300, &n);
+		if (!t) {
+			next = una;
+			if (++again > 200)
+				fail("it takes no more", una - 1001);
+			continue;
+		}
+		if (get(t + 8, 4) - una <= THERE)
+			una = get(t + 8, 4);
+		if (next - una > THERE)
+			next = una;
+		if (n > 0)
+			break; /* the answer begins: it has all */
+	}
+	rate("there ", THERE, from, again);
+	from = now_ns(1);
+	again = 0;
+	for (int idle = 0; got < BACK;) {
+		if (!t) {
+			if (++idle > 20)
+				fail("no more comes", got);
+			tcp(port, next, theirs + got, 16, 0, 0);
+		} else if (n > 0) {
+			if (get(t + 4, 4) == theirs + got) {
+				u8 *d = t + (t[12] >> 4) * 4;
+				for (int i = 0; i < n; i++)
+					if (d[i] != (u8)~pattern(got + i))
+						fail("another byte", got + i);
+				got += n;
+				idle = 0;
+			} else {
+				again++;
+			}
+			tcp(port, next, theirs + got, 16, 0, 0);
+		}
+		t = heard(300, &n);
+	}
+	rate("back ", BACK, from, again);
+	tcp(port, next, theirs + got, 20, 0, 0);
+	say_text("forward_test: card ok");
+	exit_group(0);
+}
+
 int main(int argc, char **argv)
 {
 	lx_init();
+	if (argc > 1 && argv[1][0] == 'c')
+		card();
 	int fast = argc > 1 && argv[1][0] == 's';
 	write_file(DIR "ip_forward", "0");
 	in = tun("in0", IN, 1400);

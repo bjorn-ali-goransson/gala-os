@@ -7323,8 +7323,8 @@ the next breakthroughs).
    forwarding between interfaces and a shared address (source NAT), so
    that what comes over a program's interface (a VPN's peers, a mobile
    mast's telephones) reaches the card's network (ARCHITECTURE
-   "Forwarding"; `lx_forward`). Next, each test first: the rules programs
-   set for it themselves (iptables and nftables over netlink; on the
+   "Forwarding"; `lx_forward`, `lx_share`). Next, each test first: the rules
+   programs set for it themselves (iptables and nftables over netlink; on the
    Windows side New-NetNat), ports forwarded inward, a share of the
    connections' table per address; SCTP sockets (IPPROTO_SCTP: a mobile
    mast's line to a core network is one); IP fragmentation both ways
@@ -11117,8 +11117,8 @@ What steps 1 to 4 leave, in this item's order:
   on that CPU for the transfer (milliseconds in QEMU, at least a frame
   on a real device), as the USB set-up does (item USB step 2: a wait on
   the controller's interrupt instead).
-- A USB adapter's port is polled every millisecond while open (Known
-  issues "USB serial adapters are polled").
+- A USB adapter's port is looked at every millisecond while open, besides
+  when bytes come (Known issues "USB serial adapters are polled").
 - Measured on Windows, not yet: a cancelled read's Information
   (IRP_MJ_READ (Serial)'s page lists it for every status, which gala
   follows); whether XON and XOFF are taken out of what a program reads
@@ -11282,18 +11282,17 @@ Each entry: what, why it matters, the structural fix, the owning item.
   (error 0 in place of 995; seen in one boot of six). Structural fix:
   the test takes the write's packet too. Item SER.
 
-- **USB serial adapters are polled** (nt::serial, `Usb` transport):
-  the `serial` kernel thread takes an open adapter's completed bulk
-  transfers off the controller's event ring every millisecond (only
-  while one of its ports is open; the 16550 is interrupt driven). The
-  adapter holds what comes meanwhile in its 8 queued transfers and its
-  own buffer, so nothing is lost, but each open adapter costs a wakeup
-  a millisecond and a byte waits up to a millisecond more. Structural
-  fix: the xHCI driver is interrupt-driven now and its thread already
-  kicks `nt::serial` when a serial adapter's transfer completes
-  (`ACTIVITY_SERIAL`); left is the port marked dirty by that kick and
-  the `Usb` transport made `interrupt_driven`, as the UART's is. Item
-  SER.
+- **USB serial adapters are polled** (nt::serial, `Usb` transport): what
+  an adapter received is in its port's queue as soon as the xHCI driver
+  says so (`ACTIVITY_SERIAL`, `nt::serial::arrived`), but while one of
+  its ports is open the `serial` kernel thread also looks every
+  millisecond, for what nothing says: a transfer out that ended (room for a pending write,
+  EV_TXEMPTY), a full queue a program has read from. Nothing is lost and
+  nothing that comes waits, but each open adapter costs a wakeup a
+  millisecond (the 16550 none: it is interrupt driven). Structural fix:
+  the ends of transfers out counted as `ACTIVITY_SERIAL` too, the port
+  marked dirty by the kick and by a read that made room, then the `Usb`
+  transport made `interrupt_driven`, as the UART's is. Item SER.
 
 - **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
   only): Web Workers sharing one memory need the standard library
