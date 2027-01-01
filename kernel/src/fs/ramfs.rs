@@ -3005,6 +3005,22 @@ impl RamFs {
         }
     }
 
+    /// `snapshot`, taken as the whole log: the changes recorded so far
+    /// (since the writeback's `take_ops`) are in it, so they are dropped
+    /// in the same hold. A change left recorded would be appended after
+    /// the snapshot by the next sync: the compacted log would hold it
+    /// twice, replayed over a state that already has it (the records are
+    /// absolute, a rename replacing its target and a create truncating,
+    /// so the state comes out the same; the log does not, and a record
+    /// that were not absolute would come out wrong, as the registry's
+    /// did). On an error nothing is dropped.
+    pub fn snapshot_as_log(&mut self) -> Result<Vec<Op>, FsError> {
+        let snapshot = self.snapshot()?;
+        self.ops = Vec::new();
+        self.ops_lost = false;
+        Ok(snapshot)
+    }
+
     /// The changes since boot as a fresh log: the boot paths that are
     /// gone, then every dirty node (parents first) with its contents.
     pub fn snapshot(&self) -> Result<Vec<Op>, FsError> {
@@ -5273,6 +5289,47 @@ mod tests {
         check(&g);
         // And a snapshot of the replayed state is the same snapshot.
         assert_eq!(g.snapshot().unwrap(), snap);
+    }
+
+    /// The writeback takes the records, then (its log full) compacts it
+    /// to a snapshot: what was recorded between the two is in the
+    /// snapshot, and must not be appended after it as well.
+    #[test]
+    fn a_snapshot_as_log_leaves_no_change_behind() {
+        let replay = |log: &[Op]| {
+            let mut g = booted();
+            g.recording = false;
+            for op in log {
+                g.apply(op).unwrap();
+            }
+            g.snapshot().unwrap()
+        };
+        let between = |f: &mut RamFs| {
+            let _ = f.take_ops();
+            let b = f.create(ROOT, &w("Before"), false, 5).unwrap();
+            f.write(b, 0, b"data", 6).unwrap();
+            f.rename(b, ROOT, &w("After"), false).unwrap();
+        };
+        // The old order: the records taken after the snapshot, appended
+        // to it by the next sync: the same changes twice in the log.
+        let mut f = booted();
+        between(&mut f);
+        let snapshot = f.snapshot().unwrap();
+        let (left, _) = f.take_ops();
+        assert!(!left.is_empty(), "the old order leaves the changes to append again");
+        let mut log = snapshot.clone();
+        log.extend(left);
+        assert!(log.len() > snapshot.len());
+        assert_eq!(replay(&log), snapshot, "absolute records: the same state, twice logged");
+        // The new order: nothing is left to append.
+        let mut f = booted();
+        between(&mut f);
+        let log = f.snapshot_as_log().unwrap();
+        assert_eq!(f.take_ops(), (Vec::new(), false));
+        assert_eq!(replay(&log), log);
+        assert!(
+            log.iter().any(|op| matches!(op, Op::Create { path, .. } if *path == w("\\After")))
+        );
     }
 
     #[test]

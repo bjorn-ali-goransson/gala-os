@@ -71,12 +71,12 @@ export const componentGroups: ComponentGroup[] = [
         name: "Kernel handover",
         path: "kernel/src/handover",
         status: "works",
-        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.",
+        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued, open TCP and UDP connections survive, a desktop's windows stay where they were with their pixels, messages in flight and keys held, and a Command Prompt keeps what it shows and what was being typed. Only the updater may ask for a handover, and only to the release it staged.",
       },
       {
         name: "Handover of everything else",
         status: "planned",
-        what: "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
+        what: "Open registry keys, the clipboard, remote assistance under way, a sandbox's own desktop, composition layers, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
       },
       {
         name: "Signed system images",
@@ -87,7 +87,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Over-the-air updates",
         status: "building",
-        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine that cannot take a handover keeps the release staged and runs the installed one: the desktop is not carried across a handover yet, and nothing runs the update by itself on a schedule.",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine with its desktop open takes the release by a handover by itself, its windows and Command Prompts carried; while the desktop holds what a handover cannot carry yet (text on the clipboard, an open registry key, remote assistance under way), the release stays staged and the installed one runs. Nothing runs the update by itself on a schedule yet.",
       },
       {
         name: "Secure Boot",
@@ -629,7 +629,7 @@ export const liveCapabilities: Capability[] = [
     status: "works",
     what: "The running kernel hands the machine to a new kernel image, without the firmware or the bootloader, and the programs carry on: their memory stays where it is, threads blocked in waits and I/O are reissued, and open TCP and UDP connections survive.",
     how: "Every thread is stopped at a quiescent point and the kernel's state is written as a versioned record. The new kernel can be a newer build with a different state format; what it cannot carry yet makes the handover refuse with the reason, never half-happen.",
-    proof: ["handover_k32", "handover_upgrade", "handover_net"],
+    proof: ["handover_k32", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "handover_desk_altdesk", "update_desktop"],
   },
   {
     id: "snapshot",
@@ -652,7 +652,7 @@ export const liveCapabilities: Capability[] = [
     name: "Live update of the whole system",
     status: "planned",
     what: "A running gala serving SSH and Nginx updates its system image as well as its kernel, and every connection and session goes on.",
-    how: "The kernel half is the handover above. What it adds: carrying consoles, jobs, pipes in mid-request and the desktop across a handover, and restarting user-mode processes one at a time onto a new system image.",
+    how: "The kernel half is the handover above. What it adds: carrying jobs, pipes in mid-request, pseudo consoles and the registry keys a desktop's programs hold across a handover, and restarting user-mode processes one at a time onto a new system image.",
   },
   {
     id: "freeze",

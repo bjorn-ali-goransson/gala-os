@@ -18172,7 +18172,12 @@ carries their data (Write records).
   partial last sector) and flushes. When the area is full, `compact`
   writes a snapshot with the next generation into the other area,
   flushes, and only then switches the superblock. **Invariant: a crash
-  leaves one of the two logs complete.** Mounting reads the area in
+  leaves one of the two logs complete.** The snapshot is taken as the
+  whole log (`RamFs::snapshot_as_log`): the records made since the sync
+  took its records are in it and are dropped in the same hold of the
+  file system, so the next sync does not append them after it a second
+  time (the records are absolute, so the state would come out the same,
+  but the log would carry them twice). Mounting reads the area in
   whole sectors from a sector boundary, dropping what it used only up
   to the sector the next record starts in, so the last partial sector
   (which the next append rewrites) is always in hand whatever offset the
@@ -18505,7 +18510,7 @@ rather than a format of their own.
   last snapshot (`compact_reglog`), or when records were lost, the file
   is rewritten as a snapshot (a `persist: the registry's log rewritten`
   line), written 64 KiB at a time as the registry is walked
-  (`Registry::snapshot_each`, the registry's lock then the file
+  (`Registry::snapshot_as_log`, the registry's lock then the file
   system's; the file is cut to nothing first, so nothing is read from
   the disk under the registry's lock): a snapshot needs no memory in
   proportion to the registry (a whole one encoded at once, Office's
@@ -18513,7 +18518,14 @@ rather than a format of their own.
   snapshot is never taken per sync (with a fixed bound, a registry
   whose changed keys alone passed it was snapshotted at every system
   call: Office's registry staging spent 0.65 s per NtCreateKey and
-  NtSetValueKey). **Lock order: the registry's lock is never taken
+  NtSetValueKey). Invariant: a snapshot drops the records it holds in
+  the same hold of the registry's lock as its walk
+  (`Registry::snapshot_as_log`). The sync takes the records first and
+  walks later; records a program made in between were in the snapshot
+  and appended after it too, and replaying them over it made a key
+  created and renamed in that window again under its old name (the
+  lazy sync running beside a program, seen under a loaded host).
+  **Lock order: the registry's lock is never taken
   inside the file system's.**
 - `persist::mount` replays the file after the file system's log, i.e.
   after `registry.seed` and the boot's `registry` modules. Replayed
@@ -18778,7 +18790,9 @@ session's is shown by nothing unless GalaSession attaches a presenter
   first tile) hands the program to `nt::action::start_from_menu`, which
   checks again outside the lock (`menu_request`): a program that exists
   starts (`process::launch`: the boot user, its "Start in" current, new
-  console handles) and the menu closes, else `C:\gala\gala.exe install
+  console handles; with `as=system`, SYSTEM in the menu's session,
+  `action::menu_token`, so its windows are on the desktop whose menu
+  started it rather than on session 0's) and the menu closes, else `C:\gala\gala.exe install
   <id>` runs, or, for a page's package, the web page is asked for it
   (`platform::package_ask`; GALA_WEB "Packages": the tile shows the
   page's progress and failures as a winget install's, `pkg::
@@ -25119,7 +25133,12 @@ program makes; also through WOW64).
   unprivileged process); nothing too when the creator is in
   another session, whose stations the process's session does not have
   (from the documentation, not measured: a service that starts a program
-  in a user's session names `winsta0\default`). The first window station
+  in a user's session names `winsta0\default`). What the shell starts
+  (`process::launch`: the start menu, the taskbar, a console window's
+  host, an elevation, kiosk mode's program) asks for its session's
+  `WinSta0\Default`, as Explorer's children are on Explorer's desktop,
+  whatever their token: a SYSTEM token's logon station is a desktop
+  nothing shows, where GalaWindowCreate refuses windows. The first window station
   or desktop call resolves it (`winsta::choose`, in the process's
   session): the inherited station, the named one, or WinSta0 for an interactive
   logon (the token holds INTERACTIVE, S-1-5-4) and the logon session's
@@ -25196,7 +25215,8 @@ program makes; also through WOW64).
   clipboard: "The clipboard").
 - **Observability**: the first call logs where the process is and why
   (`winsta: pid 4 (x.exe, session 1) is on WinSta0\Default (its logon
-  session's)`, or `(STARTUPINFO.lpDesktop)`, `(its parent's, pid 4)`, `(an
+  session's)`, or `(STARTUPINFO.lpDesktop)`, `(the shell's: started from
+  the desktop)`, `(its parent's, pid 4)`, `(an
   inherited window station handle)`), or a warning when it has none
   (`pid 40 (x.exe, session 1) has no window station: "none\Default"
   (STARTUPINFO.lpDesktop) gives 0xc0000034 (user32 does not start in
@@ -25906,8 +25926,9 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    handles, pixel memory per desktop); a session's processes and windows
    isolated as in B2; logons audited in the event stream.
 9. **Sessions across a handover** (B5): session, desktop and window
-   state carried (the window registry is not carried today), remote
-   clients reconnect.
+   state carried ("Desktops across a handover"); a handover refuses
+   while remote assistance is under way (`handover_desk_assist`); next,
+   remote clients reconnect and the assistance is carried.
 
 Later: several window stations and desktops per session (CreateDesktop,
 OpenDesktop, SetThreadDesktop, SwitchDesktop, a secure desktop for
@@ -32352,6 +32373,10 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
 | 40 | RELEASE | (physical address, length) of the signed manifest of the release the next kernel is (optional; kept pages, `KEPT`-style carved out of the map): written when the updater staged a release, or when this kernel itself came by an update; the next kernel verifies it with its own key, checks that its own image is listed, and runs as that release ("The updater") |
 | 41 | POLICIES | REQUIRED, written only when a program gave something up: per process its mitigation policies (a word each, by their number) and the ids of the threads that may make code all the same ("Mitigation policies"). A policy more is a new version that must be read |
+| 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
+| 49 | WINDOW_STATIONS | window station and desktop objects by session and name (REQUIRED, written only when one is carried) |
+| 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
+| 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 
 #### Memory
 
@@ -32527,7 +32552,16 @@ older entries).
     NtWaitForSingleObject, NtWaitForMultipleObjects, NtDelayExecution,
     NtRemoveIoCompletion (the packet is taken after the wait), the keyed
     event calls, NtReadFile on a synchronous pipe end (it waits for data
-    in the call and takes none until it returns), and
+    in the call and takes none until it returns) or on a console's
+    input (a cooked read edits keys into the session's line, which is
+    carried, and takes a line only as it returns; the read made again
+    finds the line where it was), GalaConsoleInputEvents' wait for key
+    records, GalaConsoleCtrl's wait for Ctrl+C (what it notes of the handlers
+    done before waiting is the same when made again), GalaWindowSendWait
+    (a SendMessage waiting for its reply) and GalaWindowWaitIdle
+    (WaitForInputIdle), which wait and then read the carried window
+    registry (their millisecond timeouts keep their deadline,
+    `Call::timeout_ms`), and
     NtSignalAndWaitForSingleObject, whose signal is given: it makes a
     plain NtWaitForSingleObject instead;
   - suspended on the way back to user mode (its parked context);
@@ -32649,7 +32683,7 @@ older entries).
 **Refused** (each makes the handover refuse, with the reason):
 
 - threads blocked for over 3 s in a system call that cannot be made
-  again (NtWriteFile on a full pipe, a console read, NtFsControlFile's
+  again (NtWriteFile on a full pipe, NtFsControlFile's
   pipe listen, NtWaitForDebugEvent...), terminating threads, threads not
   started by the scheduler yet;
 - I/O in flight: asynchronous pipe requests pending, files or pipes
@@ -32657,9 +32691,15 @@ older entries).
   state; sockets bound to one are carried), a handle to the AFD device
   itself, a socket request naming a socket or process that is not
   carried;
-- console windows and console sessions (conhost: the session's screen
-  buffer and input queue are kernel state; console input and output
-  objects without a window are carried);
+- a console window being made for a program (the start menu's launch
+  waits for its host) and `gala console attach`'s attachments ("Console
+  windows across a handover");
+- on a desktop ("Desktops across a handover"): a mouse button held, a
+  finger on a touch screen, UAC's consent prompt up, an install or a
+  launch from the start menu under way, the Wi-Fi agent's state, a Linux
+  program's windows (the Wayland server's), a window station whose
+  clipboard holds anything, a window station or desktop a program made,
+  a window's composition layers, remote assistance under way;
 - jobs; registry keys (a key the program created or changed would need
   the registry's volatile state and, without `persist`, its unsaved
   changes); object directories and symbolic links made by programs (and
@@ -32672,8 +32712,7 @@ older entries).
 
 **Not carried and not refused**: byte-range locks; a pipe client's
 captured security context (FSCTL_PIPE_IMPERSONATE on a carried pipe
-fails); the window registry, the desktop (RS B5) and the registry's
-volatile keys.
+fails); the registry's volatile keys.
 
 #### Sockets across a handover
 
@@ -32792,6 +32831,178 @@ under TCG), never a reset. Host tests in `net::tcp`,
   (peers retransmit for minutes) but worth shrinking (stop it after the
   image is prepared, encode the sockets last).
 
+#### Desktops across a handover
+
+A desktop and its programs carry on across a handover: the windows stay
+where they were with their last pixels, messages in flight between
+programs arrive once, timers go on, a key held down comes up cleanly,
+and input after it reaches the window it went to before. This is what
+lets a machine with a desktop take a release by a live handover (R8's
+updater waits for it). Code: `handover::desktop` (the formats; host
+tests: round trips, an older DESKTOPS read with defaults, damage, a held
+key released once) and `handover::carry` (`collect_desktops`,
+`restore_desktops`), over the NT layer's `window::Windows::carry/adopt`,
+`winstate::State::carry/adopt`, `winevent::Hooks::carry/adopt`,
+`desktop::Shell::carry`, `desktop::adopt`, `winsta::named/find_named`,
+`winsta::Connection::carry/adopt`. Scenarios `handover_desk` (same
+build), `handover_desk_upgrade` (to `handover_next`, DESKTOPS 1 read as
+2), `handover_desk_downgrade_refused` (back: refused, the desktop goes
+on), `handover_desk_screen` (on UEFI's framebuffer: the screen read
+before and during the pause), `handover_desk_assist` (refused while
+remote assistance is under way, handed over once it ends),
+`handover_desk_altdesk` (refused while a program holds a desktop of its
+own, handed over once it is closed), on
+`user/handover_desk_test`.
+
+- **What is carried**, per session with anything (DESKTOPS, an entry
+  each, after a header: the next HWND's index, so HWNDs are never handed
+  out twice; the session the console shows; the wallpaper's name, so a
+  random choice stays; whether the console's desktop was on the
+  screen):
+  - the window registry (`nt::window`): every window's record
+    (`Info`'s bytes, with their own version), posted messages, sent
+    messages with their data, state (taken, abandoned, failed) and
+    reply, the queue listeners' events, the input-idle latches and
+    their events, the message queues, UIPI's filters, the surfaces
+    (each window's pagefile-backed section: its pages are USER_FRAMES,
+    so user32's own mapping and the pixels in it stay; the next kernel
+    hands out new surface generations, so a mapper maps it again);
+  - the WinEvent hooks and the events waiting for them;
+  - the window state shasha shows (`nt::winstate`): the top-level
+    windows bottom to top with their places, flags, titles, icons and
+    last client pixels (in the record: a 400 x 300 window is 0.4 MB),
+    the active, captured, grabbed and hovered windows, the input queued
+    for programs, the listeners, kiosk mode;
+  - shasha's own: the pointer's place, the programs started from the
+    start menu (by name), the notification area's icons and focus, and
+    what showed a session other than the console's (Test or Remote: a
+    frame of the same size is attached again; the console's is the next
+    kernel's local presenter, `presenter=` or the screen).
+  Window classes, a process's own message queue and timers, atoms and
+  RegisterWindowMessage's table live in user32 and kernel32's memory
+  and come across with it. Window station and desktop objects go by
+  session and name (WINDOW_STATIONS; the next kernel finds or makes the
+  same permanent objects, a logon session's station for the user its
+  descriptor's owner names, as `logon_station` makes it), each
+  process's connection by object id with the access its station and
+  desktop grant, the station SetProcessWindowStation gave it, its
+  handles and threads' desktops (WINSTA_CONNECTIONS; the next kernel
+  holds the station and desktop again as `Held` does). The desktop each
+  registered window is on (`window::Info::on`, a number of the kernel's
+  own) goes as the desktop object's id (DESKTOPS' `on` table) and is
+  this kernel's number again after it.
+- **Keys held**: winstate notes each key that went down to a window
+  (`State::held`). The carried copy queues each one's WM_KEYUP
+  (WM_SYSKEYUP for Alt) for the window it went down in and lists it as
+  swallowed: in the next kernel the keyboard's own release of it goes
+  nowhere, once (a press first clears it). The live state is not
+  changed, so a refused handover leaves the key held as it was. Shasha's
+  Alt, Ctrl, Shift and Windows-key states start released; the start
+  menu and the taskbar's menu start closed.
+- **Restoring** (`carry::restore_desktops`, after the objects, processes
+  and handles, before any thread starts): HWNDs go on from the header's
+  index, the wallpaper is chosen again by name if this boot chose
+  another, each session's registry and hooks are adopted, then its
+  window state, which is made live as `ensure_live` makes a desktop live
+  (the console's shown by the local presenter, with the keyboard and
+  mouse started), drawn whole, and every program with input waiting is
+  woken. The boot options that say how desktops are shown (`presenter=`,
+  `presenter_size=`, `wallpaper=`, `profile=`) are read before
+  `handover::resume_programs` for this. Logs: `handover: carrying
+  session 1's desktop: 1 window(s) on the screen, 1 in the registry, 1
+  posted and 1 sent message(s), 2 input message(s) waiting, 1 key(s)
+  released` before, `handover: session 1's desktop resumed: ...` after.
+- **The screen during the pause**: with the Console presenter on a
+  firmware framebuffer the next kernel attaches its console without
+  drawing anything (`console::attach_framebuffer` with `hold`, from
+  DESKTOPS' header, logged `console: the screen keeps the desktop's
+  last frame ...`), so the screen shows the desktop's last frame from
+  the stop until the desktop is drawn again: no splash between, the
+  pointer frozen where it was (`handover_desk_screen` reads the window
+  on the screen at that line). A panic still shows the text console. On
+  virtio-gpu the device is reset by the next kernel: the screen is
+  blank from that reset until the desktop is drawn (not yet avoided).
+  A Test frame is the next kernel's own (a new address, logged as at
+  boot); a Remote frame's client sees the pause and reads the new frame
+  through GalaSession as before.
+- **Refused** (the handover refuses with the reason and nothing
+  changes; each is short-lived, so an updater tries again): a mouse
+  button held or a window being dragged or resized, a finger on the
+  touch screen, UAC's consent prompt up, an install or a launch from the
+  start menu under way, the Wi-Fi agent's state on the taskbar (not
+  carried yet), a Linux program's windows (served by the Wayland server,
+  whose connections are kernel state), a window station whose clipboard
+  holds anything (not carried yet), a window station or desktop a
+  program made (CreateWindowStation, CreateDesktop: a sandbox's, with
+  the program's descriptor; not carried yet), a window's composition
+  layers (DirectComposition's pictures, Chromium's GPU process: not
+  carried yet), remote assistance under way (the
+  helper's frame, the banner and the RDP server's use of them are not in
+  the record: carried, the next kernel would end it without a word;
+  its end not yet logged counts too), and what programs hold that the
+  programs' rules refuse (registry keys, a console window still being
+  made: "Console windows across a handover").
+- **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
+  REQUIRED and written only when there is such state (`version::present`),
+  so programs without a desktop still go to a kernel that predates them,
+  and one with a desktop is refused there before the point of no return
+  (`check_record`: `does not know section DESKTOPS`). The `handover_next`
+  build writes DESKTOPS 2 (the handovers a desktop came through,
+  must-understand) and reads 1 with it 0 (`handover: session 1's desktop
+  has come through 1 handover(s) (counted from here: an older DESKTOPS
+  version)`).
+- **Limits**: the record holds every window's client pixels and the
+  programs' heap copies of them while it is written (a few megabytes per
+  full-screen window); the clipboard and the registry's open keys are
+  refused, not carried.
+
+#### Console windows across a handover
+
+A Command Prompt (or any console program in its window) carries on
+across a handover: what it showed, what was typed and not yet read, a
+half-typed line, and the program waiting for the rest. Code:
+`handover::consoles` (the format; host test: a round trip),
+`handover::carry` (`collect_consoles`, `restore_consoles`), over
+`nt::conhost::carry/adopt/carry_refusal`. Scenario
+`handover_desk_console` (`user/handover_desk_test` `console`: the start
+menu's Command Prompt over a window, a command typed before the
+handover, one half typed across it and finished after it, `cls` seen in
+the window, `exit`).
+
+- **What is carried**: the window itself is conhost.exe's, an ordinary
+  program (its screen buffer is its memory, its window the desktop's),
+  so what is kernel state is the console session between it and its
+  programs: per session (CONSOLE_SESSIONS, an entry each, after a
+  header with the next session id) its id, pseudo and owner, origin,
+  user, the output its host has not taken yet (the ring's bytes in
+  order), the key records queued, the line being edited (UTF-16), the
+  cooked lines ready, input and output modes, the Ctrl+C count and who
+  took which, the size, whether it is closed, the host's pid and its
+  wake event (an object id), which of its three events are set, and the
+  processes in it. Sessions closed with no process and no output left
+  are not carried.
+- **The reads**: a cooked NtReadFile on console input, a wait for key
+  records and the Ctrl+C handler's wait are made again in the next
+  kernel (the safe points of "Programs across a handover"): everything
+  they work on is in the session, so the read made again goes on with
+  the same line.
+- **Restore**: before the desktops, each session is made again with its
+  id (ids go on after the carried next id), its events set as they
+  were, and each carried process is put back in it (`set_console`).
+  Logged: `handover: carrying console 1: host pid 20, 1 process(es), 22
+  byte(s) of output not shown yet, 0 key(s) queued, 7 character(s) being
+  typed, 0 byte(s) of lines waiting`, `handover: console 1 resumed: host
+  pid 20, 1 process(es), 22 byte(s) of output not shown yet`.
+- **Refused**: a session whose host is not carried; a console window
+  being made (the start menu's launch waiting for conhost to be input
+  idle: short-lived, the updater tries again); `gala console attach`'s
+  attachments (their link to the attaching client is kernel state, not
+  carried).
+- **Versions**: CONSOLE_SESSIONS is REQUIRED and written only when
+  there is a session (`version::present`): a kernel that predates it is
+  refused before the point of no return while a console is open, and
+  takes programs without one.
+
 #### Versions and negotiation
 
 A kernel hands over to a newer build (or an older one) whose state
@@ -32826,7 +33037,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 41 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 45 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -32859,8 +33070,10 @@ format differs; every format change follows these rules. Code
   handover_next handover::`, which `cargo xtask test` runs).
 - **The `handover_next` build** (cargo feature, built by xtask into
   `target/next`) stands in for the next release: PROCESSES 4 (the
-  handovers a process came through, marked must-understand), WRITER (tag
-  33, optional), the re-laid-out Clock. `handover_upgrade` hands over
+  handovers a process came through, marked must-understand), DESKTOPS 2
+  (the handovers a desktop came through, the same), WRITER (tag 33,
+  optional), the re-laid-out Clock. `handover_desk_upgrade` and
+  `handover_desk_downgrade_refused` do the same with a desktop up. `handover_upgrade` hands over
   gala -> gala-next -> gala-next with the kernel32 program working (v3
   read with defaults, then v4 both ways); `handover_downgrade_refused`
   boots gala-next with gala as the module: with the program running,
@@ -33310,7 +33523,7 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 (user/update_test, against feeds xtask makes with the `feed publish`
 machinery and serves from the host: `feed::update_feeds`,
 `feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
-`update_installed`, `update_waits`, `update_waits_desktop`,
+`update_installed`, `update_waits`, `update_waits_desktop`, `update_desktop`,
 `update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
@@ -33386,18 +33599,25 @@ x86_64's).
   boot, or a disk whose boot files are not in release directories,
   UPDATE_INSTALL is STATUS_NOT_SUPPORTED and only the kernel is taken.
 - **Waiting for a live handover**: the switch to a new release is made
-  only by a live handover, never at a cold boot. A boot that cannot
-  take one (`wait_reason`: no `handover=`, or a desktop is live, which
-  a handover cannot carry yet, R9 "Next" 2: once a program's window
-  has made one live, `nt::desktop::any_live`, for the rest of the
-  boot, `update_waits_desktop`) leaves the
+  only by a live handover, never at a cold boot. A live desktop is
+  carried ("Desktops across a handover", `update_desktop`). A boot that
+  cannot take one (`wait_reason`: `handover=0`, or the desktops hold
+  what a handover cannot carry yet, `nt::desktop::handover_refusal`: a
+  clipboard holding anything, a mouse button held, UAC's prompt up, a
+  console window being opened, remote assistance under way, ... R9
+  "Next" 2; `update_waits_desktop`,
+  the clipboard) leaves the
   release staged and its files on the disk, and nothing is switched: a
   cold boot runs the installed release, which a later `apply` with a
   handover replaces (the files already written are kept). Said in
   `apply`'s output and the log (`update: release 4 is staged on the
   boot volume (/gala/4, its 26 files written and checked) and waits for
   a live handover: <why>; nothing is switched: a cold boot runs release
-  3, the installed one`, exit 3), and in `status`.
+  3, the installed one`, exit 3), and in `status` (code 2, "the desktop
+  holds what a handover cannot carry yet": the log names what). What
+  only the stopped programs tell (an open registry key) is found by the
+  handover itself, which refuses with the reason; the release stays
+  staged and the updater, seeing no new generation, says it waits.
 - **Self-check and commit**: the updater checks that the kernel that
   runs is the staged release, come by the update, and that the feed
   still checks out and names it (fetched again from the new kernel,
@@ -33425,6 +33645,26 @@ x86_64's).
   Not swapped in the running boot: C:'s boot files (DLLs, programs)
   stay those the boot started with until the next cold boot (R9 "Next"
   7: a live swap of C:'s files is not built).
+- **Who may ask for a handover**: only the updater, for the release it
+  staged. Every boot but `handover=0`'s takes its request
+  (`syscalls::take_handover_requests`; `handover: requests are taken
+  from the updater only`): UPDATE_APPLY, from an elevated caller, with
+  a release the kernel verified and holds, and the handover goes to
+  that release's kernel (`next_image`). GalaRequestHandover answers
+  only test boots (`handover=<n>`, until n handovers are done); on any
+  other it is refused and logged with the caller (`handover:
+  handover_net_test.exe (pid 4) asked for a handover: refused: only the
+  updater asks for one ...`, an `update` event with `step` `request
+  handover`). The boot thread takes the request: while it waits for a
+  `run=` program, or, on a machine that keeps running (no `qemu_exit`),
+  once its work is done (`boot: the boot thread's work is done; it
+  waits for the updater's handover requests`) for as long as the
+  machine runs. A refused handover (a desktop state not carried, a
+  busy console window) is logged and the release stays staged; the
+  updater sees the generation unchanged. Scenario `update_desktop`: a
+  machine booted as the downloadable images are, `gala system update
+  apply` started at boot, the handover taken by the waiting boot thread,
+  the release checked and committed, the desktop on the screen.
 - **Refusals**: each is printed with its reason (`gala: update
   refused: timestamp.json: refused: timestamp: expired at ... : nothing
   is staged`), said to the kernel (UPDATE_REPORT: an `update: pid N:
@@ -33478,8 +33718,9 @@ x86_64's).
   removes the older releases.
 - **Limits**: nothing runs it periodically yet (the plan: a service
   running `gala system update apply` as SYSTEM every 6 hours, once the
-  handover carries a running desktop); a machine with a desktop waits
-  until a handover carries the desktop (R9 "Next" 2); C:'s boot files
+  handover carries what a running desktop's programs hold, registry
+  keys); a machine whose desktop holds what is not carried yet (the
+  clipboard's contents, an open registry key) waits (R9 "Next" 2); C:'s boot files
   of the running boot are not swapped live (the next cold boot takes
   the new release's); one release staged per boot; the staged kernel
   and manifest stay in memory until the handover; a disk installed

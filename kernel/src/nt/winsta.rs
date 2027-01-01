@@ -657,6 +657,11 @@ pub enum Origin {
     Handle,
     /// SetProcessWindowStation.
     Set,
+    /// The shell's (`nt::process::launch`: the start menu, the taskbar, a
+    /// console window's host, an elevation): its session's interactive
+    /// desktop, `WinSta0\Default`, as Explorer's children are on
+    /// Explorer's, whatever their token.
+    Shell,
 }
 
 impl core::fmt::Display for Origin {
@@ -670,6 +675,7 @@ impl core::fmt::Display for Origin {
             Origin::Parent(pid) => write!(f, "its parent's, pid {pid}"),
             Origin::Handle => f.write_str("an inherited window station handle"),
             Origin::Set => f.write_str("SetProcessWindowStation"),
+            Origin::Shell => f.write_str("the shell's: started from the desktop"),
         }
     }
 }
@@ -683,6 +689,7 @@ impl Origin {
             Origin::Parent(_) => "parent",
             Origin::Handle => "handle",
             Origin::Set => "set",
+            Origin::Shell => "shell",
         }
     }
 }
@@ -933,6 +940,209 @@ impl State {
     fn place(&self) -> Option<Place> {
         let started = self.resolved.as_ref().map(started)?;
         Some(started.map(|(s, d)| (self.station.clone().unwrap_or(s), d)))
+    }
+}
+
+/// A window station or desktop object by name, as a kernel handover
+/// carries it: its session, its station's name and, for a desktop, its
+/// own; for a logon session's station, the user its descriptors are
+/// made for (their owner). Only the system's stations and desktops are
+/// carried (a program's refuses the handover: `carry::check_object`):
+/// permanent objects every session makes again (`make_session`,
+/// `logon_station`), so the next kernel finds or makes the same one.
+pub struct Named {
+    pub session: u32,
+    pub station: Vec<u16>,
+    pub desktop: Option<Vec<u16>>,
+    pub owner: Option<Sid>,
+}
+
+/// Whether session `session`'s interactive station (WinSta0) holds a
+/// clipboard a kernel handover would lose (`Clipboard::in_use`; the
+/// handover refuses it, `handover::carry::check_object`).
+pub fn interactive_clipboard_in_use(session: u32) -> bool {
+    let name = w(INTERACTIVE);
+    station_by_name(session, &name[..INTERACTIVE.len()])
+        .ok()
+        .and_then(|o| station_of(&o).map(|s| s.clipboard.in_use()))
+        .unwrap_or(false)
+}
+
+/// The desktop numbered `id` (`Desktop::id`, what a window's record says
+/// it is on) among session `session`'s stations.
+pub fn desktop_by_id(session: u32, id: u64) -> Option<ObjectRef> {
+    for name in station_names(session).ok()? {
+        let Ok(station) = station_by_name(session, &name) else { continue };
+        let Some(s) = station_of(&station) else { continue };
+        let desktops = s.desktops.lock();
+        if let Some(d) = desktops.iter().find(|d| desktop_of(d).is_some_and(|d| d.id == id)) {
+            return Some(d.clone());
+        }
+    }
+    None
+}
+
+/// Desktop object `o`'s number (`Desktop::id`).
+pub fn desktop_number(o: &ObjectRef) -> Option<u64> {
+    desktop_of(o).map(|d| d.id)
+}
+
+/// `o`'s names, if it is a window station or desktop.
+pub fn named(o: &ObjectRef) -> Result<Option<Named>, NtStatus> {
+    let (station, desktop) = match (station_of(o), desktop_of(o)) {
+        (Some(_), _) => (o, None),
+        (None, Some(d)) => (&d.station, Some(owned(&d.name)?)),
+        (None, None) => return Ok(None),
+    };
+    let s = station_of(station).ok_or(NtStatus::OBJECT_TYPE_MISMATCH)?;
+    let owner = if s.interactive {
+        None
+    } else {
+        let security = station.security.lock();
+        security.as_deref().and_then(|b| super::security::Descriptor::parse(b).ok()?.owner)
+    };
+    Ok(Some(Named { session: s.session, station: owned(&s.name)?, desktop, owner }))
+}
+
+/// The station or desktop `n` names, in this kernel: the session made if
+/// it is not yet, a logon session's station made if it is not
+/// (`logon_station` makes them on first use as well).
+pub fn find_named(n: &Named) -> Result<ObjectRef, NtStatus> {
+    super::session::ensure(n.session)?;
+    let interactive = same(&n.station, &w(INTERACTIVE)[..INTERACTIVE.len()]);
+    let station = match station_by_name(n.session, &n.station) {
+        Ok(s) => s,
+        // A logon session's station, made on first use: made for its
+        // user, as `logon_station` makes it.
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND) if !interactive => {
+            let user = n.owner.ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+            make_station(n.session, &n.station, false, service_descriptors(&user)?)?.0
+        }
+        Err(e) => return Err(e),
+    };
+    match &n.desktop {
+        None => Ok((*station).clone()),
+        Some(name) => station_of(&station)
+            .and_then(|s| s.desktop(name))
+            .map(|d| (*d).clone())
+            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND),
+    }
+}
+
+/// A resolved connection as data: its station and desktop, each with the
+/// access its handles grant (`Held`).
+pub type CarriedHeld<O> = ((O, u32), (O, u32));
+
+/// A process's connection as data (a kernel handover), objects as `O`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedConnection<O> {
+    pub origin: Origin,
+    pub spec: Vec<u16>,
+    /// An inherited handle's station, and the access it grants.
+    pub inherited: Option<(O, u32)>,
+    /// None: not resolved; Ok((station, access), (desktop, access));
+    /// Err(why not).
+    pub resolved: Option<Result<CarriedHeld<O>, NtStatus>>,
+    /// The station SetProcessWindowStation gave it.
+    pub station: Option<O>,
+    pub station_handle: u64,
+    pub desktop_handle: u64,
+    pub threads: Vec<(u64, u64, O)>,
+}
+
+impl<O> CarriedConnection<O> {
+    /// The same with every object turned into a `P`.
+    pub fn map<P>(
+        self,
+        mut f: impl FnMut(O) -> Result<P, NtStatus>,
+    ) -> Result<CarriedConnection<P>, NtStatus> {
+        let inherited = match self.inherited {
+            Some((o, access)) => Some((f(o)?, access)),
+            None => None,
+        };
+        let resolved = match self.resolved {
+            None => None,
+            Some(Err(e)) => Some(Err(e)),
+            Some(Ok(((s, sa), (d, da)))) => Some(Ok(((f(s)?, sa), (f(d)?, da)))),
+        };
+        let station = self.station.map(&mut f).transpose()?;
+        let mut threads = Vec::new();
+        for (tid, handle, o) in self.threads {
+            threads.try_push((tid, handle, f(o)?)).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(CarriedConnection {
+            origin: self.origin,
+            spec: self.spec,
+            inherited,
+            resolved,
+            station,
+            station_handle: self.station_handle,
+            desktop_handle: self.desktop_handle,
+            threads,
+        })
+    }
+
+    /// Every object it names.
+    pub fn objects(&self) -> impl Iterator<Item = &O> {
+        let resolved = match &self.resolved {
+            Some(Ok(((s, _), (d, _)))) => [Some(s), Some(d)],
+            _ => [None, None],
+        };
+        self.inherited
+            .iter()
+            .map(|(o, _)| o)
+            .chain(resolved.into_iter().flatten())
+            .chain(self.station.iter())
+            .chain(self.threads.iter().map(|t| &t.2))
+    }
+}
+
+impl Connection {
+    /// The connection as data (a kernel handover).
+    pub fn carry(&self) -> Result<CarriedConnection<ObjectRef>, NtStatus> {
+        let s = self.0.lock();
+        let mut threads = Vec::new();
+        for (tid, handle, o) in &s.threads {
+            threads.try_push((*tid, *handle, o.clone())).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(CarriedConnection {
+            origin: s.origin,
+            spec: owned(&s.spec)?,
+            inherited: s.inherited.clone(),
+            resolved: match &s.resolved {
+                None => None,
+                Some(Err(e)) => Some(Err(*e)),
+                Some(Ok(h)) => Some(Ok((
+                    ((*h.station.0).clone(), h.station.1),
+                    ((*h.desktop.0).clone(), h.desktop.1),
+                ))),
+            },
+            station: s.station.clone(),
+            station_handle: s.station_handle,
+            desktop_handle: s.desktop_handle,
+            threads,
+        })
+    }
+
+    /// Takes a carried connection (the next kernel's process, before it
+    /// runs).
+    pub fn adopt(&self, c: CarriedConnection<ObjectRef>) {
+        let mut s = self.0.lock();
+        s.origin = c.origin;
+        s.spec = c.spec;
+        s.inherited = c.inherited;
+        // Held as by handles again (`Held`: a desktop a program made
+        // leaves its station when the last goes).
+        s.resolved = c.resolved.map(|r| {
+            r.map(|((st, sa), (d, da))| Held {
+                station: (NamePin::new(st), sa),
+                desktop: (NamePin::new(d), da),
+            })
+        });
+        s.station = c.station;
+        s.station_handle = c.station_handle;
+        s.desktop_handle = c.desktop_handle;
+        s.threads = c.threads;
     }
 }
 

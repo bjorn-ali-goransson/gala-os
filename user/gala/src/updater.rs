@@ -18,9 +18,9 @@
 //!   which checks each against the release's lists and writes it beside
 //!   the release that runs; a file refused drops the release. Then the
 //!   handover is asked for (UPDATE_APPLY); a boot that cannot take a live
-//!   handover (no `handover=`, or a desktop runs, which a handover cannot
-//!   carry yet: R9 "Next" 2) leaves the release waiting, staged, nothing
-//!   switched: a cold boot runs the installed release. This process is
+//!   handover (`handover=0`, or the desktop holds what a handover cannot
+//!   carry yet, such as a clipboard holding anything: R9 "Next" 2)
+//!   leaves the release waiting, staged, nothing switched: a cold boot runs the installed release. This process is
 //!   carried across the handover: it waits for the kernel generation to
 //!   change, then checks the release that runs (the kernel's word that it
 //!   is the staged release, come by the update, and the feed checked
@@ -84,7 +84,7 @@ const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
 const OTHERS: &str = "boot/limine/disk/gala.others";
 /// Why this boot cannot take a live handover (the kernel's WAIT_*).
 const WAIT_NO_HANDOVER: u64 = 1;
-const WAIT_DESKTOP: u64 = 2;
+const WAIT_NOT_CARRIED: u64 = 2;
 
 /// How long the handover may take to come, from the request (every
 /// thread at a safe point, the next kernel loaded and started): a
@@ -156,9 +156,10 @@ fn status() -> Option<Status> {
 /// Why this boot cannot take a live handover, in words.
 fn wait_text(why: u64) -> &'static str {
     match why {
-        WAIT_NO_HANDOVER => "this boot takes no handover requests (ROADMAP R9: `handover=`)",
-        WAIT_DESKTOP => {
-            "the desktop cannot be carried across a handover yet (ROADMAP R9 \"Next\" 2)"
+        WAIT_NO_HANDOVER => "this boot takes no handover requests (`handover=0`)",
+        WAIT_NOT_CARRIED => {
+            "the desktop holds what a handover cannot carry yet (the kernel's log names it: \
+             ROADMAP R9 \"Next\" 2)"
         }
         _ => "none",
     }

@@ -2422,6 +2422,15 @@ fn spawn_program(
             command_line.try_extend_from_slice(b).map_err(|_| NtStatus::NO_MEMORY)?;
         }
     }
+    // What the shell starts is on the shell's desktop (the session's
+    // WinSta0\Default), as Explorer's children are: a SYSTEM or service
+    // token's logon station is a desktop nothing shows, where its windows
+    // could not be made. Made suspended, so that this is set before it
+    // runs.
+    let mut spec = Vec::new();
+    for c in "WinSta0\\Default".encode_utf16() {
+        spec.try_push(c).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
     let (process, thread) = spawn(Spawn {
         name,
         path,
@@ -2430,7 +2439,7 @@ fn spawn_program(
         current_directory: directory,
         environment: None,
         handles: None,
-        suspended,
+        suspended: true,
         runtime_data: &[],
         dll_path: "",
         parent_id: 0,
@@ -2446,6 +2455,10 @@ fn spawn_program(
             _ => NtStatus::NO_MEMORY,
         }
     })?;
+    process.ui.request(super::winsta::Origin::Shell, spec, None);
+    if !suspended {
+        super::thread::resume(&thread);
+    }
     Ok((process, thread))
 }
 

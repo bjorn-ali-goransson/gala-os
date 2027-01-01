@@ -891,8 +891,11 @@ fn write_reglog_snapshot(now: u64) -> Result<u64, FsError> {
         chunk.clear();
         Ok(())
     };
+    // The changes recorded until the walk are in it: dropped in the same
+    // hold (`Registry::snapshot_as_log`), or a later sync would append
+    // them after the snapshot and replay them twice.
     let walked = registry::with(|r| {
-        r.snapshot_each(|op| {
+        r.snapshot_as_log(|op| {
             op.encode(&mut chunk).map_err(|_| NtStatus::NO_MEMORY)?;
             if chunk.len() >= REGLOG_CHUNK
                 && let Err(e) = flush(&mut chunk, &mut at)
@@ -1085,8 +1088,11 @@ fn sync(cause: Cause) {
     if result == Err(VolumeError::Full) {
         ops = None;
         // A boot file of the volume's that changed carries its pages,
-        // read in first (no page leaves memory while a sync runs).
-        result = match file::with_pages(|fs| fs.snapshot()) {
+        // read in first (no page leaves memory while a sync runs). The
+        // records made since the take above are in the snapshot: they go
+        // in the same hold (`snapshot_as_log`), or they would be appended
+        // after it and replayed over it.
+        result = match file::with_pages(|fs| fs.snapshot_as_log()) {
             Ok(snapshot) => volume.compact(&snapshot),
             Err(_) => Err(VolumeError::NoMemory),
         };

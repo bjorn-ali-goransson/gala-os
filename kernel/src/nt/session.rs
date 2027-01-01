@@ -359,6 +359,18 @@ impl core::fmt::Display for Plain<'_> {
     }
 }
 
+/// Every session's desktop, in the order they were made (a kernel
+/// handover carries them).
+pub fn desks() -> Result<Vec<KArc<Desk>>, NtStatus> {
+    let sessions = SESSIONS.lock();
+    let mut out = Vec::new();
+    out.try_reserve(sessions.len()).map_err(|_| NtStatus::NO_MEMORY)?;
+    for s in sessions.iter() {
+        out.try_push(s.desk.clone()).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
+    Ok(out)
+}
+
 /// Session `id`'s BaseNamedObjects directory, if the session exists.
 pub fn bno(id: u32) -> Option<ObjectRef> {
     SESSIONS.lock().iter().find(|s| s.id == id).map(|s| s.bno.clone())

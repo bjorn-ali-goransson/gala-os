@@ -889,6 +889,20 @@ impl Call<'_> {
         Ok(Timeout::from_nt(value))
     }
 
+    /// A timeout in milliseconds passed by value (gala's window waits;
+    /// `u32::MAX`: INFINITE), kept across a kernel handover as `timeout`
+    /// keeps a `PLARGE_INTEGER` one.
+    fn timeout_ms(&self, ms: u32) -> Timeout {
+        if let Some(deadline) = thread::take_restart_deadline() {
+            return deadline.map_or(Timeout::Infinite, Timeout::Tick);
+        }
+        if ms == u32::MAX {
+            Timeout::from_nt(None)
+        } else {
+            Timeout::from_nt(Some(-(i64::from(ms) * 10_000)))
+        }
+    }
+
     /// The process a process handle names (the current process for
     /// NtCurrentProcess()), if the handle grants `access`.
     fn dup_process(&self, h: u64, access: u32) -> Result<KArc<Process>, NtStatus> {
@@ -3321,12 +3335,11 @@ fn gala_window_send(call: &mut Call<'_>) -> NtStatus {
 fn gala_window_send_wait(call: &mut Call<'_>) -> NtStatus {
     let (id, ms) = (arg!(call, 0), arg!(call, 1) as i64);
     let pid = call.process.id as u32;
+    // A negative or huge count waits as long as it says (as before), not
+    // for ever: only INFINITE's u32 value is that.
+    let timeout = call.timeout_ms(ms.clamp(0, i64::from(u32::MAX - 1)) as u32);
     if let Some(e) = call.process.desk.windows.sent_event(pid, id) {
-        let waited = wait::wait_for(
-            core::slice::from_ref(&e),
-            false,
-            wait::Timeout::from_nt(Some(-ms * 10_000)),
-        );
+        let waited = wait::wait_for(core::slice::from_ref(&e), false, timeout);
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
         }
@@ -3390,7 +3403,6 @@ fn gala_window_idle(call: &mut Call<'_>) -> NtStatus {
 /// handle is STATUS_OBJECT_TYPE_MISMATCH.
 fn gala_window_wait_idle(call: &mut Call<'_>) -> NtStatus {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const INFINITE: u32 = u32::MAX;
     let (handle, ms) = (arg!(call, 0), arg!(call, 1) as u32);
     let target = tri!(call.dup_process(handle, PROCESS_QUERY_LIMITED_INFORMATION));
     let pid = target.id as u32;
@@ -3400,13 +3412,9 @@ fn gala_window_wait_idle(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::NOT_SUPPORTED;
     }
     let windows = &target.desk.windows;
+    let timeout = call.timeout_ms(ms);
     let (event, already) = tri!(windows.idle_event(pid));
     if !already {
-        let timeout = if ms == INFINITE {
-            wait::Timeout::from_nt(None)
-        } else {
-            wait::Timeout::from_nt(Some(-(i64::from(ms) * 10_000)))
-        };
         let waited = wait::wait_for(core::slice::from_ref(&event), false, timeout);
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
@@ -5546,30 +5554,40 @@ fn gala_clock_control(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
-/// Set when programs may ask for a kernel handover: the event that tells
-/// the kernel one did (`allow_handover_requests`).
+/// Set when this boot takes handover requests (every boot but
+/// `handover=0`'s): the event that tells the kernel one came
+/// (`take_handover_requests`).
 static HANDOVER_REQUEST: IrqMutex<Option<ObjectRef>> = IrqMutex::new(None);
 
-/// Lets programs ask for a kernel handover (GalaRequestHandover); returns
-/// the event their requests set (an auto-reset event the kernel waits on).
-pub fn allow_handover_requests() -> Result<ObjectRef, NtStatus> {
+/// Whether any program may ask (GalaRequestHandover): a test boot's
+/// `handover=<n>`, until n handovers are done. Otherwise only the updater
+/// may, for the release it staged (GalaUpdate's UPDATE_APPLY: elevated,
+/// with a release the kernel verified and holds).
+static TEST_REQUESTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Takes handover requests from here on: the updater's, and with `tests`
+/// (`handover=<n>`) any program's GalaRequestHandover. Returns the event
+/// they set (an auto-reset event the boot thread waits on).
+pub fn take_handover_requests(tests: bool) -> Result<ObjectRef, NtStatus> {
     let event = KObject::new(ObjectBody::Event(Event {
         kind: EventType::Synchronization,
         dispatcher: Dispatcher::new(0),
     }))
     .map_err(|_| NtStatus::NO_MEMORY)?;
+    TEST_REQUESTS.store(tests, core::sync::atomic::Ordering::Relaxed);
     *HANDOVER_REQUEST.lock() = Some(event.clone());
     Ok(event)
 }
 
-/// Whether this boot takes handover requests (`handover=`; GalaUpdate's
-/// status).
+/// Whether this boot takes handover requests (all but `handover=0`;
+/// GalaUpdate's status).
 fn handover_offered() -> bool {
     HANDOVER_REQUEST.lock().is_some()
 }
 
-/// Asks for a kernel handover as GalaRequestHandover does: false where
-/// this boot takes none.
+/// Asks for a kernel handover for the updater (UPDATE_APPLY, which has
+/// checked its caller and the staged release): false where this boot
+/// takes none.
 fn request_handover() -> bool {
     let event = HANDOVER_REQUEST.lock().clone();
     match event {
@@ -5600,6 +5618,20 @@ pub fn restartable(number: u32) -> bool {
             | NT_WAIT_FOR_KEYED_EVENT
             | NT_RELEASE_KEYED_EVENT
             | NT_READ_FILE
+            // A wait for a sent message's reply and one for a process to
+            // be input idle: each waits, then looks at the registry, which
+            // the handover carries (ARCHITECTURE "Desktops across a
+            // handover").
+            | GALA_WINDOW_SEND_WAIT
+            | GALA_WINDOW_WAIT_IDLE
+            // A console's key records (ReadConsoleInput's wait: nothing is
+            // taken until one is queued) and a control-handler thread's
+            // wait for Ctrl+C (what it does before waiting, noting the
+            // handlers done up to *Seen, is the same when made again): the
+            // console session is carried (ARCHITECTURE "Console windows
+            // across a handover").
+            | GALA_CONSOLE_INPUT_EVENTS
+            | GALA_CONSOLE_CTRL
     )
 }
 
@@ -5607,9 +5639,12 @@ pub fn restartable(number: u32) -> bool {
 /// registers `regs` at the `syscall`) can be carried by making a call
 /// again, and which, with what registers: its own if `restartable`, for
 /// NtReadFile a read of a synchronous pipe end (it waits in the call for
-/// data, and takes none until it returns; a read of anything else may have
-/// done part of its work); for NtSignalAndWaitForSingleObject, which has
-/// signaled when it blocks, the wait for its second object.
+/// data, and takes none until it returns) or of a console's input (a
+/// cooked read edits keys into the session's line, which is carried, and
+/// takes a line only as it returns; a read made again finds the line
+/// where the first left it; a read of anything else may have done part
+/// of its work); for NtSignalAndWaitForSingleObject, which has signaled
+/// when it blocks, the wait for its second object.
 pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> Option<(u32, UserRegs)> {
     if number == NT_SIGNAL_AND_WAIT_FOR_SINGLE_OBJECT {
         let regs = super::abi::without_first_arg(process.guest, regs);
@@ -5623,7 +5658,12 @@ pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> Option<(u3
             return None;
         };
         let entry = process.handles.lock().get(Handle(handle));
-        if !matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body, ObjectBody::Pipe(end) if end.synchronous))
+        // A synchronous pipe end's read, or a console's cooked read:
+        // blocked, each has taken nothing (a console read edits the keys
+        // typed into the session's line, which is carried, and takes a
+        // line only when one is finished, returning at once).
+        if !matches!(entry.map(|e| e.object), Some(o) if matches!(&o.body,
+            ObjectBody::Pipe(end) if end.synchronous) || matches!(&o.body, ObjectBody::ConsoleInput))
         {
             return None;
         }
@@ -5642,17 +5682,34 @@ pub fn keyed_event_kind(number: u32) -> Option<bool> {
 }
 
 /// GalaRequestHandover(): asks the kernel to hand the machine over to a
-/// fresh copy of itself (test-only, `handover=`); it happens once every
-/// thread of every program is blocked in a wait (ROADMAP R9 (b)).
-/// STATUS_ACCESS_DENIED when the kernel was not started for that.
-fn gala_request_handover(_call: &mut Call<'_>) -> NtStatus {
+/// fresh copy of itself (test-only, `handover=<n>`); it happens once every
+/// thread of every program is at a safe point (ROADMAP R9 (b)).
+/// STATUS_ACCESS_DENIED, logged with the caller, on any other boot: only
+/// the updater asks for a handover there (GalaUpdate's UPDATE_APPLY).
+fn gala_request_handover(call: &mut Call<'_>) -> NtStatus {
     let event = HANDOVER_REQUEST.lock().clone();
     match event {
-        Some(event) => {
+        Some(event) if TEST_REQUESTS.load(core::sync::atomic::Ordering::Relaxed) => {
             wait::set_signal(&event, 1);
             NtStatus::SUCCESS
         }
-        None => NtStatus::ACCESS_DENIED,
+        _ => {
+            crate::warn!(
+                "handover: {} (pid {}) asked for a handover: refused: only the updater asks for \
+                 one (gala system update apply, for the release it staged)",
+                call.process.name,
+                call.process.id
+            );
+            crate::events::emit(
+                crate::events::Category::Update,
+                "update",
+                format_args!(
+                    r#""pid":{},"step":"request handover","outcome":"not the updater","release":0"#,
+                    call.process.id
+                ),
+            );
+            NtStatus::ACCESS_DENIED
+        }
     }
 }
 

@@ -539,7 +539,7 @@ used (the full list is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 | `hook=window=shot+1` | a screendump as each top-level window becomes visible, 1 s after it does |
 | `failpoint=heap:every:97 failseed=7` | inject failures (debug builds) |
 | `record`, `replay=<file>` | record or replay a run's outside inputs |
-| `handover=<n>` | hand the machine to a fresh kernel n times at the end |
+| `handover=<n>` | hand the machine to a fresh kernel n times at the end, and let any program ask for one (GalaRequestHandover; tests) until then; without it only the updater may ask; `handover=0`: no handover requests at all |
 | `qemu_exit`, `selftest`, `fault=<name>` | end QEMU with the result; run the kernel's own tests; provoke a CPU exception |
 
 ## How it fits together

@@ -570,7 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 45 and 44 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -1057,7 +1057,7 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   between runs is safe, each image makes its own again. The
   installed-disk scenarios (`INSTALLED_UPDATE_SCENARIOS`:
   `update_installed`, `update_waits`, `update_waits_desktop`,
-  `update_badfile`, `update_cut_<n>`) boot an installed disk (the image `as_installed`,
+  `update_desktop`, `update_badfile`, `update_cut_<n>`) boot an installed disk (the image `as_installed`,
   release 3 in `/gala/3/`) and share one feed directory,
   `target/update/installed` (`feed::installed_feeds`: `full/`, a whole
   release 4 made once a run as x86_64's release tree alone, in
@@ -7690,7 +7690,8 @@ kernel banner; `smptest=late` is the in-guest, deterministic version.
 ### Debugging a kernel handover (R9)
 
 The handover's design: ARCHITECTURE "Kernel handover", "Programs across
-a handover", "Sockets across a handover", "Versions and negotiation".
+a handover", "Sockets across a handover", "Desktops across a handover",
+"Versions and negotiation".
 
 **The jump** (`cargo xtask boot-test handover_same`):
 
@@ -7753,6 +7754,54 @@ a handover", "Sockets across a handover", "Versions and negotiation".
   can be carried (`syscalls::restartable` and `restart_as`); a call with
   a side effect before its wait (signal-and-wait, alert-by-id) carries
   its blocked half as the plain wait.
+
+**Desktops** (`handover_desk`, ARCHITECTURE "Desktops across a
+handover"):
+
+- `handover: carrying session N's desktop: ...` (before the record) and
+  `handover: session N's desktop resumed: ...` (after it) give the
+  windows on the screen and in the registry, the messages and the input
+  carried; a count that differs between them is the place to look
+  (`collect_desktops`, `restore_desktops`). A refusal names the
+  desktop's state (`a mouse button held down on the desktop`, `the
+  clipboard's contents (not carried yet)`, ...): `desktop::carry_refusal`.
+- A window that comes back blank or at the wrong place: its pixels are
+  winstate's `client` in DESKTOPS (checked against its client size on
+  reading: `INVALID_PARAMETER` in `cannot resume the programs` with
+  section 48); the frame is drawn whole by `desktop::adopt`. A program
+  that draws nothing after it: its surface section's frames must be in
+  USER_FRAMES (the registry's surfaces are collected before the object
+  walk).
+- A message posted before the handover that never arrives, or arrives
+  twice: the registry's `posted` is carried as it is and the window's
+  queue event is the listener's (EVENTS); a SendMessage that never
+  returns: its sender is blocked in GalaWindowSendWait (restartable),
+  the sent message's `done` event is carried with it.
+- A key that stays down, or comes up twice: `State::held` (what went
+  down) and `swallowed` (what the handover released) in winstate; host
+  test `a_held_key_is_released_once`.
+- A test that compares the frame before and after (handover_desk_test)
+  reads it where the pointer is not: the pointer is drawn into a Test
+  frame, down and right of its hot spot.
+
+**Console windows** (`handover_desk_console`, ARCHITECTURE "Console
+windows across a handover"):
+
+- `handover: carrying console N: ...` and `handover: console N resumed:
+  ...` give each session's host, processes and pending output; a
+  Command Prompt that stops answering after it: its thread is in a
+  console read made again (restartable), whose line is the session's
+  `editing` and `ready` (CONSOLE_SESSIONS); a window that stops drawing:
+  conhost waits on the session's carried host event.
+- `refused: a program waiting for its console window`: a start menu
+  launch of a console program waits for conhost to be input idle; it
+  passes in a second or two, so a test opens the prompt and waits for
+  its window before it asks for the handover.
+- The scenario types with injected keys (Test presenter): with `as=system`
+  the start menu starts its programs as SYSTEM in the menu's session
+  (`action::menu_token`), so the prompt is on the desktop the test
+  reads; a console window's output is also in the serial log, which is
+  where the scenario finds `C:\users>` and `C:\windows>`.
 
 **Changing the record's format** (R9 (d)): change the section's writer
 and reader (fields at the end only), raise its version in

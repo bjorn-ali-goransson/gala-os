@@ -1609,6 +1609,46 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     assert!(d.assist.is_none());
 }
 
+/// A kernel handover refuses while remote assistance is under way on a
+/// desktop (`carry_refusal`, which the updater's wait reason asks too):
+/// the helper's frame and banner are not in the record. Once it ends
+/// and its end is logged (`take_assist_ended`), the desktop is carried.
+#[test]
+fn a_handover_refuses_while_remote_assistance_is_active() {
+    let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    one.d.lock().set_presenter(Presenter::Console).unwrap();
+    assert!(one.carry().unwrap().is_some());
+    let a = assist::Assist::new(Frame::new(640, 480).unwrap(), "galatest");
+    assert!(one.d.lock().begin_assist(a).is_ok());
+    let why = Some("a remote assistance session is active (not carried yet)");
+    assert_eq!(carry_refusal(&one.d.lock()), why);
+    assert_eq!(one.carry().err(), why);
+    // Ended, its line not yet written: still refused.
+    one.d.lock().end_assist("its RDP connection closed");
+    assert_eq!(one.carry().err(), why);
+    assert!(one.d.lock().take_assist_ended().is_some());
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert!(one.carry().unwrap().is_some());
+}
+
+/// A window's composition layers (DirectComposition: Chromium's GPU
+/// process) are not carried: the handover refuses while one is there,
+/// and goes ahead once it has gone.
+#[test]
+fn a_handover_refuses_a_windows_composition_layers() {
+    use crate::nt::winstate::layers::{Level, Part};
+    let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    let px = [0xffu8; 4 * 4];
+    let part = Part { w: 2, h: 2, r: Rect { x: 0, y: 0, w: 2, h: 2 }, bytes: &px, stride: 8 };
+    one.d.lock().s.compose(0x10010, 9, Level::Above, &part).unwrap();
+    let why = carry_refusal(&one.d.lock());
+    assert!(why.is_some_and(|w| w.starts_with("a program's composition layers")), "{why:?}");
+    assert_eq!(one.carry().err(), why);
+    one.d.lock().s.drop_layers(|_, _, _| true);
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert!(one.carry().unwrap().is_some());
+}
+
 /// A bare desktop (nothing can show it: the server profile, no screen and
 /// no `presenter=`) is the window state alone:
 /// windows are made, shown, placed, retitled and painted, the clock runs,

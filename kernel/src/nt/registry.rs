@@ -1094,6 +1094,24 @@ impl Registry {
         Ok(ops)
     }
 
+    /// `snapshot_each` as the registry's new log: the changes recorded so
+    /// far are in the snapshot, so they are dropped in the same hold of
+    /// the registry. Recorded changes left behind would be appended after
+    /// the snapshot and replayed over a state that already holds them: a
+    /// key created and renamed before the walk was made again under its
+    /// old name, and its rename then failed (`handover_disk`'s persist_test
+    /// found the renamed key "Before" again). If the walk or the write
+    /// fails, the caller loses the ops (`lose_ops`): the next sync writes
+    /// a snapshot again.
+    pub fn snapshot_as_log(
+        &mut self,
+        f: impl FnMut(RegOp) -> Result<(), NtStatus>,
+    ) -> Result<(), NtStatus> {
+        self.ops = Vec::new();
+        self.ops_lost = false;
+        self.snapshot_each(f)
+    }
+
     /// `snapshot`'s records one at a time to `f` (which may stop the walk
     /// with an error), so that a large registry's snapshot is never held
     /// whole (persist writes it as it comes).
@@ -1834,6 +1852,54 @@ mod tests {
         let (t, _) = r.create(k, &w("Temp"), 0, &[], 9).unwrap();
         r.set_value(t, &w("t"), 4, &[3, 0, 0, 0], 9).unwrap();
         r.rename(t, &w("Kept"), 9).unwrap();
+    }
+
+    /// A snapshot written as the log holds every change recorded before
+    /// it: none is left to be appended after it. Left behind (the old
+    /// way: the ops taken before the walk, more recorded meanwhile), a key
+    /// created and renamed in that window comes back under its old name.
+    #[test]
+    fn a_snapshot_as_log_leaves_no_change_behind() {
+        let make = |r: &mut Registry| {
+            r.recording = true;
+            let user = r.lookup(ROOT, &w("USER")).unwrap();
+            let (b, _) = r.create(user, &w("Before"), 0, &[], 9).unwrap();
+            r.set_value(b, &w("m"), 4, &[9, 0, 0, 0], 9).unwrap();
+            r.rename(b, &w("After"), 9).unwrap();
+        };
+        let replay = |log: &[RegOp]| {
+            let mut fresh = reg();
+            for op in log {
+                let _ = fresh.apply(op);
+            }
+            fresh
+        };
+        // The old way: a snapshot walked with the changes still recorded,
+        // which a later sync appends.
+        let mut r = reg();
+        make(&mut r);
+        let mut log = r.snapshot().unwrap();
+        let (left, _) = r.take_ops();
+        assert!(!left.is_empty());
+        log.extend(left);
+        let wrong = replay(&log);
+        assert!(wrong.lookup(ROOT, &w("USER\\Before")).is_ok(), "the race's symptom");
+        // As a log: nothing left; the replay is the registry's state.
+        let mut r = reg();
+        make(&mut r);
+        let mut log = Vec::new();
+        r.snapshot_as_log(|op| {
+            log.push(op);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!r.has_ops());
+        let (left, lost) = r.take_ops();
+        assert!(left.is_empty() && !lost);
+        let right = replay(&log);
+        assert!(right.lookup(ROOT, &w("USER\\Before")).is_err());
+        let after = right.lookup(ROOT, &w("USER\\After")).unwrap();
+        assert_eq!(right.value(after, &w("m")).unwrap().data, [9, 0, 0, 0]);
     }
 
     fn check(r: &Registry) {
