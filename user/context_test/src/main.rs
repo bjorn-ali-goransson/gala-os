@@ -3,7 +3,8 @@
 //! (NtSuspendThread/NtGetContextThread/NtSetContextThread through ntdll's
 //! exports: their numbers depend on the build). Prints `context_test: ok`
 //! or exits with the number of the failing check. Also: the context of a
-//! thread suspended while blocked in a wait is its state at the system call.
+//! thread suspended while blocked in a wait is its state at the system call,
+//! and a thread going to sleep that moment never keeps the one that asks.
 
 #![no_std]
 #![no_main]
@@ -114,6 +115,47 @@ extern "C" fn waiter(_: usize) -> ! {
     WAITER_STARTED.store(1, Ordering::SeqCst);
     let s = wait(Handle(WAITER_EVENT.load(Ordering::SeqCst) as usize), None);
     WAITER_DONE.store(1 + u64::from(s), Ordering::SeqCst);
+    exit_thread(0)
+}
+
+/// The sleeper's event (auto-reset), and whether it is to end.
+static SLEEPER_EVENT: AtomicU64 = AtomicU64::new(0);
+static SLEEPER_ENDS: AtomicU64 = AtomicU64::new(0);
+static SLEEPER: AtomicU64 = AtomicU64::new(0);
+static GET_CONTEXT: AtomicU64 = AtomicU64::new(0);
+/// How often the asker had the sleeper's context.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+const ASKS: u64 = 5000;
+
+/// Runs for a moment each time its event is set, and waits for it again.
+extern "C" fn sleeper(_: usize) -> ! {
+    let event = Handle(SLEEPER_EVENT.load(Ordering::SeqCst) as usize);
+    while SLEEPER_ENDS.load(Ordering::SeqCst) == 0 {
+        wait(event, None);
+    }
+    exit_thread(0)
+}
+
+/// Asks for the sleeper's context a little later after each wake, so that
+/// some find it running and on its way into the wait.
+extern "C" fn asker(_: usize) -> ! {
+    // SAFETY: NtGetContextThread's address, its documented signature.
+    let get_context = unsafe {
+        core::mem::transmute::<usize, GetContext>(GET_CONTEXT.load(Ordering::SeqCst) as usize)
+    };
+    let event = Handle(SLEEPER_EVENT.load(Ordering::SeqCst) as usize);
+    let thread = Handle(SLEEPER.load(Ordering::SeqCst) as usize);
+    for round in 0..ASKS {
+        set_event(event);
+        for _ in 0..round % 250 * 4 {
+            core::hint::spin_loop();
+        }
+        let mut ctx = Ctx::full();
+        if get_context(thread, ctx.0.as_mut_ptr()) != STATUS_SUCCESS {
+            break;
+        }
+        ASKED.fetch_add(1, Ordering::SeqCst);
+    }
     exit_thread(0)
 }
 
@@ -283,6 +325,29 @@ fn run() -> Result<(), u32> {
     c.eq(resume_thread(w).1.into(), 1)?;
     c.st(wait(w, Some(5 * SECOND)), ok)?;
     c.eq(WAITER_DONE.load(Ordering::SeqCst), 1)?; // 1 + STATUS_SUCCESS
+    close(w);
+    close(event);
+
+    // A thread that runs when its context is asked for, and is blocked in a
+    // wait before it can be stopped: the call finds it there. Nothing wakes
+    // the sleeper but the asker, so one that waited for it to stop would
+    // wait for good.
+    let (s, event) = create_event(EVENT_ALL_ACCESS, SYNCHRONIZATION_EVENT, false);
+    c.st(s, ok)?;
+    SLEEPER_EVENT.store(event.0 as u64, Ordering::SeqCst);
+    GET_CONTEXT.store(get_context as usize as u64, Ordering::SeqCst);
+    let (s, w, _) = create_thread(sleeper, 0, false);
+    c.st(s, ok)?;
+    SLEEPER.store(w.0 as u64, Ordering::SeqCst);
+    let (s, a, _) = create_thread(asker, 0, false);
+    c.st(s, ok)?;
+    let ended = wait(a, Some(20 * SECOND));
+    c.eq(ASKED.load(Ordering::SeqCst), ASKS)?;
+    c.st(ended, ok)?;
+    SLEEPER_ENDS.store(1, Ordering::SeqCst);
+    c.st(set_event(event).0, ok)?;
+    c.st(wait(w, Some(5 * SECOND)), ok)?;
+    close(a);
     close(w);
     close(event);
     Ok(())
