@@ -8427,6 +8427,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_desk_assist",
     "update_desktop",
     "server_profile",
+    "server_profile_screen",
     "server_profile_windows",
     "gala_cli",
     "hello",
@@ -16717,6 +16718,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP SD: what the server profile's screen shows, as no
+        // desktop comes to take it: the fort, and the log below it
+        // (SERVER_SCREEN), to the last line of a program's, which the
+        // console shows in red for its first word. busybox sleeps while
+        // the picture is taken.
+        name: "server_profile_screen",
+        cmdline: "qemu_exit profile=server run=busybox.exe \
+                  args=sh%20-c%20%22echo%20KERNEL%20text%20goes%20on;%20sleep%2012%22",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "console: the screen shows the fort, and the log below it (no desktop comes)",
+            "profile: server",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // Windows across processes (the kernel's window registry): a
         // child process's windows found and read by its parent
         // (user/windows_across_test/main.c, mingw).
@@ -23619,6 +23636,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),
     ("watchdog", "busybox"),
+    ("server_profile_screen", "busybox"),
     ("failpoint_heap", "kernel32_test"),
     ("failpoint_frame", "kernel32_test"),
     ("failpoint_random", "kernel32_test"),
@@ -28226,6 +28244,27 @@ const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The server profile's screen, 1280 x 800: under the header (24 rows, and
+/// 8 free) the fort of kernel/assets/fort.txt, 42 x 12 characters of 7 x 16
+/// in white, in the middle (from x 493), then an empty row and the log.
+const SERVER_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "KERNEL text goes on",
+    steps: &[ScreenStep {
+        after: "",
+        input: &[],
+        pixels: &[
+            PixelCheck::Size(1280, 800),
+            PixelCheck::At(4, 4, 0x006c35),               // the header
+            PixelCheck::AnyIn(493, 48, 7, 176, 0xb8bdc6), // the walls (thin: grey)
+            PixelCheck::AnyIn(780, 48, 7, 176, 0xb8bdc6),
+            PixelCheck::AnyIn(514, 80, 150, 80, 0xffffff), // the name
+            PixelCheck::Most(0, 32, 480, 192, 0x102040, 100), // no log there
+            PixelCheck::AnyIn(8, 240, 400, 552, 0xd8dee9), // but here
+            PixelCheck::AnyIn(8, 240, 130, 552, 0xff6060), // "KERNEL text"
+        ],
+    }],
+};
+
 /// user/lx/wl_input_test's windows on a headless desktop (1280 x 800,
 /// the pointer starting in its middle): the first, 200 x 150 with
 /// shasha's frame (server-side decoration), is the first Wayland window
@@ -30750,6 +30789,7 @@ const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
 
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("dcomp_screen_test", DCOMP_SCREEN),
+    ("server_profile_screen", SERVER_SCREEN),
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
         // below Chromium's own tab strip and toolbar: the green body, the

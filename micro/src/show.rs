@@ -199,6 +199,27 @@ fn keep(files: &mut Drive, path: &str, size: u32, read: &dyn Fn(u32, &mut [u8]))
     done
 }
 
+/// gala's fort, the kernel's own (`console::banner`), and what this is:
+/// the first thing on the screen, before a demonstration. Each row is
+/// centred: the fort's are of one length.
+const FORT: &str = include_str!("../../kernel/assets/fort.txt");
+const OPENING: [&str; 3] = ["", "gala micro", "Windows and Linux programs in 520 KB of RAM"];
+
+/// The opening for its time. False: the platform ended it.
+pub fn opening(machine: &Machine<'_>, terminal: &mut impl Platform) -> bool {
+    terminal.write(CLEAN);
+    let mut bar = Bar::new(terminal, 520).log_apart();
+    bar.memory("", 0, machine.pool.len());
+    let mut rows = [""; ROWS];
+    let mut n = 0;
+    for (row, text) in rows.iter_mut().zip(FORT.lines().chain(OPENING)) {
+        *row = text;
+        n += 1;
+    }
+    caption(&mut bar, &rows[..n], None, Some(demo::OPENING));
+    !bar.stopped()
+}
+
 /// How the scene before ended, if not well: its program and status.
 pub type Failure = Option<(&'static str, u32)>;
 

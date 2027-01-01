@@ -3261,7 +3261,7 @@ where the site learns it.
 
   `GALA_PAGE_DIR=none` leaves `/try/` without its bundle; such a build is
   not published. `check-micro` plays the page in Chromium as a visitor: keys,
-  mouse, a phone's fingers and keyboard, Arabic, and that it uses no
+  mouse, a phone's fingers and keyboard, full screen, Arabic, and that it uses no
   processor time while a program waits. ci.yml's `micro` job runs it on a
   change to the system, website.yml on the published bundle. The page's
   scripts are copied beside each language's page: a Worker is under the
@@ -6409,7 +6409,8 @@ nothing on the screen: its frame is what screen checks read). `--scenario S` add
 repository (scripts, archives). The kernel's screen console shows the
 same log as the serial port (green header bar; warnings yellow, errors
 and panics red). The boot splash replaces the text console: add
-`bootlog` to see the log.
+`bootlog` to see the log (`profile=server` shows it anyway, below the
+fort).
 
     cargo xtask screenshot --name demo --at 6 run=hello.exe,smp_test.exe args=,cpus=2
     cargo xtask screenshot --name tcc --scenario tcc --at 16 run=busybox.exe "args=sh%20C:/gala/tcc.sh%20C:/gala/tcc.tar"

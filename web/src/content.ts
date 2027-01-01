@@ -1125,6 +1125,8 @@ export const microPage = {
   keyboard: "On-screen keyboard",
   showKeys: "Show the on-screen keyboard",
   hideKeys: "Hide the on-screen keyboard",
+  fullScreen: "Full screen",
+  leaveFull: "Leave full screen",
   /** The keys of it that have no letter, for who does not see them. */
   keys: {
     Escape: "Escape",
@@ -1174,6 +1176,7 @@ export const microPage = {
       "In Mines, tap a square to open it and hold it to put a flag.",
     ],
   },
+  fullHow: "It starts full screen where the browser allows it, and fills the window elsewhere. The button under the programs leaves it.",
   viHow: "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.",
   licencesTitle: "What it runs, and the licences",
   licences: {

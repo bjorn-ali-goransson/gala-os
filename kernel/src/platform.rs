@@ -414,6 +414,11 @@ fn take_screen() {
 
 impl Display for Kernel {
     fn screen_size() -> Option<(u32, u32)> {
+        // In the server profile nothing draws: whoever asks (the monitor's
+        // EDID) gets the size, and the console keeps the screen.
+        if crate::nt::desktop::server_profile() && !crate::display::present() {
+            return crate::console::framebuffer_size();
+        }
         take_screen();
         if crate::display::present() {
             return crate::display::size();

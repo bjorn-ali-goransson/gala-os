@@ -18,7 +18,10 @@ all below is as QEMU and an emulator of the chip show it.
 - **The demonstration** (`cargo xtask micro-demo`): Microsoft's own
   `edit.exe` 2.1.0 and BusyBox's `vi`, one after the other on the same
   file, then Mines, a game with a window ("Windows and pictures"), typed
-  into by a script, round after round. A person may type, on
+  into by a script, round after round. gala's fort in characters opens it
+  (`show::opening`, `kernel/assets/fort.txt`, the PC kernel's own) when the
+  board is switched on, when a terminal opens the USB port and, in the
+  browser, while the page loads and when it starts. A person may type, on
   USB or on a Bluetooth Low Energy keyboard, and then has the program.
 - **The screen** is a monitor on GP12 to GP19 (Adafruit's DVI Sock), or a
   terminal on the board's USB serial port. Its last row always shows the free RAM.
@@ -267,6 +270,14 @@ the same 104 pages and the last row is true for the board as well.
 - **The pointer** is a report of xterm's, as programs get it: pixels for a
   window and for the title bar of a program of text, characters for one
   that asked for the mouse. A tap is a click, a long press the right button.
+- **Full screen**: Start lays the stage over the window (`.full`), which any
+  browser can, and asks for the browser's own full screen, which needs a
+  press. Start reloads the page once for its isolation and loses its press
+  by it, so then the next one asks. Escape is vi's and Edit's: a computer's
+  browser is asked only if it lets the page keep that key (`keyboard.lock`:
+  Chrome, Edge), elsewhere the window is all. A refusal is in the page's
+  log. Ended by its button, by the browser's own way, and when the module
+  stops, as the log is on the page.
 - **The keyboard on the screen** (`web/src/keyboard.ts`) is there at once on
   a touch device, behind a link elsewhere, and is the only one there: a
   phone's own lacks Esc, Ctrl, Alt and the arrows, and does not open. Its
