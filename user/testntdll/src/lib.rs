@@ -536,6 +536,8 @@ syscall_stubs! {
     // caller's full token (shell32's "runas"; kernel nt::elevate).
     GalaElevate = 0x7f6d,
         fn(program: *const u16, program_len: u32, params: *const u16, params_len: u32, process: *mut usize);
+    // The screen's DPI and the user's change of it (nt::desktop::dpi).
+    GalaDisplayDpi = 0x7f6e, fn(info: *mut [u32; 8], set: u32);
     // WinEvents across processes (SetWinEventHook, NotifyWinEvent).
     GalaWinEventHook = 0x7f70, fn(min: u32, max: u32, pid: u32, tid: u32, flags: u32, id: *mut u32);
     GalaWinEventUnhook = 0x7f71, fn(id: u32);

@@ -2382,3 +2382,82 @@ fn the_drawn_wallpaper_is_kept() {
         }
     }
 }
+
+use crate::nt::winstate::{DPI_PER_MONITOR, GALA_WM_DPICHANGED, STYLE_DPI_SHIFT};
+
+/// A DPI-unaware program's window on a 200% screen (ARCHITECTURE
+/// "Display scaling (DPI)"): its program's coordinates and pixels are
+/// 96 DPI's, the screen shows each of its pixels as 2 x 2, its frame
+/// included, and what the mouse does comes back in its coordinates.
+#[test]
+fn a_dpi_unaware_window_is_stretched_and_an_aware_one_is_not() {
+    let mut d = Desktop::new();
+    d.s.dpi = 192;
+    d.set_screen(1280, 800).unwrap();
+    d.s.live = true;
+    let unaware = 96 << STYLE_DPI_SHIFT;
+    let a = d.create(1, 50, 40, 200, 150, &title("96"), unaware).unwrap();
+    let w = d.s.window(a).unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h, w.lw, w.lh, w.scale), (100, 80, 400, 300, 200, 150, (2, 1)));
+    // Its buffer is its program's size; its client area is twice that.
+    assert_eq!(w.client_size(), (198, 116));
+    assert_eq!(w.client_origin(), (100 + 2, 80 + 66));
+    d.show(a, 1, true).unwrap();
+    let red = [0x00ff_0000u32; 4];
+    let area = d.present(a, Rect { x: 10, y: 10, w: 2, h: 2 }, &red, 2).unwrap();
+    assert_eq!(area, Rect { x: 102 + 20, y: 146 + 20, w: 4, h: 4 });
+    for (x, y, c) in [(122, 166, 0xff0000), (125, 169, 0xff0000), (126, 166, 0xffffff)] {
+        assert_eq!(d.pixel(x, y), c, "({x}, {y})");
+    }
+    // The composition (copied where nothing covers it) is `pixel`'s.
+    d.set_presenter(Presenter::Test(Frame::new(1280, 800).unwrap())).unwrap();
+    redraw(&mut d, Rect { x: 0, y: 0, w: 1280, h: 800 });
+    frame_matches(&d);
+    // A click at screen (124, 168) is client (11, 11) to its program.
+    click(&mut d, 124, 168);
+    let mut out = [InputEvent::NONE; 8];
+    let n = d.s.take_input(1, &mut out);
+    let down = out[..n].iter().find(|e| e.message == WM_LBUTTONDOWN).unwrap();
+    assert_eq!(down.lparam, 11 << 16 | 11);
+    // Its caption's close button: the program's frame, stretched (the
+    // top right 46 x 32 of its 200 are 92 x 64 on the screen).
+    assert_eq!(d.hit(100 + 400 - 10, 80 + 20), Hit::Button(a, CaptionButton::Close));
+    // Placed by its program at (0, 0) 300 x 200: (0, 0) 600 x 400.
+    d.place(a, 1, 0, 0, 300, 200).unwrap();
+    let w = d.s.window(a).unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h), (0, 0, 600, 400));
+    // A per-monitor-aware window is the screen's: not stretched.
+    let b =
+        d.create(2, 700, 100, 300, 200, &title("pm"), DPI_PER_MONITOR << STYLE_DPI_SHIFT).unwrap();
+    let w = d.s.window(b).unwrap();
+    assert_eq!((w.x, w.w, w.scale, w.client_size()), (700, 300, (1, 1), (298, 166)));
+    // The screen goes to 150%: the unaware one is 1.5 times its size,
+    // the aware one's program told.
+    assert_eq!(d.s.set_dpi(144), (1, 1));
+    let w = d.s.window(a).unwrap();
+    assert_eq!((w.w, w.h, w.scale), (450, 300, (3, 2)));
+    let n = d.s.take_input(2, &mut out);
+    assert!(
+        out[..n]
+            .iter()
+            .any(|e| e.message == GALA_WM_DPICHANGED && e.wparam == 144 && e.lparam == 192)
+    );
+}
+
+/// A desktop move of a stretched window reaches its program as its own
+/// numbers: GALA_WM_PLACE and WM_MOVE over the scale.
+#[test]
+fn a_stretched_windows_moves_are_its_programs_numbers() {
+    let mut s: State<()> = State::new(Shadow { reach: 0, drop: 0 });
+    s.screen = (1280, 800);
+    s.live = true;
+    s.dpi = 192;
+    let a = s.create(1, 10, 10, 200, 150, &title("96"), 96 << STYLE_DPI_SHIFT).unwrap();
+    s.send_place(a, (200, 100, 640, 400));
+    s.send(a, WM_MOVE, 0, 102 | 166 << 16);
+    let mut out = [InputEvent::NONE; 4];
+    let n = s.take_input(1, &mut out);
+    assert_eq!(n, 2);
+    assert_eq!((out[0].wparam, out[0].lparam), (100 | 50 << 16, 320 | 200 << 16));
+    assert_eq!(out[1].lparam, 51 | 83 << 16);
+}

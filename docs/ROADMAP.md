@@ -11117,12 +11117,18 @@ owner's laptop):
    native one); a firmware that boots below the panel's native mode
    (Limine keeps the firmware's mode on UEFI, which passes it no EDID:
    an installed `limine.conf` would then carry `resolution:` for the
-   panel); and the DPI: gala answers 96 whatever the panel
-   (LOGPIXELSX, GetDpiForSystem), so a 2560x1600 laptop panel of 34 cm
-   (about 189 pixels an inch) shows everything at half the size Windows would choose
-   (it would scale to 200%). Open question: scale from the EDID's size,
-   ask the user, or stay at 96 until programs are DPI-aware (each needs
-   the scaled metrics, fonts and the per-monitor messages). ARM
+   panel). The DPI: done (ARCHITECTURE "Display scaling (DPI)"):
+   chosen from the EDID's size by Windows' recommended-scale rule
+   (100-200%), the user's choice kept where Windows keeps it (`gala
+   display scale`), programs told by their awareness, DPI-unaware
+   windows stretched, per-monitor-aware ones told WM_DPICHANGED
+   (`dpi_hidpi`: a 13.3" 2560x1600 panel at 200%; `dpi_normal`: a 24"
+   1920x1080 monitor at 100%). Left: the shell (taskbar, start menu,
+   the captions of aware windows) drawn at the scale, the frame's
+   metrics scaled for aware programs, a settings page in the shell to
+   choose the scale (the command line has it), and a UEFI boot's EDID
+   (OVMF passes Limine none; a laptop's firmware may: the report's
+   `[display]` says). ARM
    laptops: Windows on ARM machines boot by UEFI and give the same GOP
    as x86-64 ones (Windows requires one); gala's aarch64 kernel draws
    on a framebuffer from Limine the same way, but QEMU's `virt` firmware

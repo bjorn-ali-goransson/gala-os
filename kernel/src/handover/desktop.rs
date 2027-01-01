@@ -332,6 +332,10 @@ fn write_shell<O>(
         w.blob(&u32s_as_bytes(&win.icon)?)?;
         w.blob(&u32s_as_bytes(&win.small_icon)?)?;
         w.blob(&u32s_as_bytes(&win.client)?)?;
+        // After the rest: a kernel from before ignores them.
+        w.u32(win.dpi)?;
+        w.u32(win.lw)?;
+        w.u32(win.lh)?;
         w.end_entry(e)?;
     }
     w.table(st.input.len() as u32, INPUT_STRIDE)?;
@@ -552,13 +556,16 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
         let icon = bytes_as_u32s(w.blob()).map_err(nomem)?;
         let small_icon = bytes_as_u32s(w.blob()).map_err(nomem)?;
         let client = bytes_as_u32s(w.blob()).map_err(nomem)?;
+        // Written after the rest (0: a kernel from before, unstretched).
+        let (dpi, lw, lh) = (w.u32(), w.u32(), w.u32());
+        let (lw, lh) = if lw == 0 && lh == 0 { (ww, wh) } else { (lw, lh) };
         let (cw, ch) = {
             let (b, top) = if bits & 0x30 != 0 {
                 (0, 0)
             } else {
                 (winstate::BORDER, winstate::BORDER + winstate::CAPTION)
             };
-            winstate::client_dims(ww, wh, b, top)
+            winstate::client_dims(lw, lh, b, top)
         };
         // A client area of another size than its pixels is damage (the
         // compositor reads it by its size).
@@ -587,6 +594,9 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
                 unsnapped: (bits & 0x80 != 0).then_some(unsnapped),
                 look,
                 text_focus: bits & 0x40 != 0,
+                dpi,
+                lw,
+                lh,
             })
             .map_err(nomem)?;
     }

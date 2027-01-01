@@ -15,9 +15,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::window::set_last_error;
 
 /// LOGFONTW for the GUI font.
-fn gui_font(out: *mut u8) {
+/// Segoe UI of 9 points (-12 at 96 DPI) at `dpi`, as a LOGFONTW.
+fn gui_font(out: *mut u8, dpi: u32) {
     let mut lf = [0u8; 92];
-    lf[0..4].copy_from_slice(&(-12i32).to_le_bytes());
+    lf[0..4].copy_from_slice(&crate::dpi::scale(-12, dpi).to_le_bytes());
     lf[16..20].copy_from_slice(&400i32.to_le_bytes());
     lf[23] = 1; // DEFAULT_CHARSET
     for (i, c) in "Segoe UI".encode_utf16().enumerate() {
@@ -47,7 +48,7 @@ pub extern "system" fn SystemParametersInfoW(
     out: *mut u8,
     update: u32,
 ) -> i32 {
-    let ok = info(action, param, out, update);
+    let ok = info(action, param, out, update, crate::dpi::thread_dpi());
     if ok != 0 {
         note_action(action, false);
     }
@@ -128,7 +129,22 @@ fn action_name(action: u32, ansi: bool, name: &mut [u8; 48]) -> usize {
     n + 1
 }
 
-fn info(action: u32, param: u32, out: *mut u8, _update: u32) -> i32 {
+/// SystemParametersInfoForDpi: `info` at `dpi`.
+pub(crate) fn info_at(action: u32, param: u32, out: *mut u8, update: u32, dpi: u32) -> i32 {
+    if dpi == 0 {
+        set_last_error(87);
+        return 0;
+    }
+    let ok = info(action, param, out, update, dpi);
+    if ok != 0 {
+        note_action(action, false);
+    }
+    ok
+}
+
+/// The sizes and fonts are given at `dpi` (the calling thread's, or the
+/// one SystemParametersInfoForDpi asks for).
+fn info(action: u32, param: u32, out: *mut u8, _update: u32, dpi: u32) -> i32 {
     let fail = || {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         0
@@ -238,14 +254,14 @@ fn info(action: u32, param: u32, out: *mut u8, _update: u32) -> i32 {
             for (at, v) in [(4, 75u32), (8, 75), (12, 1)] {
                 put_u32(out, at, v);
             }
-            gui_font(out.wrapping_add(16));
+            gui_font(out.wrapping_add(16), dpi);
             1
         }
         SPI_GETICONTITLELOGFONT => {
             if out.is_null() || (param != 0 && param < 92) {
                 return fail();
             }
-            gui_font(out);
+            gui_font(out, dpi);
             1
         }
         SPI_GETNONCLIENTMETRICS => {
@@ -269,7 +285,7 @@ fn info(action: u32, param: u32, out: *mut u8, _update: u32) -> i32 {
             // metric, which counts the border below the caption;
             // gala's caption has no border of its own to subtract, so
             // the two are equal here, which is inside the relation.
-            let m = |index: i32| crate::window::GetSystemMetrics(index) as u32;
+            let m = |index: i32| crate::dpi::metric_at(index, dpi) as u32;
             for (at, v) in [
                 (4, m(5)),   // iBorderWidth, SM_CXBORDER
                 (8, m(2)),   // iScrollWidth, SM_CXVSCROLL
@@ -279,14 +295,14 @@ fn info(action: u32, param: u32, out: *mut u8, _update: u32) -> i32 {
             ] {
                 put_u32(out, at, v);
             }
-            gui_font(out.wrapping_add(24));
+            gui_font(out.wrapping_add(24), dpi);
             put_u32(out, 116, m(52)); // iSmCaptionWidth, SM_CXSMSIZE
             put_u32(out, 120, m(51)); // iSmCaptionHeight, SM_CYSMCAPTION
-            gui_font(out.wrapping_add(124));
+            gui_font(out.wrapping_add(124), dpi);
             put_u32(out, 216, m(54)); // iMenuWidth, SM_CXMENUSIZE
             put_u32(out, 220, m(55)); // iMenuHeight, SM_CYMENUSIZE
             for at in [224, 316, 408] {
-                gui_font(out.wrapping_add(at));
+                gui_font(out.wrapping_add(at), dpi);
             }
             if size == 504 {
                 put_u32(out, 500, m(92)); // iPaddedBorderWidth
@@ -335,7 +351,7 @@ pub extern "system" fn SystemParametersInfoA(
         crate::window::unsupported(b"user32.dll!SystemParametersInfoA(action)", u64::from(action));
         return 0;
     }
-    let ok = info(action, param, out, update);
+    let ok = info(action, param, out, update, crate::dpi::thread_dpi());
     if ok != 0 {
         note_action(action, true);
     }

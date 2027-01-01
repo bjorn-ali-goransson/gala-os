@@ -30,6 +30,7 @@
 
 mod assist;
 mod consent;
+pub mod dpi;
 pub mod edid;
 pub mod linux;
 mod paint;
@@ -706,23 +707,27 @@ pub struct Chrome {
 }
 
 impl Window<Chrome> {
-    /// How much of window point (lx, ly) its rounded shape covers.
+    /// How much of window point (lx, ly) (on the screen, from its
+    /// top-left corner) its rounded shape covers. A stretched window's
+    /// shape is its program's, stretched (`Window::scale`).
     fn coverage(&self, lx: i64, ly: i64) -> u8 {
         let square = self.square() || self.popup;
         let (top, bottom) = if square { (0, 0) } else { (RADIUS, RADIUS_BOTTOM) };
-        round_coverage2(lx, ly, self.w.into(), self.h.into(), top, bottom)
+        let (lx, ly) = (self.down(lx), self.down(ly));
+        round_coverage2(lx, ly, self.lw.into(), self.lh.into(), top, bottom)
     }
 
-    /// The colour of window point (lx, ly) inside its shape.
+    /// The colour of window point (lx, ly) (on the screen, from its
+    /// top-left corner) inside its shape: a stretched window's frame and
+    /// client pixels are its program's, each shown over as many screen
+    /// pixels as its scale gives (the nearest: Windows stretches a
+    /// DPI-unaware window's bitmap so).
     fn body(&self, lx: i64, ly: i64, active: bool) -> u32 {
         if self.popup || self.frameless {
-            let (cw, _) = self.client_size();
-            return self
-                .client
-                .get((ly * i64::from(cw) + lx) as usize)
-                .map_or(0x00ff_ffff, |p| p & 0x00ff_ffff);
+            return self.client_at(lx, ly);
         }
-        let (w, h) = (i64::from(self.w), i64::from(self.h));
+        let (lx, ly) = (self.down(lx), self.down(ly));
+        let (w, h) = (i64::from(self.lw), i64::from(self.lh));
         let b = i64::from(BORDER);
         let (rt, rb) = if self.square() { (0, 0) } else { (RADIUS - 1, RADIUS_BOTTOM - 1) };
         let inner = round_coverage2(lx - b, ly - b, w - 2 * b, h - 2 * b, rt, rb);
@@ -755,7 +760,8 @@ impl Window<Chrome> {
         if self.chrome.caption_state == Some(state) && self.chrome.caption.is_some() {
             return;
         }
-        let (w, h) = (i64::from(self.w), i64::from(CAPTION));
+        // As its program draws it: a stretched window's is stretched.
+        let (w, h) = (i64::from(self.lw), i64::from(CAPTION));
         let bg = if active { CAPTION_ACTIVE } else { CAPTION_INACTIVE };
         let Some(mut c) = Canvas::new(w, h, 0xff00_0000 | bg) else {
             // No caption bar (the plain caption colour shows) rather
@@ -1931,7 +1937,9 @@ impl Desktop {
             if w.popup || w.frameless {
                 return Hit::Client(w.id);
             }
-            let ww = i64::from(w.w);
+            // The frame as its program draws it (a stretched window's).
+            let (lx, ly) = w.local(x, y);
+            let ww = i64::from(w.lw);
             if ly < i64::from(BORDER + CAPTION) {
                 let close_x = ww - CAPTION_BUTTON - 1;
                 if ly >= 1 && lx >= close_x && lx < ww - 1 {
@@ -4259,12 +4267,20 @@ impl Uncovered {
     /// its client pixels when nothing is over them.
     fn direct(w: &Window<Chrome>) -> Rect {
         let (b, top) = w.frame();
-        let (b, top) = (i64::from(b), i64::from(top));
+        let (lb, ltop) = (i64::from(b), i64::from(top));
+        // A stretched window's rows: one more each way, where its rows
+        // and the screen's do not meet exactly (composed, not copied).
+        let slack = i64::from(w.scaled());
+        let (b, top) = (w.up(lb) + slack, w.up(ltop) + slack);
         let (ww, wh) = (i64::from(w.w), i64::from(w.h));
         // The rows of rounded corners (the window's, and its frame's
         // inner edge one border in) are composed.
         let rounded = !(w.square() || w.popup);
-        let (above, below) = if rounded { (RADIUS + b, RADIUS_BOTTOM + b) } else { (0, 0) };
+        let (above, below) = if rounded {
+            (w.up(RADIUS + lb) + slack, w.up(RADIUS_BOTTOM + lb) + slack)
+        } else {
+            (0, 0)
+        };
         let y0 = top.max(above);
         let y1 = (wh - b).min(wh - below);
         Rect {
@@ -4283,18 +4299,15 @@ impl Uncovered {
                 continue;
             }
             let w = &d.s.windows[i];
-            let (cw, _) = w.client_size();
             let (ox, oy) = w.client_origin();
-            let base = (y - oy) * i64::from(cw);
             let over = &self.over[..n_over];
             for x in r.x.max(x0)..(r.x + r.w).min(x0 + row.len() as i64) {
                 if over.iter().any(|o| o.contains(x, y)) {
                     continue;
                 }
                 // As `Window::body`: missing pixels white, the fourth
-                // byte not the window's.
-                row[(x - x0) as usize] =
-                    w.client.get((base + x - ox) as usize).map_or(0x00ff_ffff, |p| p & 0x00ff_ffff);
+                // byte not the window's, a stretched window's nearest.
+                row[(x - x0) as usize] = w.client_at(x - ox, y - oy);
                 copied += 1;
             }
         }
@@ -4487,6 +4500,12 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
     let console = shell.session == super::session::active_console();
     let presenter = if console { local_presenter()? } else { Presenter::None };
     let (w, h) = presenter.size().unwrap_or(DEFAULT_SIZE);
+    // The console's desktop is the screen's: its DPI, which is also the
+    // session's system DPI (`dpi::choose`). Another session's is 96.
+    if console {
+        d.s.dpi = dpi::screen();
+        d.s.system_dpi = d.s.dpi;
+    }
     d.set_screen(w, h)?;
     d.set_minute(platform::system_time() / 600_000_000);
     d.s.live = true;
@@ -4597,6 +4616,25 @@ pub fn with<R>(
     drop(d);
     signal(wakes);
     result.map(|(r, _)| r)
+}
+
+/// `shell`'s desktop's DPI and system DPI (made live if it was not).
+pub fn dpi_of(shell: &Shell) -> Option<(u32, u32)> {
+    let mut d = shell.d.lock();
+    ensure_live(shell, &mut d).ok()?;
+    Some((d.s.dpi, d.s.system_dpi))
+}
+
+/// `shell`'s desktop shows at `dpi` from now on (the console's: the
+/// screen's, `dpi::set`): windows drawn at a fixed DPI are stretched by
+/// the new scale, per-monitor-aware ones' programs told. How many of
+/// each; STATUS_NOT_SUPPORTED for a desktop the screen does not show.
+pub fn set_dpi(shell: &Shell, dpi: u32, source: u32) -> Result<(usize, usize), NtStatus> {
+    if shell.session != super::session::active_console() {
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
+    dpi::set(dpi, source);
+    with(shell, |d| Ok((d.s.set_dpi(dpi), None)))
 }
 
 /// Attaches a presenter of `kind` to `shell`'s desktop (GalaSession):

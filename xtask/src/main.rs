@@ -4412,6 +4412,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("display_test", "gdi32.dll", "Windows/System32"),
     ("display_test", "setupapi.dll", "Windows/System32"),
     ("display_test", "advapi32.dll", "Windows/System32"),
+    // Display scaling (user/dpi_test): the DPI its awareness is told
+    // (shcore's GetDpiForMonitor), the screen's stretching, and `gala
+    // display scale` (gala.exe writes HKCU through advapi32).
+    ("dpi_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("dpi_test", "ntdll.dll", "Windows/System32"),
+    ("dpi_test", "user32.dll", "Windows/System32"),
+    ("dpi_test", "gdi32.dll", "Windows/System32"),
+    ("dpi_test", "shcore.dll", "Windows/System32"),
+    ("dpi_test", "advapi32.dll", "Windows/System32"),
     // The screen at the size and format the firmware gave (user/screen_test,
     // FB_SHAPES), and the display configuration at that size.
     ("screen_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
@@ -4948,6 +4957,7 @@ const USER_PROGRAMS: &[&str] = &[
     "uisettings_test",
     "display_test",
     "screen_test",
+    "dpi_test",
     "d3dkmt_test",
     "keyedmutex_test",
     "atom_test",
@@ -8444,6 +8454,8 @@ const UEFI_SCENARIOS: &[&str] = &[
     "virtio_gpu",
     "virtio_gpu_reset",
     "amd_iommu_gpu",
+    "dpi_hidpi",
+    "dpi_normal",
     "filezilla",
     "console_window",
     "console_attach",
@@ -8471,7 +8483,25 @@ const UEFI_SCENARIOS: &[&str] = &[
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
-const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu"];
+const GPU_SCENARIOS: &[&str] =
+    &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu", "dpi_hidpi", "dpi_normal"];
+
+/// The panel a GPU_SCENARIOS scenario's virtio-gpu describes, where it
+/// is not QEMU's 1280x800 at its default size: (scenario, its mode, its
+/// size in millimetres in the EDID; the size is gala's QEMU patch
+/// virtio-gpu-panel-size, QEMU_PATCHES). The DPI scenarios' panels: a
+/// 13.3" 2560x1600 laptop panel (227 pixels an inch, 200%) and a 24"
+/// 1920x1080 monitor (92, 100%).
+const GPU_PANELS: &[(&str, Panel)] = &[
+    ("dpi_hidpi", Panel { mode: (2560, 1600), mm: (286, 179) }),
+    ("dpi_normal", Panel { mode: (1920, 1080), mm: (531, 299) }),
+];
+
+/// A GPU_PANELS panel: its mode and its size in millimetres.
+struct Panel {
+    mode: (u32, u32),
+    mm: (u32, u32),
+}
 
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
@@ -9809,15 +9839,19 @@ const QEMU_SHA256: &str = "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658
 /// `usb-net-link-state`: usb-net's CDC-ECM NETWORK_CONNECTION notification
 /// carries the NIC queue's link (`set_link`), which it otherwise always
 /// reported up (`usb_dhcp_link`). Each is dropped when a QEMU release with
-/// a fix is pinned.
+/// a fix is pinned. `virtio-gpu-panel-size`: virtio-gpu's `width_mm` and
+/// `height_mm`, the panel's size its EDID gives (QEMU otherwise says 100
+/// DPI whatever the mode), so the DPI scenarios can show a high-density
+/// panel (`dpi_hidpi`); a feature, kept until QEMU has its own.
 const QEMU_PATCHES: &[(&str, &str)] = &[
     ("aio-main-loop-wakeup", include_str!("../qemu/aio-main-loop-wakeup.patch")),
     ("usb-net-link-state", include_str!("../qemu/usb-net-link-state.patch")),
+    ("virtio-gpu-panel-size", include_str!("../qemu/virtio-gpu-panel-size.patch")),
 ];
 /// The build's name, and its directory under `~/.cache/gala-qemu`: the
 /// version and gala's patch level, so a cache of the unpatched build (CI's
 /// included, whose key carries this) is never taken for the patched one.
-const QEMU_BUILD: &str = "11.1.3-gala2";
+const QEMU_BUILD: &str = "11.1.3-gala3";
 
 fn qemu_prefix() -> PathBuf {
     let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
@@ -13112,6 +13146,54 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gui_test: ok",
             "exited with status 0x00000000",
             "display: virtio-gpu 1280x800:",
+        ],
+    },
+    Scenario {
+        // Display scaling on a high-density panel (GPU_PANELS: 2560x1600
+        // at 286 x 179 mm, 227 pixels an inch): gala picks 200%, as
+        // Windows recommends for it, DPI-unaware programs are told 96 and
+        // stretched 2x, per-monitor-aware ones are told 192 and not
+        // stretched, and `gala display scale` changes it live (dpi_test;
+        // DPI_HIDPI_SCREEN). ARCHITECTURE "Display scaling (DPI)".
+        name: "dpi_hidpi",
+        cmdline: "qemu_exit wallpaper=night display=virtio run=dpi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "display: DPI 192 (200%), recommended for the panel",
+            "286x179 mm: 200% (227.3 pixels an inch)",
+            "dpi_test: unaware: 96 DPI, screen 1280x800 of 2560x1600",
+            "dpi_test: system DPI 192 (200%), screen 2560x1600",
+            "dpi_test: painted",
+            "display: DPI 96 (100%, was 192), the user's, set by pid",
+            "1 window(s) stretched anew, 1 per-monitor-aware window(s) told",
+            "dpi_test: changed to 96",
+            "display: DPI 192 (200%, was 96), the recommended, set by pid",
+            "dpi_test: back to 192",
+            "xtask: screen ok",
+            "dpi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same program on a 24" 1920x1080 monitor (92 pixels an
+        // inch): 100%, nothing stretched; `gala display scale 200` then
+        // stretches the unaware window 2x (DPI_NORMAL_SCREEN).
+        name: "dpi_normal",
+        cmdline: "qemu_exit wallpaper=night display=virtio run=dpi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "display: DPI 96 (100%), recommended for the panel",
+            "531x299 mm: 100% (91.8 pixels an inch)",
+            "dpi_test: unaware: 96 DPI, screen 1920x1080 of 1920x1080",
+            "dpi_test: system DPI 96 (100%), screen 1920x1080",
+            "dpi_test: painted",
+            "display: DPI 192 (200%, was 96), the user's, set by pid",
+            "dpi_test: changed to 192",
+            "display: DPI 96 (100%, was 192), the recommended, set by pid",
+            "dpi_test: back to 96",
+            "xtask: screen ok",
+            "dpi_test: ok",
+            "exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -23429,6 +23511,8 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("dpi_hidpi", "dpi_test"),
+    ("dpi_normal", "dpi_test"),
     ("fb_rgb565_bios", "screen_test"),
     ("fb_rgb888_bios", "screen_test"),
     ("fb_rgb888_uefi", "screen_test"),
@@ -24980,6 +25064,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("busybox", "child processes (pipelines are child processes)"),
     ("cmd_test", "child processes (one NT process per Linux process)"),
     ("gui_test", "needs a screen (the desktop draws on the framebuffer)"),
+    ("dpi_test", "needs a screen (its check is the stretched pixels) and a child process"),
     ("hook_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("hook_match_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
@@ -26783,7 +26868,7 @@ fn run_vm_once(
         }
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
-        add_gpu(&mut cmd);
+        add_gpu(&mut cmd, iso_scenario(iso));
     }
     if PCI_SCENARIOS.contains(&iso_scenario(iso)) {
         add_pci_test_devices(&mut cmd, iso_scenario(iso));
@@ -30433,6 +30518,91 @@ macro_rules! screen_test_check {
     };
 }
 
+/// dpi_test's screen (ARCHITECTURE "Display scaling (DPI)"), its
+/// DPI-unaware window at (100, 100) in its own numbers with a red square
+/// at client (10, 10) to (30, 30), the per-monitor-aware one at (600,
+/// 100) at 96 DPI's with a blue one: at 200% the red square is 40 pixels
+/// on the screen, from (202 + 20, 266 + 20) (the stretched frame is 2 and
+/// 66 pixels), and the blue one 20, from (1201 + 10, 233 + 10). `d`
+/// goes to 100%, where the red square is (111, 143) to (131, 163); `r`
+/// back; Esc ends.
+const DPI_HIDPI_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dpi_test: painted",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(224, 288, 0xff0000),
+                PixelCheck::At(260, 324, 0xff0000), // only if stretched
+                PixelCheck::At(264, 328, 0xffffff),
+                PixelCheck::At(1212, 244, 0x0000ff),
+                PixelCheck::At(1229, 261, 0x0000ff),
+                PixelCheck::At(1233, 265, 0xffffff), // not stretched
+                PixelCheck::Size(2560, 1600),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey d"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: changed to 96",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(112, 144, 0xff0000),
+                PixelCheck::At(129, 161, 0xff0000),
+                PixelCheck::At(133, 165, 0xffffff),
+                PixelCheck::At(1212, 244, 0x0000ff),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey r"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: back to 192",
+            input: &[],
+            pixels: &[PixelCheck::At(260, 324, 0xff0000), PixelCheck::At(1233, 265, 0xffffff)],
+        },
+        ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+    ],
+};
+
+/// dpi_test's screen at 100% (the same windows, the aware one at (600,
+/// 100)): nothing stretched, then at 200% (`d`) the red square stretched
+/// as on DPI_HIDPI_SCREEN, the blue one as it was.
+const DPI_NORMAL_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dpi_test: painted",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(112, 144, 0xff0000),
+                PixelCheck::At(129, 161, 0xff0000),
+                PixelCheck::At(133, 165, 0xffffff),
+                PixelCheck::At(612, 144, 0x0000ff),
+                PixelCheck::At(629, 161, 0x0000ff),
+                PixelCheck::At(633, 165, 0xffffff),
+                PixelCheck::Size(1920, 1080),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey d"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: changed to 192",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(224, 288, 0xff0000),
+                PixelCheck::At(260, 324, 0xff0000),
+                PixelCheck::At(612, 144, 0x0000ff),
+                PixelCheck::At(633, 165, 0xffffff),
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey r"], pixels: &[] },
+        ScreenStep {
+            after: "dpi_test: back to 96",
+            input: &[],
+            pixels: &[PixelCheck::At(133, 165, 0xffffff), PixelCheck::At(112, 144, 0xff0000)],
+        },
+        ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+    ],
+};
+
 const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
     marker: "gui_test: painted",
     steps: &[
@@ -31097,6 +31267,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // the scanout, so the pixels got there by TRANSFER_TO_HOST_2D and
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
+    ("dpi_hidpi", DPI_HIDPI_SCREEN),
+    ("dpi_normal", DPI_NORMAL_SCREEN),
     ("screen_test", screen_test_check!(1280, 800)),
     ("fb_rgb565_bios", screen_test_check!(1024, 768)),
     ("fb_rgb888_bios", screen_test_check!(1024, 768)),
@@ -33763,8 +33935,14 @@ fn add_pci_test_devices(cmd: &mut Command, scenario: &str) {
 
 /// A virtio-gpu (modern virtio-pci) as the only display, at 1280 x 800
 /// (its preferred mode, which GET_DISPLAY_INFO and the EDID report).
-fn add_gpu(cmd: &mut Command) {
-    cmd.args(["-vga", "none", "-device", "virtio-gpu-pci,xres=1280,yres=800,edid=on"]);
+fn add_gpu(cmd: &mut Command, scenario: &str) {
+    let device = match GPU_PANELS.iter().find(|p| p.0 == scenario) {
+        Some((_, Panel { mode: (w, h), mm: (wmm, hmm) })) => {
+            format!("virtio-gpu-pci,xres={w},yres={h},width_mm={wmm},height_mm={hmm},edid=on")
+        }
+        None => "virtio-gpu-pci,xres=1280,yres=800,edid=on".to_string(),
+    };
+    cmd.args(["-vga", "none", "-device", &device]);
 }
 
 /// A virtio-blk disk backed by the raw image `path`.

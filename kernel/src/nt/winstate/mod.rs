@@ -106,6 +106,25 @@ pub const STYLE_POPUP: u32 = 0x1;
 /// a framed window (active, on the taskbar, in the usual order).
 pub const STYLE_FRAMELESS: u32 = 0x2;
 
+/// GalaWindowCreate's style, bits 16-31: the DPI its program draws the
+/// window at (ARCHITECTURE "Display scaling (DPI)"). 0: none said (a
+/// Wayland client's, an older user32's): shown as drawn, no DPI news.
+/// DPI_PER_MONITOR: a per-monitor-aware program's, drawn at the screen's
+/// DPI whatever it is and told when it changes (GALA_WM_DPICHANGED).
+/// Anything else (96 for a DPI-unaware program, the system DPI for a
+/// system-aware one): stretched by the screen's DPI over it.
+pub const STYLE_DPI_SHIFT: u32 = 16;
+pub const DPI_PER_MONITOR: u32 = 0xffff;
+
+/// gala's notice to a per-monitor-aware window's program that the
+/// screen's DPI changed: wParam the new DPI, lParam the old one. user32
+/// sends WM_DPICHANGED with the rectangle it suggests (the window's
+/// place, its size at the new scale). The GALA_WM_* numbers the kernel
+/// sends share user32's queue with user32's own private ones
+/// (GALA_WM_ACTIVATE 0x1_0003, GALA_WM_NCDOWN 0x1_0004): a kernel one
+/// is never one of those.
+pub const GALA_WM_DPICHANGED: u32 = 0x0001_0013;
+
 /// The smallest a framed window is made by the desktop itself -- a
 /// drag of its frame, a snap, a named `Action::Place` -- so that what
 /// the user is pointing at keeps a caption worth pointing at. It is the
@@ -206,6 +225,26 @@ pub enum Action {
         w: u32,
         h: u32,
     },
+}
+
+/// A message's screen coordinates as a stretched window's program has
+/// them (the screen's over its scale): WM_MOVE's client position, a
+/// caption's right click and a pointer's screen point, GALA_WM_PLACE's
+/// rectangle. The mouse's client coordinates are its own already
+/// (`State::client_lparam`).
+fn to_program<X>(w: &Window<X>, message: u32, wparam: u64, lparam: u64) -> (u64, u64) {
+    let pair = |v: u64| {
+        let lo = w.down(i64::from(v as u16 as i16)) as i16 as u16;
+        let hi = w.down(i64::from((v >> 16) as u16 as i16)) as i16 as u16;
+        u64::from(lo) | u64::from(hi) << 16 | (v & !0xffff_ffff)
+    };
+    match message {
+        WM_MOVE | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_POINTERUPDATE..=WM_POINTERLEAVE => {
+            (wparam, pair(lparam))
+        }
+        GALA_WM_PLACE => (pair(wparam), pair(lparam)),
+        _ => (wparam, lparam),
+    }
 }
 
 /// A window as the taskbar lists it (GalaDesktopAction's window list).
@@ -373,19 +412,86 @@ pub struct Window<X> {
     /// (FLAG_TEXT_FOCUS on its record, `set_text_focus`). The desktop
     /// asks for an on-screen keyboard while such a window is active.
     pub text_focus: bool,
+    /// The DPI its program draws it at (STYLE_DPI_SHIFT: 0 none said,
+    /// DPI_PER_MONITOR, or a DPI).
+    pub dpi: u32,
+    /// The scale it is shown at, the screen's DPI over the one it is
+    /// drawn at (reduced; (1, 1) unscaled): its frame and client pixels
+    /// are stretched by it, as Windows' compositor stretches a window
+    /// whose program is not aware of the screen's DPI.
+    pub scale: (u32, u32),
+    /// Its outer size as its program draws it (`x`, `y`, `w` and `h` are
+    /// the screen's): `w` and `h` over the scale, the same unscaled.
+    pub lw: u32,
+    pub lh: u32,
     /// The compositor's data (its caption's pixels).
     pub chrome: X,
 }
 
+/// A scale for a window drawn at `dpi` on a screen of `screen` DPI.
+pub fn scale_for(dpi: u32, screen: u32) -> (u32, u32) {
+    if dpi == 0 || dpi == DPI_PER_MONITOR || dpi == screen || screen == 0 {
+        return (1, 1);
+    }
+    let (mut a, mut b) = (screen, dpi);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (screen / a, dpi / a)
+}
+
 impl<X> Window<X> {
-    /// The frame's left/right/bottom width and its top (caption) height.
+    /// The frame's left/right/bottom width and its top (caption) height,
+    /// as its program draws them (the screen's are `up` of them).
     pub fn frame(&self) -> (u32, u32) {
         if self.popup || self.frameless { (0, 0) } else { (BORDER, BORDER + CAPTION) }
     }
 
+    /// Whether it is stretched.
+    pub fn scaled(&self) -> bool {
+        self.scale != (1, 1)
+    }
+
+    /// A length as its program draws it, on the screen.
+    pub fn up(&self, v: i64) -> i64 {
+        (v * i64::from(self.scale.0)).div_euclid(i64::from(self.scale.1))
+    }
+
+    /// A length on the screen, as its program draws it.
+    pub fn down(&self, v: i64) -> i64 {
+        (v * i64::from(self.scale.1)).div_euclid(i64::from(self.scale.0))
+    }
+
+    /// Screen point (x, y) in its own coordinates as its program draws
+    /// it, from its outer top-left corner.
+    pub fn local(&self, x: i64, y: i64) -> (i64, i64) {
+        (self.down(x - i64::from(self.x)), self.down(y - i64::from(self.y)))
+    }
+
+    /// Its client pixels' size (as its program draws them).
     pub fn client_size(&self) -> (u32, u32) {
         let (b, top) = self.frame();
-        client_dims(self.w, self.h, b, top)
+        client_dims(self.lw, self.lh, b, top)
+    }
+
+    /// A rectangle of its client pixels, on the screen.
+    pub fn client_to_screen(&self, r: Rect) -> Rect {
+        let (ox, oy) = self.client_origin();
+        let (x0, y0) = (self.up(r.x), self.up(r.y));
+        let (x1, y1) = (self.up(r.x + r.w), self.up(r.y + r.h));
+        Rect { x: ox + x0, y: oy + y0, w: x1 - x0, h: y1 - y0 }
+    }
+
+    /// Its client pixel at screen-relative client point (cx, cy) (from
+    /// the client area's top-left corner on the screen): white where it
+    /// has none, the fourth byte not the window's.
+    pub fn client_at(&self, cx: i64, cy: i64) -> u32 {
+        let (cw, ch) = self.client_size();
+        let (lx, ly) = (self.down(cx), self.down(cy));
+        if lx < 0 || ly < 0 || lx >= i64::from(cw) || ly >= i64::from(ch) {
+            return 0x00ff_ffff;
+        }
+        self.client.get((ly * i64::from(cw) + lx) as usize).map_or(0x00ff_ffff, |p| p & 0x00ff_ffff)
     }
 
     pub fn shown(&self) -> bool {
@@ -416,9 +522,10 @@ impl<X> Window<X> {
         }
     }
 
+    /// Its client area's top-left corner on the screen.
     pub fn client_origin(&self) -> (i64, i64) {
         let (b, top) = self.frame();
-        (i64::from(self.x) + i64::from(b), i64::from(self.y) + i64::from(top))
+        (i64::from(self.x) + self.up(b.into()), i64::from(self.y) + self.up(top.into()))
     }
 
     pub fn caption_rect(&self) -> Rect {
@@ -426,7 +533,7 @@ impl<X> Window<X> {
             x: i64::from(self.x),
             y: i64::from(self.y),
             w: self.w.into(),
-            h: i64::from(BORDER + CAPTION),
+            h: self.up(i64::from(BORDER + CAPTION)),
         }
     }
 
@@ -501,6 +608,14 @@ pub struct State<X> {
     /// Keys whose WM_KEYUP a kernel handover sent already: the device's
     /// own release, when it comes, goes nowhere (once).
     swallowed: Vec<u8>,
+    /// The screen's DPI (`display::dpi`; 96 until the desktop chooses):
+    /// what per-monitor-aware programs draw at, and what a window drawn
+    /// at another DPI is stretched to.
+    pub dpi: u32,
+    /// The system DPI: the screen's when the session began, which
+    /// system-aware programs draw at for as long as it lasts (Windows'
+    /// until the user signs out).
+    pub system_dpi: u32,
 }
 
 /// A key held down and where it went.
@@ -570,6 +685,8 @@ impl<X: Default> State<X> {
             kiosk: None,
             held: Vec::new(),
             swallowed: Vec::new(),
+            dpi: crate::display::dpi::BASE,
+            system_dpi: crate::display::dpi::BASE,
         }
     }
 
@@ -678,8 +795,19 @@ impl<X: Default> State<X> {
     ) -> Result<u32, NtStatus> {
         let popup = style & STYLE_POPUP != 0;
         let frameless = style & STYLE_FRAMELESS != 0;
-        if style & !(STYLE_POPUP | STYLE_FRAMELESS) != 0 || (popup && frameless) || !size_fits(w, h)
+        let dpi = style >> STYLE_DPI_SHIFT;
+        let flags = style & ((1 << STYLE_DPI_SHIFT) - 1);
+        if flags & !(STYLE_POPUP | STYLE_FRAMELESS) != 0
+            || (popup && frameless)
+            || !size_fits(w, h)
+            || (dpi != 0 && dpi != DPI_PER_MONITOR && crate::display::dpi::accepted(dpi).is_none())
         {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let scale = scale_for(dpi, self.dpi);
+        let up = |v: i64| (v * i64::from(scale.0)).div_euclid(i64::from(scale.1));
+        let (pw, ph) = (up(w.into()) as u32, up(h.into()) as u32);
+        if !size_fits(pw, ph) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let (b, top) = if popup || frameless { (0, 0) } else { (BORDER, BORDER + CAPTION) };
@@ -694,10 +822,14 @@ impl<X: Default> State<X> {
         let window = Window {
             id,
             owner,
-            x,
-            y,
-            w,
-            h,
+            x: up(x.into()) as i32,
+            y: up(y.into()) as i32,
+            w: pw,
+            h: ph,
+            dpi,
+            scale,
+            lw: w,
+            lh: h,
             visible: false,
             minimized: false,
             maximized: false,
@@ -852,16 +984,16 @@ impl<X: Default> State<X> {
             to.copy_from_slice(from);
         }
         win.blend(layers, clipped);
-        let origin = win.client_origin();
-        let area = clipped.offset(origin.0, origin.1);
+        let area = win.client_to_screen(clipped);
         if win.shown() {
             self.add_damage(area);
         }
         Ok(area)
     }
 
-    /// Moves and resizes a window (outer rectangle); its client pixels
-    /// keep what fits, new ones white. The area to redraw.
+    /// Moves and resizes a window (outer rectangle, as its program draws
+    /// it: stretched by its scale); its client pixels keep what fits, new
+    /// ones white. The area to redraw.
     pub fn place(
         &mut self,
         id: u32,
@@ -873,11 +1005,13 @@ impl<X: Default> State<X> {
     ) -> Result<Rect, NtStatus> {
         let shadow = self.shadow;
         let win = self.find(id, owner)?;
-        if !size_fits(w, h) {
+        let (pw, ph) = (win.up(w.into()) as u32, win.up(h.into()) as u32);
+        if !size_fits(w, h) || !size_fits(pw, ph) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
+        let (x, y) = (win.up(x.into()) as i32, win.up(y.into()) as i32);
         let old = win.bounds(shadow);
-        if (w, h) != (win.w, win.h) {
+        if (w, h) != (win.lw, win.lh) {
             let (ow, oh) = win.client_size();
             let (b, top) = win.frame();
             let (nw, nh) = client_dims(w, h, b, top);
@@ -896,8 +1030,8 @@ impl<X: Default> State<X> {
                 win.base = Some(base);
             }
             win.client = client;
-            win.w = w;
-            win.h = h;
+            win.lw = w;
+            win.lh = h;
             let State { windows, layers, .. } = self;
             if let Some(win) = windows.iter_mut().find(|w| w.id == id) {
                 win.blend(layers, Rect { x: 0, y: 0, w: nw.into(), h: nh.into() });
@@ -906,19 +1040,63 @@ impl<X: Default> State<X> {
         let win = self.find(id, owner)?;
         win.x = x;
         win.y = y;
+        win.w = pw;
+        win.h = ph;
         let work = self.work();
         let win = self.find(id, owner)?;
-        win.maximized = (x, y) == (0, 0) && (i64::from(w), i64::from(h)) == work && work.0 > 0;
-        win.docked = !win.maximized
-            && work.0 > 0
-            && y == 0
-            && i64::from(h) == work.1
-            && (x == 0 || i64::from(x) + i64::from(w) == work.0);
+        // Maximized or docked as the program placed it: at its scale, the
+        // work area over it (a stretched window's sizes are its own).
+        let work = (win.down(work.0), win.down(work.1));
+        let (x, y) = (win.down(x.into()), win.down(y.into()));
+        let (w, h) = (i64::from(w), i64::from(h));
+        win.maximized = (x, y) == (0, 0) && (w, h) == work && work.0 > 0;
+        win.docked =
+            !win.maximized && work.0 > 0 && y == 0 && h == work.1 && (x == 0 || x + w == work.0);
         win.restyled();
         let new = win.bounds(shadow);
         self.add_damage(old);
         self.add_damage(new);
         Ok(new)
+    }
+
+    /// The screen's DPI is now `dpi` (the user chose another scale, or
+    /// the desktop its first): every window drawn at a fixed DPI is
+    /// stretched by the new scale, where it was, and every per-monitor-
+    /// aware one's program is told (GALA_WM_DPICHANGED), which then
+    /// draws it again at that DPI. How many windows of each kind it changed.
+    pub fn set_dpi(&mut self, dpi: u32) -> (usize, usize) {
+        let old = self.dpi;
+        if dpi == old || dpi == 0 {
+            return (0, 0);
+        }
+        self.dpi = dpi;
+        let (mut stretched, mut told) = (0, 0);
+        let mut tell: Vec<u32> = Vec::new();
+        for w in self.windows.iter_mut() {
+            if w.dpi == DPI_PER_MONITOR {
+                if tell.try_push(w.id).is_ok() {
+                    told += 1;
+                }
+                continue;
+            }
+            if w.dpi == 0 {
+                continue;
+            }
+            let (lx, ly) = (w.down(w.x.into()), w.down(w.y.into()));
+            w.scale = scale_for(w.dpi, dpi);
+            w.x = w.up(lx) as i32;
+            w.y = w.up(ly) as i32;
+            w.w = w.up(w.lw.into()) as u32;
+            w.h = w.up(w.lh.into()) as u32;
+            w.restyled();
+            stretched += 1;
+        }
+        for id in tell {
+            self.send(id, GALA_WM_DPICHANGED, u64::from(dpi), u64::from(old));
+        }
+        self.listing_changed = true;
+        self.add_damage(Rect { x: 0, y: 0, w: self.screen.0, h: self.screen.1 });
+        (stretched, told)
     }
 
     /// Window `id`'s program name (`program_name`): set once it is made.
@@ -1170,7 +1348,10 @@ impl<X: Default> State<X> {
     /// unread one to the same window, as a mouse move does (Windows
     /// coalesces WM_POINTERUPDATE so).
     pub fn send_extra(&mut self, window: u32, message: u32, wparam: u64, lparam: u64, extra: u64) {
-        let Some(owner) = self.window(window).map(|w| w.owner) else { return };
+        let Some(w) = self.window(window) else { return };
+        let owner = w.owner;
+        let (wparam, lparam) =
+            if w.scaled() { to_program(w, message, wparam, lparam) } else { (wparam, lparam) };
         // A move replaces the window's previous unread one.
         if (message == WM_MOUSEMOVE || message == WM_POINTERUPDATE)
             && let Some(last) = self.input.last_mut()
@@ -1349,8 +1530,11 @@ impl<X: Default> State<X> {
     /// Screen point (x, y) in window `id`'s client coordinates, as a
     /// mouse message's lParam.
     pub fn client_lparam(&self, id: u32, x: i64, y: i64) -> u64 {
-        let (ox, oy) = self.window(id).map_or((0, 0), |w| w.client_origin());
-        let (cx, cy) = ((x - ox) as i16 as u16, (y - oy) as i16 as u16);
+        let (cx, cy) = self.window(id).map_or((x, y), |w| {
+            let (ox, oy) = w.client_origin();
+            (w.down(x - ox), w.down(y - oy))
+        });
+        let (cx, cy) = (cx as i16 as u16, cy as i16 as u16);
         u64::from(cy) << 16 | u64::from(cx)
     }
 
@@ -1686,6 +1870,13 @@ pub struct CarriedWindow {
     pub unsnapped: Option<(i32, i32, u32, u32)>,
     pub look: u32,
     pub text_focus: bool,
+    /// The DPI its program draws it at (`Window::dpi`) and its outer size
+    /// so (`lw`, `lh`: `w`, `h` when it is not stretched). Written after
+    /// the rest of the window's entry: a kernel from before reads the
+    /// window unstretched.
+    pub dpi: u32,
+    pub lw: u32,
+    pub lh: u32,
 }
 
 /// A desktop's window state as data (a kernel handover, ARCHITECTURE
@@ -1795,6 +1986,9 @@ impl<X: Default> State<X> {
                     unsnapped: w.unsnapped,
                     look: w.look,
                     text_focus: w.text_focus,
+                    dpi: w.dpi,
+                    lw: w.lw,
+                    lh: w.lh,
                 })
                 .map_err(nomem)?;
         }
@@ -1872,6 +2066,12 @@ impl<X: Default> State<X> {
                     unsnapped: w.unsnapped,
                     look: w.look,
                     text_focus: w.text_focus,
+                    // The next kernel's screen DPI is its own choice
+                    // (`set_dpi` follows when it differs).
+                    scale: scale_for(w.dpi, self.dpi),
+                    dpi: w.dpi,
+                    lw: w.lw,
+                    lh: w.lh,
                     // No layers are carried (`carry`): the client is
                     // the program's own picture.
                     base: None,

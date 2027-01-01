@@ -13,9 +13,12 @@ fn info(hwnd: u64, pid: u32) -> Info {
     i
 }
 
+/// A DPI-unaware program's window stretched 2x (a 200 x 150 window of
+/// its program's, 400 x 300 on the screen): its pixels are its
+/// program's size, which the record carries beside its place.
 fn window(id: u32, owner: u64) -> CarriedWindow {
     let (cw, ch) =
-        winstate::client_dims(400, 300, winstate::BORDER, winstate::BORDER + winstate::CAPTION);
+        winstate::client_dims(200, 150, winstate::BORDER, winstate::BORDER + winstate::CAPTION);
     let mut client = Vec::new();
     for k in 0..cw * ch {
         client.push(0x00ff_0000 | k);
@@ -41,6 +44,9 @@ fn window(id: u32, owner: u64) -> CarriedWindow {
         unsnapped: Some((-5, 6, 70, 80)),
         look: 9,
         text_focus: true,
+        dpi: 96,
+        lw: 200,
+        lh: 150,
     }
 }
 

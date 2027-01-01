@@ -3447,8 +3447,8 @@ asks for one before (xtask's `FB_SHAPES`).
   1920x1080; Limine keeps it); on BIOS Limine reads the EDID (VBE/DDC)
   and sets its preferred mode. So with no `resolution:` the screen is
   at the firmware's choice, which on a laptop is the panel's native
-  mode. DPI stays 96 whatever the panel (ROADMAP HW step 4's open
-  question).
+  mode. The DPI is chosen from the EDID's size ("Display scaling
+  (DPI)").
 - **Limits**: a kernel handover's record carries the mode alone
   (`FRAMEBUFFER`), so a later generation logs `framebuffer: modes and
   EDID not carried over a kernel handover` and its report says the
@@ -19343,6 +19343,94 @@ registry ("Plan: windows across processes").
   GalaDesktopAction's Windows (the registry has them:
   FindWindow/EnumWindows).
 
+### Display scaling (DPI)
+
+What DPI the screen is at, what each program is told and how the
+desktop shows a program that does not draw at it. The design is
+Windows' own ("High DPI Desktop Application Development on Windows",
+"DPI-related APIs and registry settings", the display guidelines for
+Windows 8.1 and the functions' reference pages).
+
+- **The recommended scale** (`display::dpi`, host-tested): from the
+  EDID's physical size and the panel's native mode, the pixels an inch
+  pick the largest of 100, 125, 150, 175 and 200% whose DPI the density
+  reaches (within half a percent: Windows' own table rounds its panels
+  so, and a 23" 4K panel at 191.6 is 200%), then lowered while fewer
+  than 720 effective lines would be left (Table 5's minimum). That is
+  Windows 8.1's rule, and it reproduces every row of the display
+  guidelines' Table 1 (`windows_81_table`). No EDID, or no size in it:
+  100%. A UEFI boot's framebuffer has no EDID (OVMF passes none to
+  Limine), so only a BIOS boot's VBE EDID or virtio-gpu's is read
+  (`display::panel`).
+- **The choice** (`nt::desktop::dpi`): once at boot, after the kept
+  registry is replayed and before the desktop goes live. The user's
+  choice is where Windows keeps it, `HKCU\Control Panel\Desktop`
+  `LogPixels` applied with `Win8DpiScaling` 1 (Table 6); a LogPixels
+  outside 96-192 is logged and left. Else the recommended scale. The
+  log says which and why: `display: DPI 192 (200%), recommended for the
+  panel RHT 286x179 mm: 200% (227.3 pixels an inch)`, or `... the
+  user's (HKCU\Control Panel\Desktop\LogPixels 144, Win8DpiScaling 1);
+  recommended for ...`, with a `display` event `dpi`. The console
+  session's desktop shows at it; another session's desktop (a remote
+  one) is at 96.
+- **GalaDisplayDpi(*info, set)** answers [the screen's DPI, the system
+  DPI, the recommended one, the panel's density in tenths of a pixel
+  an inch (0 unknown), the source (0 no size, 1 recommended, 2 the
+  user's)]; `set` (a DPI of 96-192, or `u32::MAX` for the recommended
+  one) changes it live, logged as `display: DPI 96 (100%, was 192),
+  the user's, set by pid N: 1 window(s) stretched anew, 1
+  per-monitor-aware window(s) told`. `gala display` shows it, `gala
+  display scale <100..200|recommended>` writes the registry (LogPixels
+  and Win8DpiScaling 1, or LogPixels removed and Win8DpiScaling 0) and
+  sets it. The system DPI stays the boot's (Windows' changes only at
+  the next sign-in).
+- **What a program is told** (user32 `dpi.rs`, gdi32, shcore), by the
+  awareness of the calling thread: the process's from
+  SetProcessDpiAwarenessContext (once, and not over the manifest's:
+  then ERROR_ACCESS_DENIED), SetProcessDPIAware, shcore's
+  SetProcessDpiAwareness, else the manifest's `<dpiAwareness>` (a list,
+  the first known wins) or `<dpiAware>`, else unaware; a thread's own
+  from SetThreadDpiAwarenessContext. A DPI-unaware thread is told 96
+  everywhere (GetDpiForSystem, LOGPIXELSX/Y, GetDpiForMonitor's
+  effective DPI) and a screen at 96 DPI's size (SM_CXSCREEN, HORZRES,
+  the monitor's rectangles); a system-aware one the system DPI; a
+  per-monitor-aware one the screen's DPI and its physical size.
+  GetScaleFactorForMonitor is the scale, MDT_RAW_DPI the panel's
+  density. The metrics of what user32 draws (scroll bars, icons,
+  menus, edges) and the fonts SystemParametersInfo gives are at the
+  thread's DPI; GetSystemMetricsForDpi and SystemParametersInfoForDpi
+  at the one asked.
+- **The windows** (`nt::winstate`): a window keeps the DPI its thread
+  drew at when it was made (GalaWindowCreate's style bits 16-31: a DPI,
+  or 0xffff per monitor; user32's `Window::dpi_context`). Its program's
+  numbers (its place, size, client pixels, the mouse's client
+  coordinates, WM_MOVE, GALA_WM_PLACE) are at that DPI; the kernel
+  keeps its place and size on the screen (`x, y, w, h`) and its
+  program's size (`lw, lh`), and maps screen points to its numbers by
+  one `down()` of the scale (screen DPI over its DPI, reduced). So a
+  window at another DPI than the screen's is stretched whole, frame and
+  client, nearest neighbour (`Window::client_at`): a DPI-unaware window
+  on a 200% screen is its pixels at 2 x 2, as Windows' bitmap
+  stretching shows it. A per-monitor-aware window is the screen's and
+  never stretched; on a change its program gets GALA_WM_DPICHANGED,
+  which user32 turns into WM_DPICHANGED (the DPI in both words of
+  wParam, a RECT of its size at the new DPI in lParam), and it draws
+  again. A stretched window is stretched anew by the new scale, keeping
+  its place in its own numbers. The handover record carries each
+  window's DPI and program size ("Desktops across a handover").
+- **Limits**: the frame's metrics are not scaled for an aware program
+  (the desktop draws its frame at one size; AdjustWindowRectExForDpi is
+  AdjustWindowRectEx); the shell (the taskbar, the start menu, the
+  captions of per-monitor-aware windows) is drawn at 100% whatever the
+  scale; a window's rectangle in the cross-process window registry
+  (`nt/window.rs`: another process's GetWindowRect, WindowFromPoint) is
+  in its owner's numbers, not converted for an asking thread of another
+  awareness; a manifest's awareness is read from the executable's
+  embedded manifest (RT_MANIFEST 1), not from a `<name>.exe.manifest`
+  beside it; a kernel from before these fields reads a stretched
+  window's pixels as damage and refuses the handover (a window at the
+  screen's DPI reads as it did); one monitor.
+
 ### Server and desktop workloads
 
 Servers and console programs (nginx, PostgreSQL, Elasticsearch, Go and
@@ -20834,9 +20922,12 @@ then riched20.dll).
   20 reserved palette entries, ICM in the device, no blending in the
   device itself (SHADEBLENDCAPS 0, as a Windows display answers) and a
   blit aligned to a byte. This machine's numbers are the screen's
-  resolution (GalaScreenInfo, the desktop's the same), 96 dpi, 32 bpp,
-  60 Hz and the panel's millimetres derived from the dpi, as a machine
-  whose monitor reports no size does. A memory DC created from the
+  resolution (GalaScreenInfo, the desktop's the same), the DPI, 32 bpp,
+  60 Hz and the panel's millimetres derived from the DPI, as a machine
+  whose monitor reports no size does -- each as the calling thread is
+  told it ("Display scaling (DPI)": LOGPIXELSX/Y the system DPI, 96 and
+  a screen at 96 DPI's size to a DPI-unaware thread; DESKTOPHORZRES and
+  DESKTOPVERTRES the screen's own). A memory DC created from the
   screen answers what the screen answers -- the caps are the device's,
   not the selected bitmap's -- and a handle that is not a DC answers 0
   for every index, with no error.
@@ -22186,8 +22277,9 @@ as winget runs them:
   winnls.h); user32's SetClassLongPtrW (procedure, background, icons,
   style; another index recorded, ERROR_INVALID_INDEX), CharLowerW,
   GetCursor, IsWindowUnicode (every gala window), CountClipboardFormats,
-  AdjustWindowRectExForDpi and PhysicalToLogicalPoint (96 DPI, no
-  scaling), SetGestureConfig, GetGestureInfo and CloseGestureInfoHandle
+  AdjustWindowRectExForDpi and PhysicalToLogicalPoint (gala's frame is
+  one size on the screen and a window's numbers are its program's:
+  "Display scaling (DPI)"), SetGestureConfig, GetGestureInfo and CloseGestureInfoHandle
   (no touch input: no gesture handle is valid; GetGestureInfo's NULL
   GESTUREINFO is ERROR_INVALID_PARAMETER first),
   SPI_GETMOUSEWHEELROUTING (hybrid); gdi32's GetCurrentPositionEx;
@@ -23415,7 +23507,7 @@ stations and desktops a program creates are refused until stage 3).
   GetSecurityDescriptorSacl.
 - userenv's group policy notifications; netapi32's join and DS role (a
   workgroup workstation).
-- user32: DPI awareness (96 DPI), power registrations, device lists
+- user32: power registrations, device lists
   (empty). winmm: audio and MIDI devices (none). ws2_32:
   GetAddrInfoExW (synchronous) and the name-space provider calls.
   dbghelp: MiniDumpWriteDump refused (recorded).
@@ -32869,7 +32961,9 @@ own, handed over once it is closed), on
     hands out new surface generations, so a mapper maps it again);
   - the WinEvent hooks and the events waiting for them;
   - the window state shasha shows (`nt::winstate`): the top-level
-    windows bottom to top with their places, flags, titles, icons and
+    windows bottom to top with their places, flags, titles, icons,
+    the DPI each is drawn at and its program's size ("Display scaling
+    (DPI)"; a record without them reads as 0 and the window's size) and
     last client pixels (in the record: a 400 x 300 window is 0.4 MB),
     the active, captured, grabbed and hovered windows, the input queued
     for programs, the listeners, kiosk mode;
