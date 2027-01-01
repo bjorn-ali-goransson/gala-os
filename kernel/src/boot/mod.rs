@@ -17,6 +17,7 @@ use core::fmt;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::display::pixel::{MAX_MODES, Screen};
 use crate::handover::record::{self, Record, RecordError};
 use crate::mm::PAGE_SIZE;
 use crate::mm::heap::TryVec;
@@ -318,6 +319,8 @@ pub struct BootInfo {
     pub hhdm_offset: u64,
     pub kernel_address: Option<KernelAddress>,
     pub memory_map: BootMemoryMap,
+    /// The framebuffer gala draws on (None: none given, or refused); the
+    /// full description is `display::BOOT_SCREEN`.
     pub framebuffer: Option<Framebuffer>,
     pub modules: BootModules,
     /// UNIX time (seconds) of boot, from the RTC.
@@ -509,8 +512,8 @@ fn collect_handover(entry: HandoverEntry) -> Result<BootInfo, BootError> {
     };
     let framebuffer_facts =
         rec.section(record::tag::FRAMEBUFFER).map(|mut r| record::Framebuffer::read(&mut r));
-    let framebuffer = framebuffer_facts.and_then(|f| {
-        let raw = limine::RawFramebuffer {
+    let raw = framebuffer_facts.and_then(|f| {
+        Some(limine::RawFramebuffer {
             address: core::ptr::with_exposed_provenance_mut(hhdm.checked_add(f.phys)? as usize),
             width: f.width,
             height: f.height,
@@ -526,12 +529,15 @@ fn collect_handover(entry: HandoverEntry) -> Result<BootInfo, BootError> {
             unused: [0; 7],
             edid_size: 0,
             edid: core::ptr::null(),
-        };
-        // SAFETY: the framebuffer's memory is HHDM-mapped ("framebuffer" in
-        // the memory map), and only the returned value draws on it, as in
-        // the first boot.
-        unsafe { Framebuffer::from_raw(&raw) }
+        })
     });
+    *crate::display::BOOT_SCREEN.lock() = raw
+        .as_ref()
+        .map(|raw| Screen { handed_over: true, ..Screen::new(Framebuffer::mode_of(raw)) });
+    // SAFETY: the framebuffer's memory is HHDM-mapped ("framebuffer" in
+    // the memory map), and only the returned value draws on it, as in
+    // the first boot.
+    let framebuffer = raw.and_then(|raw| unsafe { Framebuffer::from_raw(&raw) }.ok());
     let cpus = record::Cpus::read(&mut section(record::tag::CPUS, "processors")?);
     let parked: &'static [limine::MpInfo] = if cpus.count == 0 || cpus.count > 256 {
         &[]
@@ -695,9 +701,15 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
             raw.blue_mask_shift,
         ],
     });
+    let response_revision = REQUESTS.framebuffer.response().map_or(0, |r| r.revision);
+    if let Some(raw) = raw_framebuffer {
+        // SAFETY: the first framebuffer's description, its modes (response
+        // revision 1) and its EDID, in bootloader-reclaimable memory.
+        unsafe { describe_screen(raw, response_revision) };
+    }
     // SAFETY: the first framebuffer's memory is HHDM-mapped for `pitch *
     // height` bytes and only the returned wrapper touches it.
-    let framebuffer = raw_framebuffer.and_then(|raw| unsafe { Framebuffer::from_raw(raw) });
+    let framebuffer = raw_framebuffer.and_then(|raw| unsafe { Framebuffer::from_raw(raw) }.ok());
     let kernel_file = REQUESTS.executable_file.response().and_then(|r| {
         // SAFETY: a `limine_file` in bootloader-reclaimable memory, its
         // contents too (Limine reads the kernel's file there): both kept
@@ -763,6 +775,55 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
         boot_volume,
         handover: None,
     })
+}
+
+/// The first framebuffer described: its mode and format, the modes the
+/// firmware offers (response revision 1 and later) and its screen's
+/// EDID, copied out of the bootloader's memory into
+/// `display::BOOT_SCREEN` (in place: no 4 KiB on the boot stack).
+///
+/// # Safety
+/// `raw` is the bootloader's first `limine_framebuffer`, of a response of
+/// revision `revision`: from revision 1 it is followed by the mode list,
+/// whose pointers, and `edid` (`edid_size` bytes), are valid or null.
+unsafe fn describe_screen(raw: &limine::RawFramebuffer, revision: u64) {
+    let mut guard = crate::display::BOOT_SCREEN.lock();
+    let screen = guard.insert(Screen::new(Framebuffer::mode_of(raw)));
+    if revision >= 1 {
+        // SAFETY: at response revision 1 `raw` is the start of a
+        // `RawFramebufferModes` (the caller).
+        let full = unsafe {
+            &*(raw as *const limine::RawFramebuffer).cast::<limine::RawFramebufferModes>()
+        };
+        let count = if full.modes.is_null() { 0 } else { full.mode_count };
+        screen.mode_count = Some(count);
+        for i in 0..count.min(MAX_MODES as u64) as usize {
+            // SAFETY: `modes` holds `mode_count` pointers (the protocol).
+            let Some(m) = (unsafe { (*full.modes.add(i)).as_ref() }) else { continue };
+            screen.modes[i] = crate::display::pixel::Mode {
+                width: m.width,
+                height: m.height,
+                pitch: m.pitch,
+                bpp: m.bpp,
+                memory_model: m.memory_model,
+                masks: [
+                    m.red_mask_size,
+                    m.red_mask_shift,
+                    m.green_mask_size,
+                    m.green_mask_shift,
+                    m.blue_mask_size,
+                    m.blue_mask_shift,
+                ],
+            };
+        }
+    }
+    if !raw.edid.is_null() && raw.edid_size != 0 {
+        screen.edid_size = raw.edid_size;
+        let len = raw.edid_size.min(128) as usize;
+        // SAFETY: `edid` points at `edid_size` bytes (the caller).
+        let bytes = unsafe { core::slice::from_raw_parts(raw.edid, len) };
+        screen.edid = crate::display::edid::parse_edid(bytes);
+    }
 }
 
 /// UEFI's runtime services, as the bootloader left them: the system
@@ -1035,7 +1096,15 @@ pub fn bootloader_memory_in_use(
     }
     // A page more than the stack Limine promises on either side: the top
     // `note_boot_stack` recorded is rounded up to a page.
-    note(BootKeep::Stack, top - stack::SIZE - 4096, stack::SIZE + 2 * 4096)?;
+    let (low, high) = (top - stack::SIZE - 4096, top + 4096);
+    // `info` lives in `kernel_main`'s frame on that stack: outside what is
+    // kept, the boot's own facts would be freed (and, in a debug build,
+    // poisoned) under it.
+    let at = info as *const BootInfo as u64;
+    if at < low || at + core::mem::size_of::<BootInfo>() as u64 > high {
+        return Err("the boot information lies outside the boot stack noted (note_boot_stack)");
+    }
+    note(BootKeep::Stack, low, high - low)?;
     Ok(())
 }
 

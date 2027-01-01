@@ -22,7 +22,9 @@
 //! port). Prints `udp_test: ok` or exits with the number of the failing
 //! check.
 //!
-//! With the argument `serve` it then binds port 7 of every address,
+//! With the argument `serve` it then connects a socket toward the network
+//! (10.0.2.2), unbound and bound to 0.0.0.0, and has getsockname report
+//! the card's address the route there leaves from; binds port 7 of every address,
 //! prints `udp_test: listening on port 7` and echoes datagrams to their
 //! sender until one says `bye` (answered `bye`); a datagram `dns <name>`
 //! is answered `dns <a.b.c.d>` with the first IPv4 address getaddrinfo
@@ -632,6 +634,23 @@ fn resolve(name: &[u8], text: &mut [u8; 64]) -> usize {
 fn serve(c: &mut Checks) -> Result<(), u32> {
     // SAFETY: documented Winsock calls with valid arguments.
     unsafe {
+        // connect toward the network (QEMU's gateway, 10.0.2.2; nothing
+        // is sent) gives the socket the local address of the route
+        // there: getsockname reports the card's address, not 0.0.0.0
+        // (how a program learns its own address, as a STUN or port
+        // mapping client does), whether the socket was unbound or bound
+        // to 0.0.0.0.
+        for bound in [false, true] {
+            let t = udp();
+            if bound {
+                c.eq(bind(t, &SockaddrIn::new([0; 4], 0), ADDR_LEN) as u64, 0)?;
+            }
+            c.eq(connect(t, &SockaddrIn::new([10, 0, 2, 2], 53), ADDR_LEN) as u64, 0)?;
+            let me = name_of(t);
+            c.ok(me.addr != [0; 4] && me.addr != LOOPBACK, u32::from_be_bytes(me.addr).into())?;
+            c.ok(me.host_port() >= 49152, me.host_port().into())?;
+            closesocket(t);
+        }
         let s = udp();
         c.ok(s != INVALID_SOCKET, WSAGetLastError() as u64)?;
         c.eq(bind(s, &SockaddrIn::new([0; 4], 7), ADDR_LEN) as u64, 0)?;

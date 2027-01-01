@@ -1,16 +1,25 @@
 //! gala's userenv.dll (user profiles and environment blocks):
 //! GetUserProfileDirectoryW, LoadUserProfileW and UnloadUserProfile,
 //! CreateEnvironmentBlock, DestroyEnvironmentBlock and
-//! ExpandEnvironmentStringsForUserW (`env.rs`), and the group policy
-//! notifications (`policy.rs`).
+//! ExpandEnvironmentStringsForUserW (`env.rs`), the group policy
+//! notifications (`policy.rs`), and the names and profiles of app containers
+//! (`container.rs`).
 
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod container;
 mod env;
 mod policy;
 
+// On x86 the compiler's runtime symbols (memcpy, the 64-bit division
+// helpers, __chkstk) come from ntrt's x86 runtime (ARCHITECTURE "Plan:
+// WOW64").
+#[cfg(target_arch = "x86")]
+use ntrt as _;
+
+#[cfg(not(target_arch = "x86"))]
 #[allow(dead_code)]
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "C" {
@@ -23,7 +32,11 @@ unsafe extern "C" {
     fn __chkstk();
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "kernel32", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn SetLastError(code: u32);
     fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
@@ -41,7 +54,11 @@ struct SecurityAttributes {
     inherit: i32,
 }
 
-#[link(name = "advapi32", kind = "raw-dylib")]
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "advapi32", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "advapi32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn ConvertSidToStringSidW(sid: *const u8, text: *mut *mut u16) -> i32;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -192,7 +209,8 @@ pub extern "system" fn GetUserProfileDirectoryW(
 }
 
 /// MSVC-target codegen references this marker symbol directly, so it cannot
-/// come from an import.
+/// come from an import (ntrt's x86 runtime defines it on x86).
+#[cfg(not(target_arch = "x86"))]
 #[unsafe(no_mangle)]
 pub static _fltused: i32 = 0;
 

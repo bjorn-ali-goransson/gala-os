@@ -53,6 +53,9 @@ struct Splash {
     y: u64,
     lines: u64,
     filled: u64,
+    /// Nothing drawn: the screen keeps the picture it had (a kernel
+    /// handover from a desktop, until the desktop is shown again).
+    held: bool,
 }
 
 struct Screen {
@@ -79,14 +82,14 @@ impl Screen {
         (MARGIN + col * self.cell_w, HEADER_HEIGHT + MARGIN + row * self.cell_h)
     }
 
-    fn clear_row(&self, row: u64) {
+    fn clear_row(&mut self, row: u64) {
         let (_, y) = self.origin(0, row);
         self.fb.fill_rect(0, y, self.fb.width(), self.cell_h, BACKGROUND);
     }
 
     /// A thin marker on the row after the cursor, where wrapped-around
     /// output continues, so old and new text can be told apart.
-    fn mark_next_row(&self) {
+    fn mark_next_row(&mut self) {
         let next = (self.row + 1) % self.rows;
         self.clear_row(next);
         let (_, y) = self.origin(0, next);
@@ -126,12 +129,12 @@ impl Screen {
         self.mask(w.saturating_sub(ww) / 2, wy, ww, wh, WORDMARK.get(4..).unwrap_or(&[]), h);
         let (bx, by) = (w.saturating_sub(BAR_W) / 2, wy + wh + 48);
         self.fb.fill_rect(bx, by, BAR_W, 4, BAR_TRACK);
-        self.splash = Some(Splash { x: bx, y: by, lines: 0, filled: 0 });
+        self.splash = Some(Splash { x: bx, y: by, lines: 0, filled: 0, held: false });
     }
 
     /// Draws coverage `alpha` (w x h) at (x, y) in the splash's ink over
     /// its gradient (of a screen `screen_h` high).
-    fn mask(&self, x: u64, y: u64, w: u64, h: u64, alpha: &[u8], screen_h: u64) {
+    fn mask(&mut self, x: u64, y: u64, w: u64, h: u64, alpha: &[u8], screen_h: u64) {
         let mut row = [0u32; 256];
         let w = w.min(256);
         for j in 0..h {
@@ -146,7 +149,7 @@ impl Screen {
 
     /// The splash's bar after one more log line.
     fn advance(&mut self) {
-        let Some(s) = self.splash.as_mut() else { return };
+        let Some(s) = self.splash.as_mut().filter(|s| !s.held) else { return };
         s.lines += 1;
         let target = (s.lines * BAR_W / BOOT_LINES).min(BAR_W * 9 / 10);
         if target > s.filled {
@@ -218,7 +221,7 @@ impl Screen {
         self.col += 1;
     }
 
-    fn header(&self, text: &str) {
+    fn header(&mut self, text: &str) {
         self.fb.fill_rect(0, 0, self.fb.width(), HEADER_HEIGHT, HEADER);
         for (i, c) in text.chars().enumerate() {
             if let Some(glyph) = get_raster(c, FONT, SIZE) {
@@ -257,8 +260,10 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
 }
 
 /// Shows the console on `fb` from now on: the splash, or (`text`) the
-/// log under a header bar with `title`.
-pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool) {
+/// log under a header bar with `title`; with `hold`, nothing (the screen
+/// keeps the previous kernel's desktop until this one shows it again; a
+/// panic still shows the text).
+pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool, hold: bool) {
     let cell_w = get_raster_width(FONT, SIZE) as u64;
     let cell_h = SIZE.val() as u64;
     let cols = (fb.width().saturating_sub(2 * MARGIN) / cell_w).max(1);
@@ -280,6 +285,8 @@ pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool) {
     if text {
         screen.fb.fill(BACKGROUND);
         screen.header(title);
+    } else if hold {
+        screen.splash = Some(Splash { x: 0, y: 0, lines: 0, filled: 0, held: true });
     } else {
         screen.draw_splash();
     }
@@ -361,21 +368,66 @@ impl Held {
     fn release(&mut self, port: &mut serial::SerialPort) {
         use core::sync::atomic::Ordering;
         if LINE_OPEN_SINCE.swap(0, Ordering::Relaxed) != 0 {
-            port.write_byte(b'\r');
-            port.write_byte(b'\n');
+            port.write_bytes(b"\r\n");
         }
-        for &b in self.bytes.get(..self.len).unwrap_or(&[]) {
-            port.write_byte(b);
-        }
+        port.write_bytes(self.bytes.get(..self.len).unwrap_or(&[]));
         self.len = 0;
     }
 }
 
-/// A kernel print under the line discipline.
+/// Text on its way to the port, gathered: a log line is formatted in a
+/// dozen pieces, and each would leave a virtual machine for its
+/// hypervisor on its own.
+#[cfg(metal)]
+struct Gathered {
+    bytes: [u8; GATHER],
+    len: usize,
+}
+
+#[cfg(metal)]
+const GATHER: usize = 256;
+
+#[cfg(metal)]
+impl Gathered {
+    fn new() -> Gathered {
+        Gathered { bytes: [0; GATHER], len: 0 }
+    }
+
+    /// Adds `s`, with a carriage return before each newline.
+    fn add(&mut self, port: &mut serial::SerialPort, s: &str) {
+        for &b in s.as_bytes() {
+            if self.len + 2 > GATHER {
+                self.write(port);
+            }
+            if b == b'\n' {
+                self.bytes[self.len] = b'\r';
+                self.len += 1;
+            }
+            self.bytes[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    /// Writes what is gathered.
+    fn write(&mut self, port: &mut serial::SerialPort) {
+        port.write_bytes(self.bytes.get(..self.len).unwrap_or(&[]));
+        self.len = 0;
+    }
+}
+
+/// A kernel print under the line discipline (`finish` ends it).
 #[cfg(metal)]
 struct KernelOut<'a> {
     port: &'a mut serial::SerialPort,
     held: &'a mut Held,
+    text: Gathered,
+}
+
+#[cfg(metal)]
+impl KernelOut<'_> {
+    fn finish(mut self) {
+        self.text.write(self.port);
+    }
 }
 
 #[cfg(metal)]
@@ -391,7 +443,8 @@ impl fmt::Write for KernelOut<'_> {
                     // Full: the program's line is broken after all.
                     self.held.len = start;
                     self.held.release(self.port);
-                    return self.port.write_str(s);
+                    self.text.add(self.port, s);
+                    return Ok(());
                 }
                 if extra == 1 {
                     self.held.bytes[end] = b'\r';
@@ -402,7 +455,8 @@ impl fmt::Write for KernelOut<'_> {
             self.held.len = end;
             return Ok(());
         }
-        self.port.write_str(s)
+        self.text.add(self.port, s);
+        Ok(())
     }
 }
 
@@ -460,7 +514,9 @@ pub fn print(args: fmt::Arguments) {
         if line_overdue() {
             held.release(&mut port);
         }
-        let _ = KernelOut { port: &mut port, held: &mut held }.write_fmt(args);
+        let mut out = KernelOut { port: &mut port, held: &mut held, text: Gathered::new() };
+        let _ = out.write_fmt(args);
+        out.finish();
     }
     crate::hwreport::capture_fmt(args);
     if let Some(screen) = SCREEN.lock().as_mut() {
@@ -474,9 +530,7 @@ pub fn write_bytes(pid: u64, bytes: &[u8]) {
     use core::sync::atomic::Ordering;
     {
         let mut port = serial::COM1.lock();
-        for &b in bytes {
-            port.write_byte(b);
-        }
+        port.write_bytes(bytes);
         if let Some(&last) = bytes.last() {
             if last == b'\n' {
                 LINE_OPEN_SINCE.store(0, Ordering::Relaxed);

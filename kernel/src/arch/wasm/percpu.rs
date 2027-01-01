@@ -28,6 +28,12 @@ pub fn client() -> u64 {
     0
 }
 
+pub fn set_own(_own: *const ()) {}
+
+pub fn own() -> *const () {
+    core::ptr::null()
+}
+
 pub fn set_personality(_personality: Personality) {}
 
 pub fn personality() -> Personality {

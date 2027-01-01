@@ -49,13 +49,16 @@ unsafe extern "system" {
     ) -> u32;
 }
 
-const SECTION_ALL_ACCESS: u32 = 0xf_001f;
 const SEC_COMMIT: u32 = 0x800_0000;
 const VIEW_SHARE: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// CreateFileMappingW: a section backed by the file, or by the page file
-/// for INVALID_HANDLE_VALUE; optionally named.
+/// for INVALID_HANDLE_VALUE; optionally named. flProtect has the pages'
+/// protection and what kind of section it is (SEC_IMAGE and the like;
+/// none: SEC_COMMIT). The handle allows what the protection does, and no
+/// more: a view that asks for more is refused by it, with
+/// ERROR_ACCESS_DENIED (kernel32_system_test).
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateFileMappingW(
     file: Handle,
@@ -104,10 +107,12 @@ pub extern "system" fn CreateFileMappingW(
         (true, true) => &unnamed as *const ObjectAttributes,
         (true, false) => core::ptr::null(),
     };
+    const SEC_FLAGS: u32 = 0xff00_0000;
+    let kind = if protect & SEC_FLAGS == 0 { SEC_COMMIT } else { protect & SEC_FLAGS };
+    let protect = protect & !SEC_FLAGS;
+    let access = section_rights(protect);
     // SAFETY: valid pointers for the call.
-    let status = unsafe {
-        NtCreateSection(&mut h, SECTION_ALL_ACCESS, oa_ptr, size_ptr, protect, SEC_COMMIT, file)
-    };
+    let status = unsafe { NtCreateSection(&mut h, access, oa_ptr, size_ptr, protect, kind, file) };
     match status {
         STATUS_SUCCESS => {
             SetLastError(0);
@@ -118,12 +123,22 @@ pub extern "system" fn CreateFileMappingW(
     }
 }
 
-/// The session path of an object name in `path`; Some(0) for no name.
+/// The access CreateFileMapping's handle has to a section whose pages are
+/// `protect`: STANDARD_RIGHTS_REQUIRED, SECTION_QUERY and SECTION_MAP_READ,
+/// with SECTION_MAP_WRITE where they may be written to and
+/// SECTION_MAP_EXECUTE where they may run.
+fn section_rights(protect: u32) -> u32 {
+    let write = if matches!(protect & 0xff, 0x04 | 0x40) { 0x2 } else { 0 };
+    let execute = if protect & 0xf0 != 0 { 0x8 } else { 0 };
+    0xf_0005 | write | execute
+}
+
+/// The path to create an object name at in `path`; Some(0) for no name.
 fn named_path(name: *const u16, path: &mut [u16; 300]) -> Option<usize> {
     if name.is_null() {
         return Some(0);
     }
-    super::sync::session_path(name, path)
+    super::sync::object_path(name, path, super::sync::For::Creating)
 }
 
 #[cfg_attr(
@@ -139,30 +154,7 @@ unsafe extern "system" {
 /// rights; FILE_MAP_ALL_ACCESS is SECTION_ALL_ACCESS).
 #[unsafe(no_mangle)]
 pub extern "system" fn OpenFileMappingW(access: u32, inherit: Bool, name: *const u16) -> Handle {
-    if name.is_null() {
-        return fail_with(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
-    }
-    let mut path = [0u16; 300];
-    let Some(len) = named_path(name, &mut path) else {
-        return fail_with(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
-    };
-    let us = UnicodeString {
-        length: (len * 2) as u16,
-        maximum_length: (len * 2) as u16,
-        buffer: path.as_ptr(),
-    };
-    let oa = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: 0,
-        object_name: &us,
-        attributes: if inherit != 0 { 0x2 } else { 0 },
-        security_descriptor: 0,
-        security_quality_of_service: 0,
-    };
-    let mut h = core::ptr::null_mut();
-    // SAFETY: valid output pointer and attributes.
-    let status = unsafe { NtOpenSection(&mut h, access, &oa) };
-    if status != STATUS_SUCCESS { fail(status, core::ptr::null_mut()) } else { h }
+    super::sync::open_object(name, access, inherit != 0, NtOpenSection)
 }
 
 #[unsafe(no_mangle)]
@@ -196,14 +188,17 @@ pub extern "system" fn MapViewOfFileEx(
     bytes: usize,
     base: *mut c_void,
 ) -> *mut c_void {
-    let protect = if access & 1 != 0 && access & 2 == 0 {
-        0x08 // FILE_MAP_COPY: PAGE_WRITECOPY
-    } else if access & 2 != 0 {
-        0x04 // FILE_MAP_WRITE (and ALL_ACCESS): PAGE_READWRITE
-    } else {
-        0x02 // FILE_MAP_READ: PAGE_READONLY
+    // Writing wins over reading and reading over copying; without any of
+    // them, FILE_MAP_EXECUTE alone included, the view has no access
+    // (Windows 11: kernel32_system_test).
+    let protect = match access {
+        a if a & 2 != 0 => 0x04, // FILE_MAP_WRITE (and ALL_ACCESS): PAGE_READWRITE
+        a if a & 4 != 0 => 0x02, // FILE_MAP_READ: PAGE_READONLY
+        a if a & 1 != 0 => 0x08, // FILE_MAP_COPY: PAGE_WRITECOPY
+        _ => 0x01,               // PAGE_NOACCESS
     };
-    let protect = if access & 0x20 != 0 { protect << 4 } else { protect }; // FILE_MAP_EXECUTE
+    let execute = access & 0x20 != 0 && protect != 0x01; // FILE_MAP_EXECUTE
+    let protect = if execute { protect << 4 } else { protect };
     let offset = (i64::from(offset_high) << 32) | i64::from(offset_low);
     let (mut at, mut size) = (base, bytes);
     // SAFETY: valid in/out pointers.
@@ -1115,10 +1110,10 @@ pub extern "system" fn GetFileTime(
 }
 
 /// Maps the PE file `path` as an image without loading it (no imports,
-/// no DllMain, not a module): what LoadLibraryEx's AS_DATAFILE and
-/// AS_IMAGE_RESOURCE give. Windows maps a plain data file flat; gala
-/// maps both kinds in image layout (resources are found by RVA either
-/// way). The base, or the error.
+/// no DllMain, not a module, nothing in it runs): what LoadLibraryEx's
+/// AS_DATAFILE and AS_IMAGE_RESOURCE give. Windows maps a plain data file
+/// flat; gala maps both kinds in image layout (resources are found by RVA
+/// either way). The base, or the error.
 pub(crate) fn map_image_file(path: *const u16) -> Result<usize, u32> {
     // GENERIC_READ, share read/delete, OPEN_EXISTING.
     let file = CreateFileW(
@@ -1134,15 +1129,15 @@ pub(crate) fn map_image_file(path: *const u16) -> Result<usize, u32> {
         return Err(GetLastError());
     }
     let mut section = core::ptr::null_mut();
-    // SAFETY: valid pointers; SEC_IMAGE (0x1000000), PAGE_READONLY.
+    // SAFETY: valid pointers; SEC_IMAGE_NO_EXECUTE, PAGE_READONLY.
     let status = unsafe {
         NtCreateSection(
             &mut section,
-            SECTION_ALL_ACCESS,
+            section_rights(0x02),
             core::ptr::null(),
             core::ptr::null(),
             0x02,
-            0x100_0000,
+            0x1100_0000,
             file,
         )
     };

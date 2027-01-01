@@ -9,10 +9,22 @@
 //! trait, tested on the host against a fake device); `pci` is the kernel's
 //! transport.
 
+pub mod edid;
 pub mod pci;
+pub mod pixel;
 pub mod virtio_gpu;
 
 pub use kernel_side::*;
+
+/// The bootloader's framebuffer described, drawable or not (`boot`): its
+/// mode, the format gala draws it in or why it cannot, the modes offered
+/// and the screen's EDID; read by the boot's `framebuffer:` lines and the
+/// hardware report's `[display]`. A static and not a field of
+/// `BootInfo`, which the boot stack pays for each time it is moved
+/// (WORKFLOW "The boot information stays small"): the mode list alone
+/// is 4 KiB.
+pub static BOOT_SCREEN: crate::sync::IrqMutex<Option<pixel::Screen>> =
+    crate::sync::IrqMutex::named("display.boot_screen", None);
 
 mod kernel_side {
     use super::pci::VirtioGpuPci;
@@ -67,12 +79,7 @@ mod kernel_side {
                 let (w, h) = gpu.size().unwrap_or((0, 0));
                 info!("display: virtio-gpu at {at}, {w}x{h}, features {:#x}", gpu.features());
                 if let Some(e) = gpu.edid {
-                    info!(
-                        "display: EDID {} product {:#06x}, preferred mode {:?}",
-                        core::str::from_utf8(&e.manufacturer).unwrap_or("?"),
-                        e.product,
-                        e.preferred
-                    );
+                    info!("display: EDID {e}");
                 }
                 *GPU.lock() = Some(gpu);
             }

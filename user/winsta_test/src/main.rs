@@ -11,7 +11,8 @@
 //!   "WinSta0" (UOI_NAME), type "WindowStation" (UOI_TYPE), visible
 //!   (USEROBJECTFLAGS.dwFlags has WSF_VISIBLE), not inheritable; granted
 //!   STANDARD_RIGHTS_REQUIRED | WINSTA_ALL_ACCESS. As a service:
-//!   "Service-0x0-3e7$" (the SYSTEM logon session's LUID), not visible.
+//!   "Service-0x0-3e7$" (the SYSTEM logon session's LUID), not visible,
+//!   with the security Windows Server 2025 gives it and its desktop.
 //! - It cannot be closed: CloseWindowStation fails, CloseHandle fails
 //!   with ERROR_INVALID_HANDLE; a duplicate of it closes either way.
 //! - GetUserObjectInformationW sizes: the bytes with the NUL, and
@@ -51,6 +52,23 @@ use core::ffi::c_void;
 
 type Bool = i32;
 type Handle = *mut c_void;
+
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        sd: *mut *mut u8,
+        size: *mut u32,
+    ) -> Bool;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd: *const u8,
+        revision: u32,
+        what: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> Bool;
+}
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -119,6 +137,13 @@ unsafe extern "system" {
     fn OpenDesktopW(name: *const u16, flags: u32, inherit: Bool, access: u32) -> Handle;
     fn OpenInputDesktop(flags: u32, inherit: Bool, access: u32) -> Handle;
     fn CloseDesktop(desktop: Handle) -> Bool;
+    fn GetUserObjectSecurity(
+        object: Handle,
+        what: *const u32,
+        sd: *mut u8,
+        size: u32,
+        needed: *mut u32,
+    ) -> Bool;
     fn GetUserObjectInformationW(
         h: Handle,
         index: i32,
@@ -357,9 +382,11 @@ fn check_connection(c: &mut Checks, station: &str, visible: bool) -> Result<(), 
     c.eq((flags & WSF_VISIBLE).into(), u64::from(visible))
 }
 
-/// Starts this program as `<exe> child` with STARTUPINFO.lpDesktop
-/// `desktop` (none: inherited) and returns its exit code.
-fn run_child(c: &mut Checks, desktop: Option<&str>) -> Result<u32, u32> {
+/// Starts this program as `<exe> <role>` with STARTUPINFO.lpDesktop
+/// `desktop` (none: inherited) and returns its exit code. A `child`
+/// checks its connection; a `heir` does and starts a child of its own
+/// with none, which is then on the desktop its parent was told.
+fn run_child(c: &mut Checks, role: &str, desktop: Option<&str>) -> Result<u32, u32> {
     let mut exe = [0u16; 260];
     let mut line = [0u16; 300];
     // SAFETY: plain calls with our buffers.
@@ -368,7 +395,7 @@ fn run_child(c: &mut Checks, desktop: Option<&str>) -> Result<u32, u32> {
         c.ok(n > 0 && n < 260, n as u64)?;
         line[0] = u16::from(b'"');
         line[1..=n].copy_from_slice(&exe[..n]);
-        for (i, b) in b"\" child".iter().enumerate() {
+        for (i, b) in b"\" ".iter().chain(role.as_bytes()).enumerate() {
             line[n + 1 + i] = u16::from(*b);
         }
         let name = w(desktop.unwrap_or(""));
@@ -416,6 +443,8 @@ fn mode() -> u8 {
     };
     if ends(" child") {
         b'c'
+    } else if ends(" heir") {
+        b'h'
     } else if ends(" service") {
         b's'
     } else {
@@ -581,10 +610,47 @@ fn interactive(c: &mut Checks) -> Result<(), u32> {
 
     // Children: lpDesktop names WinSta0\Default (any case), or nothing
     // (inherited).
-    let code = run_child(c, Some("winsta0\\default"))?;
+    let code = run_child(c, "heir", Some("winsta0\\default"))?;
     c.eq(code.into(), 0)?;
-    let code = run_child(c, None)?;
+    let code = run_child(c, "child", None)?;
     c.eq(code.into(), 0)
+}
+
+/// The owner, group and DACL of `h` are `sddl`'s.
+fn check_security(c: &mut Checks, h: Handle, sddl: &str) -> Result<(), u32> {
+    let (mut got, mut text, mut size) = ([0u32; 256], [0u16; 256], 0u32);
+    let (what, mut want) = (7u32, core::ptr::null_mut::<u8>());
+    for (t, u) in text.iter_mut().zip(sddl.encode_utf16()) {
+        *t = u;
+    }
+    // SAFETY: our buffers of the sizes given; `want` is as long as said.
+    unsafe {
+        let r = GetUserObjectSecurity(h, &what, got.as_mut_ptr().cast(), 1024, &mut size);
+        c.ok(r != 0, last_error())?;
+        let mut length = 0u32;
+        let r = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            1,
+            &mut want,
+            &mut length,
+        );
+        c.ok(r != 0, last_error())?;
+        // Compared as text: where the parts are is each maker's choice.
+        let as_text = |sd: *const u8, c: &mut Checks| -> Result<*const u16, u32> {
+            let (mut out, mut n) = (core::ptr::null_mut(), 0u32);
+            let r =
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, what, &mut out, &mut n);
+            c.ok(r != 0, last_error())?;
+            Ok(out)
+        };
+        let (a, b) = (as_text(got.as_ptr().cast(), c)?, as_text(want, c)?);
+        let mut i = 0;
+        while *a.add(i) == *b.add(i) && *a.add(i) != 0 {
+            i += 1;
+        }
+        // The first character that differs.
+        c.ok(*a.add(i) == *b.add(i), i as u64)
+    }
 }
 
 fn service(c: &mut Checks) -> Result<(), u32> {
@@ -596,7 +662,13 @@ fn service(c: &mut Checks) -> Result<(), u32> {
     unsafe {
         let w0 = OpenWindowStationW(w("WinSta0").as_ptr(), 0, WINSTA_ENUMERATE);
         c.ok(!w0.is_null(), last_error())?;
-        c.ok(CloseWindowStation(w0) != 0, last_error())
+        c.ok(CloseWindowStation(w0) != 0, last_error())?;
+        // Who may do what with the services' station and desktop.
+        let station = "O:SYG:SYD:(A;;DCLCSWWPDTSDRCWDWO;;;SY)\
+            (A;OINPIO;CCDCLCSWDTLOSDRCWDWO;;;SY)(A;;CR;;;BA)(A;OINPIO;CCDTLO;;;BA)";
+        check_security(c, GetProcessWindowStation(), station)?;
+        let desktop = "O:SYG:SYD:(A;;CCDCLCSWDTLOSDRCWDWO;;;SY)(A;;CCDTLO;;;BA)";
+        check_security(c, GetThreadDesktop(GetCurrentThreadId()), desktop)
     }
 }
 
@@ -608,6 +680,14 @@ pub extern "C" fn mainCRTStartup() -> ! {
             Ok(()) => 0,
             Err(id) => 100 + id,
         },
+        b'h' => {
+            let r = check_connection(&mut c, "WinSta0", true)
+                .and_then(|()| run_child(&mut c, "child", None));
+            match r {
+                Ok(code) => code,
+                Err(id) => 200 + id,
+            }
+        }
         m => {
             let r = if m == b's' { service(&mut c) } else { interactive(&mut c) };
             match r {

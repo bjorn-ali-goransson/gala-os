@@ -1,8 +1,8 @@
 # Security model
 
 The design of NT security in gala: tokens, elevation, security
-descriptors, the access check, accounts and logons, sessions, integrity
-levels and UIPI.
+descriptors, the access check, accounts and logons, sessions, remote
+sessions from a browser, integrity levels and UIPI.
 The implementation detail (layouts, the groups each token gets, every
 service's rules) is in ARCHITECTURE: "Access tokens", "Security
 descriptors", "Access checks", "Accounts and logon", "Windows across
@@ -26,7 +26,7 @@ are unrelated.)
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
 | **S3** Access checks at open, a second account | `access_test`, `procsec_test`, `procsec_lx`, `acl_test`, `acl_admin`, `acl_system` | done for files, keys, named objects, processes, threads and tokens; impersonation's rules; Linux signals between users (kill(2)'s permission); the system's files and keys with Windows' DACLs | pipes and other devices, traversal; object directories' own descriptors (only the sessions' BaseNamedObjects rules hold); UAC virtualization (a legacy program writing Program Files or HKLM\SOFTWARE is refused, ROADMAP UAC); gala's own programs (`gala.exe`, `installer.exe`) in the run directory `C:\gala`, which users write, rather than in a directory only administrators write (ROADMAP SEC) |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work; the account database (HKLM\SAM) is SYSTEM's, its names answered to anyone by the kernel | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; changes to account rights and SID mappings are made in the caller, so only SYSTEM makes them (an elevated administrator's are refused, where Windows' LSA makes them) |
-| **S5** Restricted tokens and integrity | `restricted_test` | done | labels on objects that low tokens create |
+| **S5** Restricted tokens and integrity | `restricted_test`, `label_test`, `appcontainer_test` | done | |
 | **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test`, `procsec_test` | UIPI and per-session desktops done; a session's named objects and consoles are its own; SeCreateGlobalPrivilege for `Global\` file mappings | uiAccess; hooks across levels; window handle validation from lower levels |
 
 Persistence (the disk items): D1 virtio-blk (`disk_test`;
@@ -119,8 +119,9 @@ restricting SIDs (CreateRestrictedToken); source; elevation type.
 - System calls, at gala numbers until verified against the pinned
   build: NtOpenProcessToken(Ex), NtOpenThreadToken(Ex),
   NtQueryInformationToken, NtAdjustPrivilegesToken, NtDuplicateToken,
-  NtFilterToken, NtPrivilegeCheck (0x7f16-0x7f1e), NtSetInformationToken
-  (0x7f23), NtAllocateLocallyUniqueId (0x7f22), and gala's GalaLogonUser
+  NtFilterToken, NtPrivilegeCheck (0x7f16-0x7f1e), NtCreateLowBoxToken
+  (0x7f57), NtAccessCheck (0x7f59), NtImpersonateAnonymousToken (0x7f66),
+  NtSetInformationToken (0x7f23), NtAllocateLocallyUniqueId (0x7f22), and gala's GalaLogonUser
   (0x7f21) in the role of NtCreateToken. advapi32's token functions are
   wrappers over them (`user/advapi32/src/token.rs`).
 - SeShutdownPrivilege (LUID 19) guards turning the machine off and
@@ -308,7 +309,9 @@ With `persist` the registry log keeps them across reboots.
 Every securable object keeps a self-relative descriptor in the kernel:
 named objects (events, mutants, semaphores, sections, timers,
 directories, symbolic links), files and directories (on the ramfs node,
-and on disk with `persist`), registry keys, processes, threads, tokens.
+and on disk with `persist`), registry keys, processes, threads, tokens,
+window stations and desktops (ARCHITECTURE "Window stations and desktops
+(B3a)").
 
 - Processes and threads get theirs at creation from the process's
   primary token, as CreateProcess, CreateProcessAsUser and CreateThread
@@ -406,15 +409,31 @@ documented algorithm:
 1. Generic rights mapped first; MAXIMUM_ALLOWED grants all the DACL
    allows.
 2. The mandatory label first: a token below the object's integrity level
-   may not write (no write up), nor read or execute when the label asks.
+   may read and execute, as far as the label lets it, and nothing else,
+   whatever the label says of writing. An app container's token counts as
+   Medium here at least: its package's entries say what it may have.
+   An object's label is the first in its SACL that is not only for what
+   inherits it; without one it is Medium with no write up.
 3. A NULL DACL grants all, an empty one nothing; ACEs in order,
    inherit-only ones skipped; a deny ACE wins for rights not yet granted;
    deny-only groups match deny ACEs only.
 4. Restricted tokens are checked twice (both must grant).
+   An app container's token has one check more, which must grant too: the
+   entries allowing its package, all packages (S-1-15-2-1; not for a less
+   privileged container, whose is S-1-15-2-2) or a capability it holds.
+   Nothing denies there, the owner has no rights of its own, and an object
+   without a DACL grants nothing. An ordinary token below Medium gets
+   nothing from a DACL that lets any package in.
 5. The owner gets READ_CONTROL and WRITE_DAC implicitly (unless an
    OWNER RIGHTS ACE says otherwise).
 6. Privileges: SeBackup (read) and SeRestore (write) with backup intent,
    SeTakeOwnership (WRITE_OWNER), SeSecurity (ACCESS_SYSTEM_SECURITY).
+
+A program asks the same of a descriptor of its own with AccessCheck
+(NtAccessCheck, `security::check_as_written`): with an impersonation token
+at identification level or above, and with the generic rights in the
+entries left generic, since Windows maps those when an object gets its
+descriptor. The answers were measured (`appcontainer_test`).
 
 The effective token is the thread's impersonation token if any (below
 impersonation level: STATUS_BAD_IMPERSONATION_LEVEL), else the
@@ -597,11 +616,103 @@ are per session, and another session's HWND is invalid to a process
 (ROADMAP RS steps B1, B2; ARCHITECTURE "Plan: sessions and remote
 shasha").
 
+## Remote sessions from a browser
+
+`gala remote allow` (galaremote.exe; ROADMAP RS step B6, ARCHITECTURE
+"Remote sessions from a browser") lets someone on another network see
+and control the owner's own screen from a browser - remote assistance,
+the console session as it is - with no server of anyone's in between.
+Its rules:
+
+- **The helper sees everything on the screen and can do whatever the
+  owner can.** What is shown is the console session itself: every
+  window, notification, password field typed into in view, and the
+  owner's programs, which the helper's keyboard and mouse drive with
+  the owner's rights (an administrator's session is an administrator's
+  to the helper). The owner's Y is consent to exactly that, and the
+  prompt says so ("Let them see and control this screen, everything on
+  it?"). Two limits hold: the helper cannot answer UAC's prompt (their
+  input is refused while it is up, as no program's reaches Windows'
+  secure desktop; it is still shown to them), and an amber banner at the
+  top of the screen names them ("Remote session: <name> is connected and
+  sees and controls this screen") for as long as they are there, with
+  an End button that ends it at once. The owner's End, Esc or Ctrl+C in
+  galaremote's window, the console moving to another session, or the
+  helper leaving ends it; the helper's view ends with it.
+
+- **One offer, one session, the owner's yes every time.** An offer is
+  opened by an administrator at the computer (the key below needs one)
+  and ends with the session, at its expiry (`--expires`, 10 minutes by
+  default, 10 s to 1 hour), when the owner presses Esc or Ctrl+C, or
+  after three wrong codes. Nothing is left listening: the UDP port is
+  closed and the router's mapping removed (PCP or NAT-PMP with lifetime
+  0; the mapping's own lifetime is 120 s, renewed while the offer
+  stands, so a crash leaves it at most two minutes). A remote user who
+  pairs is let in only when the owner presses Y at the console within
+  60 s; anything else refuses.
+- **What the QR code reveals.** The link `https://gala-os.com/connect/#<link>`
+  carries the public address and port, the SHA-256 fingerprint of gala's
+  remote certificate and a 128-bit secret made for this offer. All of it
+  is in the URL's fragment, which a browser never sends to gala-os.com:
+  the page is static, carries no analytics tag, sends no referrer and is
+  not indexed (website.yml checks all four). Whoever holds the link can
+  reach the computer's port and start a pairing, nothing more.
+- **The secret keeps strangers out of the handshake.** ICE's
+  credentials (ufrag and password) are derived from the secret (HMAC),
+  so gala answers only checks from a browser that holds the link; a port
+  scanner gets no reply. DTLS 1.2 then runs with both certificates
+  checked: the browser against the link's fingerprint (a man in the
+  middle, or a stale link, fails there: `remote_bad_fingerprint`), gala
+  recording the browser's.
+- **The pairing code proves the person, not the link.** gala shows a
+  six-digit code (uniform, 10^6) on its screen, which the owner reads to
+  the remote user over a channel they trust (a call). The browser and
+  gala run SPAKE2 (Ed25519) on it, its transcript bound to both DTLS
+  fingerprints, then exchange key confirmations: a wrong code reveals
+  nothing an attacker could test offline, each guess costs a live
+  attempt, and three attempts per offer end it (one chance in 333,333
+  for a guesser). A browser that leaves before it is let in can come
+  back while attempts remain (a new tab, the same offer).
+- **Only the owner's yes shows the screen.** After the Y, galaremote
+  writes a one-use ticket (a fresh 256-bit secret and the console
+  session's id) in `C:\ProgramData\gala\remote`, which only SYSTEM and
+  Administrators can write, and sends its secret ahead of the RDP bytes;
+  rdpsrv accepts that line only from the loopback address, deletes the
+  ticket as it reads it and compares the secrets in constant time. A
+  process that cannot write there - any non-administrator, or anyone
+  on the network - cannot have rdpsrv show the console: its connection
+  is refused and logged. Without a ticket rdpsrv does what any RDP
+  server does, a session of the user's own.
+- **The helper still logs on.** The browser's RDP client runs TLS and
+  CredSSP (NLA) end to end with rdpsrv through gala's bridge, which only
+  copies bytes between the data channel and 127.0.0.1:3389: the helper
+  logs on with an account of this computer ("Accounts and logon" above),
+  whose name the banner shows. The account's own rights do not limit
+  what they do on the owner's screen: the owner's do.
+- **Keys.** gala's remote certificate (ECDSA P-256, ten years) and its
+  key are kept in `C:\ProgramData\gala\remote` under a DACL of SYSTEM
+  and Administrators only; the same fingerprint across offers lets a
+  user recognise a known computer. Each offer's secret and pairing code
+  live only in memory.
+- **What is not covered yet.** The helper needs an account here (a
+  helper with none, authenticated by the pairing alone, is to come); the
+  banner is gala's shell's, so a full-screen program could cover it (the
+  End in galaremote's window still works). A network that takes no incoming
+  connections (carrier-grade NAT, no port mapping) gets no session:
+  galaremote says so and why and stops; no relay is used (a TURN relay
+  is ROADMAP RS step B6's next). A compromised browser or page sees the
+  session, as with any RDP client. The page's code is what gala-os.com
+  serves: a user who distrusts the site cannot check it in the browser.
+
 ## Integrity levels and UIPI
 
 Integrity levels come from the token's mandatory label group (Medium
 without one); SetTokenInformation(TokenIntegrityLevel) lowers it
-(raising needs SeTcbPrivilege). User Interface Privilege Isolation (S6)
+(raising needs SeTcbPrivilege). What a token below Medium makes is
+labelled with its level unless its directory or key passes a label on,
+and nobody labels an object above its own level without
+SeRelabelPrivilege (ARCHITECTURE "Security descriptors"; `label_test`).
+User Interface Privilege Isolation (S6)
 follows Microsoft's documentation for PostMessage, PostThreadMessage,
 SendMessage and ChangeWindowMessageFilter(Ex):
 

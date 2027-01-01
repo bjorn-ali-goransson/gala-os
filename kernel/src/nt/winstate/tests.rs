@@ -4,7 +4,7 @@
 
 use super::*;
 
-const NONE: Shadow = Shadow { reach: 0, drop: 0 };
+pub(super) const NONE: Shadow = Shadow { reach: 0, drop: 0 };
 
 fn title(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -195,6 +195,24 @@ fn named_actions_change_the_state_and_tell_the_program() {
 }
 
 #[test]
+fn a_popup_takes_the_keys_only_as_the_foreground_window() {
+    let mut s = state();
+    let p = s.create(1, 0, 0, 300, 200, &title("P"), STYLE_POPUP).unwrap();
+    s.foreground(p, 1).unwrap();
+    assert_eq!(s.active, None); // hidden
+    s.show(p, 1, true).unwrap();
+    s.key_to_active(b'H', 0x23, false, true, false);
+    assert_eq!(messages(&mut s, 1), []);
+    assert_eq!(s.recent_input().last().map(|n| (n.window, n.x)), Some((0, i64::from(b'H'))));
+    assert_eq!(s.foreground(p, 2).err(), s.show(p, 2, true).err()); // not its owner
+    s.foreground(p, 1).unwrap();
+    s.key_to_active(b'H', 0x23, false, true, false);
+    assert_eq!(messages(&mut s, 1), [(p, WM_KEYDOWN, u64::from(b'H'), 1 | 0x23 << 16)]);
+    s.show(p, 1, false).unwrap();
+    assert_eq!(s.active, None);
+}
+
+#[test]
 fn input_waits_for_its_program_and_goes_with_it() {
     let mut s = state();
     let a = s.create(1, 0, 0, 300, 200, &title("A"), 0).unwrap();
@@ -372,4 +390,29 @@ fn kiosk_mode_maximizes_the_program_over_the_whole_screen_and_keeps_it_so() {
     assert_eq!(s.work(), (1280, 800 - i64::from(TASKBAR)));
     s.act(a, Action::Restore).unwrap();
     assert_eq!(messages(&mut s, 5), [(a, WM_SYSCOMMAND, SC_RESTORE, 0)]);
+}
+
+#[test]
+fn a_window_shown_without_activation_leaves_the_keyboard_where_it_was() {
+    // ShowWindow(SW_SHOWNOACTIVATE or SW_SHOWNA): GalaWindowShow 3. The
+    // window is shown (and drawn on top) while the active window, which
+    // the keyboard's keys go to, stays the other one; a click or a
+    // plain show activates it as before.
+    let mut s = state();
+    let a = s.create(1, 10, 20, 300, 200, &title("A"), 0).unwrap();
+    let b = s.create(2, 50, 60, 300, 200, &title("B"), 0).unwrap();
+    s.show(a, 1, true).unwrap();
+    assert_eq!(s.active, Some(a));
+    let area = s.show_inactive(b, 2).unwrap();
+    assert_eq!(area, Rect { x: 50, y: 60, w: 300, h: 200 });
+    assert!(s.window(b).unwrap().visible);
+    assert_eq!(s.active, Some(a));
+    assert_eq!(s.windows.iter().map(|w| w.id).collect::<Vec<_>>(), [a, b]);
+    // Only the owner shows it.
+    assert_eq!(s.show_inactive(a, 2).err(), Some(NtStatus::INVALID_HANDLE));
+    // With nothing active, nothing becomes active.
+    let mut t = state();
+    let c = t.create(3, 0, 0, 100, 100, &title("C"), 0).unwrap();
+    t.show_inactive(c, 3).unwrap();
+    assert_eq!(t.active, None);
 }

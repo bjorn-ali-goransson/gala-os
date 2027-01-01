@@ -48,9 +48,10 @@ pub fn read_kernel(_va: u64, _buf: &mut [u8]) -> bool {
 /// x86-64's: `note_boot_stack`.
 static BOOT_STACK_TOP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Records the boot thread's stack top: called first thing by `kmain`,
-/// whose stack pointer then lies within a page of it (Limine's stack ends
-/// at a page boundary).
+/// Records the boot thread's stack top: called first thing by `kmain`
+/// (main.rs), whose stack pointer then lies within a page of it
+/// (Limine's stack ends at a page boundary); not from `kernel_main`,
+/// whose frame can be larger than a page (x86-64's says why).
 pub fn note_boot_stack() {
     const PAGE: u64 = 4096;
     let top = (current_sp() + PAGE) & !(PAGE - 1);

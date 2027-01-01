@@ -47,9 +47,13 @@ const WAIT_SITES: &[(&str, &str)] = &[
     ("nt/pipe.rs", "wait"),
     // Byte-range locks: the conflict test and the waiter under one lock.
     ("nt/locks.rs", "lock"),
-    // Suspension: the suspend count's lock held across the test.
-    ("nt/thread.rs", "thread_entry"),
-    ("nt/thread.rs", "on_user_return"),
+    // Suspension: the suspend count's lock held across the test, and the
+    // request to end tested after prepare_wait.
+    ("nt/thread.rs", "stand"),
+    // Waiting for a thread to stop: registered under the suspend count's
+    // lock, which its waker takes after it parked; `parked` is tested
+    // after prepare_wait, and the wait has a deadline.
+    ("nt/thread.rs", "await_parked"),
     // A handover's hold: the flag tested again after prepare_wait.
     ("nt/thread.rs", "hold"),
     // The timer thread: a deadline, re-armed by every new timer.

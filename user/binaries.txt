@@ -15,6 +15,38 @@
 # checked-in executable (but user/lx/bin's, lx-expect's) is here.
 
 # user/bin: gala's C, C++ and C# tests and the third-party programs.
+user/bin/browser_setup_test.exe      build user/browser_setup_test/build.sh
+user/bin/label_test.exe              build user/label_test/build.sh
+user/bin/wow64_label_test.exe        build user/label_test/build.sh
+user/bin/otherthread_test.exe        build user/otherthread_test/build.sh
+user/bin/wow64_otherthread_test.exe  build user/otherthread_test/build.sh
+user/bin/dcomp_test.exe              build user/dcomp_test/build.sh
+user/bin/dcomp_screen_test.exe       build user/dcomp_test/build.sh
+user/bin/altdesk_test.exe            build user/altdesk_test/build.sh
+user/bin/wow64_altdesk_test.exe      build user/altdesk_test/build.sh
+user/bin/job_test.exe                build user/job_test/build.sh
+user/bin/wow64_job_test.exe          build user/job_test/build.sh
+user/bin/badwindow_test.exe          build user/badwindow_test/build.sh
+user/bin/wow64_badwindow_test.exe    build user/badwindow_test/build.sh
+user/bin/cputime_test.exe            build user/cputime_test/build.sh
+user/bin/wow64_cputime_test.exe      build user/cputime_test/build.sh
+user/bin/appcontainer_test.exe       build user/appcontainer_test/build.sh
+user/bin/wow64_appcontainer_test.exe build user/appcontainer_test/build.sh
+user/bin/thunk_test.exe              build user/thunk_test/build.sh
+user/bin/ntdll_test.exe              build user/ntdll_test/build.sh
+user/bin/wow64_ntdll_test.exe        build user/ntdll_test/build.sh
+user/bin/mitigation_test.exe         build user/mitigation_test/build.sh
+user/bin/wow64_mitigation_test.exe   build user/mitigation_test/build.sh
+user/bin/startattr_test.exe          build user/startattr_test/build.sh
+user/bin/wow64_startattr_test.exe    build user/startattr_test/build.sh
+user/bin/stdhandles_test.exe         build user/stdhandles_test/build.sh
+user/bin/wow64_stdhandles_test.exe   build user/stdhandles_test/build.sh
+user/bin/procinfo_test.exe           build user/procinfo_test/build.sh
+user/bin/wow64_procinfo_test.exe     build user/procinfo_test/build.sh
+user/bin/dllpath_test.exe         build user/dllpath_test/build.sh
+user/bin/wow64_dllpath_test.exe   build user/dllpath_test/build.sh
+user/bin/sxs_test.exe                build user/sxs_test/build.sh
+user/bin/wow64_sxs_test.exe          build user/sxs_test/build.sh
 user/bin/busybox.exe                 build user/busybox/build.sh
 user/bin/cfgmgr32_test.exe           build user/cfgmgr32_test/build.sh
 user/bin/comctl32_test.exe           build user/comctl32_test/build.sh
@@ -95,3 +127,13 @@ user/wintrust_test/data/selfsigned64.exe                vendored
 # make_cab.py makes a new signing key on every run, so no two runs give
 # the same bytes: the checked-in cabinet is the one of record.
 user/wintrust_test/data/selfsigned.cab pinned 0d8182b7ca091f5be085bbdcd71445fa168b2276b197c8b4efd03add5d045ab1 user/wintrust_test/data/make_cab.py
+
+# gala micro (micro/): the DLL its programs import from.
+micro/dlls/kernel32.dll              build user/micro_kernel32/build.sh
+micro/dlls/micro_crt_test.exe        build user/micro_kernel32/build.sh
+micro/dlls/windows.dll               build user/micro_kernel32/build.sh
+micro/dlls/micro_gui_test.exe        build user/micro_kernel32/build.sh
+# Microsoft Edit 2.1.0, Microsoft's signed file (gala micro's demonstration).
+micro/programs/edit/edit.exe         vendored
+# Mines of Simon Tatham's Portable Puzzle Collection (the same, with graphics).
+micro/programs/mines/mines.exe       vendored

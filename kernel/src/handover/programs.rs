@@ -786,6 +786,35 @@ pub fn read_console(r: &mut Reader<'_>) -> (u32, bool) {
     (r.u32(), r.u32() != 0)
 }
 
+/// A POLICIES entry: the mitigation policies of process `pid`, each one's
+/// flags by its number, and the ids of its threads that make code though
+/// it gave that up.
+pub fn write_policies(
+    w: &mut Writer,
+    pid: u64,
+    words: &[u32],
+    threads: &[u64],
+) -> Result<(), AllocError> {
+    let e = w.begin_entry()?;
+    w.u64(pid)?;
+    w.table(words.len() as u32, 8)?;
+    for flags in words {
+        w.u64(u64::from(*flags))?;
+    }
+    w.table(threads.len() as u32, 8)?;
+    for tid in threads {
+        w.u64(*tid)?;
+    }
+    w.end_entry(e)
+}
+
+/// The process, its policies and the threads.
+pub fn read_policies<'a>(
+    r: &mut Reader<'a>,
+) -> (u64, super::record::Table<'a>, super::record::Table<'a>) {
+    (r.u64(), r.table(), r.table())
+}
+
 /// An IMAGE_SECTIONS entry: an image section (an executable or DLL),
 /// laid out again by the next kernel from its file and checked against
 /// `digest`.
@@ -800,6 +829,8 @@ pub struct ImageSectionRec<'a> {
     pub dynamic: u64,
     /// The file, from the volume root.
     pub path: Wide<'a>,
+    /// Its views never run (SEC_IMAGE_NO_EXECUTE; version 2).
+    pub no_execute: bool,
 }
 
 impl<'a> ImageSectionRec<'a> {
@@ -810,6 +841,7 @@ impl<'a> ImageSectionRec<'a> {
         w.u64(self.size)?;
         w.u64(self.dynamic)?;
         w.wide(path)?;
+        w.u32(u32::from(self.no_execute))?;
         w.end_entry(e)
     }
 
@@ -820,6 +852,7 @@ impl<'a> ImageSectionRec<'a> {
             size: r.u64(),
             dynamic: r.u64(),
             path: r.wide(),
+            no_execute: r.u32() != 0,
         }
     }
 }
@@ -869,11 +902,17 @@ pub struct PipeRec<'a> {
     pub generation: u64,
     /// Bytes waiting for the server end (0) and the client end (1).
     pub inbox: [&'a [u8]; 2],
+    /// Since version 2 (0 without): the quotas its creator asked for, how
+    /// long a client waits for an instance by default (never 0 where it is
+    /// written) and the processes at its two ends.
+    pub asked: [u32; 2],
+    pub default_wait: i64,
+    pub processes: [u32; 2],
 }
 
 impl<'a> PipeRec<'a> {
-    /// The entry, then each direction's message lengths (two tables of
-    /// u64).
+    /// The entry: the fields of version 1, each direction's message lengths
+    /// (two tables of u64), the fields of version 2.
     pub fn write(
         &self,
         w: &mut Writer,
@@ -898,6 +937,13 @@ impl<'a> PipeRec<'a> {
                 w.u64(len)?;
             }
         }
+        for v in self.asked {
+            w.u32(v)?;
+        }
+        w.u64(self.default_wait as u64)?;
+        for v in self.processes {
+            w.u32(v)?;
+        }
         w.end_entry(e)
     }
 
@@ -909,6 +955,10 @@ impl<'a> PipeRec<'a> {
         let quota = [r.u64(), r.u64()];
         let (conn, server_open, generation) = (r.u32(), r.u32() != 0, r.u64());
         let inbox = [r.blob(), r.blob()];
+        let messages = [r.table(), r.table()];
+        let asked = [r.u32(), r.u32()];
+        let default_wait = r.u64() as i64;
+        let processes = [r.u32(), r.u32()];
         let rec = PipeRec {
             index,
             name,
@@ -919,8 +969,11 @@ impl<'a> PipeRec<'a> {
             server_open,
             generation,
             inbox,
+            asked,
+            default_wait,
+            processes,
         };
-        (rec, [r.table(), r.table()])
+        (rec, messages)
     }
 }
 
@@ -1313,9 +1366,12 @@ mod tests {
             size: 0x9_0000,
             dynamic: 0x3ff7_fff0_0000,
             path: Wide(&[]),
+            no_execute: true,
         }
         .write(&mut w, &[], &wide("\\Windows\\System32\\kernel32.dll"))
         .unwrap();
+        section(&mut w, tag::POLICIES).unwrap();
+        write_policies(&mut w, 8, &[0, 2, 3], &[12]).unwrap();
         section(&mut w, tag::FILE_SECTIONS).unwrap();
         FileSectionRec { head: head(17), size: 0x1234, protect: 2, file: 9 }
             .write(&mut w, &[])
@@ -1331,6 +1387,9 @@ mod tests {
             server_open: true,
             generation: 3,
             inbox: [b"abc", b""],
+            asked: [512, 0],
+            default_wait: -500_000,
+            processes: [8, 12],
         }
         .write(&mut w, &wide("\\GALA\\PIPE"), [&[1, 2], &[]])
         .unwrap();
@@ -1467,14 +1526,18 @@ mod tests {
         let po =
             read_process_object(&mut rec.section(tag::PROCESS_OBJECTS).unwrap().entry().unwrap());
         assert_eq!(po, (13, 8));
+        let (pid, words, threads) =
+            read_policies(&mut rec.section(tag::POLICIES).unwrap().entry().unwrap());
+        let all = |t: record::Table<'_>| t.iter().map(|mut e| e.u64()).collect::<Vec<_>>();
+        assert_eq!((pid, all(words), all(threads)), (8, vec![0, 2, 3], vec![12]));
         let mut consoles = rec.section(tag::CONSOLES).unwrap();
         assert_eq!(read_console(&mut consoles.entry().unwrap()), (14, true));
         assert_eq!(read_console(&mut consoles.entry().unwrap()), (15, false));
         let i =
             ImageSectionRec::read(&mut rec.section(tag::IMAGE_SECTIONS).unwrap().entry().unwrap());
         assert_eq!(
-            (i.head.id, i.digest, i.size, i.dynamic),
-            (16, 0xfeed_beef, 0x9_0000, 0x3ff7_fff0_0000)
+            (i.head.id, i.digest, i.size, i.dynamic, i.no_execute),
+            (16, 0xfeed_beef, 0x9_0000, 0x3ff7_fff0_0000, true)
         );
         assert_eq!(i.path.to_vec().unwrap(), wide("\\Windows\\System32\\kernel32.dll"));
         let f =
@@ -1485,6 +1548,7 @@ mod tests {
         assert_eq!((pipe.index, pipe.conn, pipe.generation, pipe.quota), (1, 1, 3, [4096, 8192]));
         assert!(pipe.message_type && pipe.server_open);
         assert_eq!(pipe.inbox, [&b"abc"[..], &b""[..]]);
+        assert_eq!((pipe.asked, pipe.default_wait, pipe.processes), ([512, 0], -500_000, [8, 12]));
         assert_eq!(pipe.name.to_vec().unwrap(), wide("\\GALA\\PIPE"));
         let lengths: Vec<_> = messages[0].iter().map(|mut m| m.u64()).collect();
         assert_eq!((lengths, messages[1].len()), (vec![1, 2], 0));

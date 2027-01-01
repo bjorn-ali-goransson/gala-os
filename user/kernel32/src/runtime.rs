@@ -11,10 +11,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use super::arch::*;
 use super::files::WaitForSingleObjectEx;
 use super::process::GetThreadTimes;
-use super::sync::{CreateEventW, ReleaseMutex, ReleaseSemaphore};
+use super::sync::CreateEventW;
 use super::{
-    Bool, FALSE, GetLastError, Handle, NtWaitForMultipleObjects, STATUS_SUCCESS, STATUS_TIMEOUT,
-    SetEvent, TRUE, fail, fail_with, timeout, unsupported,
+    Bool, FALSE, Handle, NtSignalAndWaitForSingleObject, NtWaitForMultipleObjects, STATUS_SUCCESS,
+    STATUS_TIMEOUT, TRUE, fail, fail_with, timeout, unsupported,
 };
 
 const WAIT_FAILED: u32 = u32::MAX;
@@ -46,9 +46,7 @@ pub extern "system" fn WaitForMultipleObjectsEx(
 }
 
 /// SignalObjectAndWait: signals an event, semaphore (by one) or mutex,
-/// then waits for the other object. On Windows the two steps are one
-/// atomic operation; here another thread may run between them (TODO: a
-/// kernel service).
+/// then waits for the other object (NtSignalAndWaitForSingleObject).
 #[unsafe(no_mangle)]
 pub extern "system" fn SignalObjectAndWait(
     signal: Handle,
@@ -56,13 +54,15 @@ pub extern "system" fn SignalObjectAndWait(
     ms: u32,
     alertable: Bool,
 ) -> u32 {
-    let signaled = SetEvent(signal) != FALSE
-        || ReleaseSemaphore(signal, 1, core::ptr::null_mut()) != FALSE
-        || ReleaseMutex(signal) != FALSE;
-    if !signaled {
-        return fail_with(GetLastError(), WAIT_FAILED);
+    let t = timeout(ms);
+    let p = t.as_ref().map_or(core::ptr::null(), |t| t as *const i64);
+    // SAFETY: valid or null timeout pointer.
+    let status =
+        unsafe { NtSignalAndWaitForSingleObject(signal, wait, u8::from(alertable != 0), p) };
+    match status {
+        0 | 0x80 | 0xc0 | STATUS_TIMEOUT => status, // 0xc0: STATUS_USER_APC
+        _ => fail(status, WAIT_FAILED),
     }
-    WaitForSingleObjectEx(wait, ms, alertable)
 }
 
 /// QueueUserAPC: the routine runs with `data` in the thread's next
@@ -402,6 +402,29 @@ pub extern "system" fn CreateJobObjectA(attributes: *mut c_void, name: *const u8
     }
 }
 
+/// OpenJobObjectW(dwDesiredAccess, bInheritHandle, lpName)
+#[unsafe(no_mangle)]
+pub extern "system" fn OpenJobObjectW(access: u32, inherit: Bool, name: *const u16) -> Handle {
+    super::sync::open_object(name, access, inherit != 0, NtOpenJobObject)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn OpenJobObjectA(access: u32, inherit: Bool, name: *const u8) -> Handle {
+    let mut buf = [0u16; 260];
+    match super::sync::wide_name(name, &mut buf) {
+        Ok(name) => OpenJobObjectW(access, inherit, name),
+        Err(e) => fail_with(e, core::ptr::null_mut()),
+    }
+}
+
+/// TerminateJobObject(hJob, uExitCode): ends the processes in the job.
+#[unsafe(no_mangle)]
+pub extern "system" fn TerminateJobObject(job: Handle, code: u32) -> Bool {
+    // SAFETY: plain call.
+    let status = unsafe { NtTerminateJobObject(job, code) };
+    if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) }
+}
+
 /// AssignProcessToJobObject(hJob, hProcess)
 #[unsafe(no_mangle)]
 pub extern "system" fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool {
@@ -410,8 +433,8 @@ pub extern "system" fn AssignProcessToJobObject(job: Handle, process: Handle) ->
     if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) }
 }
 
-/// SetInformationJobObject(hJob, class, info, length): the basic and
-/// extended limits (the active-process limit is enforced).
+/// SetInformationJobObject(hJob, class, info, length): the classes and
+/// what gala does with each are nt::job's.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetInformationJobObject(
     job: Handle,
@@ -424,8 +447,8 @@ pub extern "system" fn SetInformationJobObject(
     if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) }
 }
 
-/// QueryInformationJobObject(hJob, class, info, length, returned): basic
-/// accounting, basic and extended limits; a null job is the caller's.
+/// QueryInformationJobObject(hJob, class, info, length, returned): a null
+/// job is the innermost the caller is in.
 #[unsafe(no_mangle)]
 pub extern "system" fn QueryInformationJobObject(
     job: Handle,
@@ -532,6 +555,12 @@ unsafe extern "system" {
         ret: *mut u32,
     ) -> u32;
     fn NtIsProcessInJob(process: Handle, job: Handle) -> u32;
+    fn NtOpenJobObject(
+        out: *mut Handle,
+        access: u32,
+        attributes: *const super::ObjectAttributes,
+    ) -> u32;
+    fn NtTerminateJobObject(job: Handle, status: u32) -> u32;
     fn NtQueueApcThread(thread: Handle, routine: usize, a1: usize, a2: usize, a3: usize) -> u32;
     fn NtQueueApcThreadEx2(
         thread: Handle,
@@ -770,33 +799,34 @@ unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
 }
 
-/// GetSystemTimes: FILETIMEs summed over the processors. gala does not
-/// account processor time yet (TODO: in the scheduler), so every
-/// processor counts as idle since boot: kernel time (which includes idle
-/// time, as documented) equals idle time and user time is 0. Utilization
-/// computed from these reads as 0%.
+/// SystemProcessorPerformanceInformation.
+const SYSTEM_PROCESSOR_PERFORMANCE: u32 = 8;
+
+/// GetSystemTimes: FILETIMEs summed over the processors. Kernel time
+/// includes idle time, as documented.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> Bool {
-    // SYSTEM_TIME_OF_DAY_INFORMATION: BootTime, CurrentTime, ...
-    let mut tod = [0u64; 6];
-    // SAFETY: a 48-byte buffer.
-    let status =
-        unsafe { NtQuerySystemInformation(3, tod.as_mut_ptr().cast(), 48, core::ptr::null_mut()) };
+    // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION for each processor:
+    // IdleTime, KernelTime, UserTime and three more.
+    let mut each = [[0u64; 6]; 64];
+    let mut size = 0u32;
+    // SAFETY: the buffer and its size.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESSOR_PERFORMANCE,
+            each.as_mut_ptr().cast(),
+            size_of_val(&each) as u32,
+            &mut size,
+        )
+    };
     if status != STATUS_SUCCESS {
         return fail(status, FALSE);
     }
-    let processors = u64::from(super::basic_information().processors.max(1));
-    let elapsed = tod[1].saturating_sub(tod[0]).max(1) * processors;
-    // SAFETY: the caller's outputs (each may be null).
-    unsafe {
-        if !idle.is_null() {
-            *idle = elapsed;
-        }
-        if !kernel.is_null() {
-            *kernel = elapsed;
-        }
-        if !user.is_null() {
-            *user = 0;
+    for (out, i) in [(idle, 0), (kernel, 1), (user, 2)] {
+        if !out.is_null() {
+            let count = size as usize / size_of::<[u64; 6]>();
+            // SAFETY: the caller's output.
+            unsafe { *out = each.iter().take(count).map(|p| p[i]).sum() };
         }
     }
     TRUE

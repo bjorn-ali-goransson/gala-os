@@ -10,6 +10,7 @@ pub const TEB_CLIENT_PROCESS: usize = 0x40;
 pub const TEB_CLIENT_THREAD: usize = 0x48;
 pub const TEB_PEB: usize = 0x60;
 pub const TEB_LAST_ERROR: usize = 0x68;
+pub const TEB_ACTIVATION_CONTEXT_STACK: usize = 0x2c8;
 pub const TEB_DEALLOCATION_STACK: usize = 0x1478;
 pub const TEB_TLS_SLOTS: usize = 0x1480;
 pub const TEB_HARD_ERROR_MODE: usize = 0x16b0;

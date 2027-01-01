@@ -8,6 +8,7 @@
 use super::{EINVAL, ERANGE, STRUNCATE, TRUNCATE};
 use crate::safe::{bounded_len, fail, move_s, tok};
 use crate::wide::{set_errno, wlen};
+use crate::wide_more::{_wcstoi64, _wcstoui64, via_ascii};
 use core::ptr::{null, null_mut};
 
 #[unsafe(no_mangle)]
@@ -171,41 +172,6 @@ pub extern "C" fn strtoumax(s: *const u8, end: *mut *mut u8, base: i32) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn atoll(s: *const u8) -> i64 {
     crate::misc::_strtoi64(s, null_mut(), 10)
-}
-
-/// Runs a narrow parser over the wide string `s` (its ASCII; anything
-/// else ends the number) and maps its end back: `f(text, &mut end)`.
-fn via_ascii<R>(
-    s: *const u16,
-    end: *mut *mut u16,
-    f: impl FnOnce(*const u8, *mut *mut u8) -> R,
-) -> R {
-    let mut text = [0u8; 512];
-    // SAFETY: the caller's NUL-terminated string.
-    let n = unsafe { wlen(s) }.min(text.len() - 1);
-    for i in 0..n {
-        // SAFETY: inside the string.
-        let c = unsafe { *s.add(i) };
-        text[i] = if c < 0x80 { c as u8 } else { 0x01 };
-    }
-    let mut stop: *mut u8 = null_mut();
-    let r = f(text.as_ptr(), &mut stop);
-    if !end.is_null() {
-        let used = (stop as usize).saturating_sub(text.as_ptr() as usize);
-        // SAFETY: `used` <= n, inside the caller's string.
-        unsafe { *end = s.add(used).cast_mut() };
-    }
-    r
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn _wcstoi64(s: *const u16, end: *mut *mut u16, base: i32) -> i64 {
-    via_ascii(s, end, |t, e| crate::misc::_strtoi64(t, e, base))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn _wcstoui64(s: *const u16, end: *mut *mut u16, base: i32) -> u64 {
-    via_ascii(s, end, |t, e| crate::misc::_strtoui64(t, e, base))
 }
 
 #[unsafe(no_mangle)]

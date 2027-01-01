@@ -17,23 +17,23 @@ use super::{ERROR_INSUFFICIENT_BUFFER, fail, missing};
 )]
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
-    fn LocalAlloc(flags: u32, bytes: usize) -> *mut u8;
-    fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    pub(crate) fn LocalAlloc(flags: u32, bytes: usize) -> *mut u8;
+    pub(crate) fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn LoadLibraryA(name: *const u8) -> usize;
     fn GetProcAddress(module: usize, name: *const u8) -> usize;
 }
 
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INVALID_SID: u32 = 1337;
-const ERROR_NONE_MAPPED: u32 = 1332;
+pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
+pub(crate) const ERROR_INVALID_SID: u32 = 1337;
+pub(crate) const ERROR_NONE_MAPPED: u32 = 1332;
 const ERROR_ALLOTTED_SPACE_EXCEEDED: u32 = 1344;
-const ERROR_INVALID_ACL: u32 = 1336;
+pub(crate) const ERROR_INVALID_ACL: u32 = 1336;
 const ERROR_NO_SUCH_PRIVILEGE: u32 = 1313;
 const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
 const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+pub(crate) const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 
-const SID_MAX_SUB_AUTHORITIES: usize = 15;
+pub(crate) const SID_MAX_SUB_AUTHORITIES: usize = 15;
 
 // ---- SIDs ----
 //
@@ -41,7 +41,7 @@ const SID_MAX_SUB_AUTHORITIES: usize = 15;
 // endian), SubAuthority[count] (DWORDs).
 
 /// The SID at `p` as (authority, sub-authorities), if valid.
-fn read_sid(p: *const u8) -> Option<(u64, [u32; SID_MAX_SUB_AUTHORITIES], usize)> {
+pub(crate) fn read_sid(p: *const u8) -> Option<(u64, [u32; SID_MAX_SUB_AUTHORITIES], usize)> {
     if p.is_null() {
         return None;
     }
@@ -64,7 +64,7 @@ fn read_sid(p: *const u8) -> Option<(u64, [u32; SID_MAX_SUB_AUTHORITIES], usize)
 }
 
 /// Writes a SID at `p` (8 + 4 * subs.len() bytes).
-fn write_sid(p: *mut u8, authority: [u8; 6], subs: &[u32]) {
+pub(crate) fn write_sid(p: *mut u8, authority: [u8; 6], subs: &[u32]) {
     // SAFETY: the caller's buffer of the SID's length.
     unsafe {
         *p = 1;
@@ -76,7 +76,7 @@ fn write_sid(p: *mut u8, authority: [u8; 6], subs: &[u32]) {
     }
 }
 
-fn sid_len(count: usize) -> usize {
+pub(crate) fn sid_len(count: usize) -> usize {
     8 + 4 * count
 }
 
@@ -216,14 +216,11 @@ pub extern "system" fn ConvertSidToStringSidA(sid: *const u8, out: *mut *mut u8)
     1
 }
 
-/// ConvertSidToStringSidW: "S-1-<authority>-<sub>-..." in local memory
-/// (authorities of 2^32 and more in hexadecimal, as documented).
-#[unsafe(no_mangle)]
-pub extern "system" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *mut u16) -> i32 {
-    let Some((authority, subs, count)) = read_sid(sid) else {
-        return fail(ERROR_INVALID_SID, 0);
-    };
-    let mut text = [0u16; 200];
+/// A SID as "S-1-<authority>-<sub>-..." in `text` (authorities of 2^32
+/// and more in hexadecimal, as documented): its length; None for what is
+/// no SID.
+pub(crate) fn sid_text(sid: *const u8, text: &mut [u16; 200]) -> Option<usize> {
+    let (authority, subs, count) = read_sid(sid)?;
     let mut n = 0;
     for c in "S-1-".encode_utf16() {
         text[n] = c;
@@ -239,16 +236,24 @@ pub extern "system" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *mut u16
             text[n] = u16::from(if d < 10 { b'0' + d } else { b'A' + d - 10 });
             n += 1;
         }
-    } else if push_decimal(&mut text, &mut n, authority).is_none() {
-        return fail(ERROR_INVALID_SID, 0);
+    } else {
+        push_decimal(text, &mut n, authority)?;
     }
     for &s in &subs[..count] {
         text[n] = u16::from(b'-');
         n += 1;
-        if push_decimal(&mut text, &mut n, s.into()).is_none() {
-            return fail(ERROR_INVALID_SID, 0);
-        }
+        push_decimal(text, &mut n, s.into())?;
     }
+    Some(n)
+}
+
+/// ConvertSidToStringSidW: `sid_text` in local memory.
+#[unsafe(no_mangle)]
+pub extern "system" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *mut u16) -> i32 {
+    let mut text = [0u16; 200];
+    let Some(n) = sid_text(sid, &mut text) else {
+        return fail(ERROR_INVALID_SID, 0);
+    };
     // SAFETY: plain call.
     let p = unsafe { LocalAlloc(0, 2 * (n + 1)) }.cast::<u16>();
     if p.is_null() {
@@ -901,9 +906,10 @@ pub extern "system" fn GetAclInformation(
 // Sacl, Dacl: pointers in the absolute form (`layout::SecurityDescriptor`),
 // offsets at 4, 8, 12, 16 in the self-relative one (`layout::part`).
 
-const SE_DACL_PRESENT: u16 = 0x4;
+pub(crate) const SE_DACL_PRESENT: u16 = 0x4;
+pub(crate) const SE_SACL_PRESENT: u16 = 0x10;
 const SE_DACL_DEFAULTED: u16 = 0x8;
-const SE_SELF_RELATIVE: u16 = 0x8000;
+pub(crate) const SE_SELF_RELATIVE: u16 = 0x8000;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn InitializeSecurityDescriptor(sd: *mut u8, revision: u32) -> i32 {
@@ -915,7 +921,7 @@ pub extern "system" fn InitializeSecurityDescriptor(sd: *mut u8, revision: u32) 
     1
 }
 
-fn control(sd: *const u8) -> u16 {
+pub(crate) fn control(sd: *const u8) -> u16 {
     // SAFETY: the caller's descriptor.
     unsafe { sd.add(2).cast::<u16>().read_unaligned() }
 }
@@ -1170,82 +1176,6 @@ pub extern "system" fn CryptAcquireContextA(
 }
 
 // ---- What the JDK's net and nio libraries import ----
-
-/// ConvertStringSidToSidW: "S-1-<authority>-<sub>..." (decimal, or a
-/// 0x-hexadecimal authority) and the SDDL abbreviations for the
-/// well-known accounts gala knows (BA, BU, WD, SY, AU, CO); the SID in
-/// local memory (LocalFree).
-#[unsafe(no_mangle)]
-pub extern "system" fn ConvertStringSidToSidW(text: *const u16, sid: *mut *mut u8) -> i32 {
-    if text.is_null() || sid.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, 0);
-    }
-    let mut chars = [0u8; 200];
-    let mut n = 0;
-    // SAFETY: the caller's NUL-terminated string.
-    unsafe {
-        while *text.add(n) != 0 {
-            if n == chars.len() {
-                return fail(ERROR_INVALID_SID, 0);
-            }
-            chars[n] = u8::try_from(*text.add(n)).unwrap_or(0);
-            n += 1;
-        }
-    }
-    let s = core::str::from_utf8(&chars[..n]).unwrap_or("");
-    let (authority, subs): (u64, &[u32]) = match s {
-        "BA" => (5, &[32, 544]),
-        "BU" => (5, &[32, 545]),
-        "WD" => (1, &[0]),
-        "SY" => (5, &[18]),
-        "AU" => (5, &[11]),
-        "CO" => (3, &[0]),
-        _ => (u64::MAX, &[]),
-    };
-    let mut parsed = [0u32; SID_MAX_SUB_AUTHORITIES];
-    let (authority, count) = if authority != u64::MAX {
-        parsed[..subs.len()].copy_from_slice(subs);
-        (authority, subs.len())
-    } else {
-        let mut parts = s.split('-');
-        if parts.next() != Some("S") || parts.next() != Some("1") {
-            return fail(ERROR_INVALID_SID, 0);
-        }
-        let authority = match parts.next() {
-            Some(a) if a.starts_with("0x") || a.starts_with("0X") => {
-                u64::from_str_radix(&a[2..], 16).ok()
-            }
-            Some(a) => a.parse::<u64>().ok(),
-            None => None,
-        };
-        let Some(authority) = authority.filter(|a| *a < 1 << 48) else {
-            return fail(ERROR_INVALID_SID, 0);
-        };
-        let mut count = 0;
-        for part in parts {
-            let Some(v) = part.parse::<u32>().ok().filter(|_| count < SID_MAX_SUB_AUTHORITIES)
-            else {
-                return fail(ERROR_INVALID_SID, 0);
-            };
-            parsed[count] = v;
-            count += 1;
-        }
-        if count == 0 {
-            return fail(ERROR_INVALID_SID, 0);
-        }
-        (authority, count)
-    };
-    // SAFETY: plain call.
-    let p = unsafe { LocalAlloc(0, sid_len(count)) };
-    if p.is_null() {
-        return fail(8, 0);
-    }
-    let a = authority.to_be_bytes();
-    write_sid(p, [a[2], a[3], a[4], a[5], a[6], a[7]], &parsed[..count]);
-    // SAFETY: the caller's output.
-    unsafe { *sid = p };
-    1
-}
 
 /// LookupAccountNameW: the SID, domain and SID_NAME_USE of an account
 /// gala knows ("gala", "Administrators", "Everyone"...; "DOMAIN\\name"
@@ -1752,405 +1682,6 @@ pub extern "system" fn CreateWellKnownSid(
         }
     }
     write_sid(sid, authority, subs);
-    1
-}
-
-// ---- SDDL ----
-//
-// ConvertStringSecurityDescriptorToSecurityDescriptorW/A, from the
-// documented "Security Descriptor String Format": O:, G:, D: and S:
-// parts; ACL flags P (protected), AI (auto-inherited), AR (inheritance
-// required) and NO_ACCESS_CONTROL (a NULL DACL); simple ACEs
-// (A, D, AU, AL, ML) with their flags, rights (abbreviations or numbers)
-// and trustee (an abbreviation or an S-1-... string). Object ACEs (OA,
-// OD...) and conditional ones are not supported (recorded). The result is
-// a self-relative descriptor from LocalAlloc.
-
-const SE_SACL_PRESENT: u16 = 0x10;
-
-/// SID abbreviations: (text, authority, sub-authorities).
-const SDDL_SIDS: &[(&str, u8, &[u32])] = &[
-    ("AN", 5, &[7]),
-    ("AO", 5, &[32, 548]),
-    ("AU", 5, &[11]),
-    ("BA", 5, &[32, 544]),
-    ("BG", 5, &[32, 546]),
-    ("BO", 5, &[32, 551]),
-    ("BU", 5, &[32, 545]),
-    ("CG", 3, &[1]),
-    ("CO", 3, &[0]),
-    ("ED", 5, &[9]),
-    ("IU", 5, &[4]),
-    ("LS", 5, &[19]),
-    ("NO", 5, &[32, 556]),
-    ("NS", 5, &[20]),
-    ("NU", 5, &[2]),
-    ("OW", 3, &[4]),
-    ("PO", 5, &[32, 550]),
-    ("PS", 5, &[10]),
-    ("PU", 5, &[32, 547]),
-    ("RC", 5, &[12]),
-    ("RD", 5, &[32, 555]),
-    ("RE", 5, &[32, 552]),
-    ("RU", 5, &[32, 554]),
-    ("SO", 5, &[32, 549]),
-    ("SU", 5, &[6]),
-    ("SY", 5, &[18]),
-    ("WD", 1, &[0]),
-    ("LW", 16, &[4096]),
-    ("ME", 16, &[8192]),
-    ("HI", 16, &[12288]),
-    ("SI", 16, &[16384]),
-    ("AC", 15, &[2, 1]),
-];
-
-/// Access right abbreviations.
-const SDDL_RIGHTS: &[(&str, u32)] = &[
-    ("GA", 0x1000_0000),
-    ("GR", 0x8000_0000),
-    ("GW", 0x4000_0000),
-    ("GX", 0x2000_0000),
-    ("RC", 0x2_0000),
-    ("SD", 0x1_0000),
-    ("WD", 0x4_0000),
-    ("WO", 0x8_0000),
-    ("RP", 0x10),
-    ("WP", 0x20),
-    ("CC", 0x1),
-    ("DC", 0x2),
-    ("LC", 0x4),
-    ("SW", 0x8),
-    ("LO", 0x80),
-    ("DT", 0x40),
-    ("CR", 0x100),
-    ("FA", 0x1f_01ff),
-    ("FR", 0x12_0089),
-    ("FW", 0x12_0116),
-    ("FX", 0x12_00a0),
-    ("KA", 0xf_003f),
-    ("KR", 0x2_0019),
-    ("KW", 0x2_0006),
-    ("KX", 0x2_0019),
-    ("NR", 0x1),
-    ("NW", 0x2),
-    ("NX", 0x4),
-];
-
-/// A SID in a fixed buffer.
-#[derive(Clone, Copy)]
-struct SidBuf {
-    bytes: [u8; 8 + 4 * SID_MAX_SUB_AUTHORITIES],
-    len: usize,
-}
-
-impl SidBuf {
-    fn new(authority: u64, subs: &[u32]) -> SidBuf {
-        let mut b =
-            SidBuf { bytes: [0; 8 + 4 * SID_MAX_SUB_AUTHORITIES], len: sid_len(subs.len()) };
-        let a = authority.to_be_bytes();
-        write_sid(b.bytes.as_mut_ptr(), [a[2], a[3], a[4], a[5], a[6], a[7]], subs);
-        b
-    }
-    fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-/// Parses a trustee: an abbreviation (two letters) or S-1-...; the rest.
-fn sddl_sid(t: &[u8]) -> Option<(SidBuf, &[u8])> {
-    if t.len() >= 2 && t[0] == b'S' && t.get(1) == Some(&b'-') {
-        let end = t
-            .iter()
-            .position(|&c| !(c.is_ascii_digit() || c == b'-' || c == b'S'))
-            .unwrap_or(t.len());
-        let text = &t[..end];
-        let mut parts = text.split(|&c| c == b'-');
-        if parts.next() != Some(b"S") || parts.next() != Some(b"1") {
-            return None;
-        }
-        let num = |p: &[u8]| -> Option<u64> {
-            if p.is_empty() {
-                return None;
-            }
-            p.iter().try_fold(0u64, |a, &c| a.checked_mul(10)?.checked_add(u64::from(c - b'0')))
-        };
-        let authority = num(parts.next()?)?;
-        let mut subs = [0u32; SID_MAX_SUB_AUTHORITIES];
-        let mut n = 0;
-        for p in parts {
-            if n == SID_MAX_SUB_AUTHORITIES {
-                return None;
-            }
-            subs[n] = u32::try_from(num(p)?).ok()?;
-            n += 1;
-        }
-        return Some((SidBuf::new(authority, &subs[..n]), &t[end..]));
-    }
-    let code = t.get(..2)?;
-    if code == b"LA" || code == b"LG" {
-        // The machine's administrator and guest (RIDs 500, 501).
-        let mut subs = USER_SUBS;
-        subs[4] = if code == b"LA" { 500 } else { 501 };
-        return Some((SidBuf::new(5, &subs), &t[2..]));
-    }
-    let &(_, auth, subs) = SDDL_SIDS.iter().find(|(name, _, _)| name.as_bytes() == code)?;
-    Some((SidBuf::new(u64::from(auth), subs), &t[2..]))
-}
-
-/// The access mask of an ACE's rights field.
-fn sddl_rights(t: &[u8]) -> Option<u32> {
-    if t.starts_with(b"0x") || t.starts_with(b"0X") {
-        return u32::from_str_radix(core::str::from_utf8(&t[2..]).ok()?, 16).ok();
-    }
-    if !t.is_empty() && t.iter().all(u8::is_ascii_digit) {
-        return core::str::from_utf8(t).ok()?.parse().ok();
-    }
-    let mut mask = 0;
-    for pair in t.chunks(2) {
-        mask |= SDDL_RIGHTS.iter().find(|(n, _)| n.as_bytes() == pair)?.1;
-    }
-    Some(mask)
-}
-
-/// An ACL being built: its ACEs, back to back.
-struct AclBuf {
-    bytes: [u8; 4096],
-    len: usize,
-    count: u16,
-    null: bool,
-}
-
-/// Parses ACL flags and ACEs (after "D:" or "S:"); returns the control
-/// bits (protected, auto-inherited, inheritance required) and the rest.
-fn sddl_acl<'a>(mut t: &'a [u8], acl: &mut AclBuf, sacl: bool) -> Option<(u16, &'a [u8])> {
-    let mut control = 0u16;
-    loop {
-        if t.starts_with(b"NO_ACCESS_CONTROL") {
-            acl.null = true;
-            t = &t[17..];
-        } else if t.starts_with(b"AI") {
-            control |= if sacl { 0x800 } else { 0x400 };
-            t = &t[2..];
-        } else if t.starts_with(b"AR") {
-            control |= if sacl { 0x200 } else { 0x100 };
-            t = &t[2..];
-        } else if t.first() == Some(&b'P') {
-            control |= if sacl { 0x2000 } else { 0x1000 };
-            t = &t[1..];
-        } else {
-            break;
-        }
-    }
-    while t.first() == Some(&b'(') {
-        let end = t.iter().position(|&c| c == b')')?;
-        let body = &t[1..end];
-        t = &t[end + 1..];
-        let mut f = body.split(|&c| c == b';');
-        let kind = match f.next()? {
-            b"A" => 0u8,
-            b"D" => 1,
-            b"AU" => 2,
-            b"AL" => 3,
-            b"ML" => 0x11,
-            other => {
-                let _ = other;
-                missing(b"advapi32.dll!SDDL ACE type");
-                return None;
-            }
-        };
-        let flags_text = f.next()?;
-        let mut flags = 0u8;
-        for pair in flags_text.chunks(2) {
-            flags |= match pair {
-                b"OI" => 0x01,
-                b"CI" => 0x02,
-                b"NP" => 0x04,
-                b"IO" => 0x08,
-                b"ID" => 0x10,
-                b"SA" => 0x40,
-                b"FA" => 0x80,
-                _ => return None,
-            };
-        }
-        let mask = sddl_rights(f.next()?)?;
-        let (object, inherit) = (f.next()?, f.next()?);
-        if !object.is_empty() || !inherit.is_empty() {
-            missing(b"advapi32.dll!SDDL object ACE");
-            return None;
-        }
-        let (sid, rest) = sddl_sid(f.next()?)?;
-        if !rest.is_empty() || f.next().is_some() {
-            return None;
-        }
-        let size = 8 + sid.len;
-        if acl.len + size > acl.bytes.len() {
-            return None;
-        }
-        let a = &mut acl.bytes[acl.len..acl.len + size];
-        a[0] = kind;
-        a[1] = flags;
-        a[2..4].copy_from_slice(&(size as u16).to_le_bytes());
-        a[4..8].copy_from_slice(&mask.to_le_bytes());
-        a[8..].copy_from_slice(sid.bytes());
-        acl.len += size;
-        acl.count += 1;
-    }
-    Some((control, t))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-    text: *const u16,
-    revision: u32,
-    out: *mut *mut u8,
-    size: *mut u32,
-) -> i32 {
-    if text.is_null() || out.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, 0);
-    }
-    if revision != 1 {
-        return fail(1305, 0); // ERROR_UNKNOWN_REVISION
-    }
-    // ASCII copy without blanks (SDDL is ASCII).
-    let mut chars = [0u8; 4096];
-    let mut n = 0;
-    // SAFETY: the caller's NUL-terminated string.
-    unsafe {
-        let mut i = 0;
-        loop {
-            let c = *text.add(i);
-            if c == 0 {
-                break;
-            }
-            if c > 0x7f || n == chars.len() {
-                return fail(ERROR_INVALID_PARAMETER, 0);
-            }
-            if c != u16::from(b' ') {
-                chars[n] = c as u8;
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    sddl_to_descriptor(&chars[..n], out, size)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
-    text: *const u8,
-    revision: u32,
-    out: *mut *mut u8,
-    size: *mut u32,
-) -> i32 {
-    if text.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, 0);
-    }
-    let mut wide = [0u16; 4096];
-    // SAFETY: the caller's NUL-terminated string.
-    unsafe {
-        let mut i = 0;
-        while *text.add(i) != 0 {
-            if i == wide.len() - 1 {
-                return fail(ERROR_INVALID_PARAMETER, 0);
-            }
-            wide[i] = u16::from(*text.add(i));
-            i += 1;
-        }
-    }
-    ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), revision, out, size)
-}
-
-fn sddl_to_descriptor(mut t: &[u8], out: *mut *mut u8, size: *mut u32) -> i32 {
-    let (mut owner, mut group) = (None, None);
-    let mut dacl = AclBuf { bytes: [0; 4096], len: 0, count: 0, null: false };
-    let mut sacl = AclBuf { bytes: [0; 4096], len: 0, count: 0, null: false };
-    let (mut has_dacl, mut has_sacl) = (false, false);
-    let mut control: u16 = SE_SELF_RELATIVE;
-    while !t.is_empty() {
-        let tag = t.get(..2);
-        t = &t[2.min(t.len())..];
-        let parsed = match tag {
-            Some(b"O:") => sddl_sid(t).map(|(s, r)| {
-                owner = Some(s);
-                r
-            }),
-            Some(b"G:") => sddl_sid(t).map(|(s, r)| {
-                group = Some(s);
-                r
-            }),
-            Some(b"D:") => sddl_acl(t, &mut dacl, false).map(|(c, r)| {
-                has_dacl = true;
-                control |= c;
-                r
-            }),
-            Some(b"S:") => sddl_acl(t, &mut sacl, true).map(|(c, r)| {
-                has_sacl = true;
-                control |= c;
-                r
-            }),
-            _ => None,
-        };
-        match parsed {
-            Some(rest) => t = rest,
-            None => return fail(ERROR_INVALID_PARAMETER, 0),
-        }
-    }
-    // Layout: header, owner, group, SACL, DACL.
-    let mut total = 20;
-    let acl_size = |a: &AclBuf| if a.null { 0 } else { 8 + a.len };
-    total += owner.map_or(0, |s| s.len) + group.map_or(0, |s| s.len);
-    if has_sacl {
-        total += acl_size(&sacl);
-    }
-    if has_dacl {
-        total += acl_size(&dacl);
-    }
-    // SAFETY: a plain allocation (zeroed: LMEM_ZEROINIT).
-    let p = unsafe { LocalAlloc(0x40, total) };
-    if p.is_null() {
-        return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
-    }
-    // SAFETY: `p` has `total` zeroed bytes laid out as computed.
-    unsafe {
-        let mut at = 20usize;
-        let put = |bytes: &[u8], field: usize, at: &mut usize| {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(*at), bytes.len());
-            p.add(field).cast::<u32>().write_unaligned(*at as u32);
-            *at += bytes.len();
-        };
-        if let Some(s) = owner {
-            put(s.bytes(), 4, &mut at);
-        }
-        if let Some(s) = group {
-            put(s.bytes(), 8, &mut at);
-        }
-        let write_acl = |a: &AclBuf, field: usize, at: &mut usize| {
-            if a.null {
-                return;
-            }
-            let base = p.add(*at);
-            *base = 2; // ACL_REVISION
-            base.add(2).cast::<u16>().write_unaligned((8 + a.len) as u16);
-            base.add(4).cast::<u16>().write_unaligned(a.count);
-            core::ptr::copy_nonoverlapping(a.bytes.as_ptr(), base.add(8), a.len);
-            p.add(field).cast::<u32>().write_unaligned(*at as u32);
-            *at += 8 + a.len;
-        };
-        if has_sacl {
-            control |= SE_SACL_PRESENT;
-            write_acl(&sacl, 12, &mut at);
-        }
-        if has_dacl {
-            control |= SE_DACL_PRESENT;
-            write_acl(&dacl, 16, &mut at);
-        }
-        *p = 1;
-        p.add(2).cast::<u16>().write_unaligned(control);
-        *out = p;
-        if !size.is_null() {
-            *size = total as u32;
-        }
-    }
     1
 }
 

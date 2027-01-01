@@ -1,0 +1,17 @@
+[package]
+name = "webrtc_sctp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# SCTP over DTLS for WebRTC data channels (ROADMAP RS, the remote
+# session from a browser; ARCHITECTURE "Remote sessions from a
+# browser"): the responder's side of an association (RFC 9260's subset a
+# data channel needs, RFC 8261's encapsulation), stream resets answered
+# (RFC 6525), and the Data Channel Establishment Protocol (RFC 8832).
+# Sans-IO, no_std with alloc, host-tested (`cargo test -p webrtc_sctp`:
+# CRC32c's vectors, an association against a peer written in the tests,
+# loss and reordering).
+[lib]
+bench = false

@@ -15,7 +15,7 @@ use super::status::NtStatus;
 use crate::mm::heap::{AllocError, TryVec};
 use crate::sync::IrqMutex;
 
-const BACKSLASH: u16 = b'\\' as u16;
+pub const BACKSLASH: u16 = b'\\' as u16;
 
 /// Serializes structural changes (link/unlink) and lookups.
 static NAMESPACE: IrqMutex<Option<ObjectRef>> = IrqMutex::new(None);

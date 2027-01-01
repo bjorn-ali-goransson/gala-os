@@ -1,0 +1,20 @@
+[package]
+name = "cabinet"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+gala_heap = { path = "../gala_heap" }
+gala_stubs = { path = "../gala_stubs" }
+# Its cabinet reader (MSZIP, LZX), block by block.
+galapkg = { path = "../galapkg" }
+
+[target.'cfg(target_arch = "x86")'.dependencies]
+ntrt = { path = "../ntrt" }

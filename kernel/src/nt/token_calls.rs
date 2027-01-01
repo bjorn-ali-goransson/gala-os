@@ -2,9 +2,10 @@
 //! Their numbers are gala's until verified on the pinned build (reached
 //! through ntdll's exports).
 
+use super::super::container;
 use super::super::object::{
-    Handle, HandleEntry, KObject, ObjectBody, ObjectRef, PROCESS_QUERY_LIMITED_INFORMATION,
-    THREAD_QUERY_LIMITED_INFORMATION,
+    Handle, HandleEntry, KObject, NamePin, ObjectBody, ObjectRef,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
 };
 use super::super::status::NtStatus;
 use super::super::thread;
@@ -30,7 +31,7 @@ fn token_of(o: &ObjectRef) -> Option<&Token> {
 
 impl Call<'_> {
     /// The token object behind handle `h`, granting `access`.
-    fn token(&self, h: u64, access: u32) -> Result<ObjectRef, NtStatus> {
+    pub(super) fn token(&self, h: u64, access: u32) -> Result<ObjectRef, NtStatus> {
         // The type first, then the access (as Windows reports them).
         let entry = self.handle(Handle(h))?;
         if token_of(&entry.object).is_none() {
@@ -39,7 +40,7 @@ impl Call<'_> {
         Ok(entry.require(access)?.clone())
     }
 
-    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), NtStatus> {
+    pub(super) fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), NtStatus> {
         self.process.read(addr, out).map_err(|_| NtStatus::ACCESS_VIOLATION)
     }
 
@@ -66,8 +67,17 @@ impl Call<'_> {
         if count > MAX_ENTRIES {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let entries = self.read_vec(ptr, 8 + 16 * count)?;
-        token::parse_groups(&entries, count, |at, out| self.read_bytes(at, out))
+        let mut sids = Vec::new();
+        for g in self.read_sids(ptr.wrapping_add(8), count)? {
+            sids.try_push(g.sid).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(sids)
+    }
+
+    /// A caller's array of `count` SID_AND_ATTRIBUTES at `ptr`.
+    fn read_sids(&self, ptr: u64, count: usize) -> Result<Vec<token::Group>, NtStatus> {
+        let entries = self.read_vec(ptr, 16 * count)?;
+        token::parse_groups(&entries, |at, out| self.read_bytes(at, out))
     }
 
     /// A caller's LUID_AND_ATTRIBUTES array of `count` at `ptr`.
@@ -173,7 +183,7 @@ pub(super) fn nt_query_information_token(call: &mut Call<'_>) -> NtStatus {
     let data = match data {
         Ok(d) => d,
         Err(NtStatus::INVALID_INFO_CLASS) => {
-            if class != token::TOKEN_IMPERSONATION_LEVEL {
+            if !token::is_unanswered(class) {
                 super::super::ledger::record("NtQueryInformationToken", "info class", class.into());
             }
             return NtStatus::INVALID_INFO_CLASS;
@@ -322,7 +332,7 @@ pub(super) fn nt_duplicate_token(call: &mut Call<'_>) -> NtStatus {
     };
     let new = tri!(t.duplicate(kind, effective_only || qos_effective));
     let Ok(new) = KObject::new(ObjectBody::Token(new)) else { return NtStatus::NO_MEMORY };
-    tri!(super::security_calls::assign_token(call, &new));
+    tri!(super::security_calls::assign_token(call, &new, None));
     call.return_handle(out, new, access, attributes & HANDLE_ATTRIBUTES)
 }
 
@@ -351,8 +361,67 @@ pub(super) fn nt_filter_token(call: &mut Call<'_>) -> NtStatus {
     let restrict = tri!(call.read_groups(restrict_ptr));
     let new = tri!(t.filter(flags, &disable, &luids, &restrict));
     let Ok(new) = KObject::new(ObjectBody::Token(new)) else { return NtStatus::NO_MEMORY };
-    tri!(super::security_calls::assign_token(call, &new));
+    tri!(super::security_calls::assign_token(call, &new, None));
     call.return_handle(out, new, entry.access, 0)
+}
+
+/// NtCreateLowBoxToken(*NewTokenHandle, ExistingTokenHandle, DesiredAccess,
+/// ObjectAttributes, PackageSid, CapabilityCount, Capabilities, HandleCount,
+/// Handles): a primary token for an app container's programs (nt::container;
+/// `Token::contained`), which keeps the directories the handles are to. Who
+/// is below Medium, or acts for someone who is, makes none.
+pub(super) fn nt_create_low_box_token(call: &mut Call<'_>) -> NtStatus {
+    let (out, h, access, attrs_ptr) =
+        (arg!(call, 0), arg!(call, 1), arg!(call, 2) as u32, arg!(call, 3));
+    let (package, count, capabilities) = (arg!(call, 4), arg!(call, 5) as u32, arg!(call, 6));
+    let (handle_count, handles) = (arg!(call, 7) as u32, arg!(call, 8));
+    let entry: HandleEntry = tri!(call.handle(Handle(h)));
+    let Some(t) = token_of(&entry.object) else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    tri!(entry.require(TOKEN_DUPLICATE));
+    if package == 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    if count as usize > container::MAX_CAPABILITIES {
+        super::super::ledger::record("NtCreateLowBoxToken", "capabilities", count.into());
+        return NtStatus::INVALID_PARAMETER;
+    }
+    if (count != 0 && capabilities == 0) || (handle_count != 0 && handles == 0) {
+        return NtStatus::INVALID_PARAMETER_MIX;
+    }
+    if handle_count as usize > container::MAX_DIRECTORIES {
+        return NtStatus::INVALID_PARAMETER_1;
+    }
+    let mut directories = Vec::new();
+    for i in 0..u64::from(handle_count) {
+        let entry = tri!(call.handle(Handle(tri!(call.read_u64(handles.wrapping_add(8 * i))))));
+        let Some(directory) = entry.object.as_directory() else {
+            return NtStatus::INVALID_PARAMETER;
+        };
+        // With the links in it (the package's `Local` and `Session`), which
+        // no handle keeps.
+        for link in directory.entries.lock().iter() {
+            if link.object.as_symbolic_link().is_some()
+                && directories.try_push(NamePin::new(link.object.clone())).is_err()
+            {
+                return NtStatus::NO_MEMORY;
+            }
+        }
+        if directories.try_push(NamePin::new(entry.object.clone())).is_err() {
+            return NtStatus::NO_MEMORY;
+        }
+    }
+    let package = tri!(read_sid(call, package));
+    let capabilities = tri!(call.read_sids(capabilities, count as usize));
+    let (attributes, _, _) = tri!(attributes_and_quality(call, attrs_ptr));
+    if super::security_calls::effective_level(call) < token::MEDIUM_LEVEL {
+        return NtStatus::ACCESS_DENIED;
+    }
+    let new = tri!(t.contained(package, capabilities, directories));
+    let Ok(new) = KObject::new(ObjectBody::Token(new)) else { return NtStatus::NO_MEMORY };
+    tri!(super::security_calls::assign_token(call, &new, Some(package)));
+    // Access 0: the existing handle's, as NtDuplicateToken's.
+    let access = if access == 0 { entry.access } else { access };
+    call.return_handle(out, new, access, attributes & HANDLE_ATTRIBUTES)
 }
 
 /// NtPrivilegeCheck(ClientToken, RequiredPrivileges, *Result): a primary
@@ -410,7 +479,37 @@ pub(super) fn set_thread_token(
     if !impersonation {
         return NtStatus::BAD_TOKEN_TYPE;
     }
-    let token = tri!(as_permitted(&t.process, token, "SetThreadToken"));
+    let token = tri!(as_permitted(call, &t.process, token, "SetThreadToken"));
+    *t.impersonation.lock() = Some(token);
+    NtStatus::SUCCESS
+}
+
+/// THREAD_IMPERSONATE: what NtImpersonateAnonymousToken needs.
+const THREAD_IMPERSONATE: u32 = 0x0100;
+
+/// NtImpersonateAnonymousToken(ThreadHandle): the thread acts for nobody
+/// (`TokenData::anonymous`); a program with a restricted primary token may
+/// not, as everyone is more than it may be, and an app container's stays in
+/// its container.
+pub(super) fn nt_impersonate_anonymous_token(call: &mut Call<'_>) -> NtStatus {
+    let entry = tri!(call.handle(Handle(arg!(call, 0))));
+    let ObjectBody::Thread(t) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    tri!(entry.require(THREAD_IMPERSONATE));
+    let primary = call.process.token.lock().clone();
+    let mut data = tri!(token::TokenData::anonymous());
+    if let Some(primary) = token_of(&primary) {
+        let p = primary.data.lock();
+        if !p.restricted.is_empty() {
+            return NtStatus::ACCESS_DENIED;
+        }
+        if let Some(container) = &p.container {
+            data.container = Some(tri!(container.try_clone()));
+            data.session = p.session;
+        }
+    }
+    let token = Token::new(data);
+    let Ok(token) = KObject::new(ObjectBody::Token(token)) else { return NtStatus::NO_MEMORY };
+    tri!(super::security_calls::assign_token(call, &token, Some(token::ANONYMOUS)));
     *t.impersonation.lock() = Some(token);
     NtStatus::SUCCESS
 }
@@ -425,13 +524,19 @@ const SE_IMPERSONATE: u64 = 29;
 /// enabled; or the token is the holder's user's and its integrity level
 /// is not above the holder's; or it came from a logon with explicit
 /// credentials (LogonUserW) by a process in the holder's logon session.
-/// A token below impersonation level asks for nothing.
+/// A token below impersonation level asks for nothing. An app container's
+/// program acts only for programs of its own package.
 pub(super) fn may_impersonate(
     holder: &token::TokenData,
     token: &token::TokenData,
 ) -> Option<&'static str> {
     if token.level().is_some_and(|l| l < SECURITY_IMPERSONATION) {
         return Some("below impersonation level");
+    }
+    if let Some(own) = &holder.container
+        && !token.container.as_ref().is_some_and(|t| t.package.sid() == own.package.sid())
+    {
+        return None;
     }
     if holder.privileges.iter().any(|p| p.luid == SE_IMPERSONATE && p.attributes & 2 != 0) {
         return Some("SeImpersonatePrivilege");
@@ -448,10 +553,11 @@ pub(super) fn may_impersonate(
 /// The token a thread of `process` gets when it impersonates `token`
 /// (`service` names the way, for the log): `token` itself when
 /// `may_impersonate` allows it, else a copy at identification level
-/// (with the original's descriptor), which Windows gives instead of a
-/// failure. The downgrade is a log line and a `logon` event
+/// (its descriptor the caller's default, as any new token's), which
+/// Windows gives instead of a failure. The downgrade is a log line and a `logon` event
 /// (`impersonation`).
 pub(super) fn as_permitted(
+    call: &Call<'_>,
     process: &super::super::process::Process,
     token: ObjectRef,
     service: &str,
@@ -471,10 +577,9 @@ pub(super) fn as_permitted(
     }
     let copy = t.duplicate(TokenType::Impersonation(SECURITY_IDENTIFICATION), false)?;
     let copy = KObject::new(ObjectBody::Token(copy)).map_err(|_| NtStatus::NO_MEMORY)?;
-    let descriptor = super::security_calls::descriptor_bytes(&token)?;
-    *copy.security.lock() = Some(descriptor);
+    super::security_calls::assign_token(call, &copy, None)?;
     crate::info!(
-        "security: pid {} ({}) impersonates token {} at identification level ({}): it holds no SeImpersonatePrivilege, and the token is neither its own user's at or below its integrity level nor from a logon of its own",
+        "security: pid {} ({}) impersonates token {} at identification level ({}): it holds no SeImpersonatePrivilege, and the token is neither its own user's at or below its integrity level nor from a logon of its own (or this is an app container's program and the token no such one's of its package)",
         process.id,
         process.name,
         t.id,
@@ -543,11 +648,14 @@ fn quality_of_service(call: &Call<'_>, ptr: u64) -> Result<Option<(u32, bool)>, 
 /// FSCTL_PIPE_IMPERSONATE: the calling thread impersonates the pipe's
 /// client (the token captured when it connected, at the level the client
 /// allowed), at identification level unless `may_impersonate` allows more.
-pub(super) fn impersonate_pipe_client(end: &super::super::pipe::PipeEnd) -> NtStatus {
+pub(super) fn impersonate_pipe_client(
+    call: &Call<'_>,
+    end: &super::super::pipe::PipeEnd,
+) -> NtStatus {
     let Some(me) = thread::current() else { return NtStatus::INVALID_HANDLE };
     let ObjectBody::Thread(t) = &me.body else { return NtStatus::INVALID_HANDLE };
     let Some(client) = end.client_token() else { return NtStatus::CANNOT_IMPERSONATE };
-    let client = tri!(as_permitted(&t.process, client, "ImpersonateNamedPipeClient"));
+    let client = tri!(as_permitted(call, &t.process, client, "ImpersonateNamedPipeClient"));
     *t.impersonation.lock() = Some(client);
     NtStatus::SUCCESS
 }
@@ -688,7 +796,7 @@ pub(super) fn gala_logon_user(call: &mut Call<'_>) -> NtStatus {
     // Its descriptor is its creator's defaults (as a duplicate's): the
     // caller that logged on may open the token again (OpenThreadToken
     // while impersonating it).
-    tri!(super::security_calls::assign_token(call, &object));
+    tri!(super::security_calls::assign_token(call, &object, None));
     call.return_handle(out, object, token::TOKEN_ALL_ACCESS, 0)
 }
 
@@ -732,7 +840,7 @@ pub(super) fn gala_logon_network(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let object = tri!(token::object(data));
-    tri!(super::security_calls::assign_token(call, &object));
+    tri!(super::security_calls::assign_token(call, &object, None));
     call.return_handle(out, object, token::TOKEN_ALL_ACCESS, 0)
 }
 

@@ -1,15 +1,15 @@
 //! 32-bit threads and their contexts: NtCreateThread from 32-bit code
 //! (the x86 CONTEXT and INITIAL_TEB as the 64-bit ones, with SegCs 0x23:
 //! the kernel then makes a WOW64 thread), NtGetContextThread and
-//! NtSetContextThread with the x86 CONTEXT (from the thread's CPU area
-//! while it is in wow64.dll's code, from its registers when the kernel
-//! stopped it in 32-bit code), NtContinue.
+//! NtSetContextThread with the x86 CONTEXT (the caller's own from its CPU
+//! area, any other thread's through the kernel's ThreadWow64Context),
+//! NtContinue.
 
 use crate::generic::{self, K, Slot};
-use crate::mem::{self, Res, set32, u32_at, u64_at};
+use crate::mem::{self, Res, set32, u32_at};
 use crate::{
-    Args, CPU_CONTEXT, NtStatus, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, TEB64_CPU_SLOT, is_error,
-    syscall, unsupported, unsupported_service,
+    Args, CPU_CONTEXT, NtStatus, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, syscall, unsupported,
+    unsupported_service,
 };
 
 pub const NT_CREATE_THREAD: u32 = 0x4e;
@@ -18,6 +18,10 @@ pub const NT_QUEUE_APC_THREAD: u32 = 0x45;
 pub const NT_GET_CONTEXT_THREAD: u32 = 0xf2;
 pub const NT_SET_CONTEXT_THREAD: u32 = 0x18d;
 const NT_QUERY_INFORMATION_THREAD: u32 = 0x25;
+const NT_SET_INFORMATION_THREAD: u32 = 0x0d;
+/// ThreadWow64Context: the kernel's own answer for a thread other than the
+/// caller, whichever code it stands in and whoever's it is.
+const THREAD_WOW64_CONTEXT: u64 = 29;
 
 /// The services this module converts, with their argument counts.
 pub static SERVICES: &[(u32, usize)] = &[
@@ -86,11 +90,7 @@ mod x64 {
     pub const EFLAGS: usize = 0x44;
     pub const GPR: usize = 0x78;
     pub const RIP: usize = 0xf8;
-    pub const FLT_SAVE: usize = 0x100;
-    /// CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT.
-    pub const ALL: u32 = 0x10_000f;
     pub const CONTROL_INTEGER: u32 = 0x10_0003;
-    pub const FLOATING_POINT: u32 = 0x10_0008;
 }
 
 pub(crate) const CS32: u32 = 0x23;
@@ -138,16 +138,16 @@ fn create(a: &Args) -> Res<NtStatus> {
 }
 
 /// Whether `thread` is the calling thread (the pseudo-handle, or a handle
-/// to it: its ClientId's thread).
-fn is_current(thread: u64) -> Res<bool> {
+/// to it: its ClientId's thread). One that does not let the caller ask is
+/// left to the kernel, which knows.
+fn is_current(thread: u64) -> bool {
     if thread == CURRENT_THREAD {
-        return Ok(true);
+        return true;
     }
     let mut b = [0u64; 6];
     let args = [thread, 0, b.as_mut_ptr() as u64, 48, 0];
-    let status = syscall(NT_QUERY_INFORMATION_THREAD, &args);
-    if status != STATUS_SUCCESS {
-        return Err(status);
+    if syscall(NT_QUERY_INFORMATION_THREAD, &args) != STATUS_SUCCESS {
+        return false;
     }
     let teb: u64;
     // SAFETY: GS is the running thread's 64-bit TEB.
@@ -156,21 +156,7 @@ fn is_current(thread: u64) -> Res<bool> {
     }
     // SAFETY: the TEB is mapped while its thread runs; ClientId at 0x40.
     let me = unsafe { core::ptr::read((teb + 0x48) as *const u64) };
-    Ok(b[3] == me)
-}
-
-/// The CPU area of another thread of this process (its 64-bit TEB's
-/// TlsSlots[1]).
-fn area_of(thread: u64) -> Res<u64> {
-    let mut b = [0u64; 6];
-    let args = [thread, 0, b.as_mut_ptr() as u64, 48, 0];
-    let status = syscall(NT_QUERY_INFORMATION_THREAD, &args);
-    if status != STATUS_SUCCESS {
-        return Err(status);
-    }
-    let mut slot = [0u8; 8];
-    mem::read(b[1] + TEB64_CPU_SLOT, &mut slot)?;
-    Ok(u64::from_le_bytes(slot))
+    b[3] == me
 }
 
 /// Windows' selectors in an x86 CONTEXT (CS 0x23, SS/DS/ES/GS 0x2b, FS
@@ -274,48 +260,23 @@ fn fill(out: &mut [u8; x86::SIZE], ctx: &[u8], fx: &[u8]) {
     }
 }
 
-/// The x86 registers of a 64-bit CONTEXT whose thread was stopped in
-/// 32-bit code (their low halves), as an x86 context.
-fn from_x64(ctx: &[u8]) -> [u8; x86::SIZE] {
-    let mut c = [0u8; x86::SIZE];
-    for (i, &at) in x86::GPR.iter().enumerate() {
-        set32(&mut c, at, u64_at(ctx, x64::GPR + 8 * i) as u32);
-    }
-    set32(&mut c, x86::EIP, u64_at(ctx, x64::RIP) as u32);
-    set32(&mut c, x86::EFLAGS, u32_at(ctx, x64::EFLAGS));
-    c
-}
-
 /// NtGetContextThread(Thread, *Context (x86)).
 fn get_context(a: &Args, cpu: u64) -> Res<NtStatus> {
     let (thread, at) = (a.h(0), a.p(1));
     let mut out = [0u8; x86::SIZE];
     mem::read(at, &mut out)?;
-    let mut regs = [0u8; x86::SIZE];
-    let fx;
-    if is_current(thread)? {
+    if is_current(thread) {
         // The caller's registers at its system call, kept by the transition.
+        let mut regs = [0u8; x86::SIZE];
         mem::read(cpu + CPU_CONTEXT, &mut regs)?;
-        fx = fxsave();
+        fill(&mut out, &regs, &fxsave());
     } else {
-        let mut ctx = [0u8; x64::SIZE];
-        set32(&mut ctx, x64::FLAGS, x64::ALL);
-        let status = syscall(NT_GET_CONTEXT_THREAD, &[thread, ctx.as_mut_ptr() as u64]);
+        let args = [thread, THREAD_WOW64_CONTEXT, out.as_mut_ptr() as u64, x86::SIZE as u64, 0];
+        let status = syscall(NT_QUERY_INFORMATION_THREAD, &args);
         if status != STATUS_SUCCESS {
             return Ok(status);
         }
-        let mut f = [0u8; 512];
-        f.copy_from_slice(&ctx[x64::FLT_SAVE..x64::FLT_SAVE + 512]);
-        fx = f;
-        if u32::from(u16::from_le_bytes([ctx[x64::SEG_CS], ctx[x64::SEG_CS + 1]])) == CS32 {
-            // Stopped in 32-bit code.
-            regs = from_x64(&ctx);
-        } else {
-            // In wow64.dll's code (a system call): its caller's registers.
-            mem::read(area_of(thread)? + CPU_CONTEXT, &mut regs)?;
-        }
     }
-    fill(&mut out, &regs, &fx);
     mem::write(at, &out)?;
     Ok(STATUS_SUCCESS)
 }
@@ -362,55 +323,15 @@ fn set_own(new: &[u8; x86::SIZE], cpu: u64) -> Res<NtStatus> {
 fn set_context(thread: u64, at: u64, cpu: u64) -> Res<NtStatus> {
     let mut new = [0u8; x86::SIZE];
     mem::read(at, &mut new)?;
+    if !is_current(thread) {
+        let args = [thread, THREAD_WOW64_CONTEXT, new.as_ptr() as u64, x86::SIZE as u64];
+        return Ok(syscall(NT_SET_INFORMATION_THREAD, &args));
+    }
     let flags = u32_at(&new, x86::FLAGS);
     if has(flags, x86::FLOATING_POINT) && !has(flags, x86::EXTENDED_REGISTERS) {
         unsupported(b"wow64.dll!NtSetContextThread(CONTEXT_FLOATING_POINT)", flags.into());
     }
-    if is_current(thread)? {
-        return set_own(&new, cpu);
-    }
-    let mut ctx = [0u8; x64::SIZE];
-    set32(&mut ctx, x64::FLAGS, x64::ALL);
-    let status = syscall(NT_GET_CONTEXT_THREAD, &[thread, ctx.as_mut_ptr() as u64]);
-    if status != STATUS_SUCCESS {
-        return Ok(status);
-    }
-    if u32::from(u16::from_le_bytes([ctx[x64::SEG_CS], ctx[x64::SEG_CS + 1]])) == CS32 {
-        // Stopped in 32-bit code: its registers, through the kernel.
-        let mut regs = from_x64(&ctx);
-        apply(&mut regs, &new);
-        for (i, &at) in x86::GPR.iter().enumerate() {
-            let v = u64::from(u32_at(&regs, at));
-            ctx[x64::GPR + 8 * i..x64::GPR + 8 * i + 8].copy_from_slice(&v.to_le_bytes());
-        }
-        let eip = u64::from(u32_at(&regs, x86::EIP));
-        ctx[x64::RIP..x64::RIP + 8].copy_from_slice(&eip.to_le_bytes());
-        set32(&mut ctx, x64::EFLAGS, u32_at(&regs, x86::EFLAGS));
-        let mut flags64 = x64::CONTROL_INTEGER;
-        if has(flags, x86::EXTENDED_REGISTERS) {
-            ctx[x64::FLT_SAVE..x64::FLT_SAVE + 512]
-                .copy_from_slice(&new[x86::EXTENDED..x86::EXTENDED + 512]);
-            flags64 |= x64::FLOATING_POINT;
-        }
-        set32(&mut ctx, x64::FLAGS, flags64);
-        return Ok(syscall(NT_SET_CONTEXT_THREAD, &[thread, ctx.as_ptr() as u64]));
-    }
-    // In wow64.dll's code: the registers it goes back to 32-bit code with.
-    let area = area_of(thread)? + CPU_CONTEXT;
-    let mut regs = [0u8; x86::SIZE];
-    mem::read(area, &mut regs)?;
-    apply(&mut regs, &new);
-    mem::write(area, &regs)?;
-    if has(flags, x86::EXTENDED_REGISTERS) {
-        set32(&mut ctx, x64::FLAGS, x64::FLOATING_POINT);
-        ctx[x64::FLT_SAVE..x64::FLT_SAVE + 512]
-            .copy_from_slice(&new[x86::EXTENDED..x86::EXTENDED + 512]);
-        let status = syscall(NT_SET_CONTEXT_THREAD, &[thread, ctx.as_ptr() as u64]);
-        if is_error(status) {
-            return Ok(status);
-        }
-    }
-    Ok(STATUS_SUCCESS)
+    set_own(&new, cpu)
 }
 
 /// NtContinue(*Context (x86), TestAlert): the caller goes on with the

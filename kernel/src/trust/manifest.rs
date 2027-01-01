@@ -16,7 +16,7 @@
 //! | 32 | 8 | key id: the first 8 bytes of SHA-256 of the signing key's public half, as a u64 |
 //! | 40 | 4 | entry count |
 //! | 44 | 4 | the entries' length in bytes |
-//! | 48 | 8 | flags (0; a reader refuses bits it does not know) |
+//! | 48 | 8 | flags (0 for a release's manifest, `OTHERS` for its list of other files; a reader refuses bits it does not know) |
 //! | 56 | | entries: size (u64), SHA-256 (32), the page list's SHA-256 (32; not in version 1), path length (u16), path (UTF-8), zeros to a multiple of 8 |
 //! | end - 64 | 64 | Ed25519 signature over every byte before it |
 //!
@@ -26,6 +26,14 @@
 //! the manifest but in `PAGES_PATH`, one after another in the entries'
 //! order (each `page_list_len` bytes); each list's own SHA-256 is in its
 //! entry, so the signature covers them.
+//!
+//! A release's **other files** (`OTHERS_PATH`, flag `OTHERS`): what its
+//! tree holds outside the manifest's `/boot` (Limine, its configs, the
+//! loader enrolled with them), listed the same way and signed after the
+//! configs are sealed (the configs name the manifest by its hash, so the
+//! manifest cannot list them). An update checks every file it writes to
+//! the boot volume against one of the two (`fs::release`). A list of one
+//! kind is refused as the other (`verify`, `verify_others`).
 
 use super::sha256;
 
@@ -44,6 +52,13 @@ const ENTRY_FIXED_V1: usize = 8 + 32 + 2;
 pub const PAGE: u64 = 4096;
 /// The file holding the page lists, on the boot volume.
 pub const PAGES_PATH: &str = "/boot/gala.pages";
+/// The release's manifest, in its tree.
+pub const MANIFEST_PATH: &str = "/boot/gala.manifest";
+/// The list of the release's other files, in its tree (outside `/boot`'s
+/// files, which the manifest lists).
+pub const OTHERS_PATH: &str = "/boot/limine/disk/gala.others";
+/// The flag of a list of a release's other files.
+pub const OTHERS: u64 = 1;
 
 /// The bytes of the page list of a file of `size` bytes.
 pub fn page_list_len(size: u64) -> u64 {
@@ -90,7 +105,9 @@ impl core::fmt::Display for ManifestError {
                 write!(f, "format version {v} (this kernel reads {MIN_VERSION} to {VERSION})")
             }
             ManifestError::Layout => f.write_str("damaged (lengths or entries)"),
-            ManifestError::Flags(x) => write!(f, "unknown flags {x:#x}"),
+            ManifestError::Flags(x) => {
+                write!(f, "flags {x:#x}, not those of this kind of list (or unknown)")
+            }
             ManifestError::Key { found, trusted } => {
                 write!(f, "signed by key {found:016x}, this kernel trusts {trusted:016x}")
             }
@@ -174,6 +191,20 @@ fn entry_at(b: &[u8], version: u32) -> Option<(Entry<'_>, usize)> {
 /// Checks `bytes` as a manifest signed by `key` (the Ed25519 public key
 /// this kernel trusts).
 pub fn verify<'a>(bytes: &'a [u8], key: &[u8; 32]) -> Result<Manifest<'a>, ManifestError> {
+    verify_flagged(bytes, key, 0)
+}
+
+/// Checks `bytes` as a list of a release's other files (`OTHERS`)
+/// signed by `key`.
+pub fn verify_others<'a>(bytes: &'a [u8], key: &[u8; 32]) -> Result<Manifest<'a>, ManifestError> {
+    verify_flagged(bytes, key, OTHERS)
+}
+
+fn verify_flagged<'a>(
+    bytes: &'a [u8],
+    key: &[u8; 32],
+    want: u64,
+) -> Result<Manifest<'a>, ManifestError> {
     if bytes.len() < HEADER_LEN + SIGNATURE_LEN {
         return Err(ManifestError::Short);
     }
@@ -205,7 +236,7 @@ pub fn verify<'a>(bytes: &'a [u8], key: &[u8; 32]) -> Result<Manifest<'a>, Manif
     // Signed: the rest is what the release key holder wrote, checked all
     // the same (a signing tool's bug must not become a kernel fault).
     let flags = u64_at(bytes, 48);
-    if flags != 0 {
+    if flags != want {
         return Err(ManifestError::Flags(flags));
     }
     let release = u64_at(bytes, 16);
@@ -305,6 +336,18 @@ pub fn encode(
     entries: &[Entry<'_>],
     sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_LEN],
 ) -> Option<()> {
+    encode_flagged(out, header, 0, entries, sign)
+}
+
+/// `encode` with `flags` in the header (`OTHERS` for a list of other
+/// files).
+pub fn encode_flagged(
+    out: &mut [u8],
+    header: &Header,
+    flags: u64,
+    entries: &[Entry<'_>],
+    sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_LEN],
+) -> Option<()> {
     if out.len() != encoded_len(entries) {
         return None;
     }
@@ -318,6 +361,7 @@ pub fn encode(
     out[40..44].copy_from_slice(&u32::try_from(entries.len()).ok()?.to_le_bytes());
     let entries_len = out.len() - HEADER_LEN - SIGNATURE_LEN;
     out[44..48].copy_from_slice(&u32::try_from(entries_len).ok()?.to_le_bytes());
+    out[48..56].copy_from_slice(&flags.to_le_bytes());
     let mut at = HEADER_LEN;
     for e in entries {
         let len = u16::try_from(e.path.len()).ok()?;
@@ -461,6 +505,31 @@ mod tests {
         long.extend_from_slice(&good[HEADER_LEN..]);
         let m = resign(long);
         assert_eq!(verify(&m, &pair.pk).unwrap().len(), 3);
+        // Bits no kind of list has.
+        let mut f = good.clone();
+        f[48] = 6;
+        assert_eq!(verify_others(&resign(f), &pair.pk).unwrap_err(), ManifestError::Flags(6));
+    }
+
+    #[test]
+    fn a_list_of_other_files_is_not_a_manifest_and_the_other_way_round() {
+        let pair = keys(5);
+        let e = [Entry {
+            path: "/EFI/BOOT/BOOTX64.EFI",
+            size: 3,
+            sha256: sha256::digest(b"efi"),
+            pages_sha256: Some([7; 32]),
+        }];
+        let header = Header { release: 4, floor: 4, key_id: key_id(&pair.pk) };
+        let mut others = std::vec![0u8; encoded_len(&e)];
+        encode_flagged(&mut others, &header, OTHERS, &e, |m| *pair.sk.sign(m, None)).unwrap();
+        let m = verify_others(&others, &pair.pk).unwrap();
+        assert_eq!((m.release, m.len()), (4, 1));
+        assert_eq!(m.entries().next().unwrap().path, "/EFI/BOOT/BOOTX64.EFI");
+        // Signed, but the wrong kind for each reader.
+        assert_eq!(verify(&others, &pair.pk).unwrap_err(), ManifestError::Flags(OTHERS));
+        let manifest = manifest(&pair, 4, 4);
+        assert_eq!(verify_others(&manifest, &pair.pk).unwrap_err(), ManifestError::Flags(0));
     }
 
     #[test]

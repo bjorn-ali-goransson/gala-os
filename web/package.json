@@ -5,8 +5,9 @@
   "description": "The gala-os.com website: a static React page, prerendered at build time.",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node fetch-page.mjs && node prerender.mjs",
+    "build": "vite build && node build-connect.mjs && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node fetch-page.mjs && node prerender.mjs",
     "check-try": "node check-try.mjs",
+    "check-micro": "node check-micro.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },

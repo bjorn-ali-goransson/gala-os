@@ -342,7 +342,8 @@ fn run() -> Result<(), u32> {
     c.eq(read_u32(first + 0x18), image as u32)?;
     let second = read_u32(first) as usize;
     c.ok(ends_with(second + 0x2c, b"ntdll.dll"), 0)?;
-    c.ok(ends_with(second + 0x24, b"\\syswow64\\ntdll.dll"), 0)?;
+    // By the name a 32-bit program knows it by (dllpath_test).
+    c.ok(ends_with(second + 0x24, b"\\system32\\ntdll.dll"), 0)?;
     let mut entry = second;
     let mut seen = false;
     for _ in 0..64 {

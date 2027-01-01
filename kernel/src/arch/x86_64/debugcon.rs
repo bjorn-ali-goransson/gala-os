@@ -12,8 +12,9 @@
 //! is now its lines and not its bytes. Under KVM string I/O still exits
 //! once a byte, so a machine with a virtio console takes the lines by DMA
 //! instead (`crate::virtio_console`), and the port carries them only
-//! until that device starts or after it is given up on. OBSERVABILITY
-//! "What the stream costs".
+//! until that device starts or after it is given up on. galavm takes a
+//! line by its address: one 32-bit write to the port, `by_address`.
+//! OBSERVABILITY "What the stream costs".
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,11 +26,27 @@ use crate::sync::IrqMutex;
 /// more exit each and loses nothing.
 const LINE: usize = 1024;
 
+/// What a 32-bit read of the port gives where a line may be written by its
+/// address (galavm): "gala".
+const BY_ADDRESS: u32 = u32::from_le_bytes(*b"gala");
+
+/// The 32-bit write that says where a line is: the low half of its address,
+/// the upper being all ones (the kernel's image is in the top 2 GiB), with
+/// its length less one in the 10 bits that are 0 in it. None: not a line
+/// held in `Line`, whose place has them so.
+fn by_address(at: usize, len: usize) -> Option<u32> {
+    let fits = at as u64 >= 0xffff_ffff_8000_0000 && at.is_multiple_of(LINE);
+    (fits && (1..=LINE).contains(&len)).then(|| at as u32 | (len - 1) as u32)
+}
+
 /// The port, locked so that lines from different CPUs do not interleave.
 pub static DEBUGCON: IrqMutex<DebugCon> = IrqMutex::new(DebugCon {
     // SAFETY: port 0xe9 is QEMU's debug console (or nothing); writing it
     // cannot affect memory, and this static is its only user.
     port: unsafe { Port::new(0xe9) },
+    // SAFETY: the same port, as wide as galavm takes addresses at.
+    wide: unsafe { Port::new(0xe9) },
+    takes_addresses: false,
     line: Line::new(),
 });
 
@@ -48,25 +65,32 @@ pub fn writes() -> u64 {
 /// device ends the run at once.
 pub fn flush() {
     {
-        let DebugCon { port, line } = &mut *DEBUGCON.lock();
-        line.flush(&mut |bytes| out(port, bytes));
+        let DebugCon { port, wide, takes_addresses, line } = &mut *DEBUGCON.lock();
+        line.flush(&mut |bytes| out(port, wide, *takes_addresses, bytes));
     }
     crate::virtio_console::drain();
 }
 
 /// Writes a line (or a piece of one): to the virtio console when the
 /// machine has one, else to the port.
-fn out(port: &mut Port<u8>, bytes: &[u8]) {
+fn out(port: &mut Port<u8>, wide: &mut Port<u32>, takes_addresses: bool, bytes: &[u8]) {
     if !crate::virtio_console::write(bytes) {
-        port.write_all(bytes);
+        match by_address(bytes.as_ptr() as usize, bytes.len()) {
+            Some(line) if takes_addresses => wide.write(line),
+            _ => port.write_all(bytes),
+        }
         WRITES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
+/// Where they are held: `by_address` wants the low bits of the place.
+#[repr(align(1024))]
+struct Held([u8; LINE]);
+
 /// The bytes of a line, held until the line ends. Knows nothing of the
 /// port, so the host tests can count the writes it asks for.
 pub struct Line {
-    held: [u8; LINE],
+    held: Held,
     len: usize,
 }
 
@@ -78,7 +102,7 @@ impl Default for Line {
 
 impl Line {
     pub const fn new() -> Self {
-        Self { held: [0; LINE], len: 0 }
+        Self { held: Held([0; LINE]), len: 0 }
     }
 
     /// Takes `s`, calling `out` once for each line it completes (the
@@ -88,16 +112,16 @@ impl Line {
     pub fn write(&mut self, s: &str, out: &mut impl FnMut(&[u8])) {
         let mut rest = s.as_bytes();
         while !rest.is_empty() {
-            let room = self.held.len() - self.len;
+            let room = LINE - self.len;
             let take = match rest.iter().position(|&b| b == b'\n') {
                 Some(end) if end < room => end + 1,
                 _ => room.min(rest.len()),
             };
             let (head, tail) = rest.split_at(take);
-            self.held[self.len..self.len + take].copy_from_slice(head);
+            self.held.0[self.len..self.len + take].copy_from_slice(head);
             self.len += take;
-            if self.len == self.held.len() || head.last() == Some(&b'\n') {
-                out(&self.held[..self.len]);
+            if self.len == LINE || head.last() == Some(&b'\n') {
+                out(&self.held.0[..self.len]);
                 self.len = 0;
             }
             rest = tail;
@@ -107,7 +131,7 @@ impl Line {
     /// Writes an unfinished line, if any.
     pub fn flush(&mut self, out: &mut impl FnMut(&[u8])) {
         if self.len > 0 {
-            out(&self.held[..self.len]);
+            out(&self.held.0[..self.len]);
             self.len = 0;
         }
     }
@@ -115,19 +139,25 @@ impl Line {
 
 pub struct DebugCon {
     port: Port<u8>,
+    wide: Port<u32>,
+    /// The machine takes a line by its address.
+    takes_addresses: bool,
     line: Line,
 }
 
 impl core::fmt::Write for DebugCon {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let Self { port, line } = self;
-        line.write(s, &mut |bytes| out(port, bytes));
+        let Self { port, wide, takes_addresses, line } = self;
+        line.write(s, &mut |bytes| out(port, wide, *takes_addresses, bytes));
         Ok(())
     }
 }
 
-/// The port needs no configuring (aarch64's file does: `events_file=`).
-pub fn configure(_cmdline: &crate::cmdline::Cmdline<'_>) {}
+/// Asks the port how it takes a line.
+pub fn configure(_cmdline: &crate::cmdline::Cmdline<'_>) {
+    let mut debugcon = DEBUGCON.lock();
+    debugcon.takes_addresses = debugcon.wide.read() == BY_ADDRESS;
+}
 
 #[cfg(test)]
 mod tests {
@@ -144,6 +174,16 @@ mod tests {
         }
         line.flush(&mut |bytes| out.push(String::from_utf8_lossy(bytes).into_owned()));
         out
+    }
+
+    #[test]
+    fn a_line_goes_by_its_address() {
+        let at = 0xffff_ffff_8123_4400;
+        assert_eq!(by_address(at, 1), Some(0x8123_4400));
+        assert_eq!(by_address(at, LINE), Some(0x8123_47ff));
+        for (at, len) in [(at, 0), (at, LINE + 1), (at + 1, 5), (0x8123_4400, 5)] {
+            assert_eq!(by_address(at, len), None);
+        }
     }
 
     #[test]

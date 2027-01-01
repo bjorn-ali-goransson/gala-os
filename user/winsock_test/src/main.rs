@@ -10,7 +10,9 @@
 //! non-blocking connect's in select's except set and SO_ERROR), WSAENOTSOCK
 //! for a closed socket, WSADuplicateSocketW and WSASocketW from its
 //! protocol information (a second socket for the connection; also
-//! WSADuplicateSocketA with WSASocketA), WSAConnect
+//! WSADuplicateSocketA with WSASocketA), which sockets child processes
+//! inherit (WSA_FLAG_NO_HANDLE_INHERIT, accepted and duplicated ones),
+//! WSAConnect
 //! and WSAAccept, and non-blocking sockets (WSAEWOULDBLOCK from
 //! accept and recv; an accepted socket inherits the listener's mode),
 //! many listeners at once (twelve at SOMAXCONN, each accepting a
@@ -50,6 +52,8 @@ unsafe extern "system" {
     fn GetOverlappedResult(h: Handle, ov: *mut Overlapped, done: *mut u32, wait: Bool) -> Bool;
     fn CloseHandle(h: Handle) -> Bool;
     fn GetLastError() -> u32;
+    fn GetHandleInformation(h: Socket, flags: *mut u32) -> Bool;
+    fn SetHandleInformation(h: Socket, mask: u32, flags: u32) -> Bool;
 }
 
 // The protocol database, imported by ordinal as programs do (Python's
@@ -278,6 +282,9 @@ const SOCKET_ERROR: i32 = -1;
 const MSG_PEEK: i32 = 2;
 const WSAENOTSOCK: i32 = 10038;
 const WSAEWOULDBLOCK: i32 = 10035;
+/// WSA_FLAG_OVERLAPPED, WSA_FLAG_NO_HANDLE_INHERIT.
+const OVERLAPPED: u32 = 1;
+const NO_HANDLE_INHERIT: u32 = 0x80;
 const FIONBIO: i32 = 0x8004_667eu32 as i32;
 const WSAECONNREFUSED: i32 = 10061;
 const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
@@ -345,6 +352,14 @@ impl Checks {
 
 fn pattern(i: usize) -> u8 {
     (i * 13 + i / 256) as u8
+}
+
+/// Whether child processes inherit the socket (HANDLE_FLAG_INHERIT); 99
+/// where there is no such handle.
+fn inherited(s: Socket) -> u64 {
+    let mut flags = 0u32;
+    // SAFETY: our output.
+    if unsafe { GetHandleInformation(s, &mut flags) } == 0 { 99 } else { u64::from(flags & 1) }
 }
 
 /// Receives until `buf` is full or the peer closes; returns the count.
@@ -502,6 +517,7 @@ fn loopback(c: &mut Checks) -> Result<(), u32> {
         c.eq(field(92) as u64, IPPROTO_TCP as u64)?;
         let dup = WSASocketW(-1, -1, -1, info.as_ptr(), 0, 0);
         c.ok(dup != INVALID_SOCKET && dup != server, WSAGetLastError() as u64)?;
+        c.eq(inherited(dup), 1)?;
         c.eq(send(dup, b"dup".as_ptr(), 3, 0) as u64, 3)?;
         c.eq(recv(client, buf.as_mut_ptr(), 64, 0) as u64, 3)?;
         c.ok(&buf[..3] == b"dup", buf[0].into())?;
@@ -556,6 +572,39 @@ fn loopback(c: &mut Checks) -> Result<(), u32> {
         c.eq(closesocket(second) as u64, 0)?;
         c.eq(closesocket(client) as u64, 0)?;
         c.eq(closesocket(listener) as u64, 0)?;
+
+        // Child processes inherit a socket unless it was made with
+        // WSA_FLAG_NO_HANDLE_INHERIT; one accepted is as its listener was
+        // made, whatever the listener's handle is by then; one duplicated
+        // is inherited, whatever was asked (Win32-OpenSSH gives its
+        // session's process the connection so).
+        for flags in [OVERLAPPED, OVERLAPPED | NO_HANDLE_INHERIT] {
+            let made = u64::from(flags & NO_HANDLE_INHERIT == 0);
+            let door = WSASocketW(AF_INET, SOCK_STREAM, 0, null(), 0, flags);
+            c.eq(inherited(door), made)?;
+            c.eq(bind(door, &any_port, ADDR_LEN) as u64, 0)?;
+            c.eq(listen(door, 5) as u64, 0)?;
+            let mut at = SockaddrIn::new([0; 4], 0);
+            len = ADDR_LEN;
+            c.eq(getsockname(door, &mut at, &mut len) as u64, 0)?;
+            for changed in [false, true] {
+                if changed {
+                    c.eq(SetHandleInformation(door, 1, 1 - made as u32) as u64, 1)?;
+                }
+                let caller = socket(AF_INET, SOCK_STREAM, 0);
+                c.eq(inherited(caller), 1)?;
+                c.eq(connect(caller, &at, ADDR_LEN) as u64, 0)?;
+                let taken = accept(door, null_mut(), null_mut());
+                c.eq(inherited(taken), made)?;
+                c.eq(closesocket(taken) as u64, 0)?;
+                c.eq(closesocket(caller) as u64, 0)?;
+            }
+            c.eq(WSADuplicateSocketW(door, GetCurrentProcessId(), info.as_mut_ptr()) as u64, 0)?;
+            let copy = WSASocketW(-1, -1, -1, info.as_ptr(), 0, flags);
+            c.eq(inherited(copy), 1)?;
+            c.eq(closesocket(copy) as u64, 0)?;
+            c.eq(closesocket(door) as u64, 0)?;
+        }
 
         // Non-blocking mode: accept and recv do not wait, and a socket
         // accepted from a non-blocking listener is non-blocking too.

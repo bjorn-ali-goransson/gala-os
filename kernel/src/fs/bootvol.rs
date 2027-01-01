@@ -19,6 +19,8 @@ use crate::boot::efi::GuidText;
 use crate::boot::{BootInfo, BootVolume};
 use crate::disk::{self, DiskError};
 use crate::fs::fat32::{self, Entry, Fat32, Run};
+use crate::fs::fatwrite::{self, Stamp, Writer};
+use crate::fs::release::{self, Refusal, Step};
 use crate::mm::heap::TryVec;
 use crate::nt::{gpt, status::NtStatus};
 use crate::sync::IrqMutex;
@@ -71,6 +73,16 @@ pub fn find(info: &BootInfo) {
     };
     let Some(at) = locate(&disk_id, &part_id, index) else { return };
     *FOUND.lock() = Some(at);
+    // The release directory the boot's files are in (`/gala/<n>`; "" on
+    // a CD-made tree or a disk installed before release directories),
+    // from the manifest module's path (a handover carries it).
+    let prefix = info
+        .modules
+        .iter()
+        .find(|m| m.cmdline == trust::MODULE_STRING)
+        .and_then(|m| m.path.strip_suffix(manifest::MANIFEST_PATH))
+        .unwrap_or("");
+    *PREFIX.lock() = prefix;
     let mut fs = match Fat32::mount(reader(at), at.sectors) {
         Ok(fs) => fs,
         Err(e) => {
@@ -96,7 +108,8 @@ pub fn find(info: &BootInfo) {
     let mut read_back: Option<(&str, u64, [u8; 32], Entry)> = None;
     for e in m.entries() {
         listed += 1;
-        match fs.open(e.path) {
+        let Some(path) = at_prefix(e.path) else { continue };
+        match fs.open(path.as_str()) {
             Ok(f) if !f.dir && u64::from(f.size) == e.size => {
                 there += 1;
                 if e.size <= READ_BACK_MAX && read_back.is_none_or(|(_, size, ..)| e.size > size) {
@@ -125,21 +138,59 @@ pub fn find(info: &BootInfo) {
         && matches!(lists, Lists::Checked { .. })
         && back.as_ref().is_none_or(|(.., r)| matches!(r, ReadBack::Matches { .. }));
     let checked = Checked(back);
+    let dir = Dir(prefix);
     if ok {
         info!(
             "boot volume: partition {} of disk {} (LBA {}, {} sectors, FAT32 with {} sectors a \
-             cluster): {there} of the manifest's {listed} files there at their sizes, \
+             cluster){dir}: {there} of the manifest's {listed} files there at their sizes, \
              {lists}{checked}",
             at.index, at.disk, at.first, at.sectors, g.per_cluster
         );
     } else {
         warn!(
             "boot volume: partition {} of disk {} (LBA {}, {} sectors, FAT32 with {} sectors a \
-             cluster): {there} of the manifest's {listed} files there at their sizes, \
+             cluster){dir}: {there} of the manifest's {listed} files there at their sizes, \
              {lists}{checked}",
             at.index, at.disk, at.first, at.sectors, g.per_cluster
         );
     }
+    // The releases on the volume, and a switch a power cut left half
+    // done finished (a boot without a handover: what runs is what the
+    // loader booted).
+    if info.handover.is_none() {
+        releases_at_boot(m.release);
+    } else {
+        log_releases("after the handover");
+    }
+}
+
+/// The boot files' directory, for the `boot volume:` line.
+struct Dir(&'static str);
+
+impl core::fmt::Display for Dir {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.is_empty() {
+            f.write_str(", its boot files in /boot (no release directory)")
+        } else {
+            write!(f, ", its boot files in {}", self.0)
+        }
+    }
+}
+
+/// The release directory the boot's files are read from ("" for none).
+static PREFIX: IrqMutex<&'static str> = IrqMutex::new("");
+
+/// `path` (a release tree's: `/boot/kernel`) where this boot reads it on
+/// the volume.
+fn at_prefix(path: &str) -> Option<release::Path> {
+    let mut p = release::Path::new();
+    (p.push(*PREFIX.lock()) && p.push(path)).then_some(p)
+}
+
+/// The release whose directory the boot's files are in (None: they are
+/// not in a release directory).
+pub fn served_release() -> Option<u64> {
+    PREFIX.lock().strip_prefix("/gala/")?.parse().ok()
 }
 
 /// The page lists (`manifest::PAGES_PATH`) once read and checked: the
@@ -210,7 +261,8 @@ where
     if m.page_lists().is_none() {
         return Lists::None;
     }
-    let file = match fs.open(manifest::PAGES_PATH) {
+    let Some(path) = at_prefix(manifest::PAGES_PATH) else { return Lists::None };
+    let file = match fs.open(path.as_str()) {
         Ok(f) if !f.dir => f,
         Ok(_) => return Lists::Unread(fat32::Error::IsADirectory),
         Err(e) => return Lists::Unread(e),
@@ -619,7 +671,8 @@ fn serve<R>(
 where
     R: FnMut(u64, &mut [u8]) -> Result<(), DiskError>,
 {
-    let f = fs.open(path).map_err(NotServed::Volume)?;
+    let at = at_prefix(path).ok_or(NotServed::NoMemory)?;
+    let f = fs.open(at.as_str()).map_err(NotServed::Volume)?;
     if f.dir {
         return Err(NotServed::Volume(fat32::Error::IsADirectory));
     }
@@ -645,4 +698,376 @@ where
     let index = u32::try_from(files.len()).map_err(|_| NotServed::NoMemory)?;
     files.try_push(VolFile { runs, size, list, path }).map_err(|_| NotServed::NoMemory)?;
     Ok((index, size))
+}
+
+// The releases on the volume (`fs::release`): written beside the one
+// that runs, the loader switched to one, the old removed.
+
+/// The volume as `fatwrite` writes it: its sectors on its disk, a barrier
+/// the disk's cache flushed.
+struct VolIo(Found);
+
+impl fatwrite::Io for VolIo {
+    type Error = DiskError;
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        reader(self.0)(sector, buf)
+    }
+    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), DiskError> {
+        let n = (data.len() / disk::SECTOR) as u64;
+        if sector.checked_add(n).is_none_or(|end| end > self.0.sectors) {
+            return Err(DiskError::OutOfRange);
+        }
+        disk::write(self.0.disk, self.0.first + sector, data)
+    }
+    fn barrier(&mut self) -> Result<(), DiskError> {
+        disk::flush(self.0.disk)
+    }
+}
+
+/// One writer of the volume at a time (an atomic flag, not a lock: the
+/// writes wait for the disk, which no IrqMutex may be held across).
+static WRITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Why the volume's releases cannot be changed.
+#[derive(Debug, Clone, Copy)]
+pub enum NotWritable {
+    /// No boot volume (a CD, the network, a handover's predecessor that
+    /// had none).
+    NoVolume,
+    /// The boot files are not in a release directory: a CD-made tree or
+    /// a disk installed before them takes the kernel alone.
+    NoReleaseDirectory,
+    /// Another update writes it now.
+    Busy,
+}
+
+impl core::fmt::Display for NotWritable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            NotWritable::NoVolume => "this boot has no boot volume (a CD, the network)",
+            NotWritable::NoReleaseDirectory => {
+                "the boot files are not in a release directory (/gala/<release>: a CD's tree, or \
+                 a disk installed before release directories), so only a kernel is taken"
+            }
+            NotWritable::Busy => "another update is writing the boot volume",
+        })
+    }
+}
+
+/// Why an install, a switch or a clean did not happen.
+#[derive(Debug)]
+pub enum Fail {
+    Not(NotWritable),
+    Refused(Refusal<DiskError>),
+}
+
+impl From<Refusal<DiskError>> for Fail {
+    fn from(r: Refusal<DiskError>) -> Fail {
+        Fail::Refused(r)
+    }
+}
+
+impl From<fatwrite::Error<DiskError>> for Fail {
+    fn from(e: fatwrite::Error<DiskError>) -> Fail {
+        Fail::Refused(Refusal::Volume(e))
+    }
+}
+
+impl core::fmt::Display for Fail {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Fail::Not(n) => write!(f, "{n}"),
+            Fail::Refused(r) => write!(f, "{r}"),
+        }
+    }
+}
+
+/// The writer held: the flag cleared when it goes.
+struct Held;
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        WRITING.store(false, Ordering::Release);
+    }
+}
+
+/// Runs `f` with the volume's writer (one at a time), where the boot
+/// files are in a release directory.
+fn with_volume<T>(f: impl FnOnce(&mut Writer, &mut VolIo) -> Result<T, Fail>) -> Result<T, Fail> {
+    let at = found().ok_or(Fail::Not(NotWritable::NoVolume))?;
+    if served_release().is_none() {
+        return Err(Fail::Not(NotWritable::NoReleaseDirectory));
+    }
+    if WRITING.swap(true, Ordering::Acquire) {
+        return Err(Fail::Not(NotWritable::Busy));
+    }
+    let _held = Held;
+    let mut io = VolIo(at);
+    let mut w = Writer::open(&mut io, at.sectors)?;
+    f(&mut w, &mut io)
+}
+
+/// The files' time stamps: now (1980 before the clock is known).
+fn stamp() -> Stamp {
+    let t = crate::nt::platform::system_time();
+    if t == 0 {
+        return Stamp::of(1980, 1, 1, 0, 0, 0);
+    }
+    let c = crate::calendar::Civil::from_filetime(t);
+    Stamp::of(c.year, c.month.into(), c.day.into(), c.hour.into(), c.minute.into(), c.second.into())
+}
+
+/// The release the loader boots (its first loader directory's config:
+/// `EFI/BOOT`'s on UEFI), 0 for none known; the newest release directory
+/// beyond it (staged on the disk), 0 for none. Kept from the last look
+/// (`survey`).
+static INSTALLED: AtomicU64 = AtomicU64::new(0);
+static ON_DISK: AtomicU64 = AtomicU64::new(0);
+
+/// Each loader directory with the release it boots, and the release
+/// directories (`survey`).
+type Surveyed = (Vec<(release::Loader, Option<u64>)>, Vec<u64>);
+
+/// What the volume holds: the release each loader directory boots, the
+/// release directories.
+fn survey(w: &Writer, io: &mut VolIo) -> Result<Surveyed, Fail> {
+    let mut boots: Vec<(release::Loader, Option<u64>)> = Vec::new();
+    for l in release::loaders(w, io)? {
+        let n = release::booted_by(w, io, &l)?;
+        boots.try_push((l, n)).map_err(|_| Fail::Refused(Refusal::NoMemory))?;
+    }
+    let dirs = release::releases(w, io)?;
+    let installed = boots.first().and_then(|(_, n)| *n).unwrap_or(0);
+    INSTALLED.store(installed, Ordering::Relaxed);
+    let staged = dirs.iter().copied().filter(|&d| d > installed).max().unwrap_or(0);
+    ON_DISK.store(staged, Ordering::Relaxed);
+    Ok((boots, dirs))
+}
+
+/// The release the loader boots (0: unknown, or not in a release
+/// directory).
+pub fn installed() -> u64 {
+    INSTALLED.load(Ordering::Relaxed)
+}
+
+/// The newest release directory beyond the installed one (0: none).
+pub fn staged_on_disk() -> u64 {
+    ON_DISK.load(Ordering::Relaxed)
+}
+
+/// The releases on the volume as one line's text.
+struct Layout<'a>(&'a [(release::Loader, Option<u64>)], &'a [u64]);
+
+impl core::fmt::Display for Layout<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the loader boots")?;
+        for (i, (l, n)) in self.0.iter().enumerate() {
+            let sep = if i == 0 { " " } else { ", " };
+            match n {
+                Some(n) => write!(f, "{sep}release {n} from {}", l.path())?,
+                None => write!(f, "{sep}no release directory from {}", l.path())?,
+            }
+        }
+        if self.0.is_empty() {
+            f.write_str(" nothing of gala's (no loader directory)")?;
+        }
+        f.write_str("; release directories:")?;
+        for n in self.1 {
+            write!(f, " /gala/{n}")?;
+        }
+        if self.1.is_empty() {
+            f.write_str(" none")?;
+        }
+        Ok(())
+    }
+}
+
+/// Logs what the volume holds (`releases:` line).
+pub fn log_releases(when: &str) {
+    let r = with_volume(|w, io| {
+        let (boots, dirs) = survey(w, io)?;
+        info!(
+            "releases: {when}: {}; release {} runs, this boot's files read from {}",
+            Layout(&boots, &dirs),
+            trust::running().map_or(0, |m| m.release),
+            *PREFIX.lock()
+        );
+        Ok(())
+    });
+    if let Err(Fail::Refused(e)) = r {
+        warn!("releases: {when}: the boot volume cannot be read: {e}");
+    }
+}
+
+/// At a boot from the volume (no handover): what it holds logged; a
+/// switch a power cut left half done finished (each loader directory not
+/// yet switched to release `booted`, the one the loader booted, whose new
+/// directory beside it boots `booted`); then what no boot needs removed
+/// (releases older than `booted` no loader boots, the loaders beside).
+fn releases_at_boot(booted: u64) {
+    if served_release() != Some(booted) {
+        if served_release().is_some() {
+            warn!(
+                "releases: the boot files are in {} and the manifest is release {booted}'s: \
+                 nothing on the volume is changed",
+                *PREFIX.lock()
+            );
+        }
+        return;
+    }
+    let r = with_volume(|w, io| {
+        let (boots, dirs) = survey(w, io)?;
+        info!("releases: at boot: {}; release {booted} booted", Layout(&boots, &dirs));
+        // Loader directories behind: their new one beside them boots the
+        // booted release (a switch cut short): switched now.
+        let mut behind: Vec<release::Loader> = Vec::new();
+        for (l, n) in &boots {
+            if *n == Some(booted) {
+                continue;
+            }
+            let parent = w.resolve(io, l.parent)?;
+            let beside = match parent {
+                Some(p) if p.dir => w.lookup(io, p.first, l.staging().as_str())?,
+                _ => None,
+            };
+            let Some(beside) = beside.filter(|b| b.dir) else {
+                warn!(
+                    "releases: {} boots release {}, not {booted}, and has no new loader beside \
+                     it: left as it is",
+                    l.path(),
+                    n.unwrap_or(0)
+                );
+                continue;
+            };
+            let conf = w.lookup(io, beside.first, release::CONFIG)?;
+            let names = match conf {
+                Some(c) if !c.dir => release::release_named(&w.read_file(io, c)?),
+                _ => None,
+            };
+            if names == Some(booted) {
+                behind.try_push(*l).map_err(|_| Fail::Refused(Refusal::NoMemory))?;
+            }
+        }
+        if !behind.is_empty() {
+            release::switch(w, io, &behind, &mut |_| {})?;
+            for l in &behind {
+                info!(
+                    "releases: {} switched to release {booted} (a switch a power cut left half \
+                     done)",
+                    l.path()
+                );
+            }
+        }
+        let (boots, _) = survey(w, io)?;
+        if boots.iter().any(|(_, n)| *n != Some(booted)) {
+            warn!(
+                "releases: not every loader directory boots release {booted}: nothing is removed"
+            );
+            return Ok(());
+        }
+        // Kept: the booted release and any newer (staged, waiting for a
+        // live handover).
+        let mut keep: Vec<u64> = Vec::new();
+        for d in &dirs {
+            if *d >= booted {
+                keep.try_push(*d).map_err(|_| Fail::Refused(Refusal::NoMemory))?;
+            }
+        }
+        let c = release::clean(w, io, &keep, &mut |_| {})?;
+        if c.loaders + c.releases > 0 {
+            info!(
+                "releases: removed {} older release directories and {} old loader directories; \
+                 release {booted} is installed",
+                c.releases, c.loaders
+            );
+        }
+        survey(w, io)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => {}
+        Err(Fail::Not(why)) => info!("releases: at boot: not tidied: {why}"),
+        Err(Fail::Refused(e)) => warn!("releases: at boot: {e}; nothing more is changed"),
+    }
+}
+
+/// Writes file `tree` (a release tree's path) of release `n` into its
+/// directory; checked by the caller.
+pub fn install(n: u64, tree: &str, data: &[u8]) -> Result<release::Written, Fail> {
+    with_volume(|w, io| {
+        let r = release::write_file(w, io, n, tree, data, stamp())?;
+        ON_DISK.store(ON_DISK.load(Ordering::Relaxed).max(n), Ordering::Relaxed);
+        Ok(r)
+    })
+}
+
+/// Removes release `n`'s directory (an install refused). Never the
+/// release the boot's files are read from.
+pub fn remove_release(n: u64) -> Result<bool, Fail> {
+    if served_release() == Some(n) {
+        return Ok(false);
+    }
+    with_volume(|w, io| {
+        let Some(root) = w.resolve(io, release::RELEASES)?.filter(|r| r.dir) else {
+            return Ok(false);
+        };
+        let mut name = release::Path::new();
+        name.number(n);
+        let gone = w.remove(io, root.first, name.as_str())?;
+        survey(w, io)?;
+        Ok(gone)
+    })
+}
+
+/// Reads release `m`'s files back from its directory and checks them
+/// against its lists (`release::check_release`).
+pub fn check(
+    m: &manifest::Manifest<'_>,
+    bytes: &[u8],
+    key: &[u8; 32],
+) -> Result<release::Checked, Fail> {
+    with_volume(|w, io| Ok(release::check_release(w, io, m, bytes, key)?))
+}
+
+/// Switches the loader to release `n` (its new loaders written beside the
+/// old ones, then each directory exchanged); `cut` at the steps. The
+/// loader directories switched.
+pub fn switch_to(n: u64, cut: &mut dyn FnMut(Step)) -> Result<usize, Fail> {
+    with_volume(|w, io| {
+        let loaders = release::loaders(w, io)?;
+        if loaders.is_empty() {
+            return Err(Fail::Refused(Refusal::NoLoader));
+        }
+        release::prepare(w, io, n, &loaders, stamp())?;
+        cut(Step::LoadersWritten);
+        release::switch(w, io, &loaders, cut)?;
+        survey(w, io)?;
+        Ok(loaders.len())
+    })
+}
+
+/// Removes every release directory but `keep`'s and the loaders a switch
+/// left beside; `cut` at the step.
+pub fn clean(keep: &[u64], cut: &mut dyn FnMut(Step)) -> Result<release::Cleaned, Fail> {
+    with_volume(|w, io| {
+        let c = release::clean(w, io, keep, cut)?;
+        survey(w, io)?;
+        Ok(c)
+    })
+}
+
+/// `failpoint=power_cut:nth:<step>` (the update's steps, `Step`): the
+/// machine stops here as if its power went, nothing pending written (C:'s
+/// write-back neither).
+pub fn power_cut(step: Step) {
+    if !crate::failpoint::hit_at(crate::failpoint::Point::PowerCut, step.number()) {
+        return;
+    }
+    warn!(
+        "power cut: step {} ({}): the machine stops here as if its power went, nothing pending \
+         written",
+        step.number(),
+        step.text()
+    );
+    crate::arch::qemu::exit(crate::arch::qemu::QemuExitCode::Failure)
 }

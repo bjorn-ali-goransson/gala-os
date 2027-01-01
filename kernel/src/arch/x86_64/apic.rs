@@ -34,6 +34,7 @@ const LVT_TIMER_PERIODIC: u32 = 1 << 17;
 /// with a state dump (kernel/src/statedump.rs). Masked at reset.
 const LVT_DELIVERY_NMI: u32 = 0b100 << 8;
 const DIVIDE_BY_16: u32 = 0b0011;
+const TIMER_DIVISOR: u64 = 16;
 
 pub const TIMER_VECTOR: u8 = 0x30;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
@@ -111,6 +112,9 @@ pub struct CalibrationInputs {
     /// as they are (one clock across kernels; measuring again would only
     /// slow the handover).
     pub carried: Option<(u64, u64)>,
+    /// The RTC contradicted the first calibration: measure, whatever
+    /// CPUID states.
+    pub again: bool,
 }
 
 /// Enables the boot CPU's local APIC.
@@ -180,16 +184,22 @@ pub struct CalibrationReport {
     pub samples: usize,
     /// The TSC rate the measurement gave.
     pub measured_tsc_hz: u64,
-    /// The rate CPUID states, with the leaf.
-    pub cpuid: Option<(u64, &'static str)>,
+    /// The rates CPUID states, with the leaf.
+    pub cpuid: Option<refclock::Stated>,
     /// Whether the CPUID rate was used (it agreed with the measurement).
     pub cpuid_used: bool,
+    /// Whether one short sample was enough: it agreed with both rates that
+    /// CPUID states, and they are used.
+    pub confirmed: bool,
     /// `calstall`: stalls injected.
     pub stalls: u32,
 }
 
 /// How long one sample's window is, in reference time.
 const SAMPLE_WINDOW_MS: u64 = 10;
+/// The same of the sample that only confirms the rates CPUID states: 400
+/// times what reading the clocks takes where that leaves the machine.
+const CONFIRM_WINDOW_MS: u64 = 2;
 /// A `calstall` stall: as long as the vCPU pauses seen under load.
 const STALL_MS: u64 = 8;
 
@@ -221,10 +231,43 @@ fn spin_reference(r: &mut RefClock, ticks: u64) {
     }
 }
 
-/// Measures the LAPIC timer (one-shot, masked, from its maximum count)
-/// and the TSC against `r` (clockcal.rs: brackets, median, outliers).
-/// `stall`: pause inside the first sample's opening bracket, between
-/// the second's brackets and inside the third's closing bracket.
+/// The LAPIC timer (one-shot, masked, from its maximum count) and the TSC
+/// over `window` ticks of the reference. `stalls`: pauses inside the
+/// opening bracket, between the brackets and inside the closing one.
+fn sample(r: &mut RefClock, window: u64, stalls: [u64; 3]) -> Sample {
+    write(REG_TIMER_INITIAL, u32::MAX);
+    let start = bracket(r, stalls[0]);
+    if stalls[1] > 0 {
+        spin_reference(r, stalls[1]);
+    }
+    while r.read().wrapping_sub(start.reference) < window {
+        core::hint::spin_loop();
+    }
+    let end = bracket(r, stalls[2]);
+    Sample {
+        tsc: end.tsc.wrapping_sub(start.tsc),
+        timer: u64::from(start.timer.wrapping_sub(end.timer)),
+        reference: end.reference.wrapping_sub(start.reference),
+        bracket: start.width.max(end.width),
+    }
+}
+
+/// The rates CPUID states, if one short sample agrees with both: what a
+/// hypervisor knows of its clocks need not be measured for 50 ms.
+fn confirm(r: &mut RefClock, stated: Option<refclock::Stated>) -> Option<(u64, u64, Sample)> {
+    let stated = stated?;
+    let timer_hz = stated.timer_hz? / TIMER_DIVISOR;
+    write(REG_LVT_TIMER, LVT_MASKED);
+    write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
+    let s = sample(r, (r.hz() * CONFIRM_WINDOW_MS / 1000).max(1), [0; 3]);
+    write(REG_TIMER_INITIAL, 0);
+    clockcal::confirms(&s, r.hz(), stated.tsc_hz, timer_hz).then_some((stated.tsc_hz, timer_hz, s))
+}
+
+/// Measures the LAPIC timer and the TSC against `r` (clockcal.rs:
+/// brackets, median, outliers). `stall`: pause inside the first sample's
+/// opening bracket, between the second's brackets and inside the third's
+/// closing bracket.
 fn measure(r: &mut RefClock, stall: bool) -> (Option<clockcal::Estimate>, Sample, usize, u32) {
     let window = (r.hz() * SAMPLE_WINDOW_MS / 1000).max(1);
     let stall_ticks = r.hz() * STALL_MS / 1000;
@@ -235,23 +278,9 @@ fn measure(r: &mut RefClock, stall: bool) -> (Option<clockcal::Estimate>, Sample
     write(REG_LVT_TIMER, LVT_MASKED);
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
     while n < clockcal::MAX_SAMPLES && tight < clockcal::WANT_SAMPLES {
-        let at = |i: usize| if stall && n == i { stall_ticks } else { 0 };
-        stalls += [0, 1, 2].iter().filter(|&&i| at(i) > 0).count() as u32;
-        write(REG_TIMER_INITIAL, u32::MAX);
-        let start = bracket(r, at(0));
-        if at(1) > 0 {
-            spin_reference(r, at(1));
-        }
-        while r.read().wrapping_sub(start.reference) < window {
-            core::hint::spin_loop();
-        }
-        let end = bracket(r, at(2));
-        let s = Sample {
-            tsc: end.tsc.wrapping_sub(start.tsc),
-            timer: u64::from(start.timer.wrapping_sub(end.timer)),
-            reference: end.reference.wrapping_sub(start.reference),
-            bracket: start.width.max(end.width),
-        };
+        let at = [0, 1, 2].map(|i| if stall && n == i { stall_ticks } else { 0 });
+        stalls += at.iter().filter(|&&ticks| ticks > 0).count() as u32;
+        let s = sample(r, window, at);
         samples[n] = s;
         n += 1;
         if clockcal::tight(&s) {
@@ -270,10 +299,30 @@ fn measure(r: &mut RefClock, stall: bool) -> (Option<clockcal::Estimate>, Sample
     (clockcal::estimate(taken, r.hz()), best, n, stalls)
 }
 
-/// Measures the LAPIC timer's and the TSC's rates against the best
-/// wall-clock reference (ARCHITECTURE "Interrupts and time").
+/// The LAPIC timer's and the TSC's rates, measured against the best
+/// wall-clock reference (ARCHITECTURE "Interrupts and time"), or confirmed
+/// by it if CPUID states both.
 fn calibrate(inputs: CalibrationInputs) -> Result<(u64, u64, CalibrationReport), ApicError> {
     let mut r = RefClock::best(inputs.hpet, inputs.pm_timer);
+    let cpuid = refclock::stated();
+    if !inputs.stall
+        && !inputs.again
+        && let Some((tsc_hz, timer_hz, s)) = confirm(&mut r, cpuid)
+    {
+        let measured = u128::from(s.tsc) * u128::from(r.hz()) / u128::from(s.reference.max(1));
+        let report = CalibrationReport {
+            reference: r.kind(),
+            reference_hz: r.hz(),
+            estimate: None,
+            samples: 1,
+            measured_tsc_hz: measured as u64,
+            cpuid,
+            cpuid_used: true,
+            confirmed: true,
+            stalls: 0,
+        };
+        return Ok((timer_hz, tsc_hz, report));
+    }
     let (mut estimate, mut best, mut samples, stalls) = measure(&mut r, inputs.stall);
     if estimate.is_none() {
         // Once more, without the test's stalls.
@@ -291,8 +340,7 @@ fn calibrate(inputs: CalibrationInputs) -> Result<(u64, u64, CalibrationReport),
     if timer_hz == 0 || measured_tsc == 0 {
         return Err(ApicError::CalibrationFailed);
     }
-    let cpuid = refclock::cpuid_tsc_hz();
-    let (tsc_hz, cpuid_used) = clockcal::choose(measured_tsc, cpuid.map(|c| c.0));
+    let (tsc_hz, cpuid_used) = clockcal::choose(measured_tsc, cpuid.map(|c| c.tsc_hz));
     let report = CalibrationReport {
         reference: r.kind(),
         reference_hz: r.hz(),
@@ -301,6 +349,7 @@ fn calibrate(inputs: CalibrationInputs) -> Result<(u64, u64, CalibrationReport),
         measured_tsc_hz: measured_tsc,
         cpuid,
         cpuid_used,
+        confirmed: false,
         stalls,
     };
     Ok((timer_hz, tsc_hz, report))
@@ -315,6 +364,7 @@ fn carried_report(tsc_hz: u64) -> CalibrationReport {
         measured_tsc_hz: tsc_hz,
         cpuid: None,
         cpuid_used: false,
+        confirmed: false,
         stalls: 0,
     }
 }
@@ -324,7 +374,7 @@ fn carried_report(tsc_hz: u64) -> CalibrationReport {
 /// interrupts off.
 pub fn recalibrate(old: &Calibration) -> Result<Calibration, ApicError> {
     stop_timer();
-    let inputs = CalibrationInputs { stall: false, carried: None, ..old.inputs };
+    let inputs = CalibrationInputs { stall: false, carried: None, again: true, ..old.inputs };
     let (timer_hz, tsc_hz, report) = calibrate(inputs)?;
     Ok(Calibration { timer_hz, tsc_hz, report, ..*old })
 }

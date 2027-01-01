@@ -9,6 +9,9 @@
 //!   every caller, so two names differing only in case can live in it. A
 //!   new directory inherits its parent's flag (as Windows' does); the Linux
 //!   personality sets it on every directory it makes (`create_posix`).
+//! - **Order**: a directory keeps its entries in `order` (NTFS' collation),
+//!   so finding a name is a binary search, and a listing goes on behind the
+//!   last name it gave (`entries_behind`) however large the directory is.
 //! - **Hard links**: a node's own `parent` and `name` are its first link
 //!   (what `path_of` gives, what NT reports); further links are entries of
 //!   `RamFs::links`. Removing the first link while others remain moves the
@@ -427,8 +430,8 @@ impl Data {
 }
 
 enum Kind {
-    /// The nodes whose first link is in this directory (more names in it
-    /// may be hard links: `RamFs::links`).
+    /// The nodes whose first link is in this directory, in the `order` of
+    /// their names (more names in it may be hard links: `RamFs::links`).
     Directory(Vec<NodeId>),
     File(Data),
     /// A symbolic link and its target, as given (bytes of a Linux path).
@@ -709,15 +712,29 @@ fn same_path(a: &[u16], b: &[u16]) -> bool {
     same_name(a, b)
 }
 
-/// Names compare in directory `dir`'s way: exactly in a case-sensitive one.
-fn name_matches(case_sensitive: bool, a: &[u16], b: &[u16]) -> bool {
-    if case_sensitive { a == b } else { same_name(a, b) }
-}
-
 /// The order entries are listed and resumed in: NTFS collation, then (for
 /// names only a case-sensitive directory can hold together) the units.
 pub fn order(a: &[u16], b: &[u16]) -> core::cmp::Ordering {
     collate(a, b).then_with(|| a.cmp(b))
+}
+
+/// Where the entry `entry` of a directory lies to `name`, which a search
+/// is for: names compare exactly in a case-sensitive one.
+fn compare(case_sensitive: bool, entry: &[u16], name: &[u16]) -> core::cmp::Ordering {
+    if case_sensitive { order(entry, name) } else { collate(entry, name) }
+}
+
+/// The first of `sorted` that `compare` finds equal.
+fn first<T>(sorted: &[T], compare: impl Fn(&T) -> core::cmp::Ordering) -> Option<usize> {
+    let at = sorted.partition_point(|t| compare(t).is_lt());
+    sorted.get(at).is_some_and(|t| compare(t).is_eq()).then_some(at)
+}
+
+/// What every name `wildcard_match` finds with `mask` begins with (in any
+/// case): the mask up to its first wildcard.
+pub fn fixed_prefix(mask: &[u16]) -> &[u16] {
+    let wild = mask.iter().position(|&c| has_wildcards(&[c]));
+    &mask[..wild.unwrap_or(mask.len())]
 }
 
 /// A fallible copy.
@@ -729,6 +746,8 @@ fn copy<T: Copy>(s: &[T]) -> Option<Vec<T>> {
 
 /// Directory order: upcased names compared unit by unit (NTFS collation).
 pub fn collate(a: &[u16], b: &[u16]) -> core::cmp::Ordering {
+    #[cfg(test)]
+    tests::COMPARED.set(tests::COMPARED.get() + 1);
     a.iter().map(|&c| fold(c)).cmp(b.iter().map(|&c| fold(c)))
 }
 
@@ -816,6 +835,11 @@ pub struct HeapUse {
 
 pub struct RamFs {
     nodes: Vec<Option<Node>>,
+    /// The empty places in `nodes`; it has room for all of them (`slot`).
+    free: Vec<NodeId>,
+    /// How many nodes have a short name: with none, no name is looked for
+    /// among them.
+    shorts: usize,
     /// The file whose change `FsError::ImageHeld` last refused
     /// (`take_held`).
     held: Option<NodeId>,
@@ -830,7 +854,8 @@ pub struct RamFs {
     /// Paths of boot nodes removed or renamed away: the boot recreates
     /// them, a snapshot deletes them again.
     tombstones: Vec<Vec<u16>>,
-    /// Hard links beyond nodes' first (see the module's doc).
+    /// Hard links beyond nodes' first (see the module's doc), by their
+    /// directory, then in `order`.
     links: Vec<Link>,
     /// Changes since the last `take_changes`, recorded while `journal` is
     /// on (directory change notification: nt::notify).
@@ -977,6 +1002,8 @@ impl RamFs {
         nodes.try_push(Some(root)).map_err(|_| FsError::NoMemory)?;
         Ok(Self {
             nodes,
+            free: Vec::new(),
+            shorts: 0,
             held: None,
             recording: false,
             replaying: false,
@@ -1076,45 +1103,129 @@ impl RamFs {
         self.node(dir).is_some_and(|n| n.case_sensitive)
     }
 
+    /// Node `id`'s first name.
+    fn name_of(&self, id: NodeId) -> &[u16] {
+        self.node(id).map_or(&[], |n| &n.name)
+    }
+
     /// Finds `name` in directory `dir` (a first name or a hard link).
     pub fn find(&self, dir: NodeId, name: &[u16]) -> Result<Option<NodeId>, FsError> {
         let children = self.children(dir)?;
         let exact = self.exact(dir);
-        let first = children
-            .iter()
-            .copied()
-            .find(|&c| self.node(c).is_some_and(|n| name_matches(exact, &n.name, name)));
+        let child = first(children, |&c| compare(exact, self.name_of(c), name));
         // Then the hard links, then the short names: one name space, as on
         // NTFS (`Node::short`).
-        Ok(first.or_else(|| self.link_at(dir, name).map(|i| self.links[i].node)).or_else(|| {
-            children.iter().copied().find(|&c| {
-                self.node(c)
-                    .and_then(Node::short_name)
-                    .is_some_and(|short| name_matches(exact, short, name))
-            })
-        }))
+        let link = || self.link_at(dir, name).map(|i| self.links[i].node);
+        let short = || {
+            let named = |&c: &NodeId| {
+                let short = self.node(c).and_then(Node::short_name);
+                short.is_some_and(|short| compare(exact, short, name).is_eq())
+            };
+            if self.shorts == 0 { None } else { children.iter().copied().find(named) }
+        };
+        Ok(child.map(|i| children[i]).or_else(link).or_else(short))
     }
 
     /// The index in `links` of hard link `name` in `dir`.
     fn link_at(&self, dir: NodeId, name: &[u16]) -> Option<usize> {
         let exact = self.exact(dir);
-        self.links.iter().position(|l| l.parent == dir && name_matches(exact, &l.name, name))
+        first(&self.links, |l| l.parent.cmp(&dir).then_with(|| compare(exact, &l.name, name)))
+    }
+
+    /// The index in `links` of a hard link of node `id`.
+    fn link_of(&self, id: NodeId) -> Option<usize> {
+        if self.node(id)?.extra_links == 0 {
+            return None;
+        }
+        self.links.iter().position(|l| l.node == id)
+    }
+
+    /// The hard links in directory `dir`.
+    fn links_in(&self, dir: NodeId) -> &[Link] {
+        let links = &self.links[self.links.partition_point(|l| l.parent < dir)..];
+        &links[..links.partition_point(|l| l.parent == dir)]
+    }
+
+    /// Puts `link` in its place in `links` (which cannot fail right after
+    /// one was taken out).
+    fn add_link(&mut self, link: Link) -> Result<(), FsError> {
+        let before =
+            |l: &Link| (l.parent.cmp(&link.parent)).then_with(|| order(&l.name, &link.name));
+        let at = self.links.partition_point(|l| before(l).is_lt());
+        self.links.try_insert(at, link).map_err(|_| FsError::NoMemory)
+    }
+
+    /// Room for one more child of directory `dir` (`enter`).
+    fn make_room(&mut self, dir: NodeId) -> Result<(), FsError> {
+        match &mut self.node_mut(dir)?.kind {
+            Kind::Directory(c) => c.try_reserve(1).map_err(|_| FsError::NoMemory),
+            Kind::File(_) | Kind::Symlink(_) | Kind::Socket => Err(FsError::NotADirectory),
+        }
+    }
+
+    /// Puts node `id` among the children of `dir`, where its name belongs;
+    /// there is room for it (`make_room`, or one just left).
+    fn enter(&mut self, dir: NodeId, id: NodeId) {
+        let Ok(children) = self.children(dir) else { return };
+        let name = self.name_of(id);
+        let at = children.partition_point(|&c| order(self.name_of(c), name).is_lt());
+        if let Ok(Node { kind: Kind::Directory(children), .. }) = self.node_mut(dir) {
+            let _ = children.try_insert(at, id);
+        }
+    }
+
+    /// Takes node `id` out of the children of `dir`.
+    fn leave(&mut self, dir: NodeId, id: NodeId) {
+        if let Ok(Node { kind: Kind::Directory(children), .. }) = self.node_mut(dir)
+            && let Some(at) = children.iter().position(|&c| c == id)
+        {
+            children.remove(at);
+        }
     }
 
     /// The entries of directory `dir` (first names and hard links) as
     /// (node, name), in `order`.
-    pub fn entries(&self, dir: NodeId) -> Result<Vec<(NodeId, &[u16])>, FsError> {
-        let mut out = Vec::new();
-        for &c in self.children(dir)? {
-            if let Some(n) = self.node(c) {
-                out.try_push((c, n.name.as_slice())).map_err(|_| FsError::NoMemory)?;
-            }
-        }
-        for l in self.links.iter().filter(|l| l.parent == dir) {
-            out.try_push((l.node, l.name.as_slice())).map_err(|_| FsError::NoMemory)?;
-        }
-        out.sort_unstable_by(|a, b| order(a.1, b.1));
-        Ok(out)
+    pub fn entries(&self, dir: NodeId) -> Result<impl Iterator<Item = (NodeId, &[u16])>, FsError> {
+        self.entries_behind(dir, None, &[])
+    }
+
+    /// Those of `entries` behind the name `after` that begin with `prefix`
+    /// (in any case): a binary search, then a step for each.
+    pub fn entries_behind<'a>(
+        &'a self,
+        dir: NodeId,
+        after: Option<&[u16]>,
+        prefix: &'a [u16],
+    ) -> Result<impl Iterator<Item = (NodeId, &'a [u16])> + use<'a>, FsError> {
+        let (children, links) = (self.children(dir)?, self.links_in(dir));
+        let before = |name: &[u16]| {
+            after.is_some_and(|a| order(name, a).is_le()) || collate(name, prefix).is_lt()
+        };
+        let child = children.partition_point(|&c| before(self.name_of(c)));
+        let link = links.partition_point(|l| before(&l.name));
+        let mut children = children[child..].iter().map(|&c| (c, self.name_of(c))).peekable();
+        let mut links = links[link..].iter().map(|l| (l.node, l.name.as_slice())).peekable();
+        let both = core::iter::from_fn(move || match (children.peek(), links.peek()) {
+            (Some(c), Some(l)) if order(l.1, c.1).is_lt() => links.next(),
+            (Some(_), _) => children.next(),
+            (None, _) => links.next(),
+        });
+        Ok(both.take_while(|(_, name)| {
+            name.get(..prefix.len()).is_some_and(|start| same_name(start, prefix))
+        }))
+    }
+
+    /// Whether `wildcard_match` finds entry `name` of node `id` with `mask`,
+    /// by that name or by the node's short one (as Windows' searches do).
+    pub fn entry_matches(&self, id: NodeId, name: &[u16], mask: &[u16]) -> bool {
+        let short = || self.node(id)?.short_name_of(name);
+        wildcard_match(mask, name)
+            || self.shorts != 0 && short().is_some_and(|short| wildcard_match(mask, short))
+    }
+
+    /// What every entry `entry_matches` finds with `mask` begins with.
+    pub fn prefix_of<'m>(&self, mask: &'m [u16]) -> &'m [u16] {
+        if self.shorts == 0 { fixed_prefix(mask) } else { &[] }
     }
 
     /// Resolves all but the last of `components` (relative to directory
@@ -1215,7 +1326,7 @@ impl RamFs {
         node.dirty = false;
         let id = self.slot(node)?;
         if let Err(e) = self.open(id, access, share) {
-            self.nodes[id] = None;
+            self.free_slot(id);
             return Err(e);
         }
         Ok(id)
@@ -1336,16 +1447,22 @@ impl RamFs {
 
     /// Puts `node` in a free slot of the table; its id.
     fn slot(&mut self, node: Node) -> Result<NodeId, FsError> {
-        Ok(match self.nodes.iter().position(Option::is_none) {
-            Some(free) => {
-                self.nodes[free] = Some(node);
-                free
-            }
-            None => {
-                self.nodes.try_push(Some(node)).map_err(|_| FsError::NoMemory)?;
-                self.nodes.len() - 1
-            }
-        })
+        if let Some(free) = self.free.pop() {
+            self.nodes[free] = Some(node);
+            return Ok(free);
+        }
+        // None is free, and there will be room to say that each is.
+        self.free.try_reserve(self.nodes.len() + 1).map_err(|_| FsError::NoMemory)?;
+        self.nodes.try_push(Some(node)).map_err(|_| FsError::NoMemory)?;
+        Ok(self.nodes.len() - 1)
+    }
+
+    /// Takes node `id` out of the table: its slot is free.
+    fn free_slot(&mut self, id: NodeId) -> Option<Node> {
+        let node = self.nodes.get_mut(id)?.take()?;
+        self.shorts -= usize::from(node.short.is_some());
+        let _ = self.free.try_push(id);
+        Some(node)
     }
 
     fn make(
@@ -1364,14 +1481,10 @@ impl RamFs {
         let mut owned_name = Vec::new();
         owned_name.try_extend_from_slice(name).map_err(|_| FsError::NoMemory)?;
         let directory = matches!(kind, Kind::Directory(_));
+        self.make_room(parent)?;
         let node = self.fresh_node(parent, owned_name, kind, mode, case_sensitive, now);
         let id = self.slot(node)?;
-        if let Kind::Directory(children) = &mut self.node_mut(parent)?.kind
-            && children.try_push(id).is_err()
-        {
-            self.nodes[id] = None;
-            return Err(FsError::NoMemory);
-        }
+        self.enter(parent, id);
         self.note(parent, name, directory, ACTION_ADDED);
         self.record_node(id, |path, n| match &n.kind {
             Kind::Symlink(target) => {
@@ -1497,7 +1610,7 @@ impl RamFs {
                 if self.children(id).is_ok_and(|c| !c.is_empty()) {
                     return;
                 }
-                if let Some(node) = self.nodes[id].take() {
+                if let Some(node) = self.free_slot(id) {
                     self.release(&node);
                 }
                 return;
@@ -1524,7 +1637,7 @@ impl RamFs {
     /// if it has any, else it goes. (Out of memory for the move, nothing
     /// changes: the name stays.)
     fn remove(&mut self, id: NodeId) {
-        if let Some(i) = self.links.iter().position(|l| l.node == id) {
+        if let Some(i) = self.link_of(id) {
             let _ = self.promote(id, i);
             return;
         }
@@ -1535,39 +1648,28 @@ impl RamFs {
             self.detach(id);
             return;
         }
-        let Some(node) = self.nodes.get_mut(id).and_then(Option::take) else { return };
+        let Some(node) = self.free_slot(id) else { return };
         self.release(&node);
         self.note(node.parent, &node.name, node.is_dir(), ACTION_REMOVED);
-        if let Some(Some(Node { kind: Kind::Directory(children), .. })) =
-            self.nodes.get_mut(node.parent)
-        {
-            children.retain(|&c| c != id);
-        }
+        self.leave(node.parent, id);
     }
 
     /// Moves node `id` from its first name to its hard link `links[i]`,
     /// which becomes its first name.
     fn promote(&mut self, id: NodeId, i: usize) -> Result<(), FsError> {
         let to = self.links.get(i).map(|l| l.parent).ok_or(FsError::NotFound)?;
-        match &mut self.node_mut(to)?.kind {
-            Kind::Directory(c) => c.try_reserve(1).map_err(|_| FsError::NoMemory)?,
-            _ => return Err(FsError::NotADirectory),
-        }
+        self.make_room(to)?;
         let link = self.links.remove(i);
+        let from = self.node(id).ok_or(FsError::NotFound)?.parent;
+        self.leave(from, id);
         let node = self.node_mut(id)?;
-        let from = node.parent;
         let old = core::mem::replace(&mut node.name, link.name);
         node.parent = link.parent;
         node.extra_links -= 1;
         // The name it moves to keeps its own pending delete.
         node.delete_pending = link.delete_pending;
         let directory = node.is_dir();
-        if let Kind::Directory(c) = &mut self.node_mut(from)?.kind {
-            c.retain(|&x| x != id);
-        }
-        if let Kind::Directory(c) = &mut self.node_mut(to)?.kind {
-            let _ = c.try_push(id);
-        }
+        self.enter(to, id);
         self.note(from, &old, directory, ACTION_REMOVED);
         // A snapshot makes it at its new first name.
         self.mark_dirty(id);
@@ -1612,16 +1714,12 @@ impl RamFs {
     /// The nodes whose first name is in directory `dir`, in `order` (its
     /// hard links are not: `entries` has every name).
     pub fn list(&self, dir: NodeId) -> Result<Vec<NodeId>, FsError> {
-        let mut out = Vec::new();
-        out.try_extend_from_slice(self.children(dir)?).map_err(|_| FsError::NoMemory)?;
-        let name = |id: NodeId| self.node(id).map_or(&[][..], |n| n.name.as_slice());
-        out.sort_unstable_by(|&a, &b| order(name(a), name(b)));
-        Ok(out)
+        copy(self.children(dir)?).ok_or(FsError::NoMemory)
     }
 
     /// Whether directory `dir` has no entries (nor hard links).
     pub fn is_empty_dir(&self, dir: NodeId) -> Result<bool, FsError> {
-        Ok(self.children(dir)?.is_empty() && !self.links.iter().any(|l| l.parent == dir))
+        Ok(self.children(dir)?.is_empty() && self.links_in(dir).is_empty())
     }
 
     /// Moves `id`'s first name to `name` in directory `parent`. An existing
@@ -1674,12 +1772,7 @@ impl RamFs {
         owned.try_extend_from_slice(name).map_err(|_| FsError::NoMemory)?;
         let old_parent = self.node(id).ok_or(FsError::NotFound)?.parent;
         if old_parent != parent {
-            match &mut self.node_mut(parent)?.kind {
-                Kind::Directory(c) => c.try_reserve(1).map_err(|_| FsError::NoMemory)?,
-                Kind::File(_) | Kind::Symlink(_) | Kind::Socket => {
-                    return Err(FsError::NotADirectory);
-                }
-            }
+            self.make_room(parent)?;
         }
         let from = if self.recording && self.logged(id) { self.path_of(id).ok() } else { None };
         if let Some(t) = target
@@ -1688,22 +1781,17 @@ impl RamFs {
             self.drop_name(parent, name);
         }
         self.tombstone(id);
-        if old_parent != parent {
-            if let Kind::Directory(c) = &mut self.node_mut(old_parent)?.kind {
-                c.retain(|&x| x != id);
-            }
-            if let Kind::Directory(c) = &mut self.node_mut(parent)?.kind {
-                let _ = c.try_push(id);
-            }
-        }
+        self.leave(old_parent, id);
         let node = self.node_mut(id)?;
         let old_name = core::mem::replace(&mut node.name, owned);
         node.parent = parent;
         // Windows makes a short name for the new long one; gala makes
         // none, so the old one goes (a program sets it again if it wants
         // one: `set_short_name`).
-        node.short = None;
+        let short = node.short.take();
         let directory = node.is_dir();
+        self.shorts -= usize::from(short.is_some());
+        self.enter(parent, id);
         self.note(old_parent, &old_name, directory, ACTION_RENAMED_OLD_NAME);
         self.note(parent, name, directory, ACTION_RENAMED_NEW_NAME);
         if self.recording || self.replaying {
@@ -1758,9 +1846,13 @@ impl RamFs {
         }
         // The target's removal may have moved the links.
         let i = self.link_at(from_dir, from_name).unwrap_or(i);
-        let Some(link) = self.links.get_mut(i) else { return Err(FsError::NotFound) };
+        if i >= self.links.len() {
+            return Err(FsError::NotFound);
+        }
+        let mut link = self.links.remove(i);
         let old = core::mem::replace(&mut link.name, owned);
         link.parent = parent;
+        self.add_link(link)?;
         let directory = self.node(id).is_some_and(Node::is_dir);
         self.note(from_dir, &old, directory, ACTION_RENAMED_OLD_NAME);
         self.note(parent, name, directory, ACTION_RENAMED_NEW_NAME);
@@ -1849,9 +1941,7 @@ impl RamFs {
         } else {
             None
         };
-        self.links
-            .try_push(Link { parent, name: owned, node: id, delete_pending: false })
-            .map_err(|_| FsError::NoMemory)?;
+        self.add_link(Link { parent, name: owned, node: id, delete_pending: false })?;
         self.node_mut(id)?.extra_links += 1;
         self.note(parent, name, false, ACTION_ADDED);
         match paths {
@@ -1930,6 +2020,7 @@ impl RamFs {
                 Kind::File(Data::Static(_)) | Kind::Socket => {}
             }
         }
+        u.tree += self.free.capacity() * size_of::<NodeId>();
         u.tree += self.links.capacity() * size_of::<Link>();
         u.tree += self.links.iter().map(|l| 2 * l.name.capacity()).sum::<usize>();
         u.tree += self.tombstones.iter().map(|t| 2 * t.capacity()).sum::<usize>();
@@ -1979,7 +2070,9 @@ impl RamFs {
     /// Removes (recording each) the hard links of `id` whose delete is
     /// pending: its last open closed.
     fn remove_pending_links(&mut self, id: NodeId) {
-        while let Some(i) = self.links.iter().position(|l| l.node == id && l.delete_pending) {
+        while self.node(id).is_some_and(|n| n.extra_links != 0)
+            && let Some(i) = self.links.iter().position(|l| l.node == id && l.delete_pending)
+        {
             let path = if self.recording && self.logged(self.links[i].parent) {
                 Some(self.entry_path(self.links[i].parent, &self.links[i].name))
             } else {
@@ -2020,7 +2113,7 @@ impl RamFs {
             let link = self.links.remove(i);
             self.node_mut(id)?.extra_links -= 1;
             self.note(dir, &link.name, false, ACTION_REMOVED);
-        } else if let Some(i) = self.links.iter().position(|l| l.node == id) {
+        } else if let Some(i) = self.link_of(id) {
             self.tombstone(id);
             self.promote(id, i)?;
         } else if self.node(id).is_some_and(|n| n.opens.handles > 0) {
@@ -2029,9 +2122,7 @@ impl RamFs {
             node.detached = true;
             let (parent, directory) = (node.parent, node.is_dir());
             let old = core::mem::take(&mut node.name);
-            if let Kind::Directory(c) = &mut self.node_mut(parent)?.kind {
-                c.retain(|&x| x != id);
-            }
+            self.leave(parent, id);
             self.note(parent, &old, directory, ACTION_REMOVED);
             if let Ok(node) = self.node_mut(id) {
                 node.name = old;
@@ -2093,7 +2184,9 @@ impl RamFs {
             }
             Some(copy(short).ok_or(FsError::NoMemory)?)
         };
-        self.node_mut(id)?.short = name;
+        let has = usize::from(name.is_some());
+        let had = core::mem::replace(&mut self.node_mut(id)?.short, name);
+        self.shorts = self.shorts + has - usize::from(had.is_some());
         self.record_node(id, |path, n| {
             Some(Op::SetShortName { path, short: copy(n.short_name().unwrap_or(&[]))? })
         });
@@ -2137,7 +2230,7 @@ impl RamFs {
             Kind::Symlink(_) => return Err(FsError::Symlink),
             Kind::Socket => return Err(FsError::Socket),
         }
-        if node.is_dir() && self.links.iter().any(|l| l.parent == id) {
+        if node.is_dir() && !self.links_in(id).is_empty() {
             return Err(FsError::DirectoryNotEmpty);
         }
         let data = copy(data).ok_or(FsError::NoMemory)?;
@@ -2461,7 +2554,7 @@ impl RamFs {
         if node.image_holds == 0
             && node.detached
             && node.opens.handles == 0
-            && let Some(node) = self.nodes[id].take()
+            && let Some(node) = self.free_slot(id)
         {
             self.release(&node);
         }
@@ -2493,9 +2586,7 @@ impl RamFs {
         node.detached = true;
         let (parent, directory) = (node.parent, node.is_dir());
         let old = core::mem::take(&mut node.name);
-        if let Ok(Kind::Directory(c)) = self.node_mut(parent).map(|n| &mut n.kind) {
-            c.retain(|&x| x != id);
-        }
+        self.leave(parent, id);
         self.note(parent, &old, directory, ACTION_REMOVED);
         if let Ok(node) = self.node_mut(id) {
             node.name = old;
@@ -2751,8 +2842,8 @@ impl RamFs {
         for c in children.unwrap_or_default() {
             self.remove_tree(c);
         }
-        while let Some(i) = self.links.iter().position(|l| l.parent == id) {
-            let link = self.links.remove(i);
+        while !self.links_in(id).is_empty() {
+            let link = self.links.remove(self.links.partition_point(|l| l.parent < id));
             if let Ok(n) = self.node_mut(link.node) {
                 n.extra_links -= 1;
             }
@@ -2912,6 +3003,22 @@ impl RamFs {
                 }
             }
         }
+    }
+
+    /// `snapshot`, taken as the whole log: the changes recorded so far
+    /// (since the writeback's `take_ops`) are in it, so they are dropped
+    /// in the same hold. A change left recorded would be appended after
+    /// the snapshot by the next sync: the compacted log would hold it
+    /// twice, replayed over a state that already has it (the records are
+    /// absolute, a rename replacing its target and a create truncating,
+    /// so the state comes out the same; the log does not, and a record
+    /// that were not absolute would come out wrong, as the registry's
+    /// did). On an error nothing is dropped.
+    pub fn snapshot_as_log(&mut self) -> Result<Vec<Op>, FsError> {
+        let snapshot = self.snapshot()?;
+        self.ops = Vec::new();
+        self.ops_lost = false;
+        Ok(snapshot)
     }
 
     /// The changes since boot as a fresh log: the boot paths that are
@@ -4632,6 +4739,135 @@ mod tests {
         assert!(has_wildcards(&w("p?ain")));
     }
 
+    std::thread_local! {
+        /// How many names this thread's test has compared.
+        pub static COMPARED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Directories against a plain sorted list: names made, linked, moved
+    /// and removed at random; each is found, and a listing that stops and
+    /// goes on anywhere gives what is behind it.
+    #[test]
+    fn directories_stay_in_order() {
+        let mut f = fs();
+        let dirs = [
+            f.create(ROOT, &w("plain"), true, 1).unwrap(),
+            f.create_posix(ROOT, &w("exact"), true, 0o755, 1).unwrap(),
+        ];
+        let mut model: Vec<(usize, Vec<u16>, NodeId)> = Vec::new();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % n
+        };
+        let same = |d: usize, a: &[u16], b: &[u16]| compare(d == 1, a, b).is_eq();
+        for step in 0..6000 {
+            let (d, n) = (random(2), random(60));
+            let name =
+                w(&["name", "Name", "NAME-", "nam", "_n"].map(|p| format!("{p}{n}"))[random(5)]);
+            let there = model.iter().position(|m| m.0 == d && same(d, &m.1, &name));
+            assert_eq!(f.find(dirs[d], &name), Ok(there.map(|i| model[i].2)), "step {step}");
+            match (there, random(6)) {
+                (None, 0) if !model.is_empty() => {
+                    let id = model[random(model.len())].2;
+                    f.link(id, dirs[d], &name).unwrap();
+                    model.push((d, name, id));
+                }
+                (None, 1 | 2) if !model.is_empty() => {
+                    let i = random(model.len());
+                    let (from, old, id) = model[i].clone();
+                    f.rename_entry(dirs[from], &old, dirs[d], &name, false).unwrap();
+                    model[i] = (d, name, id);
+                }
+                (None, _) => {
+                    let id = f.create(dirs[d], &name, false, 1).unwrap();
+                    model.push((d, name, id));
+                }
+                (Some(i), 0..=2) => {
+                    f.unlink(dirs[d], &name).unwrap();
+                    model.swap_remove(i);
+                }
+                (Some(_), _) => {
+                    assert_eq!(f.create(dirs[d], &name, false, 1), Err(FsError::Exists));
+                }
+            }
+            if step % 50 == 0 {
+                for (d, &dir) in dirs.iter().enumerate() {
+                    let mut all: Vec<_> =
+                        model.iter().filter(|m| m.0 == d).map(|m| (m.2, m.1.clone())).collect();
+                    all.sort_by(|a, b| order(&a.1, &b.1));
+                    let after = w(&format!("name{}", random(60)));
+                    let prefix = w(["", "name", "NAME-", "n", "name1", "zz"][random(6)]);
+                    let got = f.entries_behind(dir, Some(&after), &prefix).unwrap();
+                    let got: Vec<_> = got.map(|(id, n)| (id, n.to_vec())).collect();
+                    let want = all.iter().filter(|(_, n)| {
+                        order(n, &after).is_gt()
+                            && n.len() >= prefix.len()
+                            && same_name(&n[..prefix.len()], &prefix)
+                    });
+                    assert_eq!(got, want.cloned().collect::<Vec<_>>(), "step {step}");
+                    let got = f.entries(dir).unwrap().map(|(id, n)| (id, n.to_vec()));
+                    assert_eq!(got.collect::<Vec<_>>(), all, "step {step}");
+                    assert_eq!(f.is_empty_dir(dir), Ok(all.is_empty()));
+                }
+            }
+        }
+        assert!(model.len() > 50 && f.links.len() > 5);
+    }
+
+    /// What a name costs grows as a binary search does, not with the
+    /// directory: made, not found, listed one at a time, removed.
+    #[test]
+    fn a_large_directory_costs_no_more_a_name() {
+        let mut f = fs();
+        let mut per_name = [0, 0];
+        for (d, count) in [100, 6400].into_iter().enumerate() {
+            let dir = f.create(ROOT, &w(&format!("d{d}")), true, 1).unwrap();
+            COMPARED.set(0);
+            // In no order (7919 is prime).
+            let name = |i: usize| w(&format!("file{:05}", i * 7919 % count));
+            for i in 0..count {
+                f.create(dir, &name(i), false, 1).unwrap();
+                assert_eq!(f.find(dir, &w(&format!("gone{i}"))), Ok(None));
+            }
+            let mut last: Option<Vec<u16>> = None;
+            for _ in 0..count {
+                let next = f.entries_behind(dir, last.as_deref(), &[]).unwrap().next();
+                last = next.map(|(_, name)| name.to_vec());
+            }
+            assert_eq!(last, Some(w(&format!("file{:05}", count - 1))));
+            for i in 0..count {
+                f.unlink(dir, &name(i)).unwrap();
+            }
+            per_name[d] = COMPARED.get() / count;
+        }
+        assert!(per_name[1] <= per_name[0] * 2, "comparisons a name: {per_name:?}");
+        assert_eq!((f.free.len(), f.shorts), (f.nodes.iter().filter(|n| n.is_none()).count(), 0));
+    }
+
+    /// A pattern finds an entry by its short name too, as Windows'
+    /// searches do, and only a hard link's own name counts for it.
+    #[test]
+    fn a_pattern_finds_short_names() {
+        let mut f = fs();
+        let long = w("Program Files");
+        let id = f.create(ROOT, &long, true, 1).unwrap();
+        assert_eq!(f.prefix_of(&w("PROGRA~1")), w("PROGRA~1"));
+        assert_eq!(f.prefix_of(&w("pro*a?")), w("pro"));
+        f.set_short_name(id, &w("PROGRA~1")).unwrap();
+        assert!(f.prefix_of(&w("PROGRA~1")).is_empty());
+        for (mask, found) in [("PROGRA~1", true), ("progra~?", true), ("*~1", true), ("x~1", false)]
+        {
+            assert_eq!(f.entry_matches(id, &long, &w(mask)), found, "{mask}");
+        }
+        assert!(!f.entry_matches(id, &w("another name"), &w("*~1")));
+        f.rename(id, ROOT, &w("Programs"), false).unwrap();
+        assert_eq!(f.shorts, 0);
+        assert_eq!(f.find(ROOT, &w("PROGRA~1")), Ok(None));
+    }
+
     #[test]
     fn list_is_sorted_case_insensitively() {
         let mut f = fs();
@@ -5055,6 +5291,47 @@ mod tests {
         assert_eq!(g.snapshot().unwrap(), snap);
     }
 
+    /// The writeback takes the records, then (its log full) compacts it
+    /// to a snapshot: what was recorded between the two is in the
+    /// snapshot, and must not be appended after it as well.
+    #[test]
+    fn a_snapshot_as_log_leaves_no_change_behind() {
+        let replay = |log: &[Op]| {
+            let mut g = booted();
+            g.recording = false;
+            for op in log {
+                g.apply(op).unwrap();
+            }
+            g.snapshot().unwrap()
+        };
+        let between = |f: &mut RamFs| {
+            let _ = f.take_ops();
+            let b = f.create(ROOT, &w("Before"), false, 5).unwrap();
+            f.write(b, 0, b"data", 6).unwrap();
+            f.rename(b, ROOT, &w("After"), false).unwrap();
+        };
+        // The old order: the records taken after the snapshot, appended
+        // to it by the next sync: the same changes twice in the log.
+        let mut f = booted();
+        between(&mut f);
+        let snapshot = f.snapshot().unwrap();
+        let (left, _) = f.take_ops();
+        assert!(!left.is_empty(), "the old order leaves the changes to append again");
+        let mut log = snapshot.clone();
+        log.extend(left);
+        assert!(log.len() > snapshot.len());
+        assert_eq!(replay(&log), snapshot, "absolute records: the same state, twice logged");
+        // The new order: nothing is left to append.
+        let mut f = booted();
+        between(&mut f);
+        let log = f.snapshot_as_log().unwrap();
+        assert_eq!(f.take_ops(), (Vec::new(), false));
+        assert_eq!(replay(&log), log);
+        assert!(
+            log.iter().any(|op| matches!(op, Op::Create { path, .. } if *path == w("\\After")))
+        );
+    }
+
     #[test]
     fn renaming_a_boot_directory_keeps_what_is_below_it() {
         let mut f = booted();
@@ -5088,7 +5365,7 @@ mod tests {
         assert_eq!(f.find(d, &w("case")), Ok(Some(lower)));
         assert_eq!(f.find(d, &w("CASE")), Ok(None));
         // Listed apart, in a stable order (collation, then units).
-        let names: Vec<_> = f.entries(d).unwrap().iter().map(|e| e.1.to_vec()).collect();
+        let names: Vec<_> = f.entries(d).unwrap().map(|e| e.1.to_vec()).collect();
         assert_eq!(names, [w("Case"), w("case")]);
         // NT's subdirectory inherits the flag; a boot directory's does not.
         let sub = f.create(d, &w("Sub"), true, 1).unwrap();
@@ -5114,18 +5391,19 @@ mod tests {
         assert_eq!(f.link(a, b, &w("dir")), Err(FsError::IsADirectory));
         assert_eq!(f.find(b, &w("y")), Ok(Some(x)));
         assert_eq!(f.node(x).unwrap().nlink(), 3);
-        let names: Vec<_> = f.entries(a).unwrap().iter().map(|e| e.1.to_vec()).collect();
+        let names: Vec<_> = f.entries(a).unwrap().map(|e| e.1.to_vec()).collect();
         assert_eq!(names, [w("x"), w("z")]);
         assert_eq!(f.is_empty_dir(b), Ok(false));
         // The first name goes: the node lives on at a link.
         f.unlink(a, &w("x")).unwrap();
         assert_eq!(f.find(a, &w("x")), Ok(None));
         assert_eq!(f.node(x).unwrap().nlink(), 2);
-        assert_eq!(f.path_of(x).unwrap(), w("\\b\\y"));
-        // A link renamed, then removed.
+        assert_eq!(f.path_of(x).unwrap(), w("\\a\\z"));
+        // It renamed, then removed: on to the last link.
         f.rename_entry(a, &w("z"), b, &w("z2"), false).unwrap();
         assert_eq!(f.find(b, &w("z2")), Ok(Some(x)));
         f.unlink(b, &w("z2")).unwrap();
+        assert_eq!(f.path_of(x).unwrap(), w("\\b\\y"));
         assert_eq!(f.node(x).unwrap().nlink(), 1);
         assert_eq!(f.is_empty_dir(a), Ok(true));
         let mut buf = [0u8; 4];
@@ -5252,7 +5530,7 @@ mod tests {
         f.exchange(ROOT, &w("a"), d, &w("b")).unwrap();
         assert_eq!(f.find(ROOT, &w("a")), Ok(Some(b)));
         assert_eq!(f.find(d, &w("b")), Ok(Some(a)));
-        assert_eq!(f.entries(ROOT).unwrap().len(), 2, "no temporary name left");
+        assert_eq!(f.entries(ROOT).unwrap().count(), 2, "no temporary name left");
         assert_eq!(f.exchange(ROOT, &w("a"), d, &w("none")), Err(FsError::NotFound));
     }
 

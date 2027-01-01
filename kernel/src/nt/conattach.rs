@@ -67,6 +67,12 @@ struct Attachment {
 
 static ATTACHED: IrqMutex<Vec<Attachment>> = IrqMutex::new(Vec::new());
 
+/// Whether any process is attached to a console by `gala console attach`
+/// (a handover cannot carry the attachment: `conhost::carry_refusal`).
+pub fn attached() -> bool {
+    !ATTACHED.lock().is_empty()
+}
+
 /// What a process's standard handles were before the attach, as the
 /// state dump shows them.
 pub struct Summary;
@@ -287,8 +293,11 @@ fn swap_in(p: &KArc<Process>, s: &KArc<Session>, made_for: u64) -> Result<usize,
         }
         for (which, &h) in std.iter().enumerate() {
             let object = if which == 0 { input.clone() } else { output.clone() };
-            let entry =
-                HandleEntry { object: object.clone(), access: object.mapping().all, attributes: 0 };
+            let entry = HandleEntry {
+                object: object.clone(),
+                access: object.mapping().all,
+                attributes: super::object::OBJ_INHERIT,
+            };
             // Standard output and error are often one handle.
             if h != 0 && swapped.iter().any(|s| s.handle == h) {
                 continue;

@@ -737,9 +737,18 @@ fn run() -> Result<(), u32> {
         // The rest after the write end closes, then ERROR_BROKEN_PIPE.
         c.ok(WriteFile(w, b"abc".as_ptr(), 3, &mut n, core::ptr::null_mut()) != 0, 0)?;
         c.ok(CloseHandle(w) != 0, 0)?;
+        let mut avail = 0;
+        let mut look = || {
+            let none = core::ptr::null_mut::<u32>();
+            let peeked = PeekNamedPipe(r, none.cast(), 0, none, &mut avail, none);
+            (peeked, if peeked == 0 { GetLastError() } else { 0 }, avail)
+        };
+        c.ok(look() == (1, 0, 3), 0)?;
         c.ok(ReadFile(r, buf.as_mut_ptr(), 64, &mut got, core::ptr::null_mut()) != 0, 0)?;
         c.eq(got.into(), 3)?;
         c.ok(&buf[..3] == b"abc", buf[0].into())?;
+        // Peeking says the same, and leaves its outputs alone.
+        c.ok(look() == (0, ERROR_BROKEN_PIPE, 3), 0)?;
         let ok = ReadFile(r, buf.as_mut_ptr(), 64, &mut got, core::ptr::null_mut());
         c.eq(ok as u64, 0)?;
         c.eq(GetLastError().into(), ERROR_BROKEN_PIPE.into())?;

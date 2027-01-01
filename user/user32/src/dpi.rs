@@ -111,8 +111,8 @@ pub extern "system" fn GetDpiForSystem() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetDpiForWindow(hwnd: usize) -> u32 {
-    if hwnd == 0 {
-        set_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+    if crate::window::IsWindow(hwnd) == 0 {
+        set_error(87); // ERROR_INVALID_PARAMETER, here
         return 0;
     }
     DPI

@@ -433,13 +433,20 @@ pub extern "system" fn MessageBoxW(
     1 // IDOK
 }
 
-/// DllMain (the entry point our link flags name). DLL_THREAD_DETACH: the
-/// ending thread's windows are destroyed with it, as on Windows.
+/// DllMain (the entry point our link flags name). DLL_PROCESS_ATTACH: the
+/// process connects to its window station and desktop, and user32 does not
+/// load where it cannot (a program that imports it ends with
+/// STATUS_DLL_INIT_FAILED), as on Windows. It has to be now: a sandbox's
+/// child may reach its desktop only while it starts. DLL_THREAD_DETACH:
+/// the ending thread's windows are destroyed with it.
 #[unsafe(no_mangle)]
 pub extern "system" fn mainCRTStartup(_instance: usize, reason: u32, _reserved: usize) -> i32 {
+    const DLL_PROCESS_ATTACH: u32 = 1;
     const DLL_THREAD_DETACH: u32 = 3;
-    if reason == DLL_THREAD_DETACH {
-        window::thread_ended();
+    match reason {
+        DLL_PROCESS_ATTACH => return i32::from(winsta::connect()),
+        DLL_THREAD_DETACH => window::thread_ended(),
+        _ => {}
     }
     1
 }

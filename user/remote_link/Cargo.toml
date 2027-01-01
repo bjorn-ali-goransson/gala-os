@@ -1,0 +1,26 @@
+[package]
+name = "remote_link"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The remote session's link and pairing (ROADMAP RS, the remote session
+# from a browser; ARCHITECTURE "Remote sessions from a browser";
+# SECURITY "Remote sessions from a browser"), shared by both ends: gala
+# (`gala remote allow`) and the gala-os.com/connect page's WebAssembly
+# (web/connect), so that the link's format, the ICE credentials it
+# implies, the SDP the page makes and the pairing's messages are one
+# piece of code. no_std with alloc, host-tested (`cargo test -p
+# remote_link`). website.yml's path filters name this directory: a
+# change here rebuilds the page too.
+[lib]
+bench = false
+
+[dependencies]
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+# The pairing's PAKE (SPAKE2 over Ed25519, RustCrypto's PAKEs).
+spake2 = { version = "=0.4.0", default-features = false }
+curve25519-dalek = { version = "4", default-features = false }
+rand_core = { version = "0.6", default-features = false }

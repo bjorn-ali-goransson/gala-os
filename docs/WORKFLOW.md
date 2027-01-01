@@ -377,7 +377,7 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala", "Remote desktop into a running gala") |
 | `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
-| `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no disk or network yet: ARCHITECTURE "galavm"; a screen check's steps run, input included); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
+| `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; `--list` names those it takes, and why not the others: ARCHITECTURE "galavm"; a screen check's steps run, input included; disks and the network as the scenario has them under QEMU); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux, with `--window` its desktop in a window (a tree with a desktop and programs to start: `target/galavm/cmd_prompt-tree`, which `galavm-test --release cmd_prompt` leaves; `desktop_at_boot-tree` has the desktop alone, its tiles start nothing; without `--release` the kernel is a test build, whose drawing is slow); `--rdp 127.0.0.1:3390` serves it to Remote Desktop clients (on Linux too; user `gala`, the password printed, or GALAVM_RDP_PASSWORD's, or `--rdp-password-file`'s first line; `0.0.0.0:3390` for other computers) (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
@@ -570,7 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 45 and 44 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -1048,9 +1048,28 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   there, each answer's status logged): their update feeds, which xtask
   makes with the image (`feed::update_feeds` into
   `target/update/<scenario>/feeds`, with the image's kernel as release
-  4; `target/update/update-root.json` is the root the image ships). A
+  4 and the other machine's build as its tree beside it; an aarch64
+  twin's are `target/update/arm_<scenario>/feeds`;
+  `target/update/update-root.json` is the root the image ships). A
   feed for a new case goes in `update_feeds`, whose host test checks
-  that each refuses as it says.
+  that each refuses as it says. They take room (about 200 MB a
+  scenario, 400 MB each release image one); `rm -rf target/update`
+  between runs is safe, each image makes its own again. The
+  installed-disk scenarios (`INSTALLED_UPDATE_SCENARIOS`:
+  `update_installed`, `update_waits`, `update_waits_desktop`,
+  `update_desktop`, `update_badfile`, `update_cut_<n>`) boot an installed disk (the image `as_installed`,
+  release 3 in `/gala/3/`) and share one feed directory,
+  `target/update/installed` (`feed::installed_feeds`: `full/`, a whole
+  release 4 made once a run as x86_64's release tree alone, in
+  `target/update/release4/x86_64`, with gala.exe and update_test.exe,
+  and `badfile/`, the same with a byte of `boot/kernel32.dll` changed).
+  Those with a cold boot after the update boot the same disk again
+  (`EARLIER_FROM_DISK`): the second boot is the one whose expectations
+  the scenario lists, the first's are its `DiskScenario`'s. Pitfall: a
+  cargo command that rebuilds xtask while those scenarios boot (`cargo
+  xtask lint`, `cargo clippy -p xtask`) replaces the binary QEMU runs
+  as `serve-page`: the run fails with `xtask's path ".../xtask
+  (deleted)" cannot go in a -netdev option`.
 
 - A net scenario gets a virtio-net card on QEMU's user network with a
   host port forwarded to guest port 7 (TCP and UDP, the same port number
@@ -2163,6 +2182,18 @@ first when the cache has none (about 8 minutes on 4 CPUs).
   move to the same version, `lx-expect --record` records the Linux
   transcript, and `llama_win_vulkan` must give its tokens.
 
+### gala micro
+
+The kernel for microcontrollers (`micro/`) has its own tests: on the host
+(`cargo test -p gala_micro -p x64emu`, and once more with `--features
+gala_micro/graphics` for programs with windows), in QEMU (`cargo xtask micro-test`)
+and in an emulator of the Raspberry Pi Pico 2 W's chip (`cargo xtask
+micro-test --rp2350`, `cargo xtask micro-demo`). `cargo xtask test` does
+not run them; CI's job `micro` does. docs/GALA_MICRO.md has the commands
+and what they need. A change of `kernel/x64emu` reaches it too. To compare
+speeds, compare the `worked` lines of `micro-test --rp2350 edit`: the
+emulator gives the same times in every run.
+
 ### gala-um
 
 gala-um runs the real NT layer (the kernel crate with `--features
@@ -2717,6 +2748,31 @@ Pitfalls:
   the epoch never advances and no memory comes back (the `x64jit:`
   line's `KiB of the cache reused` stays 0).
 
+
+### gala micro's translator
+
+`kernel/x64thumb` (ARCHITECTURE "gala micro's translator"):
+
+- `cargo test -p x64thumb --features sim` (in `cargo xtask test` and CI's
+  job `micro`): the encoder against llvm-mc's words (`golden.rs`: a new
+  form gets its row), and `diff.rs`, random programs as generated code on
+  a simulated Cortex-M33 (`sim`) against `x64emu::run`: registers, flags,
+  memory, faults, counts. `FAST_RUNS=<n>` and `FAST_SEED=<n>`: more and
+  other programs (`--release`: 5000 take 5 s); `DIFF_TRACE=1` prints a
+  diverging run's instructions. These translate at first sight
+  (`Jit::cold`) and let exits lead "far" soon (`Jit::near`): with the
+  chip's settings random programs hardly run as generated code at all, and
+  two mistakes stayed unseen until the tests did so.
+- `cargo test -p gala_micro`: the checked-in programs, Edit and BusyBox on
+  the same simulator inside gala micro's kernel. `--test edit a_session --
+  --nocapture` prints what a session of Edit cost.
+- `cargo xtask micro-test` runs it on QEMU's processor, `micro-test
+  --rp2350 edit busybox` on the chip's emulator, which counts time: the
+  `worked` lines (GALA_MICRO "What a failure leaves behind") are what to compare.
+- What runs from RAM is a list of mangled names, `micro/rp2350/hot.ld`; the
+  build checks some of them. The emulator's `-profile` says what a name is
+  worth for its size.
+
 ### Disk space
 
 ISOs of the runtime scenarios are 120-470 MB each, about 50 MB for the
@@ -2775,7 +2831,8 @@ hardware report"). Booted from a stick it was written to, the kernel
 writes `GALA-REPORT/report-<n>.txt` into that partition; README "First
 boot on hardware" has the steps, and the website's USB section the same
 for people who download it (`report` in `web/src/content.ts`). CI
-publishes it nightly as `gala-report.iso` ("Downloadable images"). Each
+publishes it with each release as `gala-report.iso` ("Downloadable
+images"). Each
 build gets a new volume id, so a stick written with an older report
 image is not written to by a newer kernel looking for its own; every
 stick written from one download shares that build's id. `--report` takes no command line,
@@ -2818,7 +2875,9 @@ code `xtask/src/trust.rs`).
   checkout's manifests: `manifest: ... refused: signed by key X, this
   kernel trusts Y`.
 - **The manifest** `/boot/gala.manifest` lists every file in `/boot`
-  (size, SHA-256), signed as release 1 with floor 1. A scenario that
+  (size, SHA-256), signed as release 1 with floor 1; an image made
+  from a release tree (`iso --release-tree`, the downloadable images)
+  is signed as that release ("The update feed"). A scenario that
   needs another release or a file left out goes in
   `trust::SCENARIO_SIGNING` (or `EARLIER_SIGNING` for the earlier boots
   of a disk scenario).
@@ -2873,13 +2932,11 @@ code `xtask/src/trust.rs`).
 
 ### CI build caches
 
-The boot shards (`ci.yml`) and the image builds (`images.yml`) restore
-the Rust build (the cargo registry; `target/`'s per-triple directories,
+The boot shards (`ci.yml`) restore the Rust build (the cargo registry; `target/`'s per-triple directories,
 `target/next` and the host's deps, build scripts and fingerprints;
 `target/cache-stamp`) before any cargo command, and save it from main's
 pushes only (one boot shard; pull requests read it), keyed
-`gala-target-boot-<hash>-<sha>` and `gala-target-images-<arch>-<hash>-<sha>`, the newest
-restored by prefix. The key's prefix holds the hash of
+`gala-target-boot-<hash>-<sha>`, the newest restored by prefix. The key's prefix holds the hash of
 `rust-toolchain.toml` (`gala-target-boot-<hash>-<sha>`): what a crate
 compiles to depends on the toolchain's components as well as its version,
 and cargo's fingerprints do not see components, so a cache from another
@@ -2924,7 +2981,11 @@ back into main.rs, and `lint`'s test
 `the_download_caches_are_keyed_on_the_pins` fails a key that hashes
 anything else. Whatever a cache holds is still checked at use (each
 release's marker names its checksum and selection), so a restore by
-prefix is never stale. Every prebuilt cache is restored at the start
+prefix is never stale. The linux job's and the boot shards' prebuilt
+caches also hold Limine's checkout (`target/limine-<tag>`, its commit
+checked at use), so a runner that cannot reach github.com after the
+checkout (a shard's 199 scenarios failed on Limine's clone) boots from
+the cache. Every prebuilt cache is restored at the start
 and saved after the steps that download (`actions/cache/restore` and
 `save`), even when one of them failed: a cache saved only by a job that
 passed is never refilled after a miss, so each later run fetched
@@ -2939,48 +3000,54 @@ whatever serves it.
 
 ### Downloadable images
 
-`.github/workflows/images.yml`: nightly (02:23 UTC) and on a manual run
-from main, main's newest commit whose CI passed on a push (`gh run
-list`; a red main never replaces a good image), unless the bucket's
-`.commit` names it already (a quiet night builds nothing): the desktop
-demo is built for each machine
-(`cargo xtask iso --release --arch x86_64|aarch64`) and uploaded to the R2
-bucket's `images/latest/` (public at
-`https://updates.gala-os.com/images/latest/`): `gala-<arch>.iso`, then its
-`.sha256` and `.commit`, overwriting the previous build (only the latest
-is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
-Each image carries the release `gala setup` installs, of its own
-machine, `C:\gala\release.tar` (made from the image's own build, about
-24 MiB; `release_tar`; ROADMAP IN step 4), so its start menu has
-"Install gala". The x86_64 job also builds the hardware report
-image from the same build (`cargo xtask iso --release --report`;
-"Bootable images and USB sticks") and uploads it the same way, as
-`gala-report.iso` with its `.sha256` and `.commit`: its commit check
-looks at both of the job's images and rebuilds both when either is
-behind (the night after a new image is added, the other is current
-but the new one missing). It is a separate download, never a system
-image: nothing chooses images by listing the bucket (the installer
-takes the release from `C:\gala\release.tar` on the image it runs on,
-the updater from the feed, which lists no images), and the website
-links it under its own name (`reportImage`). The job installs mtools
-for its FAT32 partition. A change to the image names changes the
-workflow's lists of them (`images` in its first step), README's download
-list and `content.ts` together. The x86_64 image booted in
-QEMU by UEFI with an empty virtio disk beside the CD (`-drive
-if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
-installed disk boots by UEFI only, ROADMAP IN step 3), the image
-installs itself onto that disk from the desktop (UAC's prompt, then
-the installer's window; `install_from_menu`).
-A newer run cancels an older one still running, and each job downloads
-its image back and checks the checksum. It runs in the `release` environment, with
-`release.yml`'s R2 variables and secrets. The aarch64 demo is
-`DEMO_CMDLINE_AARCH64` (the desktop on virtio-gpu, hello.exe); a
-downloadable image's command line names no file of the machine that
-built it (no `events_host`: no semihosting host need answer). The website's "Try it" section links
-them, with the QEMU commands that boot them (`images` in
-`web/src/content.ts`; a change to the image names or the demo changes it
-too).
-The same workflow's `page` job publishes the page bundle of "gala in
+The images are the update feed's latest release (ROADMAP R8): release.yml's
+`publish` job, once it has published a release (both machines' trees,
+"The update feed") and checked the public feed, makes them from the very
+trees it published: `cargo xtask iso --release --release-tree
+target/release-tree/x86_64` (the desktop demo, `gala-x86_64.iso`), `cargo
+xtask iso --release --report --release-tree target/release-tree/x86_64`
+(the hardware report's, `gala-report.iso`; "Bootable images and USB
+sticks") and `cargo xtask iso --release --arch aarch64 --release-tree
+target/release-tree/aarch64` (`gala-aarch64.iso`, UEFI, QEMU `virt`), and
+uploads each to the R2 bucket's `images/latest/` (public at
+`https://updates.gala-os.com/images/latest/`), then its `.sha256` and
+`.commit`, overwriting the previous build (only the latest is kept),
+`Cache-Control: no-cache` so the domain's cache revalidates, and
+downloads each back to check it. Such an image's kernel and system files
+are its machine's tree byte for byte, its manifest says the release's
+number (signed with the release key), it ships the feed's root and URL,
+and its `C:\gala\release.tar` (what `gala setup` installs; ROADMAP IN
+step 4, so its start menu has "Install gala") is the tree itself: a
+machine installed from the stick runs that release and finds itself
+current on the feed (ARCHITECTURE "The update feed", "The downloadable
+images are a release"). xtask refuses an image whose sealed config does
+not carry the release's kernel and modules with their hashes (`<name>:
+not release N's image: ...`). An image that failed to build leaves the
+release published and the previous image in place; the job summary lists
+each image's size and SHA-256. The report image is a separate download,
+never a system image: nothing chooses images by listing the bucket (the
+installer takes the release from `C:\gala\release.tar` on the image it
+runs on, the updater from the feed, which lists no images), and the
+website links it under its own name (`reportImage`). The job installs
+xorriso, mtools (the report's FAT32 partition) and Go (the demo's Go
+programs), and its timeout covers building every program from cold for
+both machines. `.github/workflows/images.yml` builds no image: its one
+job is the page bundle (below).
+
+A change to the image names changes release.yml's lists of them (its
+build, upload and check loops), README's download list and
+`content.ts` together. The x86_64 image booted in QEMU by UEFI with an
+empty virtio disk beside the CD (`-drive if=virtio,format=raw,file=disk.img`;
+gala has no IDE driver, and the installed disk boots by UEFI only,
+ROADMAP IN step 3), the image installs itself onto that disk from the
+desktop (UAC's prompt, then the installer's window; `install_from_menu`).
+The aarch64 demo is `DEMO_CMDLINE_AARCH64` (the desktop on virtio-gpu,
+hello.exe); a downloadable image's command line names no file of the
+machine that built it (no `events_host`: no semihosting host need
+answer). The website's "Try it" section links them, with the QEMU
+commands that boot them (`images` in `web/src/content.ts`; a change to
+the image names or the demo changes it too).
+images.yml's `page` job publishes the page bundle of "gala in
 your browser" (`cargo xtask wasm-page`) to `web/latest/` the same way:
 main's latest green commit, skipped when `web/latest/manifest.json`
 names it already, the files then manifest.json, read back as the
@@ -2991,17 +3058,27 @@ website's build reads it ("The website").
 `cargo xtask feed` writes and checks the update feed (R8; ARCHITECTURE
 "The update feed"; `xtask/src/feed.rs` over `user/tuf`):
 
-- `cargo xtask feed publish <files dir> <feed dir> [--release N]
-  [--floor F]`: a release of every file under `<files dir>` (paths
-  relative to it). The first publish writes `1.root.json`. A tree with
-  a `boot/gala.manifest` is the release its manifest says: the manifest
-  must verify with the release key (`GALA_RELEASE_KEY`, else the test
-  key) and be signed by the same key as the previous release (targets'
-  `custom.release_key`), and `--release`/`--floor` must agree with it.
-  A tree without one: the release number defaults to the last one plus
-  1, the floor to the last floor. A release or floor below the last is
-  refused. Blobs already in the feed are kept (and must hash to their
-  name).
+- `cargo xtask feed publish <release dir> <feed dir> [--release N]
+  [--floor F]`: one release of every machine's tree, `<release
+  dir>/x86_64` and `<release dir>/aarch64` (each a `release-tree`
+  output; nothing else in `<release dir>`): each file listed as
+  `<arch>/<path in the tree>`, x86_64's again at `<path>` for the
+  updaters from before, the machines in targets'
+  `custom.architectures` (ARCHITECTURE "The update feed", Machines).
+  The first publish writes `1.root.json`. The release is the one its
+  trees' manifests (`boot/gala.manifest`) say: each must verify with
+  the release key (`GALA_RELEASE_KEY`, else the test key), be signed by
+  the same key as the previous release (targets' `custom.release_key`),
+  and say the same release and floor as the other's (`x86_64's tree is
+  release 8 ... but aarch64's is release 9`: build both against the
+  same pulled feed); `--release`/`--floor` must agree with them. A
+  release or floor below the last is refused, as are a missing
+  machine's tree and one tree given alone (`one tree, but a release is
+  one tree per machine`). Blobs already in the feed are kept (and must
+  hash to their name); a file both trees have is one blob. The feed's
+  test feeds (`feed::update_feeds` and this module's tests) also publish
+  a tree laid out as before or a release lacking a machine; `feed
+  publish` never does.
 - `cargo xtask feed release-keygen`: a new release key (the seed on
   standard output, its id on standard error); `cargo xtask feed
   release-key <feed dir>`: the release key id the feed's latest release
@@ -3015,7 +3092,12 @@ website's build reads it ("The website").
 - `cargo xtask feed check <feed> [--over <source>] [--root <trusted
   root.json>]`: the feed as gala's client sees it now, every blob
   hashed; prints the versions and release, or the first refusal
-  (`timestamp.json: refused: timestamp: expired at ...`). `<feed>` is a
+  (`timestamp.json: refused: timestamp: expired at ...`), then each
+  machine's files as its updater takes them (`aarch64: 82 files, ...
+  bytes, under aarch64/: what its updater takes`, or `aarch64: none:
+  release N has no files for aarch64: ...`), after checking the layout
+  (`tuf::arch::check`: x86_64's files at their own paths are its tree,
+  each listed machine has `boot/gala.manifest` and `boot/kernel`). `<feed>` is a
   directory or an http(s) URL (read with curl); `--over` reads what the
   directory lacks from a second source (a work directory over the
   bucket: the feed as it will be once pushed).
@@ -3027,14 +3109,39 @@ website's build reads it ("The website").
   usual environment (`AWS_ENDPOINT_URL`, credentials).
 - `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]
   [--feed <feed dir> --feed-url <URL>]`:
-  the files of a release (kernel, system DLLs, Limine, sealed config,
-  manifest; no test programs), what CI publishes (x86_64's). aarch64's
-  holds the aarch64 kernel, the DLLs' ARM64 builds and
+  one machine's files of a release (kernel, system DLLs, Limine, sealed
+  config, manifest; no test programs); CI publishes both machines'
+  (`target/release-tree/x86_64`, `target/release-tree/aarch64`).
+  aarch64's holds the aarch64 kernel, the DLLs' ARM64 builds and
   `EFI/BOOT/BOOTAA64.EFI`; it is what an aarch64 image's
   `C:\gala\release.tar` holds. With `--feed` (a pulled feed) it is the
   feed's next release with that number as its floor, and ships the
   feed's latest root and the URL for the updater
-  (`Windows/System32/gala/update-root.json`, `update-feed.txt`).
+  (`Windows/System32/gala/update-root.json`, `update-feed.txt`, written
+  first in `target/release-updater/<the tree's path>/`, not beside the
+  tree: a release directory holds the trees alone). Both trees made
+  against the same pulled feed are the same release.
+- `cargo xtask iso [--report] --release-tree <dir>`: an image that is
+  the release in `<dir>` (a `release-tree` output): its kernel and system
+  files copied from the tree, its manifest the tree's release number and
+  floor, the tree as `C:\gala\release.tar`; what release.yml publishes
+  as the downloadable images ("Downloadable images"; `--arch aarch64`
+  with aarch64's tree). The tree's
+  manifest must verify with the release key xtask signs with
+  (`GALA_RELEASE_KEY`, else the test key): locally, `release-tree
+  --feed` and `iso --release-tree` in one shell. The scenarios
+  `update_release_image` and `update_release_image_handover` (and their
+  aarch64 twins, `arm_`) make such an image from a local feed
+  (`target/update/<scenario>/feeds/live`, releases 1 and 2 of both
+  machines' trees, the image's in `trees/image/<arch>`; `feeds/next`,
+  the same feed with release 3; `feeds/no-x86_64` and
+  `feeds/no-aarch64`, release 3 lacking that machine) and serve them at
+  `http://10.0.2.100/<feed>/`; every update scenario's boot test builds
+  aarch64's kernel and DLLs as well, whatever its own machine. Pitfall: those trees are staged from
+  the boot test's build (`stage_release_tree`), never by `release_tree`,
+  whose build strips the kernel file in place (`drop_debug_relocations`)
+  while other scenarios' images are copying it (`llvm-objcopy` then
+  fails on a half-written kernel).
 - Keys: `GALA_FEED_KEYS` (one `<role> <64 hex>` line each for `root-1`,
   `root-2`, `root-3`, `targets`, `snapshot`, `timestamp`) when set;
   otherwise test keys made on first use in `target/trust/feed-root-{1,2,3}`,
@@ -3042,7 +3149,10 @@ website's build reads it ("The website").
   `.pub`). A new `target/trust/` means a new root: start a new feed
   directory. Signing a feed whose root lists other keys is refused.
 - **CI** (`.github/workflows/release.yml`, environment `release`):
-  `publish` after CI passes on main (main's head only), `refresh` every
+  `publish` after CI passes on main (main's head only): both machines'
+  release trees from that commit against the pulled feed, one `feed
+  publish`, then the downloadable images from those trees
+  ("Downloadable images"); `refresh` every
   6 hours, `renew-root` on the 3rd of each month; each pulls from the
   public URL (`FEED_URL`, the one place it is written), signs, checks,
   pushes to `s3://$R2_BUCKET` through R2's S3 endpoint, and checks the
@@ -3098,11 +3208,18 @@ in progress, what runs on it, the tooling, the principles) is data in
 where the site learns it.
 
 - `cd web && npm install` once, then `npm run dev` for the dev server,
-  `npm run build` to build (client bundle, server bundle, then
+  `npm run build` to build (client bundle, then `build-connect.mjs`
+  compiles the remote session page's WebAssembly (`web/connect-wasm`,
+  with the repository's Rust toolchain and its wasm32 target) and binds
+  it with wasm-bindgen's CLI at the version the crate pins (`WASM_BINDGEN`
+  names the binary, else `wasm-bindgen` on the PATH; `CONNECT_TARGET_DIR`
+  its target directory) into `dist/connect/pkg/`, then the server bundle, then
   `fetch-page.mjs` takes the published page bundle into `dist/try/`, then
   `prerender.mjs` renders the pages into `dist/index.html`,
-  `dist/ar/index.html`, `dist/try/index.html` and `dist/ar/try/index.html`
-  and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
+  `dist/ar/index.html`, `dist/try/index.html`, `dist/ar/try/index.html`,
+  `dist/connect/index.html` and `dist/ar/connect/index.html` (the remote
+  session page: not indexed, no analytics, no referrer, not in the
+  sitemap) and deletes the server bundle), `npm run preview` to serve `dist/`, `npm run typecheck`
   for `tsc --noEmit`, `npm run check-try` for the browser page's check
   (below).
 - **"gala in your browser" (`/try/`, `/ar/try/`; docs/GALA_WEB.md "The
@@ -3125,6 +3242,30 @@ where the site learns it.
   the published bundle's commit is not the live page's
   (`gala-os.com/try/manifest.json`); a manual run of the Website workflow
   does it at once.
+- **gala micro's page (`/micro/`, `/ar/micro/`; docs/GALA_MICRO.md "In the
+  browser")** has a bundle of its own, `cargo xtask micro-web <dir>`:
+  images.yml's `page` job builds it with BusyBox (`micro/busybox.sh`) and
+  publishes it to `web/latest/micro/`, before the other one, and the
+  site's build takes it as it takes that. While none is published
+  the site is built without the page, its links and its sitemap entries,
+  and says so. website.yml refuses such a build once the page is live, and
+  a page with BusyBox without its notice, licences or source (the branch
+  `busybox-source`). To work on it:
+
+      sh micro/busybox.sh                    # for vi; MUSL_LICENCE=<file> if musl's
+                                             # notice is not in /usr/share/doc/musl
+      cargo xtask micro-web target/micro/web
+      cd web && GALA_PAGE_DIR=none GALA_MICRO_DIR=../target/micro/web npm run build
+      NODE_PATH="$(npm root -g)" npm run check-micro -- shot.png --keep=<dir>
+      node micro-single.mjs gala-micro.html  # the page as one file, to try it
+
+  `GALA_PAGE_DIR=none` leaves `/try/` without its bundle; such a build is
+  not published. `check-micro` plays the page in Chromium as a visitor: keys,
+  mouse, a phone's fingers and keyboard, Arabic, and that it uses no
+  processor time while a program waits. ci.yml's `micro` job runs it on a
+  change to the system, website.yml on the published bundle. The page's
+  scripts are copied beside each language's page: a Worker is under the
+  service worker of its script's directory, not of its page's.
 - **What ships GPL code ships its source.** The page bundle carries
   busybox-w32 (GPL-2.0), so `wasm-page` puts its corresponding source
   beside it: `busybox-w32-<commit>.tar.gz` (PREBUILT
@@ -3191,7 +3332,9 @@ where the site learns it.
   the project path and the apex domain 404s) and `.nojekyll` (Pages
   otherwise runs the output through Jekyll, which drops files beginning
   with an underscore). The Website workflow asserts both survive a build.
-- Screenshots live in `web/public/shots/` and are listed in `content.ts` (`shots`).
+- Screenshots live in `web/public/shots/` and are listed in `content.ts`
+  (`shots`; gala micro's are frames of `cargo xtask micro-demo`'s
+  monitor).
 - **The roadmap section is read from `docs/ROADMAP.md`** at build time:
   `vite.config.ts`'s `roadmap` plugin reads the file, parses it with
   `web/src/roadmap-parse.ts` and gives the page the result as the module
@@ -3457,7 +3600,7 @@ is arranged is easy to break:
 
 - `website.yml` is filtered to `paths: [web/**, ...]`, so a kernel change
   never republishes the site.
-- `ci.yml`'s **push** trigger has `paths-ignore: [web/**, ...]`, so a
+- `ci.yml`'s **push** trigger has `paths: ["**", "!web/**", ...]`, so a
   website-only merge starts no QEMU or Windows runner - and publishes no
   release either, since `release.yml` runs off CI's completion.
 - `ci.yml`'s **pull_request** trigger is deliberately *not* path-filtered.
@@ -3476,10 +3619,10 @@ is arranged is easy to break:
   require, and a new ci.yml job goes in its `needs`.
 
 - The website takes two things from the system. The published page
-  bundle of "gala in your browser" (above) it takes as a file from the
-  bucket, never by starting or waiting on a system run: images.yml
-  publishes it and does nothing to the site; website.yml's schedule
-  notices a newer one and rebuilds. A system change to the loader
+  bundles of "gala in your browser" and gala micro (above) it takes as
+  files from the bucket, never by starting or waiting on a system run: images.yml
+  publishes them and does nothing to the site; website.yml's schedule
+  notices newer ones and rebuilds. A system change to the loader
   (`wasm/js/`) therefore reaches the site a night later, or at a manual
   run of the Website workflow. The page's check (`web/check-try.mjs`)
   imports `wasm/js/desktop-check.mjs`, the desktop checks `wasm-serve
@@ -3487,6 +3630,15 @@ is arranged is easy to break:
   name that file, so a change to it runs both pipelines (it is system
   code to ci.yml's `changes` job): the pull request that changes the
   checker also runs the website's build and check with it.
+
+- The remote session page (`/connect/`) is the one part of `web/` the
+  system tests: the remote_* scenarios build and drive it. Its files
+  (`web/connect/**`, `web/connect-wasm/**`, `web/src/connect.ts`,
+  `web/src/Connect.tsx`, `web/build-connect.mjs`) are named in ci.yml's
+  push `paths` (as exclusions taken back: paths-ignore cannot) and in
+  the `changes` job's pattern, so a change to them runs both pipelines;
+  `user/remote_link/**`, which its WebAssembly is built from, is in
+  website.yml's filter for the same reason.
 
 Adding a required check, or moving the website out of `web/`, means
 revisiting all three.
@@ -3541,6 +3693,14 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   runner may route or hold; on QEMU's user network an address of its
   own subnet nobody holds, since QEMU answers every address off the
   subnet itself with a reset, `restrict=on` included.
+- **A call that Windows does not survive is not made there.** Build 26100
+  goes down, the whole machine, when `NtCreateLowBoxToken` is told of a
+  capability and given no list; `appcontainer_test` asks that of gala
+  alone. CI shows it as "The hosted runner lost communication with the
+  server", and there is no log. To find such a call: a workflow on a
+  scratch branch with each program a step of its own (the step that stays
+  `in_progress` is the one), then the program cut short at several points,
+  each on a runner of its own.
 - **A test must hold on an ordinary user's machine too** (run-all.ps1
   runs as a non-admin user in session 1, with many CPUs, a battery, its
   own UI language): files and directories go in `%TEMP%` (GetTempPathW),
@@ -3703,8 +3863,9 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   `as=system` is on `Service-0x0-3e7$\Default` (not visible: OpenSSL
   calls that a service), the boot user's on `WinSta0\Default`; a child
   inherits its parent's unless STARTUPINFO.lpDesktop names one, and a
-  name its session lacks leaves it with none (`winsta:` warning; on
-  Windows user32 fails to start). On Windows such a test runs as SYSTEM
+  name its session lacks ends it with 0xc0000142 (`winsta:` warning).
+  Windows on any desktop but the session's `WinSta0\Default` are never
+  on the screen, a service's among them. On Windows such a test runs as SYSTEM
   through `psexec -s` (winsta_test's `service` argument).
 - **Window station and desktop handles block a kernel handover**: once a
   program asked user32 for its window station or thread desktop it
@@ -4259,6 +4420,10 @@ crate instantiates, so `user_build` also remaps
 `<sysroot>/lib/rustlib/src/rust` to `/rustc/<commit>` (`rust_src_remap`),
 the paths the precompiled library has: a binary is the same with the
 component or without it.
+A `build.sh` that runs cargo itself passes the same two remaps
+(`user/micro_kernel32/build.sh`) and refuses a file that names a
+directory of this machine; what still differs on CI's runner is the
+`binaries` job's artifact, and its log says which bytes.
 Those locations carry line numbers, so **`export-tests` runs after
 `cargo fmt`, never before**: reformatting a source changes the bytes of
 every binary built from it while changing nothing it does. A `fmt` that
@@ -4316,6 +4481,13 @@ check:
   the job installs) and commit what it writes. Another release's
   mingw-w64 links other CRT imports (24.04's imports `_onexit` and
   `_stat64` where 26.04's does not) and so other bytes.
+- What the job calls changed though it has "0 bytes differ" has lost its
+  executable bit: a commit from Windows makes a new file 100644. Give it
+  back with `git update-index --chmod=+x <file>`.
+- A `build.sh` must write the same bytes in any folder and at any time.
+  ld makes a DLL's base address of the name after `-o`, so a DLL linked
+  in a folder of `mktemp`'s goes by its name alone, from inside the folder
+  (`dllpath_test`, `sxs_test`); `--no-insert-timestamp` is for the rest.
 - A program rebuilt with a newer toolchain can import a function gala
   does not export yet (26.04's nginx.exe imports msvcrt's `_stat`;
   wow64_gui_test the 32-bit msvcrt's `__p___winitenv`): run the
@@ -5952,6 +6124,11 @@ its time (`uia_chromium_test: link found (147659 ms)`); when the link
 is not found it prints the window's element tree four levels deep
 (`uia_chromium_test: tree <control type> "<name>"`) before failing.
 
+`cargo xtask galavm-test --release chromium_site` opens a real site in
+Chromium's window, `https://example.com/` or the one `XTASK_SITE` names,
+over the host's internet. It is there to be looked at and for its ledger
+rows: nothing ends it but `XTASK_TIMEOUT`, so its verdict says nothing.
+
 `cargo xtask boot-test chromium_version` (PENDING; PREBUILT `chromium`:
 370 MB download, ~430 MB unpacked, a 430 MB ISO per run: delete
 `target/debug/test-chromium_*.iso` after a failed run). A run takes
@@ -5959,7 +6136,7 @@ about a minute under TCG. Read, in order:
 
 - Chromium's own log lines in the serial log: `[pid:tid:date:LEVEL:file:line]`
   (`--enable-logging=stderr`; the scenario's `dump=` adds
-  `C:\chromium\debug.log` and the profile's `chrome_debug.log` when they
+  `debug.log` beside `chrome.exe` and the profile's `chrome_debug.log` when they
   exist). Exit status 0xffff7001/7002 follows a FATAL; 21 is
   CHROME_RESULT_CODE_PROFILE_IN_USE (the process singleton: its mutex and
   lock file).
@@ -6023,8 +6200,8 @@ about a minute under TCG. Read, in order:
 - **The test packages** are made by `python3 -I
   user/pk_install_test/make_source.py` (zips of `user/bin/hello.exe`,
   SHA-256s written into the manifests; `export-tests` reruns it).
-  `manifests/b` and `manifests/j` are real winget-pkgs manifests (leave
-  them; THIRD_PARTY.md).
+  `manifests/b`, `manifests/h` and `manifests/j` are real winget-pkgs
+  manifests (leave them; THIRD_PARTY.md).
 - **Installer packages (Inno, NSIS, exe; `install::exe`)**: the NSIS
   test installers are built from `user/pk_install_test/nsis/pknsis.nsi`
   by make_source.py with `makensis` (`apt install nsis`; Debian's package
@@ -6245,7 +6422,8 @@ the times instead: `XTASK_SHOTS=120,300,600 cargo xtask boot-test
 seconds of wall time since QEMU started (through the same monitor
 socket as screen checks; a screendump that fails is reported on stderr
 and the run goes on). The scenario must boot by UEFI to have a
-framebuffer (`UEFI_SCENARIOS`). Under TCG the desktop shows about 15 s
+framebuffer (`UEFI_SCENARIOS`), or be one of `FB_SHAPES`' BIOS boots
+(those keep the screen: no `noscreen`). Under TCG the desktop shows about 15 s
 in and a program's first window 30-60 s in.
 
     XTASK_SHOTS=60,120,300,600,1200,1800 cargo xtask boot-test office_install_gui
@@ -6465,7 +6643,8 @@ command line).
   `gui_test_headless`); each step reads the frame with the monitor's
   `memsave` at the address of the serial log's `presenter: test frame
   for session 1:` line instead of a screendump (kept the same way as
-  `screen<n>.png`). Input is the same (PS/2 through the monitor). A
+  `screen<n>.png`), under QEMU and galavm alike. Input is the same
+  (PS/2 through the monitor). A
   failed read quotes the monitor's reply (`memsave`'s file name must be
   quoted: unquoted, its slashes are read as part of the size).
 - **Each desktop keeps its own pointer** (a session's, across console
@@ -6501,6 +6680,34 @@ Rerun the command and commit its output after changing a source.
 - Wallpapers are QOI files in `kernel/assets/wallpapers/` (provenance
   and conversion in its README.md); scenarios that use the screen list
   them in `EXTRA_MODULES` (`Windows/Web/Wallpaper`).
+
+### Framebuffer shapes
+
+The screen's tests in another size or pixel format than OVMF's 1280x800
+XRGB8888 are entries of `FB_SHAPES` in xtask (ARCHITECTURE "The
+firmware's framebuffer"): a scenario name, QEMU arguments for the
+display device, and a `resolution:` for the scenario's `limine.conf`
+(Limine's mode request; empty: the firmware's mode). A BIOS shape keeps
+its screen (no `noscreen`). What QEMU's firmware gives, measured:
+
+- OVMF boots in the display device's own size (`-device
+  VGA,xres=1920,yres=1080` or `bochs-display,...`) and passes Limine no
+  EDID; its GOP lists 30 modes on std VGA (up to 2560x1600; with
+  `vgamem_mb=64` up to 4096x2160), all XRGB8888. Cirrus (`-vga cirrus`)
+  offers 800x600 and 1024x768 in 32 bits and 1024x768 in 24: the one
+  24-bit GOP. `-device ramfb` stops OVMF itself on x86-64.
+- SeaBIOS's VBE lists 66 modes in 15, 16, 24 and 32 bits and passes the
+  EDID; Limine sets its preferred mode unless `resolution:` says
+  otherwise. Limine sets no 15-bit mode (`x15` gives 24).
+- `bochs-display,xres=1366`: the device's stride is not the 5464 bytes
+  the GOP reports; the firmware's own logo is sheared, and so is all
+  gala draws. Use widths the device does not pad (1600x900 does).
+- Nothing in QEMU gives a padded pitch, an RGB-ordered (XBGR) or a
+  10-bit framebuffer: those layouts are `display::pixel`'s host tests.
+
+To see what a device gives without a scenario: `XTASK_QEMU_ARGS="-vga
+none -device bochs-display,xres=1600,yres=900" cargo xtask boot-test
+hello` (UEFI: `XTASK_FIRMWARE=uefi`) and read the `framebuffer:` lines.
 
 ### Serving to a browser
 
@@ -6587,6 +6794,80 @@ xfreerdp3 /v:127.0.0.1:3389 /u:galatest /cert:ignore   # FreeRDP, a window
   and no `presenter=`, the server profile) cannot show a session yet:
   boot it with `presenter=none` (both scenarios do), else rdpsrv refuses
   the connection after the logon with a log line saying so.
+
+### Remote sessions from a browser
+
+`gala remote allow` (galaremote.exe; ARCHITECTURE "Remote sessions from
+a browser") is tested at three depths:
+
+- **`cargo xtask webrtc-echo`**: the WebRTC Direct endpoint
+  (user/webrtc) on a host UDP socket, reached by headless Chromium with
+  the answer the connect page synthesises (`xtask/webrtc/echo-check.mjs`):
+  ICE, DTLS, SCTP and a data channel echoing messages up to 64 KiB. The
+  quickest check of an endpoint change against a real browser.
+- **`cargo xtask remote-page`**: the connect page as the website builds
+  it, in headless Chromium (`xtask/webrtc/connect-check.mjs`), against
+  galaremote's offer on the host: a wrong code refused, the right one,
+  the owner's yes (automatic), the page's first RDP bytes on the bridge.
+- **`cargo xtask wasm-bindgen`**: fetches the pinned wasm-bindgen CLI
+  (`xtask/src/pins/prebuilt.rs`) and prints its path. A job that runs
+  `npm run build` in `web/` itself (ci.yml's micro job) sets
+  `WASM_BINDGEN` from it: the build makes the connect page's
+  WebAssembly, and `build-connect.mjs` refuses to run without the CLI.
+- **The remote_* scenarios**: `remote_session` (gala in QEMU, xtask's
+  PCP router on the host at 10.0.2.2:53510, the QR code read off the
+  screen with `rqrr`, the page driven through pairing, `sendkey y`, the
+  logon as galatest, the page's canvas (once its updates stop for 1.5 s)
+  compared pixel for pixel with QEMU's screendump right after it, again
+  until they match (the channel carries a whole uncompressed frame in
+  tens of seconds, and the clock's minute may change meanwhile), a click from the page on rdp_test's window found in
+  the screendump, and the owner's End clicked with the PS/2 mouse,
+  `mouse_move` from where the helper's click left the pointer),
+  `remote_bad_fingerprint`,
+  `remote_expired`, `remote_cgnat` and `remote_no_mapping`. Each
+  scenario's router has a fixed host port (`webrtc::REMOTE_ROUTERS`), so
+  two runs of one scenario cannot run at once. The browser reaches the
+  guest through QEMU's forward of UDP 3390 (the link's address is
+  rewritten to it); the router's and the page's lines are appended to
+  the log after the run (`test-<scenario>.serial.remote.log` while it
+  runs).
+
+What they need on the host: Node (`XTASK_NODE`, else `node` on the
+PATH) and Playwright with its Chromium where Node finds it (`npm i -g
+playwright` and `NODE_PATH="$(npm root -g)"`; CI's boot jobs install
+`playwright@1.63.0`); the page is built once per xtask run into
+`web/dist` (`npm ci` where `web/node_modules` is missing, the page's
+WebAssembly into `target/connect-wasm`, wasm-bindgen's CLI from PREBUILT
+`wasm-bindgen`), before the boot.
+
+- **Pitfall: `Desktop::compose` runs once a pixel.** What it asks of a
+  layer (where it is, whether a point is on it) must be a field read,
+  not a computation: the banner's rectangle measured its text on every
+  call, and the first whole frame of an assistance took minutes.
+- **Pitfall: the keyboard goes to the desktop's active window, not
+  user32's foreground.** A window shown with SW_SHOWNOACTIVATE or
+  SW_SHOWNA reaches the kernel as GalaWindowShow 3, which leaves the
+  active window alone; any other show activates it. remote_session's
+  rdp_test is such a bystander (`start_args=,860%20100`): started beside
+  the console window, it would otherwise take the owner's Y whenever it
+  happened to be shown last.
+- **Pitfall: host tests cannot log.** `crate::info!` writes to the
+  serial port, which a host test process does not have (SIGSEGV in
+  `port::read_from`): the assistance's host test drives `Desktop`'s
+  methods (`begin_assist`, `end_assist`, `take_assist_ended`), and the
+  free functions that log are the scenario's.
+- **Pitfall: the page's files are the system's too.** `web/connect/`,
+  `web/connect-wasm/`, `web/src/connect.ts`, `web/src/Connect.tsx` and
+  `web/build-connect.mjs` start ci.yml (its push `paths` and the
+  `changes` job name them), because the remote_* scenarios drive them;
+  and `user/remote_link/` starts website.yml, because the page's
+  WebAssembly is built from it ("The two pipelines stay apart").
+- **Pitfall: a panic in the page's WebAssembly** shows to JavaScript
+  only as `unreachable`; the module's panic hook writes the message and
+  the stack to the console first (`connect: gala_connect panicked:`),
+  which the scenario's log carries. For function names in that stack,
+  build with `strip = false` in `web/connect-wasm/Cargo.toml` while
+  investigating.
 
 ### Benchmarks
 
@@ -6741,7 +7022,8 @@ Prometheus or Grafana.
   and the last lines. `cargo xtask triage <log> [events.jsonl]` prints it
   for any log (a kept serial log, a CI artifact); the event stream next
   to the log is found by name.
-- **A timeout comes with a state dump**: before killing a timed-out VM,
+- **A timeout comes with a state dump**, and so does a failed screen check
+  (it ends the run at once: it cannot pass any more): before killing the VM,
   xtask injects an NMI and the kernel prints `statedump:` lines: per CPU
   the rip (user or kernel) and a kernel backtrace (symbolized below the
   log as `statedump: cpu N backtrace (symbolized)`), the thread each CPU
@@ -7119,7 +7401,9 @@ page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
 `unix_wait:spin:30` widens every AF_UNIX wait on one CPU),
 `usb_serial_slow_gone` (`serial_gone:delay:300` holds a serial port's
 letting go, so a program that sees its adapter gone too early finds it
-still in SERIALCOMM every time), or `failpoint=heap:every:97 failseed=7` on
+still in SERIALCOMM every time), `update_cut_<n>` (`power_cut:nth:<n>`
+stops the machine at step n of an update's install and switch, then a
+cold boot of the same disk must run one release whole), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 
@@ -7406,7 +7690,8 @@ kernel banner; `smptest=late` is the in-guest, deterministic version.
 ### Debugging a kernel handover (R9)
 
 The handover's design: ARCHITECTURE "Kernel handover", "Programs across
-a handover", "Sockets across a handover", "Versions and negotiation".
+a handover", "Sockets across a handover", "Desktops across a handover",
+"Versions and negotiation".
 
 **The jump** (`cargo xtask boot-test handover_same`):
 
@@ -7469,6 +7754,54 @@ a handover", "Sockets across a handover", "Versions and negotiation".
   can be carried (`syscalls::restartable` and `restart_as`); a call with
   a side effect before its wait (signal-and-wait, alert-by-id) carries
   its blocked half as the plain wait.
+
+**Desktops** (`handover_desk`, ARCHITECTURE "Desktops across a
+handover"):
+
+- `handover: carrying session N's desktop: ...` (before the record) and
+  `handover: session N's desktop resumed: ...` (after it) give the
+  windows on the screen and in the registry, the messages and the input
+  carried; a count that differs between them is the place to look
+  (`collect_desktops`, `restore_desktops`). A refusal names the
+  desktop's state (`a mouse button held down on the desktop`, `the
+  clipboard's contents (not carried yet)`, ...): `desktop::carry_refusal`.
+- A window that comes back blank or at the wrong place: its pixels are
+  winstate's `client` in DESKTOPS (checked against its client size on
+  reading: `INVALID_PARAMETER` in `cannot resume the programs` with
+  section 48); the frame is drawn whole by `desktop::adopt`. A program
+  that draws nothing after it: its surface section's frames must be in
+  USER_FRAMES (the registry's surfaces are collected before the object
+  walk).
+- A message posted before the handover that never arrives, or arrives
+  twice: the registry's `posted` is carried as it is and the window's
+  queue event is the listener's (EVENTS); a SendMessage that never
+  returns: its sender is blocked in GalaWindowSendWait (restartable),
+  the sent message's `done` event is carried with it.
+- A key that stays down, or comes up twice: `State::held` (what went
+  down) and `swallowed` (what the handover released) in winstate; host
+  test `a_held_key_is_released_once`.
+- A test that compares the frame before and after (handover_desk_test)
+  reads it where the pointer is not: the pointer is drawn into a Test
+  frame, down and right of its hot spot.
+
+**Console windows** (`handover_desk_console`, ARCHITECTURE "Console
+windows across a handover"):
+
+- `handover: carrying console N: ...` and `handover: console N resumed:
+  ...` give each session's host, processes and pending output; a
+  Command Prompt that stops answering after it: its thread is in a
+  console read made again (restartable), whose line is the session's
+  `editing` and `ready` (CONSOLE_SESSIONS); a window that stops drawing:
+  conhost waits on the session's carried host event.
+- `refused: a program waiting for its console window`: a start menu
+  launch of a console program waits for conhost to be input idle; it
+  passes in a second or two, so a test opens the prompt and waits for
+  its window before it asks for the handover.
+- The scenario types with injected keys (Test presenter): with `as=system`
+  the start menu starts its programs as SYSTEM in the menu's session
+  (`action::menu_token`), so the prompt is on the desktop the test
+  reads; a console window's output is also in the serial log, which is
+  where the scenario finds `C:\users>` and `C:\windows>`.
 
 **Changing the record's format** (R9 (d)): change the section's writer
 and reader (fields at the end only), raise its version in
@@ -7533,7 +7866,16 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   `mm::take_back_boot_memory`, its own locals overwritten by the 0xb0
   the reclaim poisons freed boot memory with; what a table says at
   length is parsed later into the heap (the IVRS's bytes are carried,
-  `iommu::init` parses them).
+  `iommu::init` parses them), or copied into a static (the
+  framebuffer's mode list and EDID, 4 KiB: `display::BOOT_SCREEN`).
+- **A pixel loop calls nothing a pixel**: the kernel's test builds are
+  `opt-level = 1` with a codegen unit per module, which inlines little,
+  so a method call a pixel (an `encode`, a 4-byte `copy_from_slice`)
+  made `Surface::write_row` 25 times slower than a plain store (52 ms
+  against 2 ms a 1280x800 frame, measured on the host), and the
+  desktop's presenting time showed up in Task Manager's numbers
+  (`taskstats`, `taskmgr`). Choose the layout once a row and store
+  whole arrays (`as_chunks_mut::<4>()`, `*out = c.to_le_bytes()`).
 - **A kernel build takes no incremental cache**: with a codegen unit per
   module (the root Cargo.toml says why), an incremental rebuild has
   produced an rlib whose unit for one module refers to another module's
@@ -7690,7 +8032,10 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   value and its temporary): never copy a fixed table onto the stack to
   print it or snapshot it: move what is printed to the heap, as the
   ledger's dump does (`Ledger::take_rows`; its 512 rows copied by value
-  made a 72 KiB frame). A double fault whose rsp sits at the
+  made a 72 KiB frame). A record made by value (`KArc::try_new(Process
+  { .. })`) goes over the stack too: keep its large parts in boxes, as a
+  process's crash notes are (`crashreport::NoteSlot`). The deepest path
+  is a program started by one the ARM64 kernel emulates. A double fault whose rsp sits at the
   bottom of a kernel stack is this: find the function's frame with
   `objdump -d` (the `sub ...,%rsp` or the stack-probe loop's
   `sub $0x...,%r11`).
@@ -8060,6 +8405,15 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   files. Look at them: a tile that started nothing gives numbers too.
   `GALAVM_CAPTION=300,76` is where to take cmd.exe's window. galavm's
   tests run on Windows but for those that read with the kernel's parsers.
+- **Sharing with a browser is tested with real ones**:
+  `tools/share_test/share_test.py` (its first lines say how to run it; in
+  WSL too) plays both people on a private internet of its own, with a
+  Chrome or Firefox it is given. After a change to `web/public/share` or
+  `galavm/src/p2p` run it with both browsers, once with 200 seconds before
+  the reply is pasted: that is what routers and browsers forget in.
+  `visit.mjs` beside it runs on Windows too, over the public STUN servers,
+  and takes a speed and a delay for the line: use it to see what a change
+  does to a slow one.
 - **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its
   file, and cargo's "Access is denied" leaves the old program there; build
   with another `--target-dir`.

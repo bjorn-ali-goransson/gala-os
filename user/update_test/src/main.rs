@@ -8,7 +8,8 @@
 //! the rollback floor).
 //!
 //! The image runs release 3 with floor 3 (trust::SCENARIO_SIGNING); the
-//! feeds offer release 4. Modes (the argument), each its own scenario
+//! feeds offer release 4, every release carrying both machines' trees
+//! (x86-64's and aarch64's, each under its directory). Modes (the argument), each its own scenario
 //! (`update_refused_<mode>`), each with its own store
 //! (`C:\update\<mode>`):
 //!
@@ -36,8 +37,63 @@
 //!   highest release is 4, its floor 3 (the boot files are release 3's);
 //!   `status` says so, and `apply` again finds nothing newer.
 //! - `staged`: the sound feed: release 4 is fetched, checked and staged
-//!   by the kernel; this boot takes no handover (no `handover=`), so it
+//!   by the kernel; this boot takes no handover (`handover=0`), so it
 //!   stays staged (`gala` exits 3) and nothing else changes.
+//!
+//! The image as a feed's release (scenarios `update_release_image` and
+//! `update_release_image_handover`): the image is made as the
+//! downloadable image is (`cargo xtask iso --release-tree`), from the
+//! release tree of a local feed's release 2 (`release-tree --feed`), so
+//! it runs release 2 (floor 2) and ships that feed's root and URL
+//! (`http://10.0.2.100/live/`). The feed `next` is the same feed one
+//! release later (release 3, floor 3, `release-tree --feed` again).
+//!
+//! - `image`: `gala system update check` with nothing given (the root and
+//!   feed the image ships, the default store) finds release 2 current,
+//!   fetching this machine's files alone (`<arch>/`, none of the other
+//!   machine's); `apply` from `no-<arch>` (release 3 without this
+//!   machine's tree) is refused, nothing staged; `apply` from `next`
+//!   fetches release 3 and the kernel stages it (no `handover=`: it stays
+//!   staged).
+//!
+//! Both release image modes run on x86-64 and, as the aarch64 twins
+//! `arm_update_release_image` and `arm_update_release_image_handover`, on
+//! aarch64 (this program's ARM64 build): each machine takes its own
+//! files of the same releases.
+//! - `image_after` (run after `gala system update apply` from `next`
+//!   handed the machine over to release 3 and committed it): release 3
+//!   runs, by the update, in kernel generation 1; the boot files are
+//!   release 2's, so the disk's floor is 2 and its highest release 3.
+//!
+//! On an installed disk (the boot files in release directories,
+//! `/gala/<release>/`; the feeds `full` and `badfile` offer a whole
+//! release 4, floor 4, `feed::installed_feeds`):
+//!
+//! - `installed` (scenario update_installed, after `gala system update
+//!   apply` handed over to release 4 and committed it): release 4 runs
+//!   by the update and the loader boots it (the commit switched it), the
+//!   disk's floor is 4; `status` says so.
+//! - `release4` (release 4's own command line, run when a cold boot
+//!   boots it): release 4 runs whole from its directory: not by an
+//!   update, its boot files release 4's, the loader's release, its own
+//!   file on C: (`C:\gala\release4.txt`, which release 3 has not).
+//! - `waits` (`handover=0`): the whole release is written beside
+//!   release 3 and waits for a live handover (`gala` exits 3, saying
+//!   why); nothing is switched: the loader boots release 3.
+//! - `waits_desktop` (`handover=1`, after windc_test made the console
+//!   session's desktop live): text put on the clipboard first, the same,
+//!   the reason what the desktop holds that a handover cannot carry yet
+//!   (the clipboard's contents, ROADMAP R9 "Next" 2; a live desktop
+//!   alone is carried: scenario update_desktop).
+//! - `badfile`: a DLL of the release changed after it was signed: the
+//!   kernel refuses it, the release is dropped (`gala` exits 4), its
+//!   directory removed, nothing switched.
+//! - `cut` (scenarios update_cut_<n>, `failpoint=power_cut:nth:<n>`): the
+//!   first boot notes on C: that it started (flushed) and applies the
+//!   release, which the power cut stops at step n; the boot after (of
+//!   release 3, the same command line) finds the note and checks that
+//!   release 3 runs whole, nothing of release 4 mixed in. A boot of
+//!   release 4 runs `release4`.
 //!
 //! Prints `update_test: ok` or exits with the number of the failing
 //! check.
@@ -89,8 +145,64 @@ unsafe extern "system" {
         info: *mut [usize; 3],
     ) -> Bool;
     fn FindFirstFileW(name: *const u16, data: *mut u32) -> Handle;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sa: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    fn FlushFileBuffers(h: Handle) -> Bool;
+    fn GetFileAttributesW(name: *const u16) -> u32;
     fn FindNextFileW(h: Handle, data: *mut u32) -> Bool;
     fn FindClose(h: Handle) -> Bool;
+    fn LoadLibraryA(name: *const u8) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+    fn GlobalLock(mem: Handle) -> *mut c_void;
+    fn GlobalUnlock(mem: Handle) -> Bool;
+}
+
+/// Text on the clipboard (CF_UNICODETEXT "gala"), through user32 loaded
+/// here (the other cases do not need it). Whether it is there.
+fn fill_clipboard() -> bool {
+    type Open = unsafe extern "system" fn(usize) -> Bool;
+    type Plain = unsafe extern "system" fn() -> Bool;
+    type Set = unsafe extern "system" fn(u32, Handle) -> Handle;
+    // SAFETY: NUL-terminated names; each function's type is user32's.
+    unsafe {
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            return false;
+        }
+        let f = |name: &core::ffi::CStr| GetProcAddress(user32, name.as_ptr().cast());
+        let (open, empty, set, close) = (
+            f(c"OpenClipboard"),
+            f(c"EmptyClipboard"),
+            f(c"SetClipboardData"),
+            f(c"CloseClipboard"),
+        );
+        if [open, empty, set, close].iter().any(|p| p.is_null()) {
+            return false;
+        }
+        let open: Open = core::mem::transmute(open);
+        let empty: Plain = core::mem::transmute(empty);
+        let set: Set = core::mem::transmute(set);
+        let close: Plain = core::mem::transmute(close);
+        let text = GlobalAlloc(2, 16); // GMEM_MOVEABLE
+        if text.is_null() || open(0) == 0 {
+            return false;
+        }
+        let p = GlobalLock(text).cast::<u16>();
+        for (i, &ch) in b"gala\0".iter().enumerate() {
+            *p.add(i) = u16::from(ch);
+        }
+        GlobalUnlock(text);
+        let ok = empty() != 0 && set(13, text) == text; // CF_UNICODETEXT
+        close() != 0 && ok
+    }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -121,6 +233,9 @@ const INVALID_HANDLE: Handle = -1isize as Handle;
 /// The feeds' host (xtask serve-page, forwarded by QEMU).
 const FEEDS: &str = "http://10.0.2.100/";
 const ROOT: &str = "C:\\Windows\\System32\\gala\\update-root.json";
+/// This machine's directory in a release, and the other machine's.
+const ARCH: &[u8] = if cfg!(target_arch = "aarch64") { b"aarch64" } else { b"x86_64" };
+const OTHER: &[u8] = if cfg!(target_arch = "aarch64") { b"x86_64" } else { b"aarch64" };
 
 fn out(text: &[u8]) {
     let mut written = 0;
@@ -244,10 +359,18 @@ fn gala(words: &[&[u8]]) -> (u32, Output) {
             return (0xfffe_0000 | GetLastError(), o);
         }
         let mut got = 0;
-        while o.n < o.b.len()
-            && ReadFile(r, o.b.as_mut_ptr().add(o.n), (o.b.len() - o.n) as u32, &mut got, null) != 0
-            && got > 0
-        {
+        // The last of the output is kept (a whole release's install says a
+        // line a file; its outcome comes last).
+        loop {
+            let half = o.b.len() / 2;
+            if o.n == o.b.len() {
+                o.b.copy_within(half.., 0);
+                o.n -= half;
+            }
+            let room = (o.b.len() - o.n) as u32;
+            if ReadFile(r, o.b.as_mut_ptr().add(o.n), room, &mut got, null) == 0 || got == 0 {
+                break;
+            }
             o.n += got as usize;
         }
         CloseHandle(r);
@@ -270,12 +393,14 @@ fn gala(words: &[&[u8]]) -> (u32, Output) {
 
 /// The kernel's UPDATE_STATUS: running release, floor, key id, boot
 /// release, staged release, staged floor, disk floor, disk highest,
-/// generation, flags, staged kernel size.
-fn status() -> [u64; 11] {
-    let mut b = [0u8; 88];
+/// generation, flags, staged kernel size; the installed release (the
+/// loader's), the release staged on the disk, the one a cold boot runs,
+/// why no live handover, the files written and to write.
+fn status() -> [u64; 16] {
+    let mut b = [0u8; 128];
     // SAFETY: our buffer with its length.
-    let s = unsafe { GalaUpdate(0, b.as_mut_ptr() as u64, 88, 0, 0) };
-    let mut w = [0u64; 11];
+    let s = unsafe { GalaUpdate(0, b.as_mut_ptr() as u64, 128, 0, 0) };
+    let mut w = [0u64; 16];
     if s != 0 {
         w[0] = u64::MAX;
         return w;
@@ -366,11 +491,166 @@ fn apply(case: &[u8], feed: &[u8]) -> (u32, Output) {
     gala(&[b"apply", b"--feed", url, b"--store", store, b"--root", ROOT.as_bytes()])
 }
 
+/// Whether file `path` is there.
+fn exists(path: &[u8]) -> bool {
+    let mut p = W::new(path);
+    // SAFETY: our NUL-terminated name.
+    unsafe { GetFileAttributesW(p.ptr()) != u32::MAX }
+}
+
+/// Makes file `path` and has it on the disk (FlushFileBuffers).
+fn note(path: &[u8]) -> bool {
+    let mut p = W::new(path);
+    // SAFETY: our NUL-terminated name; the handle is closed.
+    unsafe {
+        let h = CreateFileW(
+            p.ptr(),
+            0x4000_0000,
+            0,
+            core::ptr::null_mut(),
+            2,
+            0x80,
+            core::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE {
+            return false;
+        }
+        let mut written = 0;
+        let ok = WriteFile(h, b"started".as_ptr(), 7, &mut written, core::ptr::null_mut()) != 0
+            && FlushFileBuffers(h) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
+/// Release 4's own file on C: (its image's; release 3's has none).
+const RELEASE4_FILE: &[u8] = b"C:\\gala\\release4.txt";
+/// The note a `cut` boot leaves before it applies.
+const CUT_NOTE: &[u8] = b"C:\\gala\\cut-started.txt";
+
+/// What runs is one release, whole: the boot's files, the loader's and
+/// the kernel's the same release, not by an update, nothing staged; its
+/// own file on C: exactly when it is release 4.
+fn whole(c: &mut Checks, s: &[u64; 16]) -> Result<u64, u32> {
+    let mut d = [0u8; 20];
+    say(&[b"release ", dec(s[0], &mut d), b" runs"]);
+    c.ok(s[0] == 3 || s[0] == 4, b"release 3 or 4 runs")?;
+    c.ok(s[3] == s[0], b"its boot files are its own")?;
+    c.ok(s[11] == s[0], b"the loader boots it (installed)")?;
+    c.ok(s[13] == s[0], b"a cold boot runs it next")?;
+    c.ok(s[9] & 2 == 0, b"not by an update")?;
+    c.ok(s[4] == 0, b"nothing is staged in memory")?;
+    c.ok(exists(RELEASE4_FILE) == (s[0] == 4), b"release 4's file on C: exactly with release 4")?;
+    Ok(s[0])
+}
+
+/// The modes on an installed disk (None: not one of them).
+fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
+    let s = status();
+    let mut d = [0u8; 20];
+    Some(match case {
+        b"installed" => (|| {
+            say(&[b"release ", dec(s[0], &mut d), b" runs"]);
+            c.ok(s[0] == 4 && s[1] == 4, b"release 4 (floor 4) runs")?;
+            c.ok(s[9] & 2 != 0 && s[8] == 1, b"by the update, in generation 1")?;
+            c.ok(s[3] == 3, b"this boot's files are release 3's")?;
+            c.ok(s[11] == 4 && s[13] == 4, b"the loader boots release 4: a cold boot runs it")?;
+            c.ok(s[12] == 0, b"no other release on the disk")?;
+            c.ok(s[6] == 4 && s[7] == 4, b"the disk: floor 4, highest 4")?;
+            let (code, o) = gala(&[b"status"]);
+            c.ok(code == 0, b"gala system update status")?;
+            c.ok(o.has(b"installed: release 4 (the loader boots it from /gala/4)"), b"installed")?;
+            c.ok(o.has(b"boots next: release 4"), b"boots next")?;
+            say(&[b"installed: release 4 runs and the loader boots it"]);
+            Ok(())
+        })(),
+        b"release4" => (|| {
+            whole(c, &s)?;
+            c.ok(s[0] == 4 && s[8] == 0, b"release 4, booted cold")?;
+            c.ok(s[12] == 0, b"no other release on the disk")?;
+            let (code, o) = gala(&[b"status"]);
+            c.ok(code == 0 && o.has(b"installed: release 4"), b"status: release 4 installed")?;
+            say(&[b"release4: release 4 runs whole from /gala/4"]);
+            Ok(())
+        })(),
+        b"waits" | b"waits_desktop" => (|| {
+            // Why it waits: `handover=0`, or (`waits_desktop`, a boot that
+            // takes handovers) the clipboard's contents on the desktop,
+            // which a handover cannot carry yet.
+            let desktop = case == b"waits_desktop";
+            if desktop {
+                c.ok(fill_clipboard(), b"text is on the clipboard")?;
+            }
+            let (why, reason): (&[u8], u64) = if desktop {
+                (b"waits for a live handover: the desktop holds what a handover cannot carry yet", 2)
+            } else {
+                (b"waits for a live handover: this boot takes no handover requests", 1)
+            };
+            c.ok(s[0] == 3 && s[11] == 3, b"release 3 runs and is installed")?;
+            let (code, o) = apply(b"waits", b"full");
+            c.ok(code == 3, b"gala exits 3: the release waits")?;
+            c.ok(o.has(b"written beside the release that runs"), b"its files are written")?;
+            c.ok(o.has(why), b"it says why it waits")?;
+            c.ok(o.has(b"nothing is switched: a cold boot runs release 3"), b"nothing switched")?;
+            let a = status();
+            c.ok(a[4] == 4 && a[12] == 4, b"release 4 staged, in memory and on the disk")?;
+            c.ok(a[11] == 3 && a[13] == 3, b"the loader boots release 3")?;
+            c.ok(a[14] == reason, b"the reason it waits")?;
+            c.ok(a[15] >> 32 == a[15] & 0xffff_ffff && a[15] != 0, b"every file written")?;
+            c.ok(a[6] == s[6], b"the floor kept")?;
+            let (code, o) = gala(&[b"status"]);
+            c.ok(code == 0, b"gala system update status")?;
+            c.ok(
+                o.has(b"staged on the disk: release 4 (/gala/4), waits for a live handover"),
+                b"status: staged on the disk, waiting",
+            )?;
+            c.ok(o.has(b"boots next: release 3"), b"status: boots next release 3")?;
+            say(&[case, b": release 4 is on the disk and waits for a live handover"]);
+            Ok(())
+        })(),
+        b"badfile" => (|| {
+            c.ok(s[0] == 3 && s[11] == 3, b"release 3 runs and is installed")?;
+            let (code, o) = apply(case, b"badfile");
+            c.ok(code == 4, b"gala exits 4: refused")?;
+            c.ok(o.has(b"the kernel refused boot/kernel32.dll"), b"the file it refused")?;
+            c.ok(o.has(b"the release is dropped, nothing is switched"), b"nothing switched")?;
+            let a = status();
+            c.ok(a[4] == 0, b"nothing is staged")?;
+            c.ok(a[12] == 0, b"no release directory left beside")?;
+            c.ok(a[11] == 3 && a[0] == 3 && a[6] == s[6], b"release 3, the floor kept")?;
+            say(&[b"badfile: refused, nothing switched"]);
+            Ok(())
+        })(),
+        b"cut" => (|| {
+            if exists(CUT_NOTE) {
+                let n = whole(c, &s)?;
+                say(&[b"cut: after the power cut release ", dec(n, &mut d), b" runs whole"]);
+                return Ok(());
+            }
+            c.ok(s[0] == 3, b"release 3 runs")?;
+            c.ok(note(CUT_NOTE), b"the note is on the disk")?;
+            let (code, _) = apply(case, b"full");
+            let mut e = [0u8; 20];
+            say(&[b"cut: no power cut came (gala exited ", dec(u64::from(code), &mut e), b")"]);
+            Err(98)
+        })(),
+        _ => return None,
+    })
+}
+
 fn run(case: &[u8]) -> Result<(), u32> {
     let mut c = Checks(0);
+    if let Some(r) = installed_modes(&mut c, case) {
+        return r;
+    }
     let before = status();
     let mut d = [0u8; 20];
     say(&[b"release ", dec(before[0], &mut d), b" runs"]);
+    match case {
+        b"image" => return image(&mut c, &before),
+        b"image_after" => return image_after(&mut c),
+        _ => {}
+    }
     if case != b"after" {
         c.ok(before[0] == 3 && before[1] == 3, b"release 3 with floor 3 runs")?;
         c.ok(before[4] == 0, b"nothing is staged at the start")?;
@@ -385,7 +665,7 @@ fn run(case: &[u8]) -> Result<(), u32> {
     let (feed, refusal, files_kept): (&[u8], &[u8], u32) = match case {
         b"expired" => (b"expired", b"timestamp: expired at", 0),
         b"keys" => (b"keys", b"timestamp: 0 valid signatures of the 1 its keys must give", 0),
-        b"tampered" => (b"tampered", b": refused: boot/kernel: SHA-256 ", 1),
+        b"tampered" => (b"tampered", b": refused: x86_64/boot/kernel: SHA-256 ", 1),
         b"rollback" => {
             let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
             let url = concat(&mut a, &[FEEDS.as_bytes(), b"ahead/"]);
@@ -476,6 +756,101 @@ fn after(c: &mut Checks) -> Result<(), u32> {
     c.ok(o.has(b"nothing newer"), b"apply again: nothing newer")?;
     c.ok(!o.has(b"committed"), b"apply again: nothing committed again")?;
     say(&[b"after: release 4 runs and is committed"]);
+    Ok(())
+}
+
+/// The image is the local feed's release 2, made as the downloadable
+/// image is: it runs release 2 (floor 2) from boot files of release 2,
+/// and `gala system update check` with nothing given -- the root and the
+/// feed the image ships, the default store -- finds it the feed's latest.
+/// Then the feed one release later (`next`): `apply` fetches release 3
+/// and the kernel stages it; this boot takes no handover, so it stays
+/// staged and release 2 runs on.
+fn image(c: &mut Checks, before: &[u64; 16]) -> Result<(), u32> {
+    c.ok(before[0] == 2 && before[1] == 2, b"release 2 (floor 2) runs: the feed's release")?;
+    c.ok(before[3] == 2, b"the boot files are release 2's")?;
+    c.ok(before[9] & 1 != 0, b"the image's manifest verified (signed)")?;
+    c.ok(before[4] == 0, b"nothing is staged at the start")?;
+    let (code, o) = gala(&[b"check"]);
+    c.ok(code == 0, b"gala system update check, nothing given")?;
+    c.ok(
+        o.has(b"checking http://10.0.2.100/live/ (store C:\\ProgramData\\gala\\update)"),
+        b"it checks the feed the image ships, into the default store",
+    )?;
+    c.ok(
+        o.has(b"release 2 runs; the feed's latest is release 2 (floor 2): nothing newer"),
+        b"release 2 is the feed's latest: current",
+    )?;
+    let mut b1 = [0u8; 128];
+    c.ok(
+        o.has(concat(&mut b1, &[b"for ", ARCH, b"'s files"])),
+        b"it checks for this machine's files",
+    )?;
+    c.ok(
+        o.has(concat(&mut b1, &[b"are this machine's, under ", ARCH, b"/"])),
+        b"it takes this machine's files of the release",
+    )?;
+    c.ok(o.has(concat(&mut b1, &[ARCH, b"/boot/kernel: "])), b"this machine's kernel is fetched")?;
+    c.ok(!o.has(concat(&mut b1, &[OTHER, b"/"])), b"none of the other machine's files is")?;
+    let s = status();
+    c.ok(s[4] == 0 && s[0] == 2, b"a check stages nothing")?;
+    say(&[b"image: release 2 runs and is current (the root and feed it ships)"]);
+    // Release 3 without this machine's tree: refused (in a store of its
+    // own: its metadata, which checked out, is kept there).
+    let (mut a, mut b2) = ([0u8; 128], [0u8; 128]);
+    let url = concat(&mut a, &[FEEDS.as_bytes(), b"no-", ARCH, b"/"]);
+    let (code, o) = gala(&[b"apply", b"--feed", url, b"--store", b"C:\\update\\lacking"]);
+    c.ok(code == 4, b"gala exits 4: refused")?;
+    c.ok(
+        o.has(concat(&mut b2, &[b"gala: update refused: release 3 has no files for ", ARCH])),
+        b"it says the release has nothing for this machine",
+    )?;
+    c.ok(o.has(concat(&mut b1, &[b"it carries ", OTHER, b"'s"])), b"and what it carries")?;
+    c.ok(o.has(b"nothing is staged"), b"it says nothing is staged")?;
+    let s = status();
+    c.ok(s[4] == 0 && s[0] == 2 && s[6] == before[6], b"nothing is staged or changed")?;
+    c.ok(files_in(b"C:\\update\\lacking\\blobs") == 0, b"none of its files is fetched")?;
+    say(&[b"image: a release lacking this machine is refused, nothing staged"]);
+    let mut a = [0u8; 128];
+    let url = concat(&mut a, &[FEEDS.as_bytes(), b"next/"]);
+    let (code, o) = gala(&[b"apply", b"--feed", url]);
+    c.ok(code == 3, b"gala exits 3: staged, no handover here")?;
+    c.ok(o.has(b"release 3 (floor 3) fetched and checked"), b"release 3 is found")?;
+    c.ok(o.has(b"release 3 staged: the kernel checked"), b"release 3 is staged")?;
+    c.ok(o.has(b"stays staged"), b"it stays staged")?;
+    let s = status();
+    c.ok(s[4] == 3 && s[5] == 3, b"the kernel holds release 3 (floor 3)")?;
+    c.ok(s[0] == 2 && s[6] == before[6], b"release 2 still runs, the floor kept")?;
+    say(&[b"image: the next release, 3, is found and staged"]);
+    Ok(())
+}
+
+/// After `gala system update apply` from `next` took release 3 by a
+/// handover and committed it: release 3 runs, by the update, in kernel
+/// generation 1; the boot files are still the image's release 2, so the
+/// disk's floor is 2 (a cold boot runs release 2 again) and its highest
+/// release seen 3; the updater finds nothing newer and commits nothing
+/// again.
+fn image_after(c: &mut Checks) -> Result<(), u32> {
+    let s = status();
+    c.ok(s[0] == 3 && s[1] == 3, b"release 3 (floor 3) runs")?;
+    c.ok(s[3] == 2, b"the boot files are release 2's")?;
+    c.ok(s[9] & 2 != 0, b"it came by an update")?;
+    c.ok(s[8] == 1, b"in kernel generation 1")?;
+    c.ok(s[4] == 0, b"nothing is staged")?;
+    c.ok(s[7] == 3 && s[6] == 2, b"the disk: highest release 3, floor 2")?;
+    let (code, o) = gala(&[b"status"]);
+    c.ok(code == 0, b"gala system update status")?;
+    c.ok(o.has(b"running: release 3 (floor 3, key "), b"status: release 3 runs")?;
+    c.ok(o.has(b", come by an update; boot files: release 2"), b"status: by an update")?;
+    c.ok(o.has(b"store: release 3 (floor 3) trusted"), b"status: the store's release")?;
+    let mut a = [0u8; 128];
+    let url = concat(&mut a, &[FEEDS.as_bytes(), b"next/"]);
+    let (code, o) = gala(&[b"apply", b"--feed", url]);
+    c.ok(code == 0, b"apply again: nothing to do")?;
+    c.ok(o.has(b"nothing newer"), b"apply again: nothing newer")?;
+    c.ok(!o.has(b"committed"), b"apply again: nothing committed again")?;
+    say(&[b"image_after: release 3 runs and is committed over the image's release 2"]);
     Ok(())
 }
 

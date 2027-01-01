@@ -5,6 +5,7 @@ use super::platform;
 use super::platform::PAGE_SIZE;
 use super::platform::{CacheMode, PageFlags};
 use super::process::Process;
+use super::stats::FaultKind;
 use super::status::NtStatus;
 use super::vad::{self, PageState};
 
@@ -121,20 +122,36 @@ const OOM_RETRIES: u32 = 100;
 /// raised an access violation that exception_test's handler continued
 /// from for ever.
 pub fn resolve_fault(process: &Process, addr: u64, kind: AccessKind) -> Fault {
+    let started = platform::monotonic_ns();
+    let mut came_to = FaultKind::Refused;
+    let fault = resolve(process, addr, kind, &mut came_to);
+    super::stats::faulted(came_to, super::stats::since(started));
+    fault
+}
+
+/// `resolve_fault`, saying in `came_to` what the fault was.
+fn resolve(process: &Process, addr: u64, kind: AccessKind, came_to: &mut FaultKind) -> Fault {
     // Short of memory, image pages go first (they are built again from
     // their files when touched): the file cache's pages, then images'.
     super::persist::relieve();
     let mut tries = 0;
+    let mut paged_in = false;
     while tries < OOM_RETRIES {
-        let fault = match resolve_once(process, addr, kind) {
+        let fault = match resolve_once(process, addr, kind, came_to) {
             // Read back with no lock held, then the fault again (a write to
             // a copy-on-write page, a guard page: as for any mapped page).
             Fault::PagedOut => match super::pagefile::page_in(process, addr) {
-                Fault::Resolved => continue,
+                Fault::Resolved => {
+                    paged_in = true;
+                    continue;
+                }
                 other => other,
             },
             other => other,
         };
+        if paged_in {
+            *came_to = FaultKind::PagedIn;
+        }
         match fault {
             Fault::OutOfMemory => {
                 // Whatever image pages can go (none if none can), then
@@ -151,104 +168,158 @@ pub fn resolve_fault(process: &Process, addr: u64, kind: AccessKind) -> Fault {
     Fault::Denied
 }
 
-fn resolve_once(process: &Process, addr: u64, kind: AccessKind) -> Fault {
-    // The VAD and the page tables change together: the locks (in their
-    // order: views, VAD, space) are held from reading the page's state to
-    // mapping it, as in every service that changes either. A second
-    // thread faulting on the page, or a protect, free or unmap on another
-    // processor, then sees the state before or after, never between: with
-    // the VAD read first and the page mapped later, a copy-on-write fault
-    // that had made the page private in the VAD let another thread's fault
-    // find it "read/write and mapped" and make the shared frame writable
-    // (smpcow_test).
-    // A data section's page is looked up first, with no lock held (making
-    // a file's page may deliver change notifications, which write user
-    // memory); it is used only if the view is still there below.
-    //
+/// One try at the fault: mapped from what is in memory, or, for a section's
+/// page that is not, made and then looked at anew.
+fn resolve_once(process: &Process, addr: u64, kind: AccessKind, came_to: &mut FaultKind) -> Fault {
     // A process that has exited has no address space to fault in
     // (`process::release_space`): a copy through a handle to it ends here
     // (`Core::with_faults`).
     let Some(space_of) = process.space_now() else { return Fault::Denied };
-    let looked_up = !space_of.lock().is_mapped(addr);
-    let section_page = if looked_up { super::section::frame_for(process, addr) } else { None };
+    let mut hold = None;
+    let mut step = map_resident(process, &space_of, addr, kind, came_to, &mut hold);
+    if let Step::Make { image } = step {
+        // With no lock held: an image's page is built from its file, a
+        // file's may be read from the disk, and the file system then
+        // delivers change notifications, which write user memory.
+        match super::section::frame_for(process, addr) {
+            Some(page) => {
+                if let Some(page) = page.hold() {
+                    super::thread::hold_fault_page(page);
+                }
+            }
+            // An image page always has a frame (its view maps the private
+            // ones at once): no memory to make it.
+            None if image => return Fault::OutOfMemory,
+            // Past the section's end (a Linux file mapping's page beyond
+            // the file's last: SIGBUS), or no memory for the page.
+            None => {
+                return match super::section::beyond_end(&process.views.lock(), addr) {
+                    Some(true) => Fault::Raise(NtStatus::IN_PAGE_ERROR),
+                    Some(false) => Fault::OutOfMemory,
+                    None => Fault::Denied,
+                };
+            }
+        }
+        step = map_resident(process, &space_of, addr, kind, came_to, &mut hold);
+    }
     // Kept for this thread until it moves on (forward progress: the
-    // trimmer cannot drop it before the instruction that faulted runs).
-    if let Some(page) = &section_page {
+    // trimmer leaves it until the instruction that faulted has run).
+    if let Some(page) = hold {
         super::thread::hold_fault_page(page);
     }
+    match step {
+        Step::Done(fault) => fault,
+        // Gone again, or its view is another: looked at again (the retry of
+        // a fault that found no memory).
+        Step::Make { .. } => Fault::OutOfMemory,
+    }
+}
+
+/// What `map_resident` came to.
+enum Step {
+    Done(Fault),
+    /// The page is a section's (an image's, if `image`) and not in memory.
+    Make {
+        image: bool,
+    },
+}
+
+/// Resolves the fault from what is in memory. The VAD and the page tables
+/// change together: the locks (in their order: views, VAD, space) are held
+/// from reading the page's state to mapping it, as in every service that
+/// changes either. A second thread faulting on the page, or a protect, free
+/// or unmap on another processor, then sees the state before or after,
+/// never between: with the VAD read first and the page mapped later, a
+/// copy-on-write fault that had made the page private in the VAD let
+/// another thread's fault find it "read/write and mapped" and make the
+/// shared frame writable (smpcow_test).
+///
+/// A section's page brings those around it that are in memory too
+/// (`section::resident`): programs read on, and an entry costs a small part
+/// of a fault. `hold` is given an image page to be held once the locks are
+/// gone.
+fn map_resident(
+    process: &Process,
+    space_of: &platform::SpaceLock,
+    addr: u64,
+    kind: AccessKind,
+    came_to: &mut FaultKind,
+    hold: &mut Option<super::section::Hold>,
+) -> Step {
+    use Step::Done;
     let views = process.views.lock();
     let mut vad = process.vad.lock();
-    let Some(PageState { committed: true, protect }) = vad.page(addr) else {
-        return Fault::Denied;
-    };
-    // Section views (data and image) map their pages at the first touch.
-    let kind_of = vad.query(addr).map(|q| q.kind);
-    let image = kind_of == Ok(vad::MEM_IMAGE);
-    let mapped = image || kind_of == Ok(vad::MEM_MAPPED);
-    let Ok(access) = vad::access_of(protect) else { return Fault::Denied };
+    let Some(at) = vad.at(addr) else { return Done(Fault::Denied) };
+    let PageState { committed: true, protect } = at.state else { return Done(Fault::Denied) };
+    let Ok(access) = vad::access_of(protect) else { return Done(Fault::Denied) };
     let allowed = match kind {
         AccessKind::Read => access.read,
         AccessKind::Write => access.write,
         AccessKind::Execute => access.execute,
     };
     if !allowed {
-        return Fault::Denied;
+        return Done(Fault::Denied);
     }
-    // In the page file: read back first (`resolve_fault`), with no lock
-    // held; nothing below may map over its token.
-    if space_of.lock().swapped(addr).is_some() {
-        return Fault::PagedOut;
-    }
-    if protect & vad::PAGE_GUARD != 0 {
-        return guard_hit(process, &mut vad, addr, protect & !vad::PAGE_GUARD);
-    }
-    let section_frame = if mapped && !space_of.lock().is_mapped(addr) {
-        match &section_page {
-            Some(page) if page.current(process, &views, addr) => Some(page.frame),
-            // An image page always has a frame (its view maps the private
-            // ones at once): no memory to make it.
-            None if looked_up && image => return Fault::OutOfMemory,
-            // Past the section's end (a Linux file mapping's page beyond
-            // the file's last: SIGBUS), or no memory for the page.
-            None if looked_up => {
-                return match super::section::beyond_end(&views, addr) {
-                    Some(true) => Fault::Raise(NtStatus::IN_PAGE_ERROR),
-                    Some(false) => Fault::OutOfMemory,
-                    None => Fault::Denied,
-                };
-            }
-            // The page or view changed since the lookup: look again (the
-            // retry of a fault that found no memory).
-            _ => return Fault::OutOfMemory,
-        }
-    } else {
-        None
+    let guard = protect & vad::PAGE_GUARD != 0;
+    let image = at.kind == vad::MEM_IMAGE;
+    let of_section = image || at.kind == vad::MEM_MAPPED;
+    // Section views (data and image) map their pages at the first touch.
+    // Looked up before the space is locked (the order: a section's pages,
+    // then the space).
+    let mut found = match of_section && !guard {
+        true => super::section::resident(process, &views, addr, at.run),
+        false => None,
     };
-    // `views` stays held to the end: IrqMutex guards must go in the
-    // reverse order of taking (dropping it first turned interrupts back on
-    // with the VAD lock still held; lockdep then saw that lock held across
-    // a preemption).
-    if kind == AccessKind::Write && is_write_copy(protect) {
-        return copy_on_write(process, &mut vad, addr, protect, section_frame);
-    }
     let mut space = space_of.lock();
-    let done = if space.is_mapped(addr) {
-        // Present and allowed by the VAD: a write to a page whose frame
-        // a fork shares (copy-on-write: copied now, or made writable if
-        // the other owners are gone), or a stale PTE (another processor's
-        // fault on the page mapped it first): re-synced.
-        if kind == AccessKind::Write {
-            space.make_writable(addr, flags_for(protect)).is_ok()
-        } else {
-            space.set_flags(addr, flags_for(protect)).is_ok()
+    let there = match space.look(addr) {
+        platform::Leaf::Absent => false,
+        platform::Leaf::Mapped => true,
+        // Read back first (`resolve`), with no lock held; nothing below may
+        // map over its token.
+        platform::Leaf::PagedOut => return Done(Fault::PagedOut),
+    };
+    if guard {
+        drop(space);
+        *came_to = FaultKind::Guard;
+        return Done(guard_hit(process, &mut vad, addr, protect & !vad::PAGE_GUARD));
+    }
+    let frame = found.as_ref().and_then(|f| f.frame());
+    if of_section && !there && frame.is_none() {
+        return Step::Make { image };
+    }
+    *hold = found.as_mut().and_then(|f| f.take_hold());
+    // The guards must go in the reverse order of taking (dropping `views`
+    // first turned interrupts back on with the VAD lock still held; lockdep
+    // then saw that lock held across a preemption): all stay to the end.
+    if kind == AccessKind::Write && is_write_copy(protect) {
+        *came_to = FaultKind::Copy;
+        return Done(copy_on_write(&mut space, &mut vad, addr, protect, frame));
+    }
+    let flags = flags_for(protect);
+    let done = match found {
+        _ if there => {
+            // Present and allowed by the VAD: a write to a page whose frame
+            // a fork shares (copy-on-write: copied now, or made writable if
+            // the other owners are gone), or a stale PTE (another
+            // processor's fault on the page mapped it first): re-synced.
+            *came_to = FaultKind::There;
+            match kind {
+                AccessKind::Write => space.make_writable(addr, flags).is_ok(),
+                _ => space.set_flags(addr, flags).is_ok(),
+            }
         }
-    } else {
-        match section_frame {
-            Some(frame) => space.map_borrowed(addr, frame, flags_for(protect)).is_ok(),
-            None => space.map_zero_page(addr, flags_for(protect)).is_ok(),
+        Some(found) => {
+            *came_to = FaultKind::Section;
+            let mapped = found.map(&mut space, flags);
+            super::stats::mapped_around(mapped.as_ref().map_or(0, |n| n.saturating_sub(1)));
+            mapped.is_ok()
+        }
+        None => {
+            *came_to = FaultKind::Zero;
+            space.map_zero_page(addr, flags).is_ok()
         }
     };
-    if done { Fault::Resolved } else { Fault::OutOfMemory }
+    Done(if done { Fault::Resolved } else { Fault::OutOfMemory })
 }
 
 /// A committed page could not be given a frame: the machine is out of
@@ -277,7 +348,7 @@ fn out_of_memory(process: &Process, addr: u64) {
 /// (a copy of the shared frame, or the frame it already owns) and is
 /// reported as PAGE_READWRITE (or PAGE_EXECUTE_READWRITE) from now on.
 fn copy_on_write(
-    process: &Process,
+    space: &mut platform::UserSpace,
     vad: &mut vad::Vad,
     addr: u64,
     protect: u32,
@@ -289,8 +360,6 @@ fn copy_on_write(
     // The copy first, the VAD after: a page the VAD calls private is never
     // the shared frame (after a failed copy the page is still
     // copy-on-write, and the retry copies it).
-    let Some(space_of) = process.space_now() else { return Fault::Denied };
-    let mut space = space_of.lock();
     let done = match space.mapping(page) {
         Some((frame, true)) => space.map_private_copy(page, frame, flags).is_ok(),
         // Its own copy already, or one a fork shares (copied now).
@@ -300,7 +369,6 @@ fn copy_on_write(
             None => space.map_zero_page(page, flags).is_ok(),
         },
     };
-    drop(space);
     // Only an allocation fails in the VAD (the page is committed); the
     // private page stays mapped and the retry finds it.
     if done && vad.protect(page, PAGE_SIZE, writable).is_ok() {
@@ -634,14 +702,21 @@ pub fn free(
 }
 
 /// NtProtectVirtualMemory core: returns (old protection, base, size).
+/// Without `new_code` it makes no code (`Vad::makes_code`:
+/// STATUS_DYNAMIC_CODE_BLOCKED), asked under the lock the change is made
+/// under, so that no other thread changes the pages in between.
 pub fn protect(
     process: &Process,
     base: u64,
     size: u64,
     new: u32,
+    new_code: bool,
 ) -> Result<(u32, u64, u64), NtStatus> {
     process.live_space()?;
     let mut vad = process.vad.lock();
+    if !new_code && vad.makes_code(base, size, new) {
+        return Err(NtStatus::DYNAMIC_CODE_BLOCKED);
+    }
     // A view's pages stay within its protection (`vad::view_protection`),
     // checked under the same hold as the change (a range is inside one
     // allocation, or `Vad::protect` refuses it).

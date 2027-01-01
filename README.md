@@ -47,6 +47,7 @@ published page").
 | [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Logs, events, the ledger, what a failure leaves behind |
 | [`docs/GALA_UM.md`](docs/GALA_UM.md) | gala-um: the NT layer as a Linux process |
 | [`docs/GALA_WEB.md`](docs/GALA_WEB.md) | gala in WebAssembly: the NT layer and desktop in Node and a browser |
+| [`docs/GALA_MICRO.md`](docs/GALA_MICRO.md) | gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W |
 | [`docs/WORKFLOW.md`](docs/WORKFLOW.md) | How work is done: commands, tools, recipes, pitfalls, debugging |
 | [`docs/PERF.md`](docs/PERF.md) | Performance measurements |
 | [`THIRD_PARTY.md`](THIRD_PARTY.md) | Third-party code and binaries, with provenance and licenses |
@@ -195,8 +196,9 @@ window drawn and clicked (`lx_gtk`; ROADMAP items LX and LD).
   The drivers are for what QEMU offers: storage on virtio-blk, AHCI or
   NVMe; the network on virtio-net or a USB Ethernet adapter (CDC-ECM or
   NCM); a PS/2 or USB keyboard and mouse (xHCI, on the root ports or
-  behind USB hubs); the screen on the firmware's framebuffer or a
-  virtio-gpu. Most devices are polled (xHCI is interrupt-driven; the
+  behind USB hubs); the screen on the firmware's framebuffer (any RGB
+  layout of 15 to 32 bits a pixel, at the size the firmware set; tested
+  from 800x600 to 3840x2160) or a virtio-gpu. Most devices are polled (xHCI is interrupt-driven; the
   virtio devices are next, ROADMAP USB). A PC's built-in network card, Wi-Fi card and sound chip
   have no driver yet; gala's Wi-Fi and sound are tested in virtual
   machines only. What a stick or an installed disk needs is under
@@ -280,6 +282,21 @@ cargo xtask serve sshd              # sshd on gala, ssh to host port 2222
 cargo xtask serve rdp               # gala's RDP server, FreeRDP to host port 3389
 cargo xtask export-tests            # refresh the checked-in test binaries in user/bin
 ```
+
+gala in its own virtual machine, on Linux's KVM or the Windows Hypervisor
+Platform (`galavm/`; building `galavm.exe`: WORKFLOW "Building
+galavm.exe"; `<tree>` is an unpacked image, WORKFLOW's command table):
+
+```sh
+galavm --tree <tree> --window               # the desktop in a window (Windows)
+galavm --tree <tree> --rdp 0.0.0.0:3389     # for Remote Desktop clients
+galavm --tree <tree> --share                # one person, in their browser
+```
+
+`--share` needs no server: it prints a link to send to the other person
+(any way you trust), their page answers with a text to send back and paste,
+and each of you types the six digits the other reads out. The two computers
+then talk directly; where their networks do not allow that, both are told.
 
 A failed scenario's serial log is kept in `target/failed/<scenario>.log`
 with a triage block at its end; every run ends with the ledger (missing
@@ -371,9 +388,13 @@ swapping DLLs and the kernel into a snapshot (at your own risk)",
 
 ### A bootable image
 
-Ready-made images of main's latest green build, rebuilt nightly (the
-desktop demo; only the latest is kept), with their SHA-256 and the commit
-they came from:
+Ready-made images of main's latest green build (the desktop demo; only
+the latest is kept), with their SHA-256 and the commit they came from.
+All of them are the update feed's latest release, made with each release
+from the trees the feed publishes (one release carries both machines'
+trees under one number): gala installed from them updates from
+`https://updates.gala-os.com` (`gala system update`), each machine taking
+its own architecture's files.
 
 - x86_64 (BIOS and UEFI; also for a USB stick):
   https://updates.gala-os.com/images/latest/gala-x86_64.iso
@@ -450,8 +471,8 @@ gala has not yet run on a physical PC. The report image boots like the
 one above and writes what gala found on the machine back onto the stick,
 so the result can be read on any other computer and sent back.
 
-1. Download it, a separate image from the ones above (the same nightly
-   build, with its `.sha256` and `.commit` beside it):
+1. Download it, a separate image from the ones above (the same release
+   as the x86_64 one, with its `.sha256` and `.commit` beside it):
    https://updates.gala-os.com/images/latest/gala-report.iso
    Or build it: `cargo xtask iso --report` (it prints where the image is,
    `target/debug/gala-report.iso`). Each build has its own volume id,
@@ -518,7 +539,7 @@ used (the full list is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 | `hook=window=shot+1` | a screendump as each top-level window becomes visible, 1 s after it does |
 | `failpoint=heap:every:97 failseed=7` | inject failures (debug builds) |
 | `record`, `replay=<file>` | record or replay a run's outside inputs |
-| `handover=<n>` | hand the machine to a fresh kernel n times at the end |
+| `handover=<n>` | hand the machine to a fresh kernel n times at the end, and let any program ask for one (GalaRequestHandover; tests) until then; without it only the updater may ask; `handover=0`: no handover requests at all |
 | `qemu_exit`, `selftest`, `fault=<name>` | end QEMU with the result; run the kernel's own tests; provoke a CPU exception |
 
 ## How it fits together
@@ -746,7 +767,10 @@ flowchart LR
 | `user/lx/` | Linux test programs and their expected (real Linux) transcripts |
 | `user/go_*`, `user/nginx`, `user/busybox`, `user/tcc`, `user/lua`, `user/sqlite`, `user/java`, `user/postgres`, `user/sshd`, ... | real programs: build scripts, test scripts, configuration, data |
 | `user/bin/` | the checked-in binaries (and `run-all.ps1` for Windows) |
+| `galavm/` | gala's own virtual machine program (KVM, Windows Hypervisor Platform): the screen in a window, over RDP, or shared with a browser |
+| `tools/share_test/` | the shared screen tried with real browsers |
 | `um/` | gala-um, the NT layer as a Linux process |
+| `galavm/` | galavm, gala's own virtual machine program (KVM on Linux, Windows Hypervisor Platform on Windows) |
 | `xtask/` | the build and test driver (`cargo xtask ...`) and the scenarios |
 | `docker/` | the Docker image for running the tests anywhere |
 | `fonts/`, `vendor/` | the fonts the screen uses; vendored, patched crates (`smoltcp`, `getrandom`) |

@@ -11,6 +11,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::callcosts::{Part, Path};
 use crate::mm::paging::USER_END;
 use crate::personality::{NO_DISPATCHER_RESULT, NoDispatcher, Personality};
 
@@ -234,13 +235,24 @@ pub(super) fn from_svc(frame: &mut super::interrupts::TrapFrame) {
     let mut call = SyscallFrame { regs, number };
     super::cpu::enable_interrupts();
     dispatch(personality, &mut call);
-    let mut regs = crate::sched::take_pending_continue().unwrap_or(call.regs);
-    run_user_return_hook(&mut regs);
+    let mut regs =
+        if crate::callcosts::armed() { go_back::<true>(&call) } else { go_back::<false>(&call) };
     if !regs.is_valid() {
         regs = super::interrupts::refuse_return(&regs);
     }
     super::cpu::disable_interrupts();
     frame.set_user_regs(for_user(regs));
+}
+
+/// The registers a system call returns with: NtContinue's or the call's,
+/// as the user-return hook leaves them. Compiled with and without
+/// `callcosts`' mark, as the NT layer's dispatcher is.
+fn go_back<const COSTS: bool>(call: &SyscallFrame) -> UserRegs {
+    let mut path = Path::<COSTS>::start();
+    let mut regs = crate::sched::take_pending_continue().unwrap_or(call.regs);
+    run_user_return_hook(&mut regs);
+    path.mark(Part::Return);
+    regs
 }
 
 pub(super) fn dispatch(personality: Personality, call: &mut SyscallFrame) {
@@ -345,8 +357,9 @@ pub fn continue_with(regs: UserRegs) {
 /// changed them.
 pub type UserReturnHook = fn(&mut UserRegs, bool) -> bool;
 
-/// The hook's address (0: none): the NT layer's pending work before each
-/// return to user mode (it may not return).
+/// The hook's address (0: none): the NT layer's pending work before a
+/// return to user mode of a thread that has been asked (`sched::ask`; it
+/// may not return).
 static USER_RETURN_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_user_return_hook(hook: UserReturnHook) {
@@ -366,10 +379,12 @@ pub(super) fn run_user_return_hook_in(regs: &mut UserRegs, compat: bool) -> bool
     if raw == 0 {
         return false;
     }
-    // SAFETY: only `set_user_return_hook` stores non-zero values, and it
-    // stores `UserReturnHook`s.
-    let hook = unsafe { core::mem::transmute::<usize, UserReturnHook>(raw) };
-    let changed = hook(regs, compat);
+    let changed = crate::sched::asked() && crate::sched::take_asked() && {
+        // SAFETY: only `set_user_return_hook` stores non-zero values, and
+        // it stores `UserReturnHook`s.
+        let hook = unsafe { core::mem::transmute::<usize, UserReturnHook>(raw) };
+        hook(regs, compat)
+    };
     if crate::sched::CHECK_USER_RETURN.load(Ordering::Relaxed) {
         crate::sched::check_user_return();
     }

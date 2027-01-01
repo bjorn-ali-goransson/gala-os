@@ -4,11 +4,14 @@
 //! the waits, the clock and the processor numbers come from `sim.rs`
 //! instead (one thread at a time, virtual time).
 
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
+use crate::mm::heap::KArcCell;
+use crate::nt::object::{KObject, ObjectRef};
 use crate::sched::{SpawnError, ThreadId, WakeReason};
 use crate::sim::NS_PER_TICK;
 
@@ -37,6 +40,12 @@ static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 
 std::thread_local! {
     static CURRENT: std::cell::Cell<Option<ThreadId>> = const { std::cell::Cell::new(None) };
+    /// The thread's NT object (`Threads::set_object`), taken out by the
+    /// thread's exit. Not dropped with the thread: a destructor would be
+    /// registered with the host at the first use, which is in a signal
+    /// handler.
+    static OBJECT: ManuallyDrop<KArcCell<KObject>> =
+        const { ManuallyDrop::new(KArcCell::empty()) };
 }
 
 fn new_id() -> ThreadId {
@@ -68,6 +77,18 @@ pub fn current() -> ThreadId {
 /// The calling host thread's id, if it has one (no new id is made).
 pub fn current_if_known() -> Option<ThreadId> {
     CURRENT.with(core::cell::Cell::get)
+}
+
+/// Sets what the calling thread is to the NT layer.
+pub fn set_object(object: Option<ObjectRef>) {
+    let _before = OBJECT.with(|o| o.replace(object));
+}
+
+/// What it is.
+pub fn object() -> Option<ObjectRef> {
+    // SAFETY: the cell is this thread's alone, and it is not replacing it:
+    // it is here.
+    OBJECT.with(|o| unsafe { o.get() })
 }
 
 /// Starts `entry(arg)` on a new host thread; `setup` runs first on it.

@@ -59,6 +59,21 @@ impl Threads for Kernel {
     fn current() -> ThreadId {
         sched::current()
     }
+    fn set_object(object: Option<crate::nt::object::ObjectRef>) {
+        sched::set_object(object)
+    }
+    fn object() -> Option<crate::nt::object::ObjectRef> {
+        sched::object()
+    }
+    fn object_of(thread: ThreadId) -> Option<crate::nt::object::ObjectRef> {
+        sched::object_of(thread)
+    }
+    fn ask(thread: ThreadId) {
+        sched::ask(thread)
+    }
+    fn ask_all(on: bool) {
+        sched::ask_all(on)
+    }
     fn exit() -> ! {
         sched::exit()
     }
@@ -115,11 +130,19 @@ impl Threads for Kernel {
     fn note_debug_status() {
         sched::note_debug_status()
     }
-    fn cpu_time_ns(id: ThreadId) -> u64 {
-        sched::cpu_time_ns(id)
+    fn cpu_times(id: ThreadId) -> Option<sched::Times> {
+        sched::cpu_times(id)
     }
-    fn cpu_load(cpu: usize) -> Option<(u64, u64)> {
+    fn cpu_load(cpu: usize) -> Option<sched::Load> {
         sched::cpu_load(cpu)
+    }
+    #[inline]
+    fn enter_kernel() -> u64 {
+        sched::enter_kernel()
+    }
+    #[inline]
+    fn leave_kernel() -> u64 {
+        sched::leave_kernel()
     }
     fn current_cpu() -> u32 {
         sched::current_cpu()
@@ -404,7 +427,7 @@ impl Display for Kernel {
     fn screen_write_row(x: u32, y: u32, rgb: &[u32]) {
         if crate::display::present() {
             crate::display::write_row(x, y, rgb);
-        } else if let Some(fb) = SCREEN.lock().as_ref() {
+        } else if let Some(fb) = SCREEN.lock().as_mut() {
             fb.write_row(x.into(), y.into(), rgb);
         }
     }

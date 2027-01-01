@@ -195,24 +195,44 @@ pub fn rtc_seconds() -> Option<u8> {
     r
 }
 
-/// The TSC's rate as CPUID states it, with the leaf's name: leaf 0x15
+/// The rates CPUID states.
+#[derive(Clone, Copy, Debug)]
+pub struct Stated {
+    pub tsc_hz: u64,
+    /// The LAPIC timer's, before it is divided.
+    pub timer_hz: Option<u64>,
+    /// The leaf that says so.
+    pub leaf: &'static str,
+}
+
+/// What CPUID says of the TSC's and the LAPIC timer's rates: leaf 0x15
 /// (crystal clock times the TSC/crystal ratio, when the crystal's rate is
-/// given) or the hypervisor timing leaf 0x40000010 (TSC kHz; QEMU/KVM,
-/// VMware). Not to be believed alone: an emulator may state a rate its
-/// TSC does not run at (`clockcal::choose`).
-pub fn cpuid_tsc_hz() -> Option<(u64, &'static str)> {
+/// given; the LAPIC timer then runs at the crystal's, Intel SDM volume 3,
+/// "APIC timer") or the hypervisor timing leaf 0x40000010 (TSC and LAPIC
+/// timer kHz; QEMU/KVM, VMware, galavm). Not to be believed alone: an
+/// emulator may state a rate its TSC does not run at (`clockcal::choose`,
+/// `clockcal::confirms`).
+pub fn stated() -> Option<Stated> {
     let max = cpu::cpuid(0, 0).eax;
     if max >= 0x15 {
         let l = cpu::cpuid(0x15, 0);
         if l.eax != 0 && l.ebx != 0 && l.ecx != 0 {
-            return Some((u64::from(l.ecx) * u64::from(l.ebx) / u64::from(l.eax), "CPUID 0x15"));
+            return Some(Stated {
+                tsc_hz: u64::from(l.ecx) * u64::from(l.ebx) / u64::from(l.eax),
+                timer_hz: Some(u64::from(l.ecx)),
+                leaf: "CPUID 0x15",
+            });
         }
     }
     const HYPERVISOR: u32 = 1 << 31;
     if cpu::cpuid(1, 0).ecx & HYPERVISOR != 0 && cpu::cpuid(0x4000_0000, 0).eax >= 0x4000_0010 {
-        let khz = cpu::cpuid(0x4000_0010, 0).eax;
-        if khz != 0 {
-            return Some((u64::from(khz) * 1000, "CPUID 0x40000010"));
+        let l = cpu::cpuid(0x4000_0010, 0);
+        if l.eax != 0 {
+            return Some(Stated {
+                tsc_hz: u64::from(l.eax) * 1000,
+                timer_hz: (l.ebx != 0).then_some(u64::from(l.ebx) * 1000),
+                leaf: "CPUID 0x40000010",
+            });
         }
     }
     None

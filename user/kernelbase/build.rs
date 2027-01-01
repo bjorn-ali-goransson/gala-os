@@ -10,7 +10,14 @@
 /// What src/ defines (and gala_stubs' stubs): kernelbase's alone, which
 /// Windows' kernel32 does not export (measured on 25H2), and VirtualAlloc2.
 const OWN: &[&str] = &[
+    "AppContainerDeriveSidFromMoniker",
+    "AppContainerFreeMemory",
+    "AppContainerLookupMoniker",
+    "AppContainerRegisterSid",
+    "AppContainerUnregisterSid",
     "CompareObjectHandles",
+    "CreateAppContainerToken",
+    "DeriveCapabilitySidsFromName",
     "PathCchAppend",
     "PathCchCanonicalize",
     "PathCchCanonicalizeEx",

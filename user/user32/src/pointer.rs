@@ -466,6 +466,9 @@ pub extern "system" fn UnregisterTouchWindow(hwnd: Hwnd) -> i32 {
 /// IsTouchWindow(hwnd, *flags): whether it is registered, and its flags.
 #[unsafe(no_mangle)]
 pub extern "system" fn IsTouchWindow(hwnd: Hwnd, flags: *mut u32) -> i32 {
+    if !crate::window::exists(hwnd) {
+        return 0;
+    }
     match with(|s| s.touch_windows.iter().find(|t| t.0 == hwnd && hwnd != 0).copied()) {
         Some((_, f)) => {
             if !flags.is_null() {

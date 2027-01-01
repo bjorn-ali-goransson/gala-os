@@ -24,11 +24,13 @@ pub mod arch;
 #[allow(unsafe_code)]
 pub mod boot;
 pub mod calendar;
+pub mod callcosts;
 pub mod clockcal;
 pub mod clockctl;
 pub mod cmdline;
 #[macro_use]
 pub mod console;
+pub mod counters;
 pub mod crash;
 pub mod disk;
 pub mod display;
@@ -115,8 +117,8 @@ pub const BOOT_OK_MARKER: &str = "gala: boot ok";
 /// The kernel's start: from Limine (`handover` is `None`), or from the
 /// previous kernel after a kernel handover (ROADMAP R9).
 pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
-    // Where the boot thread's stack ends (a hot swap's stack scan).
-    arch::hotpatch::note_boot_stack();
+    // Where the boot thread's stack ends (a hot swap's stack scan, the
+    // boot memory kept) was noted by `kmain`.
     arch::bootphase::mark("entry");
     // After a handover, what the console needs before `collect` (aarch64's
     // UART from the firmware's tables) comes from the record.
@@ -181,20 +183,26 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // A framebuffer the bootloader gave and `noscreen` leaves unused is
     // said as such: by BIOS (Limine's VBE mode) as by UEFI (GOP).
     let framebuffer = info.framebuffer.take();
-    if let (Some(fb), true) = (&framebuffer, cmdline.flag("noscreen")) {
-        info!("framebuffer: {}x{} given, unused (noscreen)", fb.width(), fb.height());
-    }
+    log_screen(crate::display::BOOT_SCREEN.lock().as_ref(), cmdline.flag("noscreen"));
     if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
-        info!("framebuffer: {}x{} pitch={} bpp={}", fb.width(), fb.height(), fb.pitch(), fb.bpp());
+        let text = cmdline.flag("bootlog");
+        // A handover from a desktop on the screen: the screen keeps its
+        // last frame until the desktop is shown again (no splash between).
+        let hold = !text && handover::desktop_on_screen(&info);
         console::attach_framebuffer(
             fb,
             concat!("gala-os ", env!("CARGO_PKG_VERSION"), "  |  qal'a  |  Built in Saudi"),
             // `bootlog`: the log's text instead of the splash.
-            cmdline.flag("bootlog"),
+            text,
+            hold,
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
-    } else if !cmdline.flag("noscreen") {
-        warn!("framebuffer: none provided");
+        if hold {
+            info!(
+                "console: the screen keeps the desktop's last frame from the previous kernel \
+                 until the desktop is shown again (no splash)"
+            );
+        }
     }
 
     if summary.usable_bytes == 0 {
@@ -412,21 +420,8 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // C: is made: what is older is made again by the next kernel's boot (a
     // kernel handover reopens the programs' files).
     nt::file::mark_boot_done();
-    // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
-    handover::resume_programs(&info);
-    // `handover=<n>`: programs may ask for a handover (GalaRequestHandover).
-    let handover_requests = if handover::wanted(&cmdline) {
-        match nt::syscalls::allow_handover_requests() {
-            Ok(event) => Some(event),
-            Err(e) => {
-                error!("handover: cannot take requests: {e:?}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
+    // How desktops are shown, before the programs a handover carried go
+    // on: their desktops are shown again as they come back.
     // The desktop's wallpaper (`wallpaper=<name>`, else one at random).
     nt::desktop::choose_wallpaper(cmdline.value("wallpaper"));
     // `linux_mirror=<base URL>` (percent-encoded): the start menu's Linux
@@ -462,6 +457,33 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         nt::desktop::set_server_profile();
         info!("profile: server (no desktop, no console windows)");
     }
+    // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
+    handover::resume_programs(&info);
+    // Handover requests: the updater's (`gala system update apply`, for
+    // the release it staged) on every boot but `handover=0`'s; with
+    // `handover=<n>` any program's too (GalaRequestHandover, tests).
+    let handover_requests = if cmdline.value("handover") == Some("0") {
+        info!("handover: this boot takes no handover requests (handover=0)");
+        None
+    } else {
+        let tests = handover::wanted(&cmdline);
+        match nt::syscalls::take_handover_requests(tests) {
+            Ok(event) => {
+                if !tests {
+                    info!(
+                        "handover: requests are taken from the updater only (gala system update \
+                         apply, for the release it staged)"
+                    );
+                }
+                Some(event)
+            }
+            Err(e) => {
+                error!("handover: cannot take requests: {e:?}");
+                None
+            }
+        }
+    };
+
     nt::syscalls::set_trace(cmdline.flag("trace"));
     // `conpty=trace`: pseudo consoles log their VT traffic (nt::conhost).
     nt::conhost::set_tracing(cmdline.value("conpty") == Some("trace"));
@@ -472,6 +494,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         if cmdline::percent_decode(dir, &mut decoded).is_ok() {
             nt::logtee::configure(core::str::from_utf8(&decoded).unwrap_or(""));
         }
+    }
+    if cmdline.flag("callcosts") {
+        callcosts::arm();
     }
     sched::CHECK_USER_RETURN.store(cmdline.flag("checkuser"), Ordering::Relaxed);
     arch::smp::set_tlb_paranoid(cmdline.flag("tlbparanoid"));
@@ -734,14 +759,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // `start=a.exe,b.exe` (with `start_args=`) starts programs first and
     // does not wait for them: a server the `run=` programs talk to. They
     // end with the boot. `start_as=system`: they run as SYSTEM (services,
-    // in session 0) while the `run=` programs stay the boot user's.
-    // `start_wait=a.exe,...`: those are waited for before the next one
-    // starts (`ssh-keygen -A` making sshd's host keys).
+    // in session 0) while the `run=` programs stay the boot user's;
+    // `start_as=system,user`: one each, in order (`user`: as the boot
+    // user, on the console's desktop; the last one given goes for the
+    // rest). `start_wait=a.exe,...`: those are waited for before the
+    // next one starts (`ssh-keygen -A` making sshd's host keys).
     if let Some(names) = cmdline.value("start") {
-        let start_system = cmdline.value("start_as") == Some("system");
-        if start_system {
-            nt::token::set_boot_system(true);
-        }
         start_programs(&info, &cmdline, names);
         nt::token::set_boot_system(cmdline.value("as") == Some("system"));
     }
@@ -919,6 +942,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     nt::desktop::log_clock_stats();
     nt::log_armed_stats();
     info!("nt: {}", nt::stats::Summary);
+    info!("nt: {}", nt::stats::Breakdown);
+    if callcosts::armed() {
+        info!("stats: call path: {}", callcosts::Summary);
+    }
+    info!("stats: locks waited for: {}", sync::contention::Summary);
     if fs::bootvol::serving() {
         info!("boot volume: {}", fs::bootvol::Summary);
     }
@@ -975,6 +1003,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             a.late.quantile(500) / 1000,
             a.late.quantile(990) / 1000
         );
+        let ((ticks, tick_ns), (passes, idle_ns)) = (time::tick_costs(), sched::idle_costs());
+        info!(
+            "stats: ticks: {ticks} in {} us; passes of an idle processor: {passes} in {} us",
+            tick_ns / 1000,
+            idle_ns / 1000
+        );
     }
     // R8 step 6: this release has booted and done its work; the disk's
     // rollback floor goes up to what its manifest says.
@@ -995,7 +1029,30 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     arch::bootphase::mark("boot_ok");
     kprintln!("{BOOT_OK_MARKER}");
-    stop(QemuExitCode::Success)
+    serve_handover_requests(&info, &cmdline, handover_requests.as_ref())
+}
+
+/// The end of the boot thread's work on a machine that keeps running
+/// (no `qemu_exit`): its desktop shown, the boot thread waits for the
+/// updater's handover requests for as long as the machine runs (it is
+/// what takes them once no `run=` program is waited for). Else `stop`.
+fn serve_handover_requests(
+    info: &BootInfo,
+    cmdline: &Cmdline,
+    requests: Option<&nt::object::ObjectRef>,
+) -> ! {
+    let Some(requests) = requests.filter(|_| !QEMU_EXIT.load(Ordering::Relaxed)) else {
+        stop(QemuExitCode::Success)
+    };
+    nt::persist::flush(nt::persist::Cause::Shutdown);
+    nt::desktop::show_console_at_boot_end();
+    info!("boot: the boot thread's work is done; it waits for the updater's handover requests");
+    let requests = core::slice::from_ref(requests);
+    loop {
+        if wait_real_secs_any(requests, 3600).is_some() {
+            take_handover(info, cmdline);
+        }
+    }
 }
 
 /// The end of the boot thread's work: QEMU exits with `code` (`qemu_exit`),
@@ -1421,6 +1478,56 @@ fn log_boot_info(info: &BootInfo) {
     if let Some(addr) = info.kernel_address {
         info!("kernel image: phys {:#x} -> virt {:#x}", addr.physical_base, addr.virtual_base);
     }
+}
+
+/// The `framebuffer:` lines: the mode in use and its format (or why gala
+/// cannot draw it, the console then staying on the serial port), the
+/// modes the firmware offered, the screen's EDID, and how the mode in use
+/// compares with the screen's preferred one.
+fn log_screen(screen: Option<&display::pixel::Screen>, noscreen: bool) {
+    let Some(s) = screen else {
+        if !noscreen {
+            warn!("framebuffer: none provided (the console stays on the serial port)");
+        }
+        return;
+    };
+    let m = s.current;
+    match (s.verdict, noscreen) {
+        (Ok(p), true) => info!(
+            "framebuffer: {}x{} {p}, pitch {}, given, unused (noscreen)",
+            m.width, m.height, m.pitch
+        ),
+        (Ok(p), false) => info!(
+            "framebuffer: {}x{} {p}, pitch {} ({} for the pixels)",
+            m.width,
+            m.height,
+            m.pitch,
+            m.width * p.bytes() as u64
+        ),
+        (Err(why), _) => warn!(
+            "framebuffer: {}x{} {} bpp, masks {:?}, model {}, pitch {}: not drawn: {why}; the console stays on the serial port",
+            m.width, m.height, m.bpp, m.masks, m.memory_model, m.pitch
+        ),
+    }
+    match s.mode_count {
+        Some(n) if n as usize > s.modes().len() => info!(
+            "framebuffer: {n} modes offered (the first {}): {}",
+            s.modes().len(),
+            display::pixel::ModeList(s.modes())
+        ),
+        Some(n) => info!("framebuffer: {n} modes offered: {}", display::pixel::ModeList(s.modes())),
+        None if s.handed_over => {
+            info!("framebuffer: modes and EDID {}", display::pixel::HANDED_OVER)
+        }
+        None => info!("framebuffer: the bootloader lists no modes"),
+    }
+    match (s.edid, s.edid_size) {
+        _ if s.handed_over => {}
+        (Some(e), _) => info!("framebuffer: EDID {e}"),
+        (None, 0) => info!("framebuffer: no EDID from the firmware"),
+        (None, n) => warn!("framebuffer: an EDID of {n} bytes that is not one (no header)"),
+    }
+    info!("framebuffer: {}x{} in use: {}", m.width, m.height, s.choice());
 }
 
 fn log_memory_map(info: &BootInfo) -> MemorySummary {
@@ -2094,7 +2201,13 @@ impl core::fmt::Write for Cursor<'_> {
 fn start_programs(info: &BootInfo, cmdline: &Cmdline, names: &str) {
     let mut args = cmdline.value("start_args").unwrap_or("").split(',');
     let waited = cmdline.value("start_wait").unwrap_or("");
+    let mut as_ = cmdline.value("start_as").unwrap_or("").split(',');
+    let mut system = false;
     for name in names.split(',').filter(|n| !n.is_empty()) {
+        if let Some(a) = as_.next() {
+            system = a == "system";
+        }
+        nt::token::set_boot_system(system || cmdline.value("as") == Some("system"));
         let mut decoded = alloc::vec::Vec::new();
         if cmdline::percent_decode(args.next().unwrap_or(""), &mut decoded).is_err() {
             error!("start: out of memory for {name}'s arguments");
@@ -2544,6 +2657,16 @@ fn run_linux_programs(
     }
 }
 
+/// A handover request came (the updater's, or a test's): hands over, or
+/// logs why not and goes on in this kernel.
+fn take_handover(info: &BootInfo, cmdline: &Cmdline) {
+    match handover::go(info, cmdline) {
+        handover::HandoverError::Refused(why) => warn!("handover: refused: {why}"),
+        handover::HandoverError::Incompatible(why) => warn!("handover: refused: {why}"),
+        e => error!("handover: failed: {e:?}"),
+    }
+}
+
 /// Waits for `process` (a `run=` or `lxrun=` program) to end, reports its
 /// exit status, then checks that its address space is freed. Answers how
 /// it ended, for its gap report (nt::gapreport).
@@ -2590,18 +2713,7 @@ fn await_program(
                         Some(0) => break,
                         // The program asked for a kernel handover: it
                         // happens once its threads are all blocked.
-                        Some(_) => {
-                            let e = handover::go(info, cmdline);
-                            match e {
-                                handover::HandoverError::Refused(why) => {
-                                    warn!("handover: refused: {why}")
-                                }
-                                handover::HandoverError::Incompatible(why) => {
-                                    warn!("handover: refused: {why}")
-                                }
-                                e => error!("handover: failed: {e:?}"),
-                            }
-                        }
+                        Some(_) => take_handover(info, cmdline),
                         // A minute without finishing: log every
                         // thread's state (what a hang is waiting for),
                         // then wait on.

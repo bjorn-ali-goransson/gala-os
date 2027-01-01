@@ -7,7 +7,7 @@
 //! PT's remaining items); on aarch64 they are the values for TPIDR_EL0 and
 //! x18, which user mode's entry and return (the port) will use.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use super::smp::MAX_CPUS;
 use crate::personality::Personality;
@@ -19,6 +19,8 @@ struct Block {
     personality: AtomicU8,
     user_gs_base: AtomicU64,
     user_fs_base: AtomicU64,
+    /// The own block of the thread running here (`sched::switch`'s `Own`).
+    own: AtomicPtr<()>,
 }
 
 static BLOCKS: [Block; MAX_CPUS] = [const {
@@ -29,6 +31,7 @@ static BLOCKS: [Block; MAX_CPUS] = [const {
         personality: AtomicU8::new(Personality::Nt as u8),
         user_gs_base: AtomicU64::new(0),
         user_fs_base: AtomicU64::new(0),
+        own: AtomicPtr::new(core::ptr::null_mut()),
     }
 }; MAX_CPUS];
 
@@ -85,6 +88,24 @@ pub fn set_client(client: u64) {
 
 pub fn client() -> u64 {
     block().client.load(Ordering::Relaxed)
+}
+
+/// Sets the own block of the thread this CPU runs (`sched::switch`).
+pub fn set_own(own: *const ()) {
+    block().own.store(own.cast_mut(), Ordering::Relaxed);
+}
+
+/// The own block of the thread running here (null before the scheduler
+/// has one). Read with interrupts off: the block's address and the field
+/// are two loads, and a move to another CPU between them would read the
+/// thread that runs here next.
+pub fn own() -> *const () {
+    let restore = super::cpu::disable_interrupts();
+    let own = block().own.load(Ordering::Relaxed);
+    if restore {
+        super::cpu::enable_interrupts();
+    }
+    own
 }
 
 /// The personality of the thread this CPU runs (its system calls'

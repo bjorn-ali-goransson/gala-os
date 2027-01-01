@@ -26,9 +26,22 @@ pub const STORE: &str = "C:\\ProgramData\\gala\\update";
 pub const SHIPPED_ROOT: &str = "C:\\Windows\\System32\\gala\\update-root.json";
 /// The feed's URL the image ships (one line).
 pub const SHIPPED_FEED: &str = "C:\\Windows\\System32\\gala\\update-feed.txt";
-/// A release's signed manifest and kernel, as the targets name them.
+/// A release's signed manifest and kernel, by their paths in the
+/// machine's tree (the targets name them under the machine's directory,
+/// `tuf::arch`).
 pub const MANIFEST: &str = "boot/gala.manifest";
 pub const KERNEL: &str = "boot/kernel";
+
+/// The machine a release's files are for, by the native machine
+/// (IsWow64Process2's IMAGE_FILE_MACHINE_*): the directory of its tree
+/// in a release (`tuf::arch`). None: a machine gala has no release for.
+pub fn arch_of_machine(machine: u16) -> Option<&'static str> {
+    match machine {
+        0x8664 => Some("x86_64"),
+        0xaa64 => Some("aarch64"),
+        _ => None,
+    }
+}
 
 /// The file operations the store needs (gala.exe: kernel32; the tests: a
 /// map).
@@ -64,8 +77,9 @@ impl<'a> DiskStore<'a> {
     }
 
     /// A kept file of the release `outcome` describes, by its path in the
-    /// targets, checked again against them (the disk could have changed
-    /// it since).
+    /// machine's tree (the outcome holds the machine's files alone),
+    /// checked again against the targets (the disk could have changed it
+    /// since).
     pub fn release_file(&self, outcome: &Outcome, path: &str) -> Result<Vec<u8>, String> {
         let t = outcome.targets.get(path).ok_or_else(|| format!("the release has no {path}"))?;
         let bytes = self
@@ -142,17 +156,20 @@ pub fn found(outcome: &Outcome, running: u64) -> Found {
     if feed > running { Found::Newer { release: feed } } else { Found::Current { feed } }
 }
 
-/// Runs the feed's checks (`tuf::update`) into the store in `dir`.
+/// Runs the feed's checks (`tuf::update`) into the store in `dir`, for
+/// machine `arch`'s files of the release (a release with none for it is
+/// refused, `Error::NotFor`).
 pub fn check(
     files: &mut dyn Files,
     dir: &str,
     remote: &mut dyn Remote,
     shipped_root: &[u8],
     now: i64,
+    arch: &str,
     log: &mut dyn FnMut(&tuf::update::Event),
 ) -> Result<Outcome, Error> {
     let mut store = DiskStore::new(files, dir).map_err(Error::Store)?;
-    tuf::update::update(remote, &mut store, shipped_root, now, log)
+    tuf::update::update(remote, &mut store, shipped_root, now, Some(arch), log)
 }
 
 #[cfg(test)]
@@ -212,12 +229,24 @@ mod tests {
         );
         let mut m = BTreeMap::new();
         m.insert("1.root.json".to_string(), tuf::sign(&root, &[&r]));
-        let list: Vec<(&str, Target)> = files.iter().map(|(p, b)| (*p, Target::of(b))).collect();
-        for (_, b) in files {
-            m.insert(Target::of(b).blob_path(), b.to_vec());
+        // x86-64's tree is `files`; aarch64's the same files, each
+        // prefixed "arm " (`tuf::arch`'s layout).
+        let mut trees = Vec::new();
+        for arch in ["x86_64", "aarch64"] {
+            let mut tree = Vec::new();
+            for (p, b) in files {
+                let b = if arch == "aarch64" { [b"arm ", *b].concat() } else { b.to_vec() };
+                tree.push((p.to_string(), Target::of(&b)));
+                m.insert(Target::of(&b).blob_path(), b);
+            }
+            trees.push((arch, tree));
         }
+        let (arches, list) = tuf::arch::listing(&trees);
+        let arches: Vec<&str> = arches.iter().map(String::as_str).collect();
+        let list: Vec<(&str, Target)> = list.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
         let rel = Release { number: release, floor: release, key: None };
-        let targets = tuf::sign(&tuf::targets(version, NOW + 30 * DAY, rel, &list), &[&t]);
+        let targets =
+            tuf::sign(&tuf::targets_of(version, NOW + 30 * DAY, rel, &arches, &list), &[&t]);
         let snap = tuf::sign(
             &tuf::snapshot(version, NOW + 7 * DAY, &MetaFile::of(version, &targets)),
             &[&s],
@@ -232,7 +261,7 @@ mod tests {
 
     fn run(files: &mut Mem, f: &mut Feed) -> Result<Outcome, Error> {
         let root = f.0["1.root.json"].clone();
-        check(files, "C:\\store", f, &root, NOW, &mut |_| {})
+        check(files, "C:\\store", f, &root, NOW, "x86_64", &mut |_| {})
     }
 
     #[test]
@@ -247,6 +276,30 @@ mod tests {
         assert_eq!(store.release_file(&outcome, KERNEL).unwrap(), b"kernel");
         assert_eq!(store.release_file(&outcome, MANIFEST).unwrap(), b"manifest");
         assert!(store.release_file(&outcome, "boot/other").is_err());
+    }
+
+    #[test]
+    fn each_machine_reads_back_its_own_files() {
+        let mut f = feed(2, 1, &[(MANIFEST, b"manifest"), (KERNEL, b"kernel")], NOW + DAY);
+        let root = f.0["1.root.json"].clone();
+        let mut files = Mem::default();
+        let o = check(&mut files, "C:\\arm", &mut f, &root, NOW, "aarch64", &mut |_| {}).unwrap();
+        assert_eq!(o.machine, Some(("aarch64".into(), "aarch64/".into())));
+        let store = DiskStore::new(&mut files, "C:\\arm").unwrap();
+        assert_eq!(store.release_file(&o, KERNEL).unwrap(), b"arm kernel");
+        assert_eq!(store.release_file(&o, MANIFEST).unwrap(), b"arm manifest");
+        // Only aarch64's files were kept.
+        assert!(!files.0.keys().any(|k| k.contains(&tuf::hex(&Target::of(b"kernel").sha256))));
+        assert_eq!(arch_of_machine(0xaa64), Some("aarch64"));
+        assert_eq!(arch_of_machine(0x8664), Some("x86_64"));
+        assert_eq!(arch_of_machine(0x14c), None);
+        // A machine the release has nothing for: refused, nothing kept but
+        // the metadata that checked out.
+        let mut files = Mem::default();
+        let e = check(&mut files, "C:\\r", &mut f, &root, NOW, "riscv64", &mut |_| {}).unwrap_err();
+        assert!(matches!(e, Error::NotFor(_)), "{e}");
+        assert!(e.to_string().contains("no files for riscv64"), "{e}");
+        assert!(!files.0.keys().any(|k| k.contains("blobs\\")), "{:?}", files.0.keys());
     }
 
     #[test]

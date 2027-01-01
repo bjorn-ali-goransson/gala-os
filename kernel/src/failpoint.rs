@@ -35,7 +35,12 @@
 //! sent: it is dropped, as a lost packet), `pageout` (each write of a
 //! batch of pages to the page file: the disk fails it, `nt::pagefile`),
 //! `unix_wait` (each AF_UNIX wait that would block; `spin` only),
-//! `serial_gone` (each serial port let go; `delay` only).
+//! `serial_gone` (each serial port let go; `delay` only), `power_cut`
+//! (the steps of an update's install and switch on the boot volume,
+//! `fs::release::Step`: the machine stops there as if its power went,
+//! nothing pending written; its occurrences are the steps' own numbers,
+//! the same in both kernels of a handover, so `power_cut:nth:5` is step
+//! 5 wherever it runs; `hit_at`).
 //!
 //! The rules apply only while armed (`arm`/`disarm`): the kernel arms them
 //! while the `start=`/`run=` programs run, gala-um while its program runs,
@@ -65,9 +70,10 @@ pub enum Point {
     PageOut = 4,
     UnixWait = 5,
     SerialGone = 6,
+    PowerCut = 7,
 }
 
-const POINTS: usize = 7;
+const POINTS: usize = 8;
 
 impl Point {
     pub const ALL: [Point; POINTS] = [
@@ -78,6 +84,7 @@ impl Point {
         Point::PageOut,
         Point::UnixWait,
         Point::SerialGone,
+        Point::PowerCut,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -89,6 +96,7 @@ impl Point {
             Point::PageOut => "pageout",
             Point::UnixWait => "unix_wait",
             Point::SerialGone => "serial_gone",
+            Point::PowerCut => "power_cut",
         }
     }
 
@@ -291,6 +299,29 @@ fn hit_armed(point: Point) -> bool {
         if TRACE.load(Relaxed) {
             report(point, n);
         }
+    }
+    fail
+}
+
+/// Says whether occurrence `n` of `point` (a number the caller gives,
+/// not the count: `power_cut`'s steps) should fail; counted as checked.
+#[inline]
+pub fn hit_at(point: Point, n: u64) -> bool {
+    if !armed(point) {
+        return false;
+    }
+    let i = point as usize;
+    COUNT[i].fetch_add(1, Relaxed);
+    let arg = ARG[i].load(Relaxed);
+    let mode = match KIND[i].load(Relaxed) {
+        EVERY => Mode::Every(arg),
+        NTH => Mode::Nth(arg),
+        RANDOM => Mode::Random(arg),
+        _ => return false,
+    };
+    let fail = decide(mode, point, n, SEED.load(Relaxed));
+    if fail {
+        FAILED[i].fetch_add(1, Relaxed);
     }
     fail
 }
@@ -502,7 +533,8 @@ mod tests {
     fn counts_only_while_armed() {
         // heap and disk_io: no other host test reaches those checks (the
         // host tests' allocator is std's; disk tests stop before I/O).
-        configure_from("heap:every:3,disk_io:nth:2,unix_wait:spin:7", Some("1")).unwrap();
+        configure_from("heap:every:3,disk_io:nth:2,unix_wait:spin:7,power_cut:nth:5", Some("1"))
+            .unwrap();
         assert!(configured());
         // Not armed: nothing fails, nothing counted.
         assert!((0..10).all(|_| !hit(Point::Heap)));
@@ -514,17 +546,22 @@ mod tests {
         assert!(!hit(Point::DiskIo));
         assert_eq!(spin_ms(Point::UnixWait), 7);
         assert_eq!(spin_ms(Point::DiskIo), 0, "not a spin rule");
+        // A step's own number decides, whatever came before.
+        assert!(!hit_at(Point::PowerCut, 6));
+        assert!(hit_at(Point::PowerCut, 5));
+        assert!(!hit_at(Point::PowerCut, 4));
         // No rule: never fails.
         assert!(!armed(Point::Frame));
         disarm();
         assert!(!hit(Point::Heap));
         assert_eq!(spin_ms(Point::UnixWait), 0, "not armed");
+        assert!(!hit_at(Point::PowerCut, 5), "not armed");
         let mut s = String::new();
         core::fmt::write(&mut s, format_args!("{Summary}")).unwrap();
         assert_eq!(
             s,
             "heap 7 checked, 2 failed; disk_io 3 checked, 1 failed; \
-             unix_wait 1 checked, 1 spun 7 ms around prepare"
+             unix_wait 1 checked, 1 spun 7 ms around prepare; power_cut 3 checked, 1 failed"
         );
         configure(&[None; POINTS], 0);
         assert!(!configured());

@@ -6,6 +6,7 @@
 //! threads, unnamed objects created without one) report a default.
 //! Service numbers are gala's until verified (reached through ntdll).
 
+use super::super::container::{ALL_PACKAGES, ALL_RESTRICTED_PACKAGES};
 use super::super::file;
 use super::super::object::{FILE_MAPPING, GenericMapping, Handle, KObject, ObjectBody, ObjectRef};
 use super::super::registry::{self, KEY_MAPPING};
@@ -16,7 +17,9 @@ use super::super::security::{
 };
 use super::super::status::NtStatus;
 use super::super::thread;
-use super::super::token::{LOCAL_SYSTEM, Sid, TOKEN_MAPPING, TokenData};
+use super::super::token::{
+    ANONYMOUS, LOCAL_SYSTEM, MEDIUM_LEVEL, Sid, TOKEN_MAPPING, TOKEN_QUERY, TokenData,
+};
 use super::Call;
 use crate::fs::ramfs::NodeId;
 
@@ -86,14 +89,16 @@ struct Anchor {
 }
 
 /// Full control for TrustedInstaller, SYSTEM and Administrators (and a
-/// creator, who is one of them), reading and executing for Users: the
-/// Windows tree's and Program Files' (icacls on Windows 11).
+/// creator, who is one of them), reading and executing for Users and for
+/// app containers: the Windows tree's and Program Files' (icacls on Windows 11).
 const SYSTEM_TREE: &[(u32, Sid, u8)] = &[
     (FILE_ALL_ACCESS, TRUSTED_INSTALLER, OICI),
     (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
     (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
     (FILE_ALL_ACCESS, CREATOR_OWNER, OICI | IO),
     (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+    (FILE_GENERIC_READ_EXECUTE, ALL_PACKAGES, OICI),
+    (FILE_GENERIC_READ_EXECUTE, ALL_RESTRICTED_PACKAGES, OICI),
 ];
 
 /// A shared folder anyone may add to, each keeping what they made:
@@ -167,17 +172,40 @@ const REGISTRY_ROOT: &[(u32, Sid, u8)] = &[
     (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
     (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
     (KEY_READ, EVERYONE, CONTAINER_INHERIT_ACE),
+    (KEY_READ, RESTRICTED, CONTAINER_INHERIT_ACE),
+    (KEY_READ, ALL_PACKAGES, CONTAINER_INHERIT_ACE),
+    (KEY_READ, REGISTRY_READ, CONTAINER_INHERIT_ACE),
 ];
+
+/// The capability registryRead, which a less privileged container needs to
+/// read the registry.
+const REGISTRY_READ: Sid = Sid::new(
+    15,
+    &[
+        3,
+        1024,
+        1_065_365_936,
+        1_281_604_716,
+        3_511_738_428,
+        1_654_721_687,
+        432_734_479,
+        3_232_135_806,
+        4_053_264_122,
+        3_456_934_681,
+    ],
+);
 
 /// HKLM\SOFTWARE's and HKLM\SYSTEM's: full control for SYSTEM,
 /// Administrators and TrustedInstaller (and a creator), reading for
-/// Users.
+/// Users and for app containers.
 const MACHINE_HIVE: &[(u32, Sid, u8)] = &[
     (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
     (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
     (KEY_ALL_ACCESS, TRUSTED_INSTALLER, CONTAINER_INHERIT_ACE),
     (KEY_ALL_ACCESS, CREATOR_OWNER, CONTAINER_INHERIT_ACE | IO),
     (KEY_READ, USERS, CONTAINER_INHERIT_ACE),
+    (KEY_READ, ALL_PACKAGES, CONTAINER_INHERIT_ACE),
+    (KEY_READ, REGISTRY_READ, CONTAINER_INHERIT_ACE),
 ];
 
 /// HKLM\SAM's and HKLM\SECURITY's (regedit's Permissions on Windows):
@@ -252,7 +280,7 @@ const TRUSTED_INSTALLER: Sid =
 /// while no descriptor was set on them: a Windows system file's (as
 /// `icacls C:\Windows\System32\kernel32.dll` shows it): owner and full
 /// control TrustedInstaller; reading and executing for Administrators,
-/// SYSTEM and Users. Nobody else writes one; deleting one takes
+/// SYSTEM, Users and app containers. Nobody else writes one; deleting one takes
 /// FILE_DELETE_CHILD on its directory, as on Windows. A copy is the
 /// copier's (its descriptor inherited from where it goes).
 fn program_file_default() -> Result<Descriptor, NtStatus> {
@@ -261,6 +289,8 @@ fn program_file_default() -> Result<Descriptor, NtStatus> {
         (FILE_GENERIC_READ_EXECUTE, ADMINISTRATORS, 0),
         (FILE_GENERIC_READ_EXECUTE, LOCAL_SYSTEM, 0),
         (FILE_GENERIC_READ_EXECUTE, USERS, 0),
+        (FILE_GENERIC_READ_EXECUTE, ALL_PACKAGES, 0),
+        (FILE_GENERIC_READ_EXECUTE, ALL_RESTRICTED_PACKAGES, 0),
     ])?;
     Ok(Descriptor {
         control: SE_DACL_PRESENT,
@@ -277,6 +307,18 @@ struct Step {
     directory: bool,
     program: bool,
     anchor: Option<&'static Anchor>,
+}
+
+/// The integrity level of file `node` (`security::label`).
+pub fn file_level(node: NodeId) -> Result<u32, NtStatus> {
+    // Most images are the boot's, which have no label.
+    let plain = file::with_fs(|fs| {
+        fs.node(node).is_some_and(|n| n.security.is_none() && n.is_program_file())
+    });
+    if plain {
+        return Ok(MEDIUM_LEVEL);
+    }
+    Ok(security::label(&node_descriptor(node)?).0)
 }
 
 /// The descriptor of file system node `node`: its own, else (a boot
@@ -382,7 +424,7 @@ fn fold_steps(steps: &[Step]) -> Result<Descriptor, NtStatus> {
 
 /// The DACL a user's hive (`HKEY_USERS\<SID>`, `<SID>_Classes`) has on
 /// Windows: full control for the user, SYSTEM and Administrators,
-/// reading for RESTRICTED.
+/// reading for RESTRICTED and for app containers.
 fn user_hive(name: &[u16]) -> Option<Sid> {
     let prefix = "\\registry\\user\\";
     if name.len() <= prefix.len() || !same_path(&name[..prefix.len()], prefix) {
@@ -433,6 +475,8 @@ fn key_descriptor(id: registry::KeyId) -> Result<Descriptor, NtStatus> {
                 (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
                 (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
                 (KEY_READ, RESTRICTED, CONTAINER_INHERIT_ACE),
+                (KEY_READ, ALL_PACKAGES, CONTAINER_INHERIT_ACE),
+                (KEY_READ, REGISTRY_READ, CONTAINER_INHERIT_ACE),
             ],
             false,
         )?,
@@ -480,6 +524,8 @@ fn known_descriptor(object: &ObjectRef) -> Option<Result<Descriptor, NtStatus>> 
             Some(d) => d,
             None => token_default(&t.data.lock()),
         },
+        // The pipe's, whichever end is asked.
+        ObjectBody::Pipe(end) => end.security().transpose()?.and_then(|b| Descriptor::parse(&b)),
         _ => stored()?,
     })
 }
@@ -510,15 +556,28 @@ pub(super) fn token_default(data: &TokenData) -> Result<Descriptor, NtStatus> {
 /// Stores on token object `token`, made by the caller (NtDuplicateToken,
 /// NtFilterToken), the descriptor DuplicateTokenEx documents for one made
 /// without attributes: the creator's effective token's default DACL and
-/// owner, with a label of the new token's own level.
-pub(super) fn assign_token(call: &Call<'_>, token: &ObjectRef) -> Result<(), NtStatus> {
-    let ObjectBody::Token(t) = &token.body else { return Ok(()) };
-    let level = t.data.lock().integrity_level();
-    let d = with_token(call, |creator| {
+/// owner, with a label of the creator's level, whatever the new token's is.
+/// `also` may do anything with it too: an app container's package with its
+/// new token (NtCreateLowBoxToken), the anonymous user with theirs.
+pub(super) fn assign_token(
+    call: &Call<'_>,
+    token: &ObjectRef,
+    also: Option<Sid>,
+) -> Result<(), NtStatus> {
+    let mut d = with_token(call, |creator| {
+        let level = creator.integrity_level();
         security::creator_default(creator, &TOKEN_MAPPING, level, security::LABEL_NO_WRITE_UP)
     })?;
+    if let (Some(also), Some(dacl)) = (also, &mut d.dacl) {
+        *dacl = super::super::token::acl_with(dacl, TOKEN_MAPPING.all, also)?;
+    }
     *token.security.lock() = Some(d.to_bytes(u32::MAX)?);
     Ok(())
+}
+
+/// The integrity level the caller acts at.
+pub(super) fn effective_level(call: &Call<'_>) -> u32 {
+    with_token(call, TokenData::integrity_level)
 }
 
 /// Before token `token`'s default DACL changes (TokenDefaultDacl): a
@@ -546,6 +605,12 @@ fn store(object: &ObjectRef, d: &Descriptor) -> Result<(), NtStatus> {
             file::with_fs(|fs| fs.set_security(f.node, bytes)).map_err(|_| NtStatus::FILE_DELETED)
         }
         ObjectBody::Key(k) => registry::with(|r| r.set_security(k.id, bytes)),
+        // A pipe's is the pipe's; this end keeps it for a kernel handover.
+        ObjectBody::Pipe(end) => {
+            end.set_security(security::copy_bytes(&bytes)?);
+            *object.security.lock() = Some(bytes);
+            Ok(())
+        }
         // A service's descriptor is its key's `Security\Security` value
         // (SetServiceObjectSecurity), which every later open reads.
         ObjectBody::Service(s) => {
@@ -616,6 +681,28 @@ pub(super) fn assign_object(
     assign_captured(call, object, captured)
 }
 
+/// `assign_object` for a type whose objects always have a descriptor of
+/// their own, unnamed ones too, and in it a mandatory label: their maker's
+/// level, if none is given (jobs).
+pub(super) fn assign_labelled(
+    call: &Call<'_>,
+    object: &KObject,
+    attrs_ptr: u64,
+) -> Result<(), NtStatus> {
+    let given = call.attributes_descriptor(attrs_ptr)?;
+    let mapping = object.mapping();
+    let d = with_token(call, |t| {
+        let mut d = security::assign(None, given, false, t, &mapping, false)?;
+        if d.sacl.is_none() {
+            d.sacl = Some(security::label_acl(t.integrity_level(), security::NO_WRITE_UP)?);
+            d.control |= security::SE_SACL_PRESENT;
+        }
+        Ok::<_, NtStatus>(d)
+    })?;
+    *object.security.lock() = Some(d.to_bytes(u32::MAX)?);
+    Ok(())
+}
+
 /// What `assign_object` reads of OBJECT_ATTRIBUTES: the descriptor given
 /// and whether the object is named. Taken by a service before it makes
 /// anything (NtCreateThread), so a bad pointer fails it with nothing
@@ -649,6 +736,25 @@ pub(super) fn assign_captured(
     let d = with_token(call, |t| security::assign(None, given, false, t, &mapping, false))?;
     *object.security.lock() = Some(d.to_bytes(u32::MAX)?);
     Ok(())
+}
+
+/// The descriptor, self-relative, of a new object of `mapping`'s type
+/// that its maker holds before anything else can find it: `given`
+/// completed with the maker's owner and group, a list it does not give
+/// taken from `parent`'s inheritable ACEs (a window station's, for a
+/// desktop), else from the maker's token.
+pub(super) fn new_descriptor(
+    call: &Call<'_>,
+    parent: Option<&ObjectRef>,
+    given: Option<Descriptor>,
+    mapping: &GenericMapping,
+) -> Result<alloc::vec::Vec<u8>, NtStatus> {
+    let parent = parent.and_then(known_descriptor).transpose()?;
+    // Inherited ACEs come unmarked, and never beside a list that is given
+    // (Windows 11: a desktop in a station).
+    let inherit = given.as_ref().is_none_or(|g| g.control & security::SE_DACL_PRESENT == 0);
+    with_token(call, |t| security::assign(parent.as_ref(), given, false, t, mapping, inherit))?
+        .to_bytes(u32::MAX)
 }
 
 /// Assigns a file or directory just created its descriptor, inheriting
@@ -724,7 +830,7 @@ pub(super) fn nt_set_security_object(call: &mut Call<'_>) -> NtStatus {
     let known = known_descriptor(&entry.object);
     let result = with_access_token(call, |t| -> Result<Descriptor, NtStatus> {
         let mut d = descriptor_of(known, t, &entry.object)?;
-        security::set(&mut d, info, new, t)?;
+        security::set(&mut d, info, new, t, &entry.object.mapping())?;
         Ok(d)
     });
     let d = tri!(result);
@@ -745,6 +851,79 @@ pub(super) fn with_access_token<R>(
         }
         f(t)
     })
+}
+
+/// NtAccessCheck(SecurityDescriptor, ClientToken, DesiredAccess,
+/// GenericMapping, *PrivilegeSet, *PrivilegeSetLength, *GrantedAccess,
+/// *AccessStatus): what a client's impersonation token may do with an
+/// object of the caller's own that has the descriptor. The answer, a
+/// refusal too, is in *AccessStatus; the call itself fails only for what
+/// it was given. A client asking for nothing is refused. The set names the
+/// privileges that granted something nothing else did.
+pub(super) fn nt_access_check(call: &mut Call<'_>) -> NtStatus {
+    let (descriptor, token, desired) = (arg!(call, 0), arg!(call, 1), arg!(call, 2) as u32);
+    let (mapping, set, length) = (arg!(call, 3), arg!(call, 4), arg!(call, 5));
+    let (granted, answer) = (arg!(call, 6), arg!(call, 7));
+    // A PRIVILEGE_SET of one, the least that is taken.
+    const ONE: u32 = 20;
+    let room = tri!(call.read_u32(length));
+    if room < ONE {
+        tri!(call.write_u32(length, ONE));
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    tri!(call.write_u32(set, 0));
+    if desired & security::GENERIC_BITS != 0 {
+        return NtStatus::GENERIC_NOT_MAPPED;
+    }
+    let object = tri!(call.token(token, TOKEN_QUERY));
+    let ObjectBody::Token(token) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    let mut m = [0u8; 16];
+    tri!(call.read_bytes(mapping, &mut m));
+    let [read, write, execute, all] = core::array::from_fn(|i| {
+        u32::from_le_bytes([m[4 * i], m[4 * i + 1], m[4 * i + 2], m[4 * i + 3]])
+    });
+    let mapping = GenericMapping { read, write, execute, all };
+    if descriptor == 0 {
+        return NtStatus::INVALID_SECURITY_DESCR;
+    }
+    let d = tri!(call.capture_descriptor(descriptor));
+    if d.owner.is_none() || d.group.is_none() {
+        return NtStatus::INVALID_SECURITY_DESCR;
+    }
+    let result = {
+        let t = token.data.lock();
+        match t.level() {
+            None => return NtStatus::NO_IMPERSONATION_TOKEN,
+            Some(l) if l < super::super::token::SECURITY_IDENTIFICATION => {
+                return NtStatus::BAD_IMPERSONATION_LEVEL;
+            }
+            Some(_) if desired == 0 => Err(NtStatus::ACCESS_DENIED),
+            Some(_) => security::check_as_written(&d, &t, desired, &mapping),
+        }
+    };
+    let (access, by_privilege, status) = match result {
+        Ok(g) => (g.access, g.by_privilege, NtStatus::SUCCESS),
+        Err(status) => (0, 0, status),
+    };
+    if status != NtStatus::PRIVILEGE_NOT_HELD {
+        let used = security::privileges_for(by_privilege);
+        let count = used.iter().flatten().count() as u32;
+        let needed = 8 + 12 * count;
+        if room < needed {
+            tri!(call.write_u32(length, needed));
+            return NtStatus::BUFFER_TOO_SMALL;
+        }
+        for (i, luid) in used.iter().flatten().enumerate() {
+            let at = set + 8 + 12 * i as u64;
+            tri!(call.write_u64(at, *luid));
+            tri!(call.write_u32(at + 8, super::super::token::SE_PRIVILEGE_USED_FOR_ACCESS));
+        }
+        tri!(call.write_u32(set, count));
+        tri!(call.write_u32(set + 4, 0));
+    }
+    tri!(call.write_u32(granted, access));
+    tri!(call.write_u32(answer, status.0));
+    NtStatus::SUCCESS
 }
 
 /// SeDebugPrivilege's LUID.
@@ -823,10 +1002,12 @@ pub(super) fn descriptor_bytes(object: &ObjectRef) -> Result<alloc::vec::Vec<u8>
 /// a file mapping (section) from a session other than 0 takes
 /// SeCreateGlobalPrivilege (CreateFileMapping: "Creating a file mapping
 /// object in the global namespace from a session other than session
-/// zero requires the SeCreateGlobalPrivilege privilege"). Other
-/// directories keep their own descriptors' checks (none yet: see
-/// SECURITY "Status"). A refusal is a `security:` warning:
-/// STATUS_ACCESS_DENIED.
+/// zero requires the SeCreateGlobalPrivilege privilege"). A directory with
+/// a descriptor (one a program made, the app containers') asks for the
+/// right to make an object in it, or a directory; the system's others are
+/// no app container's to make anything in. A refusal is a `security:`
+/// warning: STATUS_ACCESS_DENIED. What the directory's list passes on is
+/// added to the object's.
 pub(super) fn may_create_in(
     call: &Call<'_>,
     dir: &ObjectRef,
@@ -834,6 +1015,21 @@ pub(super) fn may_create_in(
 ) -> Result<(), NtStatus> {
     const SE_TCB: u64 = 7;
     const SE_CREATE_GLOBAL: u64 = 30;
+    const DIRECTORY_CREATE_OBJECT: u32 = 0x4;
+    const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 0x8;
+    if let Some(d) = known_descriptor(dir).transpose()? {
+        let right = if object.as_directory().is_some() {
+            DIRECTORY_CREATE_SUBDIRECTORY
+        } else {
+            DIRECTORY_CREATE_OBJECT
+        };
+        check_object(call, dir, right)?;
+        return inherit_from_directory(&d, object);
+    }
+    if in_container(call) {
+        denied(call, dir, DIRECTORY_CREATE_OBJECT, NtStatus::ACCESS_DENIED);
+        return Err(NtStatus::ACCESS_DENIED);
+    }
     let Some(session) =
         super::super::session::ids().map_err(|_| NtStatus::NO_MEMORY)?.into_iter().find(|&id| {
             super::super::session::bno(id).is_some_and(|d| crate::mm::heap::KArc::ptr_eq(&d, dir))
@@ -864,6 +1060,140 @@ pub(super) fn may_create_in(
     Err(NtStatus::ACCESS_DENIED)
 }
 
+/// Adds what object directory `d` passes on to the list of the new object
+/// `object` in it, after its own entries, as Windows does also beside a
+/// list that was given.
+fn inherit_from_directory(d: &Descriptor, object: &ObjectRef) -> Result<(), NtStatus> {
+    let mut stored = object.security.lock();
+    let Some(mut own) = stored.as_deref().map(Descriptor::parse).transpose()? else {
+        return Ok(());
+    };
+    let container = object.as_directory().is_some();
+    if security::add_inherited(&mut own, d, container, &object.mapping())? {
+        *stored = Some(own.to_bytes(u32::MAX)?);
+    }
+    Ok(())
+}
+
+/// Whether the caller is an app container's program, or acts for one.
+fn in_container(call: &Call<'_>) -> bool {
+    call.process.container().is_some() || with_token(call, |t| t.container.is_some())
+}
+
+/// A pipe's name (below `\Device\NamedPipe`) as the caller's: in an app
+/// container `LOCAL\x` is `x` of its package's own.
+pub(super) fn pipe_name(
+    call: &Call<'_>,
+    name: alloc::vec::Vec<u16>,
+) -> Result<alloc::vec::Vec<u16>, NtStatus> {
+    use crate::mm::heap::TryVec;
+    const LOCAL: &str = "\\local\\";
+    let Some((package, _)) = call.process.container() else { return Ok(name) };
+    if name.len() <= LOCAL.len() || !same_path(&name[..LOCAL.len()], LOCAL) {
+        return Ok(name);
+    }
+    let mut full = super::super::session::package_path(call.process.session, &package)?;
+    full.try_extend_from_slice(&name[LOCAL.len()..]).map_err(|_| NtStatus::NO_MEMORY)?;
+    Ok(full)
+}
+
+/// What the caller asks of a pipe's descriptor (`check_object`, before
+/// there is an object).
+fn check_pipe(
+    call: &Call<'_>,
+    name: &[u16],
+    security: &[u8],
+    desired: u32,
+    what: &str,
+) -> Result<u32, NtStatus> {
+    let result = with_access_token(call, |t| {
+        security::access_check(&Descriptor::parse(security)?, t, desired, &FILE_MAPPING, false)
+    });
+    if let Err(status) = result {
+        denied_open(call, "pipe", "", name, what, desired, status);
+    }
+    result
+}
+
+/// Opening the client end of pipe `name`, which has descriptor `security`.
+pub(super) fn may_open_pipe(
+    call: &Call<'_>,
+    name: &[u16],
+    security: &[u8],
+    desired: u32,
+) -> Result<(), NtStatus> {
+    check_pipe(call, name, security, desired, "open").map(drop)
+}
+
+/// Creating an instance of pipe `name` (NtCreateNamedPipeFile): the
+/// descriptor it will have, and whether it is the first of the name. An app
+/// container's program names only its package's own pipes. Another instance
+/// takes FILE_CREATE_PIPE_INSTANCE on those there are, whose descriptor it
+/// has too. A first one without a descriptor is open to its creator (and
+/// its package), SYSTEM and Administrators, and to everyone for reading
+/// ("Named Pipe Security and Access Rights").
+pub(super) fn new_pipe(
+    call: &Call<'_>,
+    name: &[u16],
+    attrs_ptr: u64,
+) -> Result<(alloc::vec::Vec<u8>, bool), NtStatus> {
+    const FILE_CREATE_PIPE_INSTANCE: u32 = 0x4;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    if in_container(call) {
+        let package = with_token(call, |t| t.container.as_ref().map(|c| *c.package.sid()));
+        let package = package.or_else(|| call.process.container().map(|(sid, _)| sid));
+        let own = package
+            .map(|p| super::super::session::package_path(call.process.session, &p))
+            .transpose()?
+            .unwrap_or_default();
+        if name.len() <= own.len() || !starts_with(name, &own) {
+            let status = NtStatus::ACCESS_DENIED;
+            denied_open(call, "pipe", "", name, "create", FILE_CREATE_PIPE_INSTANCE, status);
+            return Err(status);
+        }
+    }
+    let given = call.attributes_descriptor(attrs_ptr)?;
+    if let Some(theirs) = super::super::pipe::security_of(name)? {
+        check_pipe(call, name, &theirs, FILE_CREATE_PIPE_INSTANCE, "create")?;
+        return Ok((theirs, false));
+    }
+    let d = with_token(call, |t| {
+        let given = match given {
+            Some(d) if d.control & SE_DACL_PRESENT != 0 => d,
+            other => {
+                let mut dacl = security::allow_acl(&[
+                    (FILE_ALL_ACCESS, LOCAL_SYSTEM, 0),
+                    (FILE_ALL_ACCESS, ADMINISTRATORS, 0),
+                    (FILE_ALL_ACCESS, t.owner, 0),
+                    (FILE_GENERIC_READ, EVERYONE, 0),
+                    (FILE_GENERIC_READ, ANONYMOUS, 0),
+                ])?;
+                if let Some(c) = &t.container {
+                    dacl = super::super::token::acl_with(&dacl, FILE_ALL_ACCESS, *c.package.sid())?;
+                }
+                let mut d = other.unwrap_or(Descriptor {
+                    control: 0,
+                    owner: None,
+                    group: None,
+                    dacl: None,
+                    sacl: None,
+                });
+                d.control |= SE_DACL_PRESENT;
+                d.dacl = Some(dacl);
+                d
+            }
+        };
+        security::assign(None, Some(given), false, t, &FILE_MAPPING, false)
+    })?;
+    Ok((d.to_bytes(u32::MAX)?, true))
+}
+
+/// Whether `name` starts with `prefix`, ignoring case.
+fn starts_with(name: &[u16], prefix: &[u16]) -> bool {
+    let lower = |c: u16| u8::try_from(c).map_or(c, |b| u16::from(b.to_ascii_lowercase()));
+    name.len() >= prefix.len() && name.iter().zip(prefix).all(|(&a, &b)| lower(a) == lower(b))
+}
+
 /// How many process, thread and token opens were refused (the first
 /// ones, then every hundredth, are log lines).
 static DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -879,7 +1209,11 @@ fn denied(call: &Call<'_>, object: &ObjectRef, desired: u32, status: NtStatus) {
         ObjectBody::Process(p) => ("process", p.id, p.name),
         ObjectBody::Thread(t) => ("thread", t.id, t.process.name),
         ObjectBody::Token(t) => ("token", t.id, ""),
-        _ => return,
+        _ => {
+            // Something with a name: an event, a section, a directory.
+            let name = super::super::namespace::full_name(object).unwrap_or_default();
+            return denied_open(call, object.type_name(), "", &name, "open", desired, status);
+        }
     };
     let n = DENIALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     if n <= 64 || n.is_multiple_of(100) {
@@ -954,10 +1288,12 @@ impl core::fmt::Display for Plain<'_> {
 }
 
 /// Who a token is, for a refusal's record: its user, its integrity
-/// level, and whether it is an administrator's filtered or elevated
-/// half or an impersonation.
+/// level, its app container's package (and whether that is a less
+/// privileged one), and whether it is an administrator's filtered or
+/// elevated half or an impersonation.
 struct Who {
     user: Sid,
+    package: Option<(Sid, bool)>,
     level: u32,
     elevation_type: u32,
     impersonating: bool,
@@ -983,6 +1319,10 @@ impl core::fmt::Display for Who {
         if self.impersonating {
             f.write_str(", impersonating")?;
         }
+        if let Some((package, less)) = &self.package {
+            let kind = if *less { "less privileged app container" } else { "app container" };
+            write!(f, ", in {kind} {package}")?;
+        }
         Ok(())
     }
 }
@@ -990,6 +1330,13 @@ impl core::fmt::Display for Who {
 /// How many file and key opens were refused (the first ones, then every
 /// hundredth, are log lines).
 static OPEN_DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Says that a handle to `file` lacks some of `need`, which a section of it
+/// takes.
+pub fn section_denied(call: &Call<'_>, file: &ObjectRef, need: u32) {
+    let name = super::object_name(file).unwrap_or_default();
+    denied_open(call, "file", "", &name, "map by this handle", need, NtStatus::ACCESS_DENIED);
+}
 
 /// Records that `call`'s process may not `what` (open, create, create a
 /// subkey of) file or key `name` (`prefix` before it: `C:` for a volume
@@ -1007,6 +1354,7 @@ fn denied_open(
 ) {
     let who = with_token(call, |t| Who {
         user: t.user.sid,
+        package: t.container.as_ref().map(|c| (*c.package.sid(), c.less_privileged)),
         level: t.integrity_level(),
         elevation_type: t.elevation_type,
         impersonating: t.level().is_some(),
@@ -1019,7 +1367,7 @@ fn denied_open(
             call.process.id,
             call.process.name,
             Plain(name),
-            if what == "create" && kind != "key" { " of its directory" } else { "" },
+            if what == "create" && kind == "file" { " of its directory" } else { "" },
             status.0,
         );
     }
@@ -1027,11 +1375,12 @@ fn denied_open(
         crate::events::Category::File,
         "access denied",
         format_args!(
-            r#""by":{},"type":"{kind}","what":"{what}","name":{},"desired":{access},"user":"{}","integrity":{},"elevation_type":{},"status":{}"#,
+            r#""by":{},"type":"{kind}","what":"{what}","name":{},"desired":{access},"user":"{}","integrity":{},"package":"{}","elevation_type":{},"status":{}"#,
             call.process.id,
             crate::events::Utf16(name),
             who.user,
             who.level,
+            super::super::container::Name(who.package.as_ref().map(|(p, _)| p)),
             who.elevation_type,
             status.0
         ),

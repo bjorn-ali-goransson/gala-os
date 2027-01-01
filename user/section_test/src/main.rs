@@ -1,5 +1,8 @@
 //! Pagefile-backed sections and views, with results expected to match real
-//! Windows. Prints `section_test: ok` or exits with the failing check.
+//! Windows; among them which protection goes with which: a section's with
+//! its views', a view's with what its pages are changed to, a handle's
+//! access with the view it maps (`protections`). Prints `section_test: ok`
+//! or exits with the failing check.
 
 #![no_std]
 #![no_main]
@@ -11,6 +14,8 @@ const STATUS_NOT_MAPPED_VIEW: NtStatus = 0xc000_0019;
 const STATUS_UNABLE_TO_DELETE_SECTION: NtStatus = 0xc000_001b;
 const STATUS_INVALID_VIEW_SIZE: NtStatus = 0xc000_001f;
 const STATUS_SECTION_PROTECTION: NtStatus = 0xc000_004e;
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE: u32 = 0x10;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_NOCACHE: u32 = 0x200;
 
@@ -80,8 +85,103 @@ fn session_bno(rest: &str) -> ([u16; 160], usize) {
     (path, n)
 }
 
+/// Every protection, and which of them (a bit each, the lowest for
+/// PAGE_NOACCESS) go with it: a section's, for its views; a view's, for
+/// what its pages are changed to. A copy-on-write one only reads the
+/// section, and to execute is not to read.
+const GOES_WITH: [(u32, u8); 8] = [
+    (PAGE_NOACCESS, 0b0000_0001),
+    (PAGE_READONLY, 0b0000_1011),
+    (PAGE_READWRITE, 0b0000_1111),
+    (PAGE_WRITECOPY, 0b0000_1011),
+    (PAGE_EXECUTE, 0b0001_0001),
+    (PAGE_EXECUTE_READ, 0b1011_1011),
+    (PAGE_EXECUTE_READWRITE, 0b1111_1111),
+    (PAGE_EXECUTE_WRITECOPY, 0b1011_1011),
+];
+
+/// A section handle's access (SECTION_QUERY 1, SECTION_MAP_WRITE 2,
+/// SECTION_MAP_READ 4, SECTION_MAP_EXECUTE 8) and the protections it maps
+/// views with, as above. To map a view for writing takes no
+/// SECTION_MAP_READ, though the view can be read.
+const ACCESS_MAPS: [(u32, u8); 8] = [
+    (1, 0),
+    (2, 0b0000_0100),
+    (4, 0b0000_1011),
+    (8, 0b0001_0000),
+    (2 | 4, 0b0000_1111),
+    (4 | 8, 0b1011_1011),
+    (2 | 8, 0b0101_0100),
+    (2 | 4 | 8, 0b1111_1111),
+];
+
+fn protections(c: &mut Checks) -> Result<(), u32> {
+    let status = |allowed: u8, i: usize, refused: NtStatus| {
+        u64::from(if allowed & 1 << i != 0 { STATUS_SUCCESS } else { refused })
+    };
+    let all = |i: usize| GOES_WITH[i].0;
+    for (made, views) in GOES_WITH {
+        // No section is made with PAGE_NOACCESS or PAGE_EXECUTE here.
+        if matches!(made, PAGE_NOACCESS | PAGE_EXECUTE) {
+            continue;
+        }
+        let (st, section) = create_section(None, Some(0x1000), made);
+        c.eq(st.into(), STATUS_SUCCESS.into())?;
+        for i in 0..8 {
+            let (st, view, _) = map_view(section, 0, 0, all(i));
+            c.eq(st.into(), status(views, i, STATUS_SECTION_PROTECTION))?;
+            if st == STATUS_SUCCESS {
+                c.eq(query(view).1.allocation_protect.into(), all(i).into())?;
+                unmap_view(view);
+            }
+        }
+        close(section);
+    }
+    let (_, section) = create_section(None, Some(0x1000), PAGE_EXECUTE_READWRITE);
+    for (mapped, changes) in GOES_WITH {
+        let (st, view, _) = map_view(section, 0, 0, mapped);
+        c.eq(st.into(), STATUS_SUCCESS.into())?;
+        for i in 0..8 {
+            let (st, _) = protect(view, 0x1000, all(i));
+            c.eq(st.into(), status(changes, i, STATUS_SECTION_PROTECTION))?;
+        }
+        unmap_view(view);
+    }
+    for (access, maps) in ACCESS_MAPS {
+        let (st, copy) = duplicate_with(section, access);
+        c.eq(st.into(), STATUS_SUCCESS.into())?;
+        for i in 0..8 {
+            let (st, view, _) = map_view(copy, 0, 0, all(i));
+            c.eq(st.into(), status(maps, i, STATUS_ACCESS_DENIED))?;
+            unmap_view(view);
+        }
+        close(copy);
+    }
+    // What is written to a view that copies stays in it, in a section for
+    // reading too.
+    let (_, read) = create_section(None, Some(0x1000), PAGE_READONLY);
+    let (_, copies, _) = map_view(read, 0, 0, PAGE_WRITECOPY);
+    let (_, view, _) = map_view(read, 0, 0, PAGE_READONLY);
+    poke(copies, 0x99);
+    c.eq(peek(copies), 0x99)?;
+    c.eq(peek(view), 0)?;
+    c.eq(protect(view, 0x1000, PAGE_WRITECOPY).0.into(), STATUS_SUCCESS.into())?;
+    poke(view, 0x55);
+    c.eq(peek(copies), 0x99)?;
+    let (_, third, _) = map_view(read, 0, 0, PAGE_READONLY);
+    c.eq(peek(third), 0)?;
+    c.eq(protect(view, 0x1000, PAGE_READWRITE).0.into(), STATUS_SECTION_PROTECTION.into())?;
+    for v in [copies, view, third] {
+        unmap_view(v);
+    }
+    close(read);
+    close(section);
+    Ok(())
+}
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
+    protections(&mut c)?;
     let ok = u64::from(STATUS_SUCCESS);
 
     // Size is required for pagefile-backed sections.

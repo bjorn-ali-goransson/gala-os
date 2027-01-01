@@ -1069,6 +1069,15 @@ a {
   font-weight: 600;
 }
 
+#micro .usb-limits {
+  margin-top: 1.5rem;
+}
+
+/* gala micro's screens: large, their characters are read. */
+.micro-shots {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+}
+
 /* planned */
 
 .planned {
@@ -1846,4 +1855,425 @@ button.btn:disabled {
    their own `display` would otherwise override. */
 .try [hidden] {
   display: none !important;
+}
+
+/* gala micro's page (Micro.tsx, micro.ts). */
+.micro-page {
+  padding-block: 1rem 4rem;
+}
+.micro-page [hidden] {
+  display: none !important;
+}
+.micro-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.micro-page h1 {
+  margin: 1.5rem 0 0.5rem;
+  font-size: clamp(1.6rem, 5vw, 2.25rem);
+}
+.micro-page section {
+  max-width: 44rem;
+  margin-top: 2.5rem;
+}
+.micro-page section p {
+  margin-block: 0.75rem;
+}
+.micro-page li {
+  margin-block: 0.4rem;
+}
+.micro-lede {
+  max-width: 44rem;
+  color: var(--ink-soft);
+}
+.micro-stage {
+  max-width: 60rem;
+  margin: 1.5rem auto 0;
+}
+/* The monitor: left to right in every language. */
+.micro-screen {
+  position: relative;
+  direction: ltr;
+  aspect-ratio: 4 / 3;
+  width: min(100%, 960px, max(280px, (100dvh - 9rem) * 4 / 3));
+  margin-inline: auto;
+  background: #000;
+}
+.micro-screen canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.micro-screen canvas:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.micro-start {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 1rem;
+  color: #c9d3e4;
+  font-size: 0.875rem;
+  text-align: center;
+}
+.micro-start p {
+  margin: 0;
+}
+.micro-start progress {
+  width: min(20rem, 80%);
+  accent-color: var(--accent);
+}
+.micro-status,
+.micro-help {
+  margin: 0.75rem 0;
+  min-height: 1.4em;
+  color: var(--ink-soft);
+  font-size: 0.875rem;
+  text-align: center;
+}
+.micro-status.bad {
+  padding: 0.6rem 0.9rem;
+  border-inline-start: 4px solid var(--building);
+  border-radius: 6px;
+  background: var(--building-soft);
+  color: var(--ink);
+  text-align: start;
+}
+.micro-choose {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+}
+.micro-page .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.micro-choose .btn {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+}
+.micro-keys {
+  margin: 0;
+  text-align: center;
+}
+.micro-keys button {
+  min-height: 44px;
+  padding: 0 0.75rem;
+  border: 0;
+  background: none;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+/* What fingers need, and what they do not. */
+.by-touch {
+  display: none;
+}
+@media (hover: none) and (pointer: coarse) {
+  .by-mouse {
+    display: none;
+  }
+  span.by-touch {
+    display: inline;
+  }
+  li.by-touch {
+    display: list-item;
+  }
+}
+@media (max-width: 34rem) {
+  .micro-choose {
+    gap: 4px;
+    margin-inline: calc(4px - var(--gutter));
+  }
+  .micro-choose .btn {
+    padding: 0 0.4375rem;
+    font-size: 0.8125rem;
+  }
+}
+.micro-log pre {
+  max-height: 24rem;
+  overflow: auto;
+  margin: 0.75rem 0 0;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 0.75rem;
+  white-space: pre-wrap;
+}
+
+/* The on-screen keyboard (keyboard.ts): left to right in every language. A
+   key takes its whole cell, so that there is nothing between two keys. */
+.kb {
+  --gap: 3px;
+  --base: var(--surface-2);
+  --key: var(--surface);
+  box-sizing: border-box;
+  max-width: 50rem;
+  margin: 0 auto 0.75rem;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--base);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.kb-row {
+  display: grid;
+  grid-template-columns: repeat(var(--quarters), minmax(0, 1fr));
+}
+.kb button {
+  display: grid;
+  height: 48px;
+  min-width: 0;
+  padding: var(--gap);
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  touch-action: none;
+  cursor: pointer;
+}
+.kb button > span {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--key);
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 1px 0 1px var(--line-strong);
+  font-size: 1.1875rem;
+  line-height: 1;
+  white-space: nowrap;
+}
+.kb .kb-other > span {
+  background: color-mix(in srgb, var(--key) 45%, var(--base));
+  color: var(--ink-soft);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+.kb svg {
+  width: 1.25rem;
+  height: 1.25rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.kb button[aria-pressed="true"] > span {
+  background: var(--accent-soft);
+  box-shadow:
+    0 0 0 1px var(--accent),
+    0 1px 0 1px var(--accent);
+  color: var(--accent);
+}
+.kb button.locked > span {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.kb button.locked > span::after {
+  content: "";
+  position: absolute;
+  inset: auto 25% 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+}
+.kb button.down > span {
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+  color: var(--on-accent);
+  transform: translateY(1px);
+}
+.kb button:focus-visible {
+  outline: none;
+}
+.kb button:focus-visible > span {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.kb-wide button {
+  height: 44px;
+}
+.kb-wide .kb-row:first-child button {
+  height: 36px;
+}
+.kb-wide button > span {
+  font-size: 1rem;
+}
+.kb-wide .kb-other > span {
+  font-size: 0.75rem;
+}
+.kb-wide span:has(> small) {
+  flex-direction: column;
+  gap: 3px;
+}
+.kb-wide small,
+.kb-wide b {
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+.kb-wide small,
+.kb-shifted b {
+  color: var(--ink-faint);
+}
+.kb-shifted small,
+.down small,
+.down b {
+  color: inherit;
+}
+.with-keys .micro-screen {
+  width: min(100%, 960px, max(280px, (100dvh - 31rem) * 4 / 3));
+}
+/* In the dark, too, the keys are the lighter part. */
+@media (prefers-color-scheme: dark) {
+  .kb {
+    --base: var(--surface);
+    --key: color-mix(in srgb, var(--surface-2) 88%, var(--ink));
+  }
+}
+/* A phone: the screen and the keyboard from edge to edge, and both in
+   sight at once. */
+@media (max-width: 34rem) {
+  .micro-screen,
+  .with-keys .micro-screen {
+    outline-offset: 0;
+    width: auto;
+    margin-inline: calc(-1 * var(--gutter));
+  }
+  .kb {
+    margin: 0 calc(-1 * var(--gutter)) 0.5rem;
+    padding: 4px 3px 6px;
+    border-width: 1px 0;
+    border-radius: 0;
+  }
+  .micro-stage .micro-status {
+    margin: 0.3rem 0;
+  }
+}
+/* The remote session page (Connect.tsx). */
+.connect {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.5rem;
+  padding: var(--gutter);
+  background: var(--bg);
+}
+.connect-head {
+  width: min(40rem, 100%);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.connect-head a {
+  color: var(--ink-soft);
+}
+.connect-head .brand {
+  font-size: 1.25rem;
+  color: var(--ink);
+}
+.connect-panel {
+  width: min(40rem, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.connect-panel h1 {
+  margin: 0;
+  font-size: 1.5rem;
+}
+.connect-lede,
+.connect-needs {
+  margin: 0;
+  color: var(--ink-soft);
+}
+.connect-needs,
+.connect-links {
+  font-size: 0.875rem;
+}
+.connect-status {
+  margin: 0;
+  padding: 0.75rem 1rem;
+  border-inline-start: 4px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 6px;
+}
+.connect[data-state="failed"] .connect-status,
+.connect[data-state="ended"] .connect-status,
+.connect[data-state="wrong"] .connect-status {
+  border-inline-start-color: var(--building);
+  background: var(--building-soft);
+}
+.connect-form {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.5rem 0.75rem;
+  align-items: center;
+}
+.connect-form input {
+  font: inherit;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+}
+#code {
+  font-size: 1.5rem;
+  letter-spacing: 0.2em;
+  width: 9ch;
+}
+.connect-form .btn {
+  grid-column: 2;
+  justify-self: start;
+}
+.connect-links {
+  margin: 0;
+}
+.connect-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 100%;
+}
+.connect-screen canvas {
+  max-width: 100%;
+  height: auto;
+  background: #000;
+  outline: none;
+  cursor: default;
+}
+.connect[data-state="desktop"] .connect-panel {
+  display: none;
 }

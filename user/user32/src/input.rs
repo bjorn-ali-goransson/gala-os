@@ -128,6 +128,14 @@ pub(crate) fn active() -> Hwnd {
     })
 }
 
+/// The active window of thread `id`'s input state.
+pub(crate) fn active_of(id: u32) -> Hwnd {
+    with(|t| {
+        let g = group_of(t, id);
+        t.groups[g].active
+    })
+}
+
 /// `hwnd` takes the focus of the calling thread's input state, `top`
 /// being its top-level window (0 for no focus): the window the call
 /// reports. That is the window the focus was taken from -- except when

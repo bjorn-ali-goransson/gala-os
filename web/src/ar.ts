@@ -140,8 +140,8 @@ export const ar: Record<string, string> = {
     "يُقارَن البناءان القديم والجديد دالةً دالة. يُوقَف كل خيط في البرامج، ولا يجوز أن تكون أي دالة متغيّرة على مكدّس أي خيط، وتُربط الشيفرة الجديدة بجوار القديمة ويقفز كل مدخل قديم إلى نسخته الجديدة. وكل ما ليس آمنًا يُرفض مع ذكر السبب. إنها أداة تطوير: التشغيل المبدَّل حيًّا لا يُحتسب نجاحًا أبدًا.",
   "A running gala serving SSH and Nginx updates its system image as well as its kernel, and every connection and session goes on.":
     "نظام gala جارٍ يخدم SSH وNginx يحدّث صورة نظامه ونواته معًا، وتستمر كل الاتصالات والجلسات.",
-  "The kernel half is the handover above. What it adds: carrying consoles, jobs, pipes in mid-request and the desktop across a handover, and restarting user-mode processes one at a time onto a new system image.":
-    "نصف النواة هو التسليم الموصوف أعلاه. وما يضيفه هذا: نقل وحدات التحكم والمهام والأنابيب في منتصف الطلب وسطح المكتب عبر التسليم، وإعادة تشغيل عمليات وضع المستخدم واحدة تلو الأخرى على صورة نظام جديدة.",
+  "The kernel half is the handover above. What it adds: carrying jobs, pipes in mid-request, pseudo consoles and the registry keys a desktop's programs hold across a handover, and restarting user-mode processes one at a time onto a new system image.":
+    "نصف النواة هو التسليم الموصوف أعلاه. وما يضيفه هذا: نقل المهام والأنابيب في منتصف الطلب ووحدات التحكم الزائفة ومفاتيح السجل التي تحملها برامج سطح المكتب عبر التسليم، وإعادة تشغيل عمليات وضع المستخدم واحدة تلو الأخرى على صورة نظام جديدة.",
   "gala snapshot freezes one program and its children; gala restore starts it again, here or, exported as one file, on another machine, where its windows open on the new desktop.":
     "يُجمّد gala snapshot برنامجًا واحدًا وأبناءه؛ ويعيد gala restore تشغيله، هنا أو على جهاز آخر بعد تصديره ملفًّا واحدًا، فتُفتح نوافذه على سطح المكتب الجديد.",
   "A program snapshot is the handover's record cut down to one process tree: its memory, threads, handles, windows and sockets. Exports are signed and encrypted to their target, since a program's memory holds its secrets.":
@@ -250,14 +250,14 @@ export const ar: Record<string, string> = {
     "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل؛ ويُشغَّل كل قرص في الجهاز ويُسمّى كما يسمّيه Windows.",
   "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
     "بطاقة شبكة virtio ومحوّلات إيثرنت USB ‏(CDC-ECM أو NCM)، عدة منها في آن واحد، ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
-  "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.":
-    "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2 أو USB، ولوح رسم، وشاشة لمس تصل لمساتها إلى البرامج رسائلَ مؤشر ولمس كما في Windows.",
-  "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.":
-    "تسلّم النواة العاملة الجهاز إلى صورة نواة جديدة دون إعادة تشغيل، حتى لو كانت إصدارًا أحدث، وتستمر البرامج في العمل: تُعاد الطلبات المعلّقة للخيوط المحجوبة وتبقى اتصالات TCP وUDP المفتوحة.",
-  "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.":
-    "وحدات التحكم والمهام وطلبات الأنابيب ومنافذ الإكمال الجارية، وسطح المكتب ونوافذه، وIPv6 والمقابس الخام. ما دام برنامج يستخدم أحدها، يرفض التسليم ويذكر السبب.",
-  "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order. The images offered for download are still each signed with a key made for that build and numbered release 1, so their floor does not yet refuse an older one.":
-    "يُتحقّق من كل ملف إقلاع مقابل بصمته، وتتحقّق النواة من بيان موقّع بـ Ed25519 قبل كل تسليم أيضًا، ويرفض حدّ أدنى للتراجع الصور الأقدم. والإصدارات في قناة التحديثات موقّعة بمفتاح إصدار واحد تثق به نوى تلك الإصدارات، ومرقّمة بالترتيب. أما الصور المتاحة للتنزيل فما زال كلٌّ منها موقّعًا بمفتاح أُنشئ لبنائه ومرقّمًا بالإصدار 1، فلا يرفض حدّها بعدُ صورةً أقدم.",
+  "The firmware's framebuffer in whatever pixel format and size it comes (32-, 24- and 16-bit pixels, 800x600 to 4K), or a virtio-gpu; a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.":
+    "مخزن إطارات البرنامج الثابت بأي صيغة بكسل وأي حجم يأتي بهما (بكسلات من 32 و24 و16 بت، من 800x600 إلى 4K)، أو virtio-gpu؛ ولوحة مفاتيح وفأرة PS/2 أو USB، ولوح رسم، وشاشة لمس تصل لمساتها إلى البرامج رسائلَ مؤشر ولمس كما في Windows.",
+  "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued, open TCP and UDP connections survive, a desktop's windows stay where they were with their pixels, messages in flight and keys held, and a Command Prompt keeps what it shows and what was being typed. Only the updater may ask for a handover, and only to the release it staged.":
+    "تسلّم النواة العاملة الجهاز إلى صورة نواة جديدة دون إعادة تشغيل، حتى لو كانت إصدارًا أحدث، وتستمر البرامج في العمل: تُعاد الطلبات المعلّقة للخيوط المحجوبة، وتبقى اتصالات TCP وUDP المفتوحة، وتبقى نوافذ سطح المكتب في أماكنها بصورها ورسائلها الجارية ومفاتيحها المضغوطة، ويحتفظ موجّه الأوامر بما يعرضه وبما كان يُكتب فيه. ولا يطلب التسليمَ إلا المحدِّث، ولا يكون إلا إلى الإصدار الذي جهّزه.",
+  "Open registry keys, the clipboard, remote assistance under way, a sandbox's own desktop, composition layers, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.":
+    "مفاتيح السجل المفتوحة، والحافظة، والمساعدة عن بُعد الجارية، وسطح المكتب الخاص بصندوق العزل، وطبقات التركيب، والمهام، وطلبات الأنابيب ومنافذ الإكمال الجارية، وIPv6 والمقابس الخام. ما دام برنامج يستخدم أحدها، يرفض التسليم ويذكر السبب.",
+  "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order; each release carries both machines' files, x86_64's and aarch64's, under one number. The images offered for download, x86_64's and aarch64's, are the feed's latest release, signed and numbered the same way.":
+    "يُتحقّق من كل ملف إقلاع مقابل بصمته، وتتحقّق النواة من بيان موقّع بـ Ed25519 قبل كل تسليم أيضًا، ويرفض حدّ أدنى للتراجع الصور الأقدم. والإصدارات في قناة التحديثات موقّعة بمفتاح إصدار واحد تثق به نوى تلك الإصدارات، ومرقّمة بالترتيب؛ ويحمل كل إصدار ملفات الآلتين، x86_64 وaarch64، تحت رقم واحد. والصور المتاحة للتنزيل، صورة x86_64 وصورة aarch64، هي أحدث إصدار في القناة، موقّعة ومرقّمة بالطريقة نفسها.",
   "The chain of trust started from the firmware's own keys.":
     "سلسلة الثقة بدءًا من مفاتيح البرنامج الثابت نفسه.",
   "The Windows personality":
@@ -318,6 +318,10 @@ export const ar: Record<string, string> = {
     "الخدمات في الجلسة 0 والمستخدمون في جلساتهم الخاصة، كما في Windows: لكل جلسة سطح مكتبها ومحطات نوافذها وكائناتها المسمّاة، وتسجيلات الدخول عبر SSH، وتبديل الشاشة بين الجلسات.",
   "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.":
     "خادم RDP الخاص بـ gala: لكل مستخدم جلسته الخاصة عبر «سطح المكتب البعيد»، مع المصادقة على مستوى الشبكة، وسطح المكتب ولوحة المفاتيح والفأرة، وإعادة الاتصال تجد الجلسة كما تُركت. يتصل FreeRDP اليوم، ويُجاب على تسجيل الدخول عبر Negotiate (SPNEGO) الذي يستخدمه mstsc وWindows App؛ وتجربتهما على Windows حقيقي هي الخطوة التالية، ثم مدير جلسات وجلسات تنتقل عبر التسليم.",
+  "Sharing with a browser":
+    "المشاركة مع متصفّح",
+  "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told.":
+    "برنامج الآلة الافتراضية الخاص بـ gala يتيح لشخص واحد الدخول من صفحة ويب: ترسل إليه رابطًا، فيعيد إليك نصًّا، ثم يكتب كلٌّ منكما الأرقام الستة التي يقرؤها الآخر. بعد ذلك يتصل الحاسوبان مباشرةً عبر WebRTC، بلا خادم ولا وسيط بينهما؛ وإن لم تسمح شبكتاهما بذلك أُخبر الطرفان.",
   "In progress now":
     "قيد العمل الآن",
   "The two large efforts under way. Filled dots are done, a ringed dot is being worked on, and hollow dots come later.":
@@ -626,8 +630,8 @@ export const ar: Record<string, string> = {
     "المتطلبات",
   "What you will see":
     "ما الذي ستراه",
-  "Each image is a developer build of main's latest commit that passed every test, rebuilt nightly. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.":
-    "كل صورة بناءٌ للمطوّرين من أحدث إيداع في main اجتاز جميع الاختبارات، ويُعاد بناؤها كل ليلة. تُقلع النواة، وتُجمّع C:، وتشغّل بضعة برامج توضيحية: برنامج Windows بسيطًا على كلتا الآلتين، وعلى x86_64 أيضًا برنامجًا بلغة Go وآخر يُطلق ألف goroutine موزّعة على المعالجين. يذهب خرجها وسجل أحداث النواة إلى الطرفية التسلسلية، التي يعرضها خيار serial في الأمر داخل طرفيتك: توقّع أسطرًا مثل “Hello from user mode!” و“gala: boot ok”. ثم تعرض نافذة QEMU سطح مكتب gala: شريط المهام والساعة وقائمة ابدأ، التي يفتحها مفتاح Windows أو نقرة على زر ابدأ. أغلق نافذة QEMU، أو اضغط Ctrl+C في الطرفية، لإيقافها.",
+  "Each image is a developer build of main's latest commit that passed every test: both are the update feed's latest release, made anew with each release. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.":
+    "كل صورة بناءٌ للمطوّرين من أحدث إيداع في main اجتاز جميع الاختبارات: كلتاهما أحدث إصدار في قناة التحديثات، تُصنع من جديد مع كل إصدار. تُقلع النواة، وتُجمّع C:، وتشغّل بضعة برامج توضيحية: برنامج Windows بسيطًا على كلتا الآلتين، وعلى x86_64 أيضًا برنامجًا بلغة Go وآخر يُطلق ألف goroutine موزّعة على المعالجين. يذهب خرجها وسجل أحداث النواة إلى الطرفية التسلسلية، التي يعرضها خيار serial في الأمر داخل طرفيتك: توقّع أسطرًا مثل “Hello from user mode!” و“gala: boot ok”. ثم تعرض نافذة QEMU سطح مكتب gala: شريط المهام والساعة وقائمة ابدأ، التي يفتحها مفتاح Windows أو نقرة على زر ابدأ. أغلق نافذة QEMU، أو اضغط Ctrl+C في الطرفية، لإيقافها.",
   "Check the download":
     "تحقّق من التنزيل",
   "Each image has its SHA-256 beside it. In the folder you downloaded both files to:":
@@ -1034,6 +1038,90 @@ export const ar: Record<string, string> = {
     "حاسوب محمول حقيقي: gala على العتاد، بانتظار التحديثات",
   "Attaching a running process to a console window":
     "ربط عملية قيد التشغيل بنافذة طرفية",
+  "gala micro":
+    "gala micro",
+  "gala micro: a computer on a $7 chip":
+    "gala micro: حاسوب على شريحة بسبعة دولارات",
+  "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.":
+    "لوحة Raspberry Pi Pico 2 W متحكّم دقيق بنحو سبعة دولارات، فيه 520 كيلوبايت من الذاكرة و4 ميغابايت من ذاكرة الفلاش. يشغّل gala micro عليه برامج Windows وLinux دون أي تعديل، واحدًا في كل مرة: محررًا من كل منهما، ولعبة Windows بنافذتها وقوائمها. يعمل حتى الآن في محاكٍ للشريحة؛ واللوحة الحقيقية هي الخطوة التالية.",
+  "Microsoft Edit":
+    "Microsoft Edit",
+  "vi":
+    "vi",
+  "Mines":
+    "Mines",
+  "Microsoft's own edit.exe for 64-bit Windows, unmodified, here with 132 KB of RAM in use.":
+    "برنامج edit.exe من Microsoft نفسها لنظام Windows بمعمارية 64 بت، دون أي تعديل، ويستخدم هنا 132 كيلوبايت من الذاكرة.",
+  "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.":
+    "برنامج vi من BusyBox لنظام Linux بمعمارية 64 بت، على الملف الذي حفظه Edit للتو، ويستخدم هنا 40 كيلوبايت من الذاكرة.",
+  "PC programs on an Arm chip":
+    "برامج الحاسوب الشخصي على شريحة Arm",
+  "The chip cannot run a PC's code, so gala micro translates it to the chip's own as it runs, into RAM no program is using, and answers the system calls of both Windows and Linux.":
+    "لا تستطيع الشريحة تشغيل شيفرة الحاسوب الشخصي، لذا يترجمها gala micro أثناء التشغيل إلى شيفرة الشريحة نفسها، ويضعها في ذاكرة لا يستخدمها أي برنامج، ويجيب استدعاءات النظام في Windows وLinux معًا.",
+  "Programs stay in flash":
+    "البرامج تبقى في الفلاش",
+  "A program's pages are read where they lie in flash. Only a page the program writes to takes RAM, 4 KB at a time.":
+    "تُقرأ صفحات البرنامج من مكانها في الفلاش. ولا تشغل الذاكرةَ إلا الصفحة التي يكتب فيها البرنامج، 4 كيلوبايت في كل مرة.",
+  "The free RAM is always on screen":
+    "الذاكرة الحرة ظاهرة دائمًا على الشاشة",
+  "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 416 KB.":
+    "يعرض السطر الأخير من الشاشة كم بقي حرًا من الـ520 كيلوبايت وكم يستخدم البرنامج أثناء عمله. ومع شاشة ولوحة مفاتيح، يتاح للبرامج 416 كيلوبايت.",
+  "Windows and Linux programs":
+    "برامج Windows وLinux",
+  "in an emulator of the chip":
+    "في محاكٍ للشريحة",
+  "A monitor":
+    "شاشة",
+  "80 by 25 characters over HDMI, in the emulator":
+    "80 حرفًا في 25 سطرًا عبر HDMI، في المحاكي",
+  "A Bluetooth keyboard":
+    "لوحة مفاتيح Bluetooth",
+  "pairs and types into Edit and vi, in the emulator":
+    "تقترن وتكتب في Edit وvi، في المحاكي",
+  "A real Pico 2 W":
+    "لوحة Pico 2 W حقيقية",
+  "In your browser":
+    "في متصفحك",
+  "the same demonstration, typed by you":
+    "العرض نفسه، وأنت من يكتب",
+  "Where it stands":
+    "أين وصل",
+  "What it needs":
+    "ما يحتاج إليه",
+  "A Raspberry Pi Pico 2 W, powered over USB.":
+    "لوحة Raspberry Pi Pico 2 W، تتغذى عبر USB.",
+  "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.":
+    "وللشاشة، محوّل DVI (مثل DVI Sock من Adafruit للوحة Pico) يُلحم باللوحة، وكابل HDMI.",
+  "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.":
+    "لوحة مفاتيح Bluetooth Low Energy بتخطيط أمريكي. ومن دونها يكتب نصٌّ برمجي العرض التوضيحي.",
+  "No real board has run it yet.":
+    "لم يعمل بعد على لوحة حقيقية.",
+  "It runs one program at a time, with one window at most; there is no desktop.":
+    "يشغّل برنامجًا واحدًا في كل مرة، بنافذة واحدة على الأكثر؛ ولا سطح مكتب فيه.",
+  "Edit takes about a tenth of a second to show what is typed, in the emulator.":
+    "يحتاج Edit إلى نحو عُشر ثانية ليُظهر ما يُكتب، في المحاكي.",
+  "The keyboard has to be paired again after the power was off.":
+    "يجب إقران لوحة المفاتيح من جديد بعد انقطاع الطاقة.",
+  "The Windows build of Simon Tatham's Mines, unmodified, with 188 KB of RAM in use, its picture included.":
+    "نسخة Windows من لعبة Mines لـSimon Tatham، دون أي تعديل، وتستخدم هنا 188 كيلوبايت من الذاكرة، بما فيها صورتها.",
+  "No frame buffer":
+    "من دون مخزن مؤقت للإطار",
+  "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 24 KB.":
+    "صورة من 640 في 480 بكسلًا بستة عشر لونًا تشغل 150 كيلوبايت. لا يحفظ gala micro إلا الأجزاء التي ليست لونًا واحدًا ولا حرفًا، ويركّب كل سطر بينما تعرضه الشاشة. وصورة Mines كلها تشغل 24 كيلوبايت.",
+  "Programs with windows":
+    "برامج ذات نوافذ",
+  "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator":
+    "نافذة واحدة، مكبّرة دائمًا، بشريط عنوان وقوائم ومربعات حوار: Mines، في المحاكي",
+  "Mines takes 4 seconds to start, and 13 with its largest board, 30 by 16, in the emulator.":
+    "يستغرق بدء Mines أربع ثوانٍ، و13 ثانية بلوحتها الأكبر، 30 في 16، في المحاكي.",
+  "A move in Mines takes up to a third of a second, in the emulator, and up to two seconds on its largest board.":
+    "تستغرق النقلة في Mines ما يصل إلى ثلث ثانية في المحاكي، وما يصل إلى ثانيتين على لوحتها الأكبر.",
+  "The board has no mouse yet: a Bluetooth keyboard or the script plays.":
+    "لا فأرة بعد: تلعب لوحة مفاتيح Bluetooth أو النص البرمجي.",
+  "There is no image to download yet.":
+    "لا توجد صورة للتنزيل بعد.",
+  "gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W":
+    "gala micro: برامج Windows وLinux على Raspberry Pi Pico 2 W",
   "A robot on gala: the hotel ombudsman":
     "روبوت يعمل على gala: أمين المظالم في الفندق",
   "Hardware and devices":
@@ -1064,8 +1152,8 @@ export const ar: Record<string, string> = {
     "يعرض gala kiosk برنامجًا واحدًا بملء الشاشة دون شريط مهام، ويحجب تركيبات مفاتيح النظام، ويعيد تشغيل البرنامج عند انتهائه وينهيه عندما يتوقف عن الاستجابة: للأكشاك واللافتات الرقمية والروبوتات.",
   "Over-the-air updates":
     "التحديثات عبر الشبكة",
-  "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.":
-    "يُنشر كل إصدار في قناة تحديثات موقّعة (بيانات TUF الوصفية ومفاتيح Ed25519) على updates.gala-os.com. يجلب الأمر gala system update إصدارًا أحدث ويتحقق منه بتواقيع القناة، ثم تتحقق النواة منه بمفتاح الإصدار وبالحدّ الأدنى للتراجع، وتأخذ نواته الجديدة بتسليم والبرامج تعمل، ولا تُثبّت الحدّ الجديد إلا بعد أن يتحقق الإصدار الجديد من نفسه. وهو اليوم يبدّل النواة وحدها، ولا يعمل إلا حيث يسمح الإقلاع بالتسليم: فسطح المكتب لا يُنقل عبره بعد، ولا شيء يشغّله من تلقاء نفسه على جدول.",
+  "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine with its desktop open takes the release by a handover by itself, its windows and Command Prompts carried; while the desktop holds what a handover cannot carry yet (text on the clipboard, an open registry key, remote assistance under way), the release stays staged and the installed one runs. Nothing runs the update by itself on a schedule yet.":
+    "يُنشر كل إصدار في قناة تحديثات موقّعة (بيانات TUF الوصفية ومفاتيح Ed25519) على updates.gala-os.com. يجلب الأمر gala system update إصدارًا أحدث ويتحقق منه بتواقيع القناة، ثم تتحقق النواة منه بمفتاح الإصدار وبالحدّ الأدنى للتراجع، وتأخذ نواته الجديدة بتسليم والبرامج تعمل، ولا تُثبّت الحدّ الجديد إلا بعد أن يتحقق الإصدار الجديد من نفسه. ويحمل كل إصدار ملفات x86_64 وaarch64 تحت رقم واحد، وتجلب كل آلة ملفاتها وحدها. والصور المتاحة للتنزيل، على الآلتين، هي أحدث إصدار في القناة، وتحمل جذرها وعنوانها، فيجد gala المثبّت من إحداها نفسه محدّثًا منذ إقلاعه الأول، ويجد كل إصدار جديد. وعلى قرص مثبَّت يكتب الإصدار الجديد كاملًا (النواة ومكتبات DLL النظام والبرامج ومحمّل الإقلاع) بجانب القديم، ويتحقق من كل ملف بالبيان الموقّع، وبعد التسليم يحوّل محمّل الإقلاع إليه بكتابة واحدة يتركها انقطاع الكهرباء إما قديمة أو جديدة، فيعمل الإصدار الجديد كاملًا عند الإقلاع التالي. وتبقى البرامج العاملة على مكتبات الإصدار القديم حتى ذلك الحين. والجهاز الذي يعرض سطح مكتبه يأخذ الإصدار بتسليم من تلقاء نفسه، وتُنقل نوافذه وموجّهات الأوامر فيه؛ وما دام سطح المكتب يحمل ما لا يستطيع التسليم نقله بعد (نصًّا في الحافظة، أو مفتاح سجل مفتوحًا، أو مساعدة عن بُعد جارية)، يبقى الإصدار مُجهَّزًا ويعمل الإصدار المثبَّت. ولا شيء يشغّل التحديث من تلقاء نفسه على جدول بعد.",
   "The desktop":
     "سطح المكتب",
   "GTK, GIMP and Inkscape, and a distribution's desktop":
@@ -1228,4 +1316,211 @@ export const ar: Record<string, string> = {
     "خيوط النواة تتشارك ذاكرة واحدة، ولا تسمح المتصفحات بذلك إلا في صفحة معزولة عن المصادر الأخرى (cross-origin isolated). وعلى الخادم أن يطلب ذلك بترويستين، وGitHub Pages التي تخدم هذا الموقع لا تستطيع إرسالهما. لذلك تثبّت الصفحة عامل خدمة (service worker) صغيرًا يضيفهما إلى ملفات هذه الصفحة وحدها، ثم تُعيد تحميلها مرة واحدة. ولا يشمل إلا هذه الصفحة، لا شيء غيرها على gala-os.com.",
   "In a web browser":
     "في متصفح الويب",
+  // gala micro's page (Micro.tsx).
+  "gala micro in your browser":
+    "gala micro في متصفحك",
+  "Try gala micro":
+    "جرّب gala micro",
+  "The kernel for the $7 chip, in a browser tab: type into Microsoft Edit and play Mines in the RAM the chip has.":
+    "النواة المصنوعة للشريحة ذات الدولارات السبعة، في لسان المتصفح: اكتب في Microsoft Edit والعب Mines في حدود ذاكرة الشريحة.",
+  "gala micro, the kernel that runs Windows and Linux programs on a $7 chip, compiled for the browser: use Microsoft Edit and play Mines in the 416 KB of RAM the chip has for them.":
+    "gala micro، النواة التي تشغّل برامج Windows وLinux على شريحة بسبعة دولارات، مصرّفةً للمتصفح: استخدم Microsoft Edit والعب Mines في 416 كيلوبايت من الذاكرة، وهي ما تتيحه الشريحة لهما.",
+  "The kernel for a $7 chip, in a browser tab: Microsoft Edit and Mines in 416 KB of RAM.":
+    "نواة لشريحة بسبعة دولارات، في لسان المتصفح: Microsoft Edit وMines في 416 كيلوبايت من الذاكرة.",
+  "Microsoft Edit on gala micro's monitor, with the free RAM on the last row.":
+    "برنامج Microsoft Edit على شاشة gala micro، والذاكرة الحرة في السطر الأخير.",
+  "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser.":
+    "هذا gala micro نفسه، النواة التي تشغّل برامج Windows وLinux دون أي تعديل على Raspberry Pi Pico 2 W، مصرّفةً للمتصفح.",
+  "A demonstration runs by itself until you press a key in it or click it.":
+    "يعمل عرض توضيحي من تلقاء نفسه إلى أن تضغط مفتاحًا فيه أو تنقر عليه.",
+  "A demonstration runs by itself until you tap it or type into it.":
+    "يعمل عرض توضيحي من تلقاء نفسه إلى أن تلمسه أو تكتب فيه.",
+  "gala micro's screen":
+    "شاشة gala micro",
+  "Start gala micro":
+    "شغّل gala micro",
+  "Downloads {size} when you start it.":
+    "ينزّل {size} عند التشغيل.",
+  "Demonstration":
+    "العرض التوضيحي",
+  "Restart":
+    "إعادة التشغيل",
+  "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.":
+    "انقر على الشاشة لتكتب فيها. مفتاح Tab يذهب إلى البرنامج، وShift+Esc يغادر الشاشة.",
+  "What the screen shows":
+    "ما تعرضه الشاشة",
+  "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.":
+    "في Edit، يحفظ Ctrl+S الملف، وينهيه Ctrl+Q، ويفتح Alt+F أو الفأرة القوائم. وإذا احتفظ المتصفح بمفتاح لنفسه (Ctrl+W وCtrl+N) فاستخدم القوائم.",
+  "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.":
+    "في vi، اضغط i لتكتب، ثم Esc عند الانتهاء، ثم ⁦:wq⁩ وEnter للحفظ والإنهاء.",
+  "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.":
+    "في Mines، انقر على مربع لتفتحه، وانقر عليه بالزر الأيمن لتضع راية. وتؤدي مفاتيح الأسهم وEnter والمسافة الغرض نفسه.",
+  "In Edit, tap where you want to type, or a menu: File has Save and Exit.":
+    "في Edit، المس الموضع الذي تريد الكتابة فيه، أو إحدى القوائم: ففي File الحفظ (Save) والخروج (Exit).",
+  "In Mines, tap a square to open it and hold it to put a flag.":
+    "في Mines، المس مربعًا لتفتحه، واضغط عليه مطولًا لتضع راية.",
+  "The same code as on the chip":
+    "الشيفرة نفسها التي على الشريحة",
+  "The kernel, the terminal, the windows and the drawing of the picture are the code that the board's image has. Only what touches the hardware is the browser's: the clock, the keyboard, the mouse and the monitor.":
+    "النواة والطرفية والنوافذ ورسم الصورة هي الشيفرة التي في صورة اللوحة نفسها. ولا يتولى المتصفح إلا ما يلامس العتاد: الساعة ولوحة المفاتيح والفأرة والشاشة.",
+  "Programs get the same 104 pages of RAM as on the board, 416 KB, so the last row of the screen is true for the chip as well.":
+    "تحصل البرامج على الصفحات الـ104 نفسها من الذاكرة كما على اللوحة، أي 416 كيلوبايت، فالسطر الأخير من الشاشة صحيح للشريحة أيضًا.",
+  "The speed is not the chip's. Here your device interprets the programs' x64 code, and most devices are faster. The board translates it to its own code, and takes about a tenth of a second to show a key in Edit and up to half a second for a move in Mines, in the emulator of the chip.":
+    "أما السرعة فليست سرعة الشريحة. فهنا يفسّر جهازك شيفرة x64 التي في البرامج، ومعظم الأجهزة أسرع. أما اللوحة فتترجمها إلى شيفرتها، وتستغرق نحو عُشر ثانية لإظهار حرف في Edit وما يصل إلى نصف ثانية لنقلة في Mines، في محاكي الشريحة.",
+  "Nothing you type leaves your browser. The files live in the tab's memory, and are gone when you restart or close it.":
+    "لا يغادر متصفحك شيء مما تكتبه. والملفات في ذاكرة اللسان، وتزول عند إعادة التشغيل أو إغلاقه.",
+  "What it runs, and the licences":
+    "ما يشغّله، والرخص",
+  "Microsoft Edit 2.1.0, Microsoft's own file, unmodified":
+    "Microsoft Edit 2.1.0، ملف Microsoft نفسه، دون أي تعديل",
+  "Mines, from Simon Tatham's Portable Puzzle Collection, unmodified":
+    "Mines، من مجموعة Simon Tatham's Portable Puzzle Collection، دون أي تعديل",
+  "The Spleen font":
+    "خط Spleen",
+  "vi is BusyBox 1.36.1":
+    "برنامج vi هو BusyBox 1.36.1",
+  "The musl C library, linked into BusyBox":
+    "مكتبة C المسماة musl، المضمّنة في BusyBox",
+  "licence":
+    "الرخصة",
+  "source code":
+    "الشيفرة المصدرية",
+  "gala is not affiliated with Microsoft.":
+    "لا صلة لـgala بشركة Microsoft.",
+  "Copy the log":
+    "انسخ السجل",
+  "Copied":
+    "نُسخ",
+  "Starting…":
+    "جارٍ التشغيل…",
+  "{program} is running.":
+    "يعمل الآن: {program}.",
+  "The program has ended. Choose another one, or the demonstration.":
+    "انتهى البرنامج. اختر برنامجًا آخر أو العرض التوضيحي.",
+  "gala micro stopped: {why} Press Restart to start it again; the log says more.":
+    "توقف gala micro: {why} اضغط «إعادة التشغيل» لتشغيله من جديد؛ وفي السجل المزيد.",
+  "gala micro could not start: {why}":
+    "تعذّر تشغيل gala micro: {why}",
+  "On-screen keyboard":
+    "لوحة المفاتيح على الشاشة",
+  "Show the on-screen keyboard":
+    "أظهر لوحة المفاتيح على الشاشة",
+  "Hide the on-screen keyboard":
+    "أخفِ لوحة المفاتيح على الشاشة",
+  "Escape":
+    "مفتاح Escape",
+  "Tab":
+    "مفتاح Tab",
+  "Shift":
+    "مفتاح Shift",
+  "Control":
+    "مفتاح Control",
+  "Alt":
+    "مفتاح Alt",
+  "Enter":
+    "مفتاح Enter",
+  "Backspace":
+    "مسح للخلف",
+  "Insert":
+    "مفتاح Insert",
+  "Delete":
+    "حذف",
+  "Home":
+    "بداية السطر",
+  "End":
+    "نهاية السطر",
+  "Page up":
+    "صفحة لأعلى",
+  "Page down":
+    "صفحة لأسفل",
+  "Left arrow":
+    "سهم لليسار",
+  "Right arrow":
+    "سهم لليمين",
+  "Up arrow":
+    "سهم لأعلى",
+  "Down arrow":
+    "سهم لأسفل",
+  "Space":
+    "مسافة",
+  "Letters":
+    "الحروف",
+  "Numbers and symbols":
+    "الأرقام والرموز",
+  "Function keys":
+    "مفاتيح الوظائف",
+  "locked":
+    "مثبّت",
+  "Tap the screen to click in it, and hold for a right click. Shift, Ctrl and Alt hold for the next key; press twice to lock them.":
+    "المس الشاشة للنقر فيها، واضغط مطولًا للنقر بالزر الأيمن. وتبقى Shift وCtrl وAlt للمفتاح التالي؛ اضغطها مرتين لتثبيتها.",
+  "Remote sessions from a browser":
+    "الجلسات البعيدة من المتصفح",
+  "Someone helps you from any browser, on your own screen: gala remote allow, run by an administrator in a console, shows a QR code; they open it on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, and type the six-digit code gala shows. Once you press Y and they log on with an account of this computer, they see and control your screen as it is, beside your own keyboard and mouse. While they are connected an amber banner at the top of the screen names them, and its End button ends it at once; they cannot answer a UAC prompt. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next, then a start menu tile.":
+    "يساعدك شخص ما من أي متصفح، على شاشتك أنت: يعرض الأمر gala remote allow، الذي يشغّله مسؤول في نافذة الأوامر، رمز QR؛ يفتحه الشخص الآخر على gala-os.com/connect، فتصل الصفحة إلى gala مباشرة عبر WebRTC بلا خادم بينهما، ويكتب الرمز المكوّن من ستة أرقام الذي يعرضه gala. وحين تضغط Y ويسجّل الدخول بحساب على هذا الحاسوب، يرى شاشتك كما هي ويتحكّم فيها، إلى جانب لوحة مفاتيحك وفأرتك. وما دام متصلًا يظهر أعلى الشاشة شريط كهرماني باسمه، وزرّ «إنهاء» فيه ينهي الجلسة فورًا؛ ولا يستطيع الردّ على مطالبة UAC. يُفتح منفذ واحد على الموجّه (PCP أو NAT-PMP) ويُغلق في النهاية. وخلف موجّه لا يحوّل المنافذ، أو خلف ترجمة العناوين لدى مزوّد الخدمة (CGNAT)، يقول gala ذلك صراحة: والخطوة التالية مُرحِّل لهذه الشبكات، ثم مربّع في قائمة ابدأ.",
+  "A relay for remote sessions":
+    "مُرحِّل للجلسات البعيدة",
+  "remote sessions from a browser on networks that accept no incoming connections (carrier-grade NAT, routers that map no ports), through a TURN relay; and UPnP for the routers that map ports only that way":
+    "جلسات بعيدة من المتصفح على الشبكات التي لا تقبل اتصالات واردة (ترجمة العناوين لدى المزوّد، والموجّهات التي لا تحوّل المنافذ) عبر مُرحِّل TURN؛ وUPnP للموجّهات التي لا تحوّل المنافذ إلا به",
+  "A remote session to gala":
+    "جلسة بعيدة إلى gala",
+  "Help someone on their gala computer from this browser: its owner shows a QR code, you type the code it shows, and once they allow it and you log on you see and control their screen. The browser reaches gala directly; no server sees the session.":
+    "ساعد شخصًا على حاسوبه الذي يعمل بـgala من هذا المتصفح: يعرض صاحبه رمز QR، وتكتب أنت الرمز الذي يظهر على شاشته، وحين يسمح لك وتسجّل الدخول ترى شاشته وتتحكّم فيها. يصل المتصفح إلى gala مباشرة، ولا يرى الجلسةَ أيُّ خادم.",
+  "This page connects your browser straight to a gala computer whose owner offered a remote session. Nothing of the session passes through gala-os.com: the link's details stay in this browser (the part after # is never sent to any server), and the connection is encrypted end to end.":
+    "تصل هذه الصفحة متصفحك مباشرة بحاسوب يعمل بـgala عرض صاحبه جلسة بعيدة. لا يمرّ شيء من الجلسة عبر gala-os.com: تبقى تفاصيل الرابط في هذا المتصفح (فالجزء الذي بعد # لا يُرسل إلى أي خادم)، والاتصال مشفّر من طرف إلى طرف.",
+  "Open this page from the QR code or link that gala shows. On the gala computer, its owner runs gala remote allow in a console as an administrator.":
+    "افتح هذه الصفحة من رمز QR أو الرابط الذي يعرضه gala. على الحاسوب الذي يعمل بـgala يشغّل صاحبه الأمر gala remote allow في نافذة الأوامر بصلاحيات المسؤول.",
+  "A current Chrome, Edge, Firefox or Safari, on a computer or a phone.":
+    "إصدار حديث من Chrome أو Edge أو Firefox أو Safari، على حاسوب أو هاتف.",
+  "This link is damaged ({why}). Scan the QR code again, or ask for a new link.":
+    "هذا الرابط تالف ({why}). امسح رمز QR مرة أخرى، أو اطلب رابطًا جديدًا.",
+  "Loading…":
+    "جارٍ التحميل…",
+  "Connecting to gala at {address}…":
+    "جارٍ الاتصال بـgala على {address}…",
+  "gala did not answer at {address}. The offer may have expired or been withdrawn (ask its owner for a new one), or a network between you blocks it.":
+    "لم يُجب gala على {address}. ربما انتهت مدة العرض أو سُحب (اطلب من صاحبه عرضًا جديدًا)، أو أن شبكة بينكما تحجبه.",
+  "The computer at {address} is not the one the link names: its certificate is another one. Ask the owner for a new link.":
+    "الحاسوب على {address} ليس الذي يسمّيه الرابط: شهادته مختلفة. اطلب من صاحبه رابطًا جديدًا.",
+  "The connection failed: {why}":
+    "فشل الاتصال: {why}",
+  "Connected to {name}. Its owner sees a six-digit code on gala's screen: ask them for it and type it here.":
+    "تم الاتصال بـ{name}. يرى صاحبه رمزًا من ستة أرقام على شاشة gala: اطلبه منه واكتبه هنا.",
+  "{left} attempts left.":
+    "المحاولات المتبقية: {left}.",
+  "That is not the code gala shows. {left} attempts left.":
+    "ليس هذا الرمز الذي يعرضه gala. المحاولات المتبقية: {left}.",
+  "Checking the code…":
+    "جارٍ التحقق من الرمز…",
+  "The code is right. Waiting for the owner to let you in on gala's screen…":
+    "الرمز صحيح. في انتظار أن يسمح لك صاحبه بالدخول من شاشة gala…",
+  "The owner let you in. Log on with an account of {name}; you will see and control the owner's screen:":
+    "سمح لك صاحبه بالدخول. سجّل الدخول بحساب على {name}؛ سترى شاشة صاحبه وتتحكّم فيها:",
+  "gala ended the session: {why}.":
+    "أنهى gala الجلسة: {why}.",
+  "Logging on…":
+    "جارٍ تسجيل الدخول…",
+  "The session ended: {why}":
+    "انتهت الجلسة: {why}",
+  "The session ended.":
+    "انتهت الجلسة.",
+  "Code":
+    "الرمز",
+  "Connect":
+    "اتصال",
+  "User name":
+    "اسم المستخدم",
+  "Password":
+    "كلمة المرور",
+  "Log on":
+    "تسجيل الدخول",
+  "Disconnect":
+    "قطع الاتصال",
+  "the owner did not allow the session":
+    "لم يسمح صاحب الحاسوب بالجلسة",
+  "too many wrong codes":
+    "رموز خاطئة كثيرة",
+  "nobody answered in time":
+    "لم يُجب أحد في الوقت المحدد",
+  "the owner withdrew the offer":
+    "سحب صاحب الحاسوب العرض",
 };

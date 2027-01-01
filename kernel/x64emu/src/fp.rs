@@ -105,6 +105,292 @@ impl Fmt {
     }
 }
 
+/// binary32 in 32-bit integers, for what nearly every operation is: normal
+/// numbers and zeros in, a normal number or an exact zero out, rounded to
+/// nearest. No flag but PE can come of that, and DAZ and FZ have no say.
+/// None: anything else, which `Env` works out the long way. Exact like it,
+/// and several times faster on a 32-bit processor.
+pub mod single {
+    pub const SIGN: u32 = 1 << 31;
+    const INF: u32 = 0xff << 23;
+    const HIDDEN: u32 = 1 << 23;
+
+    /// The biased exponent of a normal number; None for others.
+    #[inline(always)]
+    fn normal(v: u32) -> Option<i32> {
+        let e = v >> 23 & 0xff;
+        (e.wrapping_sub(1) < 0xfe).then_some(e as i32)
+    }
+
+    #[inline(always)]
+    fn significand(v: u32) -> u32 {
+        v & (HIDDEN - 1) | HIDDEN
+    }
+
+    /// `sig`'s top bit is set, and its lowest says that something lies
+    /// below: 24 bits of it, and the exponent of the top one. With the
+    /// result, whether it is inexact.
+    #[inline(always)]
+    fn round(sign: u32, e: i32, sig: u32) -> Option<(u32, bool)> {
+        let (q, rest) = (sig >> 8, sig & 0xff);
+        let up = u32::from(rest > 0x80 || rest == 0x80 && q & 1 != 0);
+        if !(1..=0xfe).contains(&e) {
+            return None;
+        }
+        // A carry out of the significand moves the exponent.
+        let bits = ((e as u32 - 1) << 23) + q + up;
+        (bits < INF).then_some((sign | bits, rest != 0))
+    }
+
+    #[inline]
+    pub fn add(a: u32, b: u32) -> Option<(u32, bool)> {
+        let (a, b) = if a & !SIGN >= b & !SIGN { (a, b) } else { (b, a) };
+        let Some(ea) = normal(a) else {
+            // -0 only of two of them.
+            return (a & !SIGN == 0).then_some((a & b, false));
+        };
+        if b & !SIGN == 0 {
+            return Some((a, false));
+        }
+        let by = (ea - normal(b)?) as u32;
+        let (x, y) = (significand(a) << 7, significand(b) << 7);
+        let y = if by < 31 { y >> by | u32::from(y << (31 - by) << 1 != 0) } else { 1 };
+        let sum = if (a ^ b) & SIGN == 0 { x + y } else { x - y };
+        if sum == 0 {
+            return Some((0, false));
+        }
+        // More than one place to the left only if nothing was cut off.
+        let left = sum.leading_zeros();
+        round(a & SIGN, ea + 1 - left as i32, sum << left)
+    }
+
+    #[inline]
+    pub fn mul(a: u32, b: u32) -> Option<(u32, bool)> {
+        let sign = (a ^ b) & SIGN;
+        let (Some(ea), Some(eb)) = (normal(a), normal(b)) else {
+            let zero = |v: u32| v & !SIGN == 0;
+            let some =
+                zero(a) && (zero(b) || normal(b).is_some()) || zero(b) && normal(a).is_some();
+            return some.then_some((sign, false));
+        };
+        let product = u64::from(significand(a) << 8) * u64::from(significand(b) << 8);
+        let sig = (product >> 32) as u32 | u32::from(product as u32 != 0);
+        let e = ea + eb - 126;
+        if sig & SIGN != 0 { round(sign, e, sig) } else { round(sign, e - 1, sig << 1) }
+    }
+
+    #[inline]
+    pub fn div(a: u32, b: u32) -> Option<(u32, bool)> {
+        let sign = (a ^ b) & SIGN;
+        let eb = normal(b)?;
+        let Some(ea) = normal(a) else {
+            return (a & !SIGN == 0).then_some((sign, false));
+        };
+        let (mut x, y) = (significand(a), significand(b));
+        let mut e = ea - eb + 127;
+        if x < y {
+            x <<= 1;
+            e -= 1;
+        }
+        // The one before the point, and 24 bits behind it, 8 at a time.
+        let (mut q, mut rest) = (1, x - y);
+        for _ in 0..3 {
+            rest <<= 8;
+            q = (q << 8) | (rest / y);
+            rest %= y;
+        }
+        round(sign, e, q << 7 | u32::from(rest != 0))
+    }
+}
+
+/// `single` for binary64, in 64-bit integers.
+pub mod double {
+    pub const SIGN: u64 = 1 << 63;
+    const INF: u64 = 0x7ff << 52;
+    const HIDDEN: u64 = 1 << 52;
+
+    /// The biased exponent of a normal number; None for others.
+    #[inline(always)]
+    fn normal(v: u64) -> Option<i32> {
+        let e = (v >> 52) as u32 & 0x7ff;
+        (e.wrapping_sub(1) < 0x7fe).then_some(e as i32)
+    }
+
+    #[inline(always)]
+    fn significand(v: u64) -> u64 {
+        v & (HIDDEN - 1) | HIDDEN
+    }
+
+    /// `sig`'s top bit is set, and its lowest says that something lies
+    /// below: 53 bits of it, and the exponent of the top one. With the
+    /// result, whether it is inexact.
+    #[inline(always)]
+    fn round(sign: u64, e: i32, sig: u64) -> Option<(u64, bool)> {
+        let (q, rest) = (sig >> 11, sig as u32 & 0x7ff);
+        let up = u64::from(rest > 0x400 || rest == 0x400 && q & 1 != 0);
+        if !(1..=0x7fe).contains(&e) {
+            return None;
+        }
+        // A carry out of the significand moves the exponent.
+        let bits = (u64::from(e as u32 - 1) << 52) + q + up;
+        (bits < INF).then_some((sign | bits, rest != 0))
+    }
+
+    #[inline]
+    pub fn add(a: u64, b: u64) -> Option<(u64, bool)> {
+        let (a, b) = if a & !SIGN >= b & !SIGN { (a, b) } else { (b, a) };
+        let Some(ea) = normal(a) else {
+            // -0 only of two of them.
+            return (a & !SIGN == 0).then_some((a & b, false));
+        };
+        if b & !SIGN == 0 {
+            return Some((a, false));
+        }
+        let by = (ea - normal(b)?) as u32;
+        let (x, y) = (significand(a) << 10, significand(b) << 10);
+        let y = if by < 63 { y >> by | u64::from(y << (63 - by) << 1 != 0) } else { 1 };
+        let sum = if (a ^ b) & SIGN == 0 { x + y } else { x - y };
+        if sum == 0 {
+            return Some((0, false));
+        }
+        // More than one place to the left only if nothing was cut off.
+        let left = sum.leading_zeros();
+        round(a & SIGN, ea + 1 - left as i32, sum << left)
+    }
+
+    /// The upper half of a product, its lowest bit set if there is anything
+    /// in the lower one: four products of 32 bits, which a 32-bit processor
+    /// has an instruction for.
+    #[inline(always)]
+    fn high(a: u64, b: u64) -> u64 {
+        let half = |v: u64| (u64::from((v >> 32) as u32), u64::from(v as u32));
+        let ((ah, al), (bh, bl)) = (half(a), half(b));
+        let low = al * bl;
+        let one = ah * bl + (low >> 32);
+        let two = al * bh + u64::from(one as u32);
+        (ah * bh + (one >> 32) + (two >> 32)) | u64::from(two as u32 | low as u32 != 0)
+    }
+
+    #[inline]
+    pub fn mul(a: u64, b: u64) -> Option<(u64, bool)> {
+        let sign = (a ^ b) & SIGN;
+        let (Some(ea), Some(eb)) = (normal(a), normal(b)) else {
+            let zero = |v: u64| v & !SIGN == 0;
+            let some =
+                zero(a) && (zero(b) || normal(b).is_some()) || zero(b) && normal(a).is_some();
+            return some.then_some((sign, false));
+        };
+        let sig = high(significand(a) << 11, significand(b) << 11);
+        let e = ea + eb - 1022;
+        if sig & SIGN != 0 { round(sign, e, sig) } else { round(sign, e - 1, sig << 1) }
+    }
+
+    #[inline]
+    pub fn div(a: u64, b: u64) -> Option<(u64, bool)> {
+        let sign = (a ^ b) & SIGN;
+        let eb = normal(b)?;
+        let Some(ea) = normal(a) else {
+            return (a & !SIGN == 0).then_some((sign, false));
+        };
+        let (mut x, y) = (significand(a), significand(b));
+        let mut e = ea - eb + 1023;
+        if x < y {
+            x <<= 1;
+            e -= 1;
+        }
+        // The one before the point, and 55 bits behind it, 11 at a time.
+        let (mut q, mut rest) = (1, x - y);
+        for _ in 0..5 {
+            rest <<= 11;
+            q = (q << 11) | (rest / y);
+            rest %= y;
+        }
+        round(sign, e, q << 8 | u64::from(rest != 0))
+    }
+
+    #[inline]
+    pub fn sqrt(v: u64) -> Option<(u64, bool)> {
+        if v & !SIGN == 0 {
+            return Some((v, false));
+        }
+        let e = normal(v).filter(|_| v & SIGN == 0)? - 1023;
+        // An even exponent, and two bits of 110 for each of the root's 55.
+        let mut sig = significand(v) << (e & 1) << 10;
+        let (mut root, mut rest) = (0u64, 0u64);
+        for _ in 0..55 {
+            rest = rest << 2 | sig >> 62;
+            sig <<= 2;
+            let t = root << 2 | 1;
+            root <<= 1;
+            if rest >= t {
+                rest -= t;
+                root |= 1;
+            }
+        }
+        round(0, (e >> 1) + 1023, root << 9 | u64::from(rest != 0))
+    }
+}
+
+/// What `double::run` and `single::run` (`short`) do not have among numbers,
+/// as they are rounded: an operation (their codes) with a NaN or an infinity, or by
+/// zero. Programs that reckon with them do so in every round. None: a
+/// denormal, or a flag to raise that is not raised and masked already.
+#[cfg(feature = "doubles")]
+#[inline(never)]
+pub fn special(op: u32, a: u64, b: u64, short: bool, mxcsr: u32) -> Option<u64> {
+    use crate::flags::{CF, PF, ZF};
+    use crate::single::{ADD, COMPARE, DIV, MAX, MIN, MUL, SUB};
+    let (sign, infinity, quiet) =
+        if short { (1 << 31, 0xff << 23, 1 << 22) } else { (double::SIGN, 0x7ff << 52, 1 << 51) };
+    let size = |v: u64| v & (sign - 1);
+    let nan = |v: u64| size(v) > infinity;
+    let signals = |v: u64| nan(v) && v & quiet == 0;
+    let either = (a ^ b) & sign;
+    let (r, flags) = if nan(a) || nan(b) {
+        match op {
+            COMPARE => (u64::from((ZF | PF | CF) as u32), IE),
+            MIN | MAX => (b, IE),
+            ADD | SUB | MUL | DIV => {
+                let flags = if signals(a) || signals(b) { IE } else { 0 };
+                (if nan(a) { a } else { b } | quiet, flags)
+            }
+            _ => return None,
+        }
+    } else {
+        let denormal = |v: u64| size(v) != 0 && size(v) & infinity == 0;
+        if denormal(a) || denormal(b) {
+            return None;
+        }
+        let invalid = (sign | infinity | quiet, IE);
+        match (op, size(a) == infinity, size(b) == infinity) {
+            (ADD | SUB, x, y) if x || y => {
+                let b = if op == SUB { b ^ sign } else { b };
+                if x && y && a != b { invalid } else { (if x { a } else { b }, 0) }
+            }
+            (MUL, x, y) if x || y => {
+                if size(a) == 0 || size(b) == 0 {
+                    invalid
+                } else {
+                    (either | infinity, 0)
+                }
+            }
+            (DIV, true, true) => invalid,
+            (DIV, true, _) => (either | infinity, 0),
+            (DIV, _, true) => (either, 0),
+            (DIV, ..) if size(b) == 0 => {
+                if size(a) == 0 {
+                    invalid
+                } else {
+                    (either | infinity, ZE)
+                }
+            }
+            _ => return None,
+        }
+    };
+    let nearest = mxcsr & 3 << 13 == 0;
+    (nearest && flags & !(mxcsr & mxcsr >> MASK_SHIFT) == 0).then_some(r)
+}
+
 /// The MXCSR an instruction runs under, and the flags it raised.
 pub struct Env {
     pub mxcsr: u32,
@@ -228,7 +514,31 @@ impl Env {
     // ---- the operations ---------------------------------------------------
 
     /// a + b (`sub`: a - b).
+    /// The usual case, if this is one (`single`, `double`).
+    fn usual(
+        &mut self,
+        f: Fmt,
+        short: impl FnOnce() -> Option<(u32, bool)>,
+        long: impl FnOnce() -> Option<(u64, bool)>,
+    ) -> Option<u64> {
+        if self.rc() != 0 || f != S && !cfg!(feature = "doubles") {
+            return None;
+        }
+        let (r, inexact) = if f == S { short().map(|(r, i)| (r.into(), i)) } else { long() }?;
+        self.flags |= if inexact { PE } else { 0 };
+        Some(r)
+    }
+
     pub fn add(&mut self, f: Fmt, a: u64, b: u64, sub: bool) -> u64 {
+        let y = b as u32 ^ if sub { single::SIGN } else { 0 };
+        let z = b ^ if sub { double::SIGN } else { 0 };
+        if let Some(r) = self.usual(f, || single::add(a as u32, y), || double::add(a, z)) {
+            return r;
+        }
+        self.add_any(f, a, b, sub)
+    }
+
+    pub(crate) fn add_any(&mut self, f: Fmt, a: u64, b: u64, sub: bool) -> u64 {
         let (a, b) = self.operands(f, a, b, false);
         if f.is_nan(a) || f.is_nan(b) {
             return self.nan2(f, a, b);
@@ -283,7 +593,15 @@ impl Env {
         self.round(f, s, e, u128::from(m), false)
     }
 
+    #[inline(never)]
     pub fn mul(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
+        if let Some(r) = self.usual(f, || single::mul(a as u32, b as u32), || double::mul(a, b)) {
+            return r;
+        }
+        self.mul_any(f, a, b)
+    }
+
+    pub(crate) fn mul_any(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         let (a, b) = self.operands(f, a, b, false);
         if f.is_nan(a) || f.is_nan(b) {
             return self.nan2(f, a, b);
@@ -303,7 +621,15 @@ impl Env {
         self.round(f, sign, ea + eb, u128::from(ma) * u128::from(mb), false)
     }
 
+    #[inline(never)]
     pub fn div(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
+        if let Some(r) = self.usual(f, || single::div(a as u32, b as u32), || double::div(a, b)) {
+            return r;
+        }
+        self.div_any(f, a, b)
+    }
+
+    pub(crate) fn div_any(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         let (a, b) = self.operands(f, a, b, true);
         if f.is_nan(a) || f.is_nan(b) {
             return self.nan2(f, a, b);
@@ -340,6 +666,7 @@ impl Env {
         self.round(f, sign, exp, q, r != 0)
     }
 
+    #[inline(never)]
     pub fn sqrt(&mut self, f: Fmt, a: u64) -> u64 {
         // DE only for the root of a positive denormal (not for an invalid
         // negative one).
@@ -573,6 +900,60 @@ mod tests {
                 assert_eq!(e.convert(D, S, d(a)), s(a as f32), "{a} as f32");
             }
         }
+    }
+
+    /// `single` against the general way: the values and the flags, on
+    /// patterns that meet its edges (equal exponents, ties, the ends of the
+    /// range) as well as any bits at all.
+    #[test]
+    fn single_is_the_general_way() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut taken = [0; 3];
+        for n in 0..3_000_000u32 {
+            let r = next();
+            let mut a = r as u32;
+            let mut b = (r >> 32) as u32;
+            let more = next();
+            if n % 4 != 0 {
+                // Exponents close to each other, fractions of few bits.
+                let e = [1, 2, 30, 64, 126, 127, 128, 190, 253, 254][more as usize % 10];
+                let near = (e + (more >> 8) as u32 % 30).saturating_sub(4).min(255);
+                a = a & 0x807f_ffff | e << 23;
+                b = b & 0x807f_ffff | near << 23;
+                if more >> 16 & 1 != 0 {
+                    a &= u32::MAX << (more >> 20 & 23);
+                    b &= u32::MAX << (more >> 28 & 23);
+                }
+                if more >> 40 & 15 == 0 {
+                    b &= 1 << 31;
+                }
+            }
+            let (x, y) = (u64::from(a), u64::from(b));
+            let any = |f: &dyn Fn(&mut Env) -> u64| {
+                let mut e = Env::new(0x1f80);
+                let r = f(&mut e);
+                (r as u32, e.flags)
+            };
+            let all = [
+                (single::add(a, b), any(&|e| e.add_any(S, x, y, false))),
+                (single::mul(a, b), any(&|e| e.mul_any(S, x, y))),
+                (single::div(a, b), any(&|e| e.div_any(S, x, y))),
+            ];
+            for (n, (short, long)) in all.into_iter().enumerate() {
+                if let Some((r, inexact)) = short {
+                    let short = (r, if inexact { PE } else { 0 });
+                    assert_eq!(short, long, "operation {n} of {a:#x} and {b:#x}");
+                    taken[n] += 1;
+                }
+            }
+        }
+        assert!(taken.iter().all(|&n| n > 1_500_000), "{taken:?}");
     }
 
     #[test]

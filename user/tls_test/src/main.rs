@@ -468,11 +468,18 @@ fn limits_mode() -> bool {
 /// Set by `parked` once it runs (past its thread start).
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
+/// How many of `parked`'s waits ended: none does.
+static WENT_ON: AtomicU32 = AtomicU32::new(0);
+
 /// A thread that waits to be terminated.
 extern "system" fn parked(_: *mut c_void) -> u32 {
-    PARKED.fetch_add(1, Ordering::SeqCst);
+    let round = PARKED.fetch_add(1, Ordering::SeqCst);
+    for _ in 0..round % 128 {
+        core::hint::spin_loop();
+    }
     // SAFETY: our event, never set.
     unsafe { WaitForSingleObject(GO_NEVER.load(Ordering::SeqCst) as Handle, 0xffff_ffff) };
+    WENT_ON.fetch_add(1, Ordering::SeqCst);
     0
 }
 
@@ -480,7 +487,11 @@ static GO_NEVER: AtomicU64 = AtomicU64::new(0);
 
 /// 1100 threads ended by TerminateThread (which runs no DLL_THREAD_DETACH
 /// and does not free their TLS, as documented): a thread started after
-/// them still has its TLS, with the template's values.
+/// them still has its TLS, with the template's values. Each comes to
+/// its wait a little later than the one before it, some while they are
+/// being ended: none runs a line of its program after that wait (it would
+/// go on to its exit, and be ended there with the loader lock its detach
+/// takes).
 fn terminated(c: &mut Checks) -> Result<(), u32> {
     // SAFETY: plain calls on handles of ours.
     unsafe {
@@ -498,6 +509,7 @@ fn terminated(c: &mut Checks) -> Result<(), u32> {
             c.ok(TerminateThread(thread, 7) != 0, GetLastError().into())?;
             c.eq(WaitForSingleObject(thread, 30_000).into(), 0)?;
             CloseHandle(thread);
+            c.eq(WENT_ON.load(Ordering::SeqCst).into(), 0)?;
         }
         CloseHandle(never);
     }

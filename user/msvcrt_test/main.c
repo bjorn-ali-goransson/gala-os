@@ -434,6 +434,10 @@ static void filezilla_checks(void) {
     errno = 0;
     CHECK(wcstol(L"99999999999", NULL, 10) == 2147483647L && errno == ERANGE);
     CHECK(wcstoul(L"4294967295", NULL, 10) == 4294967295UL);
+    wchar_t *rest;
+    CHECK(_wcstoui64(L"18446744073709551615 x", &rest, 10) == 18446744073709551615ull && *rest == L' ');
+    CHECK(_wcstoui64(L"0xffffffff0", NULL, 0) == 0xffffffff0ull);
+    CHECK(_wcstoi64(L"-9223372036854775807", NULL, 10) == -9223372036854775807ll);
     CHECK(wcstol(L"abc", &end, 10) == 0 && *end == L'a');
     CHECK(_wtoi(L" 42abc") == 42 && _wtoi(L"-7") == -7);
 

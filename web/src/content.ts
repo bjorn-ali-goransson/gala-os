@@ -71,23 +71,23 @@ export const componentGroups: ComponentGroup[] = [
         name: "Kernel handover",
         path: "kernel/src/handover",
         status: "works",
-        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.",
+        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued, open TCP and UDP connections survive, a desktop's windows stay where they were with their pixels, messages in flight and keys held, and a Command Prompt keeps what it shows and what was being typed. Only the updater may ask for a handover, and only to the release it staged.",
       },
       {
         name: "Handover of everything else",
         status: "planned",
-        what: "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
+        what: "Open registry keys, the clipboard, remote assistance under way, a sandbox's own desktop, composition layers, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
       },
       {
         name: "Signed system images",
         path: "kernel/src/trust",
         status: "works",
-        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order. The images offered for download are still each signed with a key made for that build and numbered release 1, so their floor does not yet refuse an older one.",
+        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order; each release carries both machines' files, x86_64's and aarch64's, under one number. The images offered for download, x86_64's and aarch64's, are the feed's latest release, signed and numbered the same way.",
       },
       {
         name: "Over-the-air updates",
         status: "building",
-        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine with its desktop open takes the release by a handover by itself, its windows and Command Prompts carried; while the desktop holds what a handover cannot carry yet (text on the clipboard, an open registry key, remote assistance under way), the release stays staged and the installed one runs. Nothing runs the update by itself on a schedule yet.",
       },
       {
         name: "Secure Boot",
@@ -136,7 +136,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Screen and input",
         path: "kernel/src/display",
         status: "works",
-        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
+        what: "The firmware's framebuffer in whatever pixel format and size it comes (32-, 24- and 16-bit pixels, 800x600 to 4K), or a virtio-gpu; a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
       },
       {
         name: "DMA protection (IOMMU)",
@@ -335,6 +335,18 @@ export const componentGroups: ComponentGroup[] = [
         path: "user/rdpsrv",
         status: "building",
         what: "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.",
+      },
+      {
+        name: "Sharing with a browser",
+        path: "galavm",
+        status: "works",
+        what: "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told.",
+      },
+      {
+        name: "Remote sessions from a browser",
+        path: "user/galaremote, user/webrtc, web/connect",
+        status: "works",
+        what: "Someone helps you from any browser, on your own screen: gala remote allow, run by an administrator in a console, shows a QR code; they open it on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, and type the six-digit code gala shows. Once you press Y and they log on with an account of this computer, they see and control your screen as it is, beside your own keyboard and mouse. While they are connected an amber banner at the top of the screen names them, and its End button ends it at once; they cannot answer a UAC prompt. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next, then a start menu tile.",
       },
     ],
   },
@@ -617,7 +629,7 @@ export const liveCapabilities: Capability[] = [
     status: "works",
     what: "The running kernel hands the machine to a new kernel image, without the firmware or the bootloader, and the programs carry on: their memory stays where it is, threads blocked in waits and I/O are reissued, and open TCP and UDP connections survive.",
     how: "Every thread is stopped at a quiescent point and the kernel's state is written as a versioned record. The new kernel can be a newer build with a different state format; what it cannot carry yet makes the handover refuse with the reason, never half-happen.",
-    proof: ["handover_k32", "handover_upgrade", "handover_net"],
+    proof: ["handover_k32", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "handover_desk_altdesk", "update_desktop"],
   },
   {
     id: "snapshot",
@@ -640,7 +652,7 @@ export const liveCapabilities: Capability[] = [
     name: "Live update of the whole system",
     status: "planned",
     what: "A running gala serving SSH and Nginx updates its system image as well as its kernel, and every connection and session goes on.",
-    how: "The kernel half is the handover above. What it adds: carrying consoles, jobs, pipes in mid-request and the desktop across a handover, and restarting user-mode processes one at a time onto a new system image.",
+    how: "The kernel half is the handover above. What it adds: carrying jobs, pipes in mid-request, pseudo consoles and the registry keys a desktop's programs hold across a handover, and restarting user-mode processes one at a time onto a new system image.",
   },
   {
     id: "freeze",
@@ -715,6 +727,10 @@ export const planned: Planned[] = [
   {
     name: "A remote desktop",
     what: "mstsc and the Windows App on Windows, macOS, iOS and Android checked against real Windows (FreeRDP connects already, and their SPNEGO logon is answered), faster and resizable desktops, the clipboard, RemoteApp, sound and drives",
+  },
+  {
+    name: "A relay for remote sessions",
+    what: "remote sessions from a browser on networks that accept no incoming connections (carrier-grade NAT, routers that map no ports), through a TURN relay; and UPnP for the routers that map ports only that way",
   },
   {
     name: "Docker and Podman",
@@ -999,8 +1015,196 @@ export const shots: Shot[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Downloads: the nightly images (.github/workflows/images.yml, WORKFLOW
-// "Downloadable images"). Each file has `.sha256` and `.commit` beside it.
+// gala micro (`micro/`, ROADMAP MI). The pictures are the monitor's, as the
+// emulator of the chip decodes them (`cargo xtask micro-demo`); the figures
+// are of the same run. No real board has run it yet, which `limits` says.
+
+export const micro: {
+  title: string;
+  intro: string;
+  shots: Shot[];
+  points: { title: string; body: string }[];
+  needs: string[];
+  limits: string[];
+} = {
+  title: "gala micro: a computer on a $7 chip",
+  intro:
+    "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.",
+  shots: [
+    {
+      src: "/shots/micro-edit.webp",
+      title: "Microsoft Edit",
+      caption: "Microsoft's own edit.exe for 64-bit Windows, unmodified, here with 132 KB of RAM in use.",
+    },
+    {
+      src: "/shots/micro-vi.webp",
+      title: "vi",
+      caption: "BusyBox's vi for 64-bit Linux, on the file Edit just saved, here with 40 KB of RAM in use.",
+    },
+    {
+      src: "/shots/micro-mines.webp",
+      title: "Mines",
+      caption: "The Windows build of Simon Tatham's Mines, unmodified, with 188 KB of RAM in use, its picture included.",
+    },
+  ],
+  points: [
+    {
+      title: "PC programs on an Arm chip",
+      body: "The chip cannot run a PC's code, so gala micro translates it to the chip's own as it runs, into RAM no program is using, and answers the system calls of both Windows and Linux.",
+    },
+    {
+      title: "Programs stay in flash",
+      body: "A program's pages are read where they lie in flash. Only a page the program writes to takes RAM, 4 KB at a time.",
+    },
+    {
+      title: "The free RAM is always on screen",
+      body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 416 KB.",
+    },
+    {
+      title: "No frame buffer",
+      body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 24 KB.",
+    },
+  ],
+  needs: [
+    "A Raspberry Pi Pico 2 W, powered over USB.",
+    "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.",
+    "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.",
+  ],
+  limits: [
+    "No real board has run it yet.",
+    "It runs one program at a time, with one window at most; there is no desktop.",
+    "Edit takes about a tenth of a second to show what is typed, in the emulator.",
+    "A move in Mines takes up to a third of a second, in the emulator, and up to two seconds on its largest board.",
+    "Mines takes 4 seconds to start, and 13 with its largest board, 30 by 16, in the emulator.",
+    "The board has no mouse yet: a Bluetooth keyboard or the script plays.",
+    "The keyboard has to be paired again after the power was off.",
+    "There is no image to download yet.",
+  ],
+};
+
+/** Where it stands. `page`: gala micro's page is part of this site. */
+export function microSteps(page: boolean): Step[] {
+  return [
+    { label: "Windows and Linux programs", status: "works", detail: "in an emulator of the chip" },
+    { label: "Programs with windows", status: "works", detail: "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator" },
+    { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
+    { label: "A Bluetooth keyboard", status: "works", detail: "pairs and types into Edit and vi, in the emulator" },
+    { label: "A real Pico 2 W", status: "planned" },
+    {
+      label: "In your browser",
+      status: page ? "works" : "planned",
+      detail: "the same demonstration, typed by you",
+    },
+  ];
+}
+
+/** gala micro's page (/micro/, Micro.tsx and micro.ts). */
+export const microPage = {
+  title: "gala micro in your browser",
+  /** The home page's link to it. */
+  link: "Try gala micro",
+  teaser: "The kernel for the $7 chip, in a browser tab: type into Microsoft Edit and play Mines in the RAM the chip has.",
+  lede: "This is gala micro itself, the kernel that runs unmodified Windows and Linux programs on a Raspberry Pi Pico 2 W, compiled for the browser.",
+  /** Two texts where a mouse and keys do it, and where fingers do. */
+  takeOver: {
+    mouse: "A demonstration runs by itself until you press a key in it or click it.",
+    touch: "A demonstration runs by itself until you tap it or type into it.",
+  },
+  start: "Start gala micro",
+  download: "Downloads {size} when you start it.",
+  screen: "gala micro's screen",
+  /** For who does not see the screen; `keys` is on it, too. */
+  screenText: "What the screen shows",
+  keysHelp: {
+    mouse: "Click the screen to type into it. Tab goes to the program; Shift+Esc leaves the screen.",
+    touch: "Tap the screen to click in it, and hold for a right click. Shift, Ctrl and Alt hold for the next key; press twice to lock them.",
+  },
+  choose: "Programs",
+  demonstration: "Demonstration",
+  restart: "Restart",
+  keyboard: "On-screen keyboard",
+  showKeys: "Show the on-screen keyboard",
+  hideKeys: "Hide the on-screen keyboard",
+  /** The keys of it that have no letter, for who does not see them. */
+  keys: {
+    Escape: "Escape",
+    Tab: "Tab",
+    Shift: "Shift",
+    Control: "Control",
+    Alt: "Alt",
+    Enter: "Enter",
+    Backspace: "Backspace",
+    Insert: "Insert",
+    Delete: "Delete",
+    Home: "Home",
+    End: "End",
+    PageUp: "Page up",
+    PageDown: "Page down",
+    ArrowLeft: "Left arrow",
+    ArrowRight: "Right arrow",
+    ArrowUp: "Up arrow",
+    ArrowDown: "Down arrow",
+    " ": "Space",
+    "to-letters": "Letters",
+    "to-numbers": "Numbers and symbols",
+    "to-functions": "Function keys",
+    /** Shift, Ctrl or Alt, pressed twice. */
+    locked: "locked",
+  },
+  showLog: "Show the kernel's log",
+  hideLog: "Hide the kernel's log",
+  copyLog: "Copy the log",
+  copied: "Copied",
+  home: "What is gala?",
+  aboutTitle: "The same code as on the chip",
+  about: [
+    "The kernel, the terminal, the windows and the drawing of the picture are the code that the board's image has. Only what touches the hardware is the browser's: the clock, the keyboard, the mouse and the monitor.",
+    "Programs get the same 104 pages of RAM as on the board, 416 KB, so the last row of the screen is true for the chip as well.",
+    "The speed is not the chip's. Here your device interprets the programs' x64 code, and most devices are faster. The board translates it to its own code, and takes about a tenth of a second to show a key in Edit and up to half a second for a move in Mines, in the emulator of the chip.",
+    "Nothing you type leaves your browser. The files live in the tab's memory, and are gone when you restart or close it.",
+  ],
+  howTitle: "How to use it",
+  how: {
+    mouse: [
+      "In Edit, Ctrl+S saves, Ctrl+Q ends it, and Alt+F or the mouse opens the menus. Where the browser keeps a key for itself (Ctrl+W, Ctrl+N), use the menus.",
+      "In Mines, click a square to open it and right-click it to put a flag. The arrow keys, Enter and Space do the same.",
+    ],
+    touch: [
+      "In Edit, tap where you want to type, or a menu: File has Save and Exit.",
+      "In Mines, tap a square to open it and hold it to put a flag.",
+    ],
+  },
+  viHow: "In vi, press i to type, Esc when done, and :wq and Enter to save and end it.",
+  licencesTitle: "What it runs, and the licences",
+  licences: {
+    edit: "Microsoft Edit 2.1.0, Microsoft's own file, unmodified",
+    mines: "Mines, from Simon Tatham's Portable Puzzle Collection, unmodified",
+    spleen: "The Spleen font",
+    gala: "gala micro",
+    busybox: "vi is BusyBox 1.36.1",
+    musl: "The musl C library, linked into BusyBox",
+  },
+  licence: "licence",
+  source: "source code",
+  notAffiliated: "gala is not affiliated with Microsoft.",
+  messages: {
+    downloading: "Downloading: {got} of {total}",
+    starting: "Starting…",
+    running: "{program} is running.",
+    ended: "The program has ended. Choose another one, or the demonstration.",
+    died: "gala micro stopped: {why} Press Restart to start it again; the log says more.",
+    failed: "gala micro could not start: {why}",
+  },
+};
+
+/** The source of the BusyBox that the page runs. */
+export const busyboxSource = "https://github.com/bjorn-ali-goransson/gala-os/tree/busybox-source";
+
+// ---------------------------------------------------------------------------
+// Downloads (WORKFLOW "Downloadable images"): every image is the update
+// feed's latest release (.github/workflows/release.yml), aarch64's from
+// that release's aarch64 tree. Each file has `.sha256` and `.commit`
+// beside it.
 
 export const imagesUrl = "https://updates.gala-os.com/images/latest";
 
@@ -1044,8 +1248,8 @@ export const images: Image[] = [
 
 /**
  * The hardware report image (README "First boot on hardware"; xtask
- * `iso --report`, REPORT_CMDLINE): built nightly by images.yml from the
- * same build as gala-x86_64.iso and published beside it, with its own
+ * `iso --report`, REPORT_CMDLINE): made by release.yml from the same
+ * release as gala-x86_64.iso and published beside it, with its own
  * `.sha256` and `.commit`. Not one of `images`: it is for a USB stick
  * only, and what to do with it is `report` (the USB section).
  */
@@ -1092,7 +1296,7 @@ export const report: { title: string; intro: string; steps: UsbStep[]; holds: st
 
 /** What a downloaded image does when it boots (xtask DEMO_CMDLINE*). */
 export const imageDemo =
-  "Each image is a developer build of main's latest commit that passed every test, rebuilt nightly. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.";
+  "Each image is a developer build of main's latest commit that passed every test: both are the update feed's latest release, made anew with each release. It boots the kernel, assembles C:, and runs a few demonstration programs: a minimal Windows program on both machines, and on x86_64 also a Go program and one that starts a thousand goroutines across both processors. Their output and the kernel's log go to the serial console, which the command's serial option shows in your terminal: expect lines such as “Hello from user mode!” and “gala: boot ok”. Then QEMU's window shows gala's desktop: the taskbar, the clock, and the start menu, which the Windows key or a click on the start button opens. Close QEMU's window, or press Ctrl+C in the terminal, to stop it.";
 
 // ---------------------------------------------------------------------------
 // gala in the browser (ROADMAP WA; docs/GALA_WEB.md "The published page"):
@@ -1155,6 +1359,55 @@ export const browser = {
     notIsolated:
       "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.",
     missing: "it lacks {what}.",
+  },
+};
+
+// ---------------------------------------------------------------------------
+// The remote session page (/connect/, Connect.tsx and connect.ts): what a
+// QR code from `gala remote allow` opens. Its words, in the page's
+// language; the page's script fills the {placeholders}.
+export const connect = {
+  title: "A remote session to gala",
+  description:
+    "Help someone on their gala computer from this browser: its owner shows a QR code, you type the code it shows, and once they allow it and you log on you see and control their screen. The browser reaches gala directly; no server sees the session.",
+  lede: "This page connects your browser straight to a gala computer whose owner offered a remote session. Nothing of the session passes through gala-os.com: the link's details stay in this browser (the part after # is never sent to any server), and the connection is encrypted end to end.",
+  /** No link: how to get one. */
+  noLink:
+    "Open this page from the QR code or link that gala shows. On the gala computer, its owner runs gala remote allow in a console as an administrator.",
+  needs: "A current Chrome, Edge, Firefox or Safari, on a computer or a phone.",
+  about: "What is gala?",
+  messages: {
+    badLink: "This link is damaged ({why}). Scan the QR code again, or ask for a new link.",
+    loading: "Loading…",
+    connecting: "Connecting to gala at {address}…",
+    noAnswer:
+      "gala did not answer at {address}. The offer may have expired or been withdrawn (ask its owner for a new one), or a network between you blocks it.",
+    wrongComputer:
+      "The computer at {address} is not the one the link names: its certificate is another one. Ask the owner for a new link.",
+    failed: "The connection failed: {why}",
+    hello: "Connected to {name}. Its owner sees a six-digit code on gala's screen: ask them for it and type it here.",
+    left: "{left} attempts left.",
+    wrong: "That is not the code gala shows. {left} attempts left.",
+    checking: "Checking the code…",
+    paired: "The code is right. Waiting for the owner to let you in on gala's screen…",
+    approved: "The owner let you in. Log on with an account of {name}; you will see and control the owner's screen:",
+    denied: "gala ended the session: {why}.",
+    loggingOn: "Logging on…",
+    ended: "The session ended: {why}",
+    closed: "The session ended.",
+  },
+  code: "Code",
+  join: "Connect",
+  user: "User name",
+  password: "Password",
+  logOn: "Log on",
+  disconnect: "Disconnect",
+  /** The reasons gala gives (remote_link::pair::Denied). */
+  denied: {
+    owner: "the owner did not allow the session",
+    attempts: "too many wrong codes",
+    timedOut: "nobody answered in time",
+    withdrawn: "the owner withdrew the offer",
   },
 };
 

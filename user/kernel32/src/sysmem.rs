@@ -677,7 +677,8 @@ pub extern "system" fn SetFileInformationByHandle(
 }
 
 /// FindFirstFileExW: FindExInfoStandard/Basic and FindExSearchNameMatch
-/// (or the directories-only hint) are FindFirstFileW.
+/// (or the directories-only hint) are FindFirstFileW;
+/// FIND_FIRST_EX_LARGE_FETCH lists more at a time.
 #[unsafe(no_mangle)]
 pub extern "system" fn FindFirstFileExW(
     name: *const u16,
@@ -685,8 +686,9 @@ pub extern "system" fn FindFirstFileExW(
     data: *mut u16,
     op: u32,
     filter: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> Handle {
+    const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
     if level > 1 || op > 1 || !filter.is_null() {
         unsupported(
             b"kernel32.dll!FindFirstFileExW(level/op)",
@@ -694,7 +696,8 @@ pub extern "system" fn FindFirstFileExW(
         );
         return fail_with(ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE);
     }
-    FindFirstFileW(name, data)
+    let large = flags & FIND_FIRST_EX_LARGE_FETCH != 0;
+    find_first(name, data, if large { FIND_LARGE } else { FIND_BUFFER })
 }
 
 /// GetVolumePathNameW: gala has one volume, C:\.

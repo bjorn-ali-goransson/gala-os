@@ -24,8 +24,19 @@ pub fn com1_emergency() -> SerialPort {
 /// Line status: the transmitter holding register is empty (with FIFOs on:
 /// the transmit FIFO is).
 const LSR_TRANSMIT_EMPTY: u8 = 1 << 5;
-/// A 16550's transmit FIFO.
+/// A 16550's transmit FIFO, and a 16750's (galavm's UART is one).
 const FIFO_DEPTH: u8 = 16;
+const FIFO_DEPTH_LONG: u8 = 64;
+/// FIFO control: enable and clear the FIFOs, 14-byte receive threshold.
+const FIFO_ENABLE: u8 = 0xc7;
+/// FIFO control: 64-byte FIFOs (a 16750, with DLAB on).
+const FIFO_LONG: u8 = 1 << 5;
+/// The same register read says which FIFOs are on: both bits 6 and 7, and
+/// bit 5 for the long ones.
+const FIFOS_LONG: u8 = 0b111 << 5;
+/// Line control: the divisor latch in place of the data and interrupt
+/// enable registers.
+const DLAB: u8 = 0x80;
 
 pub struct SerialPort {
     data: Port<u8>,
@@ -39,9 +50,10 @@ pub struct SerialPort {
     /// A status read per FIFO, not per byte: port I/O is the cost of the
     /// console under emulation.
     room: u8,
-    /// FIFOs were enabled by `init` (else one byte at a time: a handle
-    /// that did not program the UART, `com1_emergency`).
-    fifo: bool,
+    /// How many bytes an empty transmitter takes: the FIFO's, once `init`
+    /// enabled it (else 1: a handle that did not program the UART,
+    /// `com1_emergency`).
+    depth: u8,
 }
 
 impl SerialPort {
@@ -59,7 +71,7 @@ impl SerialPort {
                 modem_control: Port::new(base + 4),
                 line_status: Port::new(base + 5),
                 room: 0,
-                fifo: false,
+                depth: 1,
             }
         }
     }
@@ -67,40 +79,68 @@ impl SerialPort {
     /// Programs the UART for 115200 baud, 8N1, FIFOs on, interrupts off.
     pub fn init(&mut self) {
         self.interrupt_enable.write(0x00);
-        self.line_control.write(0x80); // DLAB on: next two registers are the divisor
+        self.line_control.write(0x00);
+        let clone = self.has_long_fifos();
+        self.line_control.write(DLAB); // on: next two registers are the divisor
         self.data.write(0x01); // divisor low byte: 115200 / 1
         self.interrupt_enable.write(0x00); // divisor high byte
+        // A 16750's 64-byte FIFOs are turned on with DLAB on, and only so:
+        // a clone that takes the bit without says nothing of its FIFOs.
+        let long = self.has_long_fifos() && !clone;
+        if !long {
+            self.fifo_control.write(FIFO_ENABLE);
+        }
         self.line_control.write(0x03); // DLAB off, 8 data bits, no parity, 1 stop bit
-        self.fifo_control.write(0xc7); // enable + clear FIFOs, 14-byte threshold
         self.modem_control.write(0x03); // DTR + RTS
-        self.fifo = true;
+        self.depth = if long { FIFO_DEPTH_LONG } else { FIFO_DEPTH };
         self.room = 0;
     }
 
-    pub fn write_byte(&mut self, byte: u8) {
-        if self.room == 0 {
-            // Bounded spin so a missing or wedged UART cannot hang the
-            // kernel.
-            for _ in 0..100_000 {
-                if self.line_status.read() & LSR_TRANSMIT_EMPTY != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
+    /// Asks for 64-byte FIFOs; whether the UART says that it has them.
+    fn has_long_fifos(&mut self) -> bool {
+        self.fifo_control.write(FIFO_ENABLE | FIFO_LONG);
+        self.fifo_control.read() & FIFOS_LONG == FIFOS_LONG
+    }
+
+    /// Writes `bytes` as they are, as many at a time as the transmitter
+    /// takes, in one string write: a virtual machine leaves its hypervisor
+    /// once for those, not once for each.
+    pub fn write_bytes(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.room == 0 {
+                self.wait_until_empty();
             }
-            self.room = if self.fifo { FIFO_DEPTH } else { 1 };
+            let (now, rest) = bytes.split_at(bytes.len().min(usize::from(self.room)));
+            self.data.write_all(now);
+            self.room -= now.len() as u8;
+            bytes = rest;
         }
-        self.data.write(byte);
-        self.room -= 1;
+    }
+
+    fn wait_until_empty(&mut self) {
+        // Bounded spin so a missing or wedged UART cannot hang the
+        // kernel.
+        for _ in 0..100_000 {
+            if self.line_status.read() & LSR_TRANSMIT_EMPTY != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        self.room = self.depth;
     }
 }
 
 impl fmt::Write for SerialPort {
+    /// `s` with a carriage return before each newline.
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            if byte == b'\n' {
-                self.write_byte(b'\r');
+        for piece in s.split_inclusive('\n') {
+            match piece.strip_suffix('\n') {
+                Some(line) => {
+                    self.write_bytes(line.as_bytes());
+                    self.write_bytes(b"\r\n");
+                }
+                None => self.write_bytes(piece.as_bytes()),
             }
-            self.write_byte(byte);
         }
         Ok(())
     }

@@ -1721,20 +1721,17 @@ fn fill_dirents(
             n.len() == entry.len() && n.iter().zip(entry).all(|(&a, &b)| u16::from(a) == b)
         })
     };
-    // Every name: first names and hard links.
-    let entries = fs.entries(dir).map_err(errno_of)?;
+    // Every name (first names and hard links) behind the last one returned,
+    // or as many from the start as the index says, after `.` and `..`.
+    let mut entries = fs.entries_behind(dir, cursor.last.as_deref(), &[]).map_err(errno_of)?;
+    if cursor.last.is_none() && cursor.index > first {
+        entries.nth((cursor.index - first) as usize - 1);
+    }
+    let mut entries = entries.peekable();
     let mut used = 0;
     let mut name = Vec::new();
-    // Where in `entries` to go on: after the last name returned (or as
-    // many entries from the start as the index says, after `.` and `..`).
-    let mut next = match &cursor.last {
-        Some(last) => entries
-            .iter()
-            .position(|&(_, n)| ramfs::order(n, last).is_gt())
-            .unwrap_or(entries.len()),
-        None => cursor.index.saturating_sub(first) as usize,
-    };
-    loop {
+    let mut last = None;
+    let full = loop {
         let index = cursor.index;
         let (node, d_type, is_name) = match index {
             0 => (dir, abi::DT_DIR, None),
@@ -1744,9 +1741,9 @@ fn fill_dirents(
                 (node, d_type, None)
             }
             _ => {
-                let Some(&(e, entry)) = entries.get(next) else { break };
+                let Some(&(e, entry)) = entries.peek() else { break false };
                 if fs.delete_pending(e) || covered(entry) {
-                    next += 1;
+                    entries.next();
                     continue;
                 }
                 let d_type = if is_dir(fs, e) {
@@ -1774,18 +1771,21 @@ fn fill_dirents(
         let Some(len) =
             abi::put_dirent64(&mut out[used..], node as u64 + 1, (index + 1) as i64, d_type, &name)
         else {
-            return Ok((used, true));
+            break true;
         };
         used += len;
         cursor.index += 1;
-        if let Some(entry) = is_name {
-            let mut last = Vec::new();
-            last.try_extend_from_slice(entry).map_err(|_| ENOMEM)?;
-            cursor.last = Some(last);
-            next += 1;
+        if is_name.is_some() {
+            last = is_name;
+            entries.next();
         }
+    };
+    if let Some(entry) = last {
+        let mut owned = Vec::new();
+        owned.try_extend_from_slice(entry).map_err(|_| ENOMEM)?;
+        cursor.last = Some(owned);
     }
-    Ok((used, false))
+    Ok((used, full))
 }
 
 /// A file-system name (UTF-16) as UTF-8 bytes (an unpaired surrogate as

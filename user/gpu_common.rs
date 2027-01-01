@@ -1,8 +1,10 @@
-// Shared by gala's GPU stub DLLs (dxgi, d3d10, d3d10_1, d3d11, d3d12,
-// dcomp; ROADMAP GPU G0), included by each with `include!`: gala has no Direct3D
-// adapter (G2's software 3D comes as DXVK and vkd3d-proton beside the
-// programs that use them), so the device entry points fail as they
-// do on Windows when the system cannot provide what is asked:
+// Shared by gala's GPU DLLs (dxgi, d3d10, d3d10_1, d3d11, d3d12,
+// d3dcompiler, dcomp; ROADMAP GPU G0), included by each with `include!`.
+// gala has no Direct3D adapter of its own: d3d11 has a software device for
+// a program that asks for one (D3D_DRIVER_TYPE_WARP), and dxgi and dcomp
+// show its pictures; hardware 3D comes as DXVK and vkd3d-proton beside the
+// programs that use them. What they do not have fails as it
+// does on Windows when the system cannot provide what is asked:
 // DXGI_ERROR_UNSUPPORTED, the output pointers set to NULL, each call
 // recorded in the ledger (`<dll>!<function>`, unsupported) so a program
 // that gives up afterwards shows why.

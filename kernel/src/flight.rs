@@ -443,9 +443,10 @@ pub fn now_ns() -> u64 {
     crate::time::raw_monotonic_ns()
 }
 
+/// Host unit tests, gala-um and the browser: the platform's clock.
 #[cfg(any(test, host_std))]
 pub fn now_ns() -> u64 {
-    0
+    crate::nt::platform::monotonic_ns()
 }
 
 #[cfg(not(any(test, host_std)))]
@@ -455,15 +456,24 @@ static RINGS: [Ring; crate::arch::smp::MAX_CPUS] =
 /// Records an event on this CPU's ring.
 #[cfg(not(any(test, host_std)))]
 pub fn record(kind: Kind, a: u64, b: u64) {
+    record_at(now_ns(), kind, a, b);
+}
+
+/// `record` at `now` (`now_ns`), for a caller that has read the clock.
+#[cfg(not(any(test, host_std)))]
+#[inline]
+pub fn record_at(now: u64, kind: Kind, a: u64, b: u64) {
     let cpu = crate::arch::percpu::cpu_index() as usize;
     if let Some(ring) = RINGS.get(cpu) {
-        ring.push(crate::time::raw_monotonic_ns(), kind, a, b);
+        ring.push(now, kind, a, b);
     }
 }
 
 /// Host unit tests and gala-um: nothing kept (the host has its own tools).
 #[cfg(any(test, host_std))]
 pub fn record(_kind: Kind, _a: u64, _b: u64) {}
+#[cfg(any(test, host_std))]
+pub fn record_at(_now: u64, _kind: Kind, _a: u64, _b: u64) {}
 
 /// The last `max` records of the CPUs in `cpus` (a bit mask), merged by
 /// time, oldest first, through `print`.

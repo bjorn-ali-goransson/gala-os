@@ -15,6 +15,7 @@ mod mm {
 
         pub trait TryVec<T> {
             fn try_push(&mut self, value: T) -> Result<(), AllocError>;
+            fn try_insert(&mut self, index: usize, value: T) -> Result<(), AllocError>;
             fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
             where
                 T: Clone;
@@ -23,6 +24,10 @@ mod mm {
         impl<T> TryVec<T> for Vec<T> {
             fn try_push(&mut self, value: T) -> Result<(), AllocError> {
                 self.push(value);
+                Ok(())
+            }
+            fn try_insert(&mut self, index: usize, value: T) -> Result<(), AllocError> {
+                self.insert(index, value);
                 Ok(())
             }
             fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
@@ -60,10 +65,14 @@ mod lint;
 mod llama;
 mod lx_expect;
 mod mesa;
+mod micro;
+mod micro_rp2350;
+mod micro_web;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
 mod wasm;
+mod webrtc;
 mod wpt;
 mod wsl_rootfs;
 mod x64emu_check;
@@ -89,13 +98,9 @@ mod trust;
 use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot, MESA_BUILD_DEBS};
 use pins::prebuilt::{
     AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
-    OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
+    LIMINE_COMMIT, LIMINE_REPO, LIMINE_TAG, OFFICE_SOURCE, OFFICE_SOURCE_URL,
+    OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
 };
-
-/// Pinned Limine release (prebuilt binary branch tag) and its expected commit.
-const LIMINE_TAG: &str = "v11.4.1-binary";
-const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
-const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 
 /// Prebuilt `p` as a package of Ubuntu's pool (its URL under
 /// archive.ubuntu.com's or ports.ubuntu.com's `pool/`), if it is one.
@@ -403,6 +408,12 @@ const USER_DLLS: &[Dll] = &[
     // NetworkListManager (netprofm_test; Word asks for its class object
     // while it starts up and dies of an unregistered class).
     Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // propsys.dll: the property system's PROPVARIANT helpers and its store
+    // in memory (browser_setup_test; Chromium's setup.exe imports it).
+    Dll { package: "propsys", file: "propsys.dll", exported_as: "testpropsys.dll" },
+    // cabinet.dll: the File Decompression Interface (cabinet_test;
+    // Chromium's mini_installer.exe unpacks its setup.exe with it).
+    Dll { package: "cabinet", file: "cabinet.dll", exported_as: "testcabinet.dll" },
     // mmdevapi.dll and audioses.dll: WASAPI's endpoints (the class
     // MMDeviceEnumerator) and its shared-mode audio client on the
     // kernel's mixer (audio_test; ARCHITECTURE "Sound").
@@ -537,6 +548,11 @@ const USER_DLLS_X86: &[Dll] = &[
     Dll { package: "iphlpapi", file: "iphlpapi.dll", exported_as: "testiphlpapi32.dll" },
     // wldp (ODT's setup.exe loads it to check for S mode).
     Dll { package: "wldp", file: "wldp.dll", exported_as: "testwldp32.dll" },
+    // propsys (32-bit installers import it as 64-bit ones do).
+    Dll { package: "propsys", file: "propsys.dll", exported_as: "testpropsys32.dll" },
+    // cabinet (32-bit installers unpack themselves with it;
+    // wow64_cabinet_test).
+    Dll { package: "cabinet", file: "cabinet.dll", exported_as: "testcabinet32.dll" },
     // msi (ODT's setup.exe delay-loads it by ordinal; wow64_msi_test).
     Dll { package: "msi", file: "msi.dll", exported_as: "testmsi32.dll" },
     // webservices (ODT's setup.exe delay-loads it to read the
@@ -559,6 +575,8 @@ const USER_DLLS_X86: &[Dll] = &[
     Dll { package: "rstrtmgr", file: "rstrtmgr.dll", exported_as: "testrstrtmgr32.dll" },
     // wintrust (ODT's setup.exe delay-loads it; wow64_wintrust_test).
     Dll { package: "wintrust", file: "wintrust.dll", exported_as: "testwintrust32.dll" },
+    // userenv (app containers' names and profiles; wow64_appcontainer_test).
+    Dll { package: "userenv", file: "userenv.dll", exported_as: "testuserenv32.dll" },
     // setupapi (ODT's setup.exe unpacks its cabinets with
     // SetupIterateCabinetW; wow64_setupcab_test).
     Dll { package: "setupapi", file: "setupapi.dll", exported_as: "testsetupapi32.dll" },
@@ -1167,7 +1185,37 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rdp", "user/access_test/access_test.regseed", "registry"),
     ("rdp", "user/rdpsrv/rdp.regseed", "registry"),
     ("rdp_server", "user/rdp_test/rdp_test.regseed", "registry"),
+    // Remote sessions from a browser (remote_*): galaremote's console
+    // window (its QR code, the owner's Y) and what it loads: Winsock,
+    // CNG for its key, the IP helper for the router's address.
+    ("remote", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("remote", "user/bin/conhost.exe", "Windows/System32"),
+    ("remote", "ntdll.dll", "Windows/System32"),
+    ("remote", "kernel32.dll", "Windows/System32"),
+    ("remote", "advapi32.dll", "Windows/System32"),
+    ("remote", "bcryptprimitives.dll", "Windows/System32"),
+    ("remote", "bcrypt.dll", "Windows/System32"),
+    ("remote", "ncrypt.dll", "Windows/System32"),
+    ("remote", "crypt32.dll", "Windows/System32"),
+    ("remote", "ws2_32.dll", "Windows/System32"),
+    ("remote", "mswsock.dll", "Windows/System32"),
+    ("remote", "iphlpapi.dll", "Windows/System32"),
+    ("remote", "user32.dll", "Windows/System32"),
+    ("remote", "gdi32.dll", "Windows/System32"),
     ("rdp_server", "user/rdp_test/logs-placeholder.txt", "Users/Public/rdp_test"),
+    // A desktop session across a kernel handover (user/handover_desk_test).
+    ("handover_desk", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    // handover_desk_console: the start menu's Command Prompt.
+    ("handover_desk", "user/bin/cmd.exe", "Windows/System32"),
+    ("handover_desk", "user/bin/conhost.exe", "Windows/System32"),
+    ("handover_desk", "ntdll.dll", "Windows/System32"),
+    ("handover_desk", "kernel32.dll", "Windows/System32"),
+    ("handover_desk", "advapi32.dll", "Windows/System32"),
+    ("handover_desk", "secur32.dll", "Windows/System32"),
+    ("handover_desk", "bcryptprimitives.dll", "Windows/System32"),
+    ("handover_desk", "bcrypt.dll", "Windows/System32"),
+    ("handover_desk", "user32.dll", "Windows/System32"),
+    ("handover_desk", "gdi32.dll", "Windows/System32"),
     ("presenter_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("presenter_test", "ntdll.dll", "Windows/System32"),
     ("presenter_test", "kernel32.dll", "Windows/System32"),
@@ -1183,6 +1231,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winsta_test", "ntdll.dll", "Windows/System32"),
     ("winsta_test", "kernel32.dll", "Windows/System32"),
     ("winsta_test", "user32.dll", "Windows/System32"),
+    ("winsta_test", "advapi32.dll", "Windows/System32"),
+    ("winsta_test", "bcryptprimitives.dll", "Windows/System32"),
     // Closing another program's window (user/closewin_test).
     ("closewin_test", "ntdll.dll", "Windows/System32"),
     ("closewin_test", "kernel32.dll", "Windows/System32"),
@@ -1339,6 +1389,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("quota_test", "ws2_32.dll", "Windows/System32"),
     ("gpu_stub_test", "ntdll.dll", "Windows/System32"),
     ("gpu_stub_test", "kernel32.dll", "Windows/System32"),
+    // dcomp.dll asks user32 about windows.
+    ("gpu_stub_test", "user32.dll", "Windows/System32"),
+    ("gpu_stub_test", "gdi32.dll", "Windows/System32"),
+    ("gpu_stub_test", "advapi32.dll", "Windows/System32"),
     ("gpu_stub_test", "dxgi.dll", "Windows/System32"),
     ("gpu_stub_test", "d3d10.dll", "Windows/System32"),
     ("gpu_stub_test", "d3d10_1.dll", "Windows/System32"),
@@ -1808,6 +1862,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dwrite_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSans-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSans-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansArabic-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansArabic-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansHebrew-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
@@ -1816,6 +1878,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("chromium", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSans-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSans-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansArabic-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansArabic-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansHebrew-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
     ("browser_api_test", "ntdll.dll", "Windows/System32"),
     ("browser_api_test", "kernel32.dll", "Windows/System32"),
     ("browser_api_test", "version.dll", "Windows/System32"),
@@ -1843,7 +1913,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("hostnet", "ws2_32.dll", "Windows/System32"),
     ("hostnet", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("chromium_host", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
+    ("chromium_site", "user/roots/public-roots.pem", "Windows/System32/gala/roots"),
     ("winsock_test", "ntdll.dll", "Windows/System32"),
+    ("iobench", "ntdll.dll", "Windows/System32"),
+    ("iobench", "kernel32.dll", "Windows/System32"),
+    ("iobench", "ws2_32.dll", "Windows/System32"),
     ("tcptimeout_test", "ntdll.dll", "Windows/System32"),
     ("tcptimeout_test", "kernel32.dll", "Windows/System32"),
     ("tcptimeout_test", "ws2_32.dll", "Windows/System32"),
@@ -2151,6 +2225,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("update", "bcrypt.dll", "Windows/System32"),
     ("update", "ncrypt.dll", "Windows/System32"),
     ("update", UPDATE_ROOT, "Windows/System32/gala"),
+    // update_waits_desktop's windc_test, whose windows make a desktop live.
+    ("update", "user32.dll", "Windows/System32"),
+    ("update", "gdi32.dll", "Windows/System32"),
+    // The image as a feed's release (update_release_image): the release
+    // of the scenario's own local feed, which brings the whole system,
+    // the updater's root and the feed's URL (ReleaseImage).
+    ("update_release_image", RELEASE_IMAGE_FEED, ""),
     ("linux_menu", "winhttp.dll", "Windows/System32"),
     ("linux_menu", "ws2_32.dll", "Windows/System32"),
     ("linux_menu", "mswsock.dll", "Windows/System32"),
@@ -2316,6 +2397,225 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("mlang_test", "mlang.dll", "Windows/System32"),
     ("mlang_test", "user/bin/mlang_test.exe", "gala"),
+    ("browser_setup_test", "ntdll.dll", "Windows/System32"),
+    ("browser_setup_test", "kernel32.dll", "Windows/System32"),
+    ("browser_setup_test", "msvcrt.dll", "Windows/System32"),
+    ("browser_setup_test", "ole32.dll", "Windows/System32"),
+    ("browser_setup_test", "propsys.dll", "Windows/System32"),
+    ("browser_setup_test", "advapi32.dll", "Windows/System32"),
+    ("browser_setup_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("browser_setup_test", "user/bin/browser_setup_test.exe", "gala"),
+    ("label_test", "ntdll.dll", "Windows/System32"),
+    ("label_test", "kernel32.dll", "Windows/System32"),
+    ("label_test", "advapi32.dll", "Windows/System32"),
+    ("label_test", "msvcrt.dll", "Windows/System32"),
+    ("label_test", "user/bin/label_test.exe", "gala"),
+    ("wow64_label_test", "wow64.dll", "Windows/System32"),
+    ("wow64_label_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "user/bin/wow64_label_test.exe", "gala"),
+    ("otherthread_test", "ntdll.dll", "Windows/System32"),
+    ("otherthread_test", "kernel32.dll", "Windows/System32"),
+    ("otherthread_test", "advapi32.dll", "Windows/System32"),
+    ("otherthread_test", "msvcrt.dll", "Windows/System32"),
+    ("otherthread_test", "user/bin/otherthread_test.exe", "gala"),
+    ("wow64_otherthread_test", "wow64.dll", "Windows/System32"),
+    ("wow64_otherthread_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_otherthread_test", "user/bin/wow64_otherthread_test.exe", "gala"),
+    ("otherthread_wow64", "ntdll.dll", "Windows/System32"),
+    ("otherthread_wow64", "kernel32.dll", "Windows/System32"),
+    ("otherthread_wow64", "advapi32.dll", "Windows/System32"),
+    ("otherthread_wow64", "msvcrt.dll", "Windows/System32"),
+    ("otherthread_wow64", "user/bin/otherthread_test.exe", "gala"),
+    ("otherthread_wow64", "wow64.dll", "Windows/System32"),
+    ("otherthread_wow64", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("otherthread_wow64", "user/bin/wow64_otherthread_test.exe", "gala"),
+    ("dcomp_test", "ntdll.dll", "Windows/System32"),
+    ("dcomp_test", "kernel32.dll", "Windows/System32"),
+    ("dcomp_test", "user32.dll", "Windows/System32"),
+    ("dcomp_test", "gdi32.dll", "Windows/System32"),
+    ("dcomp_test", "advapi32.dll", "Windows/System32"),
+    ("dcomp_test", "msvcrt.dll", "Windows/System32"),
+    ("dcomp_test", "dxgi.dll", "Windows/System32"),
+    ("dcomp_test", "d3d11.dll", "Windows/System32"),
+    ("dcomp_test", "dcomp.dll", "Windows/System32"),
+    ("dcomp_test", "user/bin/dcomp_test.exe", "gala"),
+    ("dcomp_screen_test", "ntdll.dll", "Windows/System32"),
+    ("dcomp_screen_test", "kernel32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "user32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "gdi32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "advapi32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "msvcrt.dll", "Windows/System32"),
+    ("dcomp_screen_test", "dxgi.dll", "Windows/System32"),
+    ("dcomp_screen_test", "d3d11.dll", "Windows/System32"),
+    ("dcomp_screen_test", "dcomp.dll", "Windows/System32"),
+    ("dcomp_screen_test", "user/bin/dcomp_screen_test.exe", "gala"),
+    ("altdesk_test", "ntdll.dll", "Windows/System32"),
+    ("altdesk_test", "kernel32.dll", "Windows/System32"),
+    ("altdesk_test", "user32.dll", "Windows/System32"),
+    ("altdesk_test", "gdi32.dll", "Windows/System32"),
+    ("altdesk_test", "advapi32.dll", "Windows/System32"),
+    ("altdesk_test", "msvcrt.dll", "Windows/System32"),
+    ("altdesk_test", "user/bin/altdesk_test.exe", "gala"),
+    ("wow64_altdesk_test", "wow64.dll", "Windows/System32"),
+    ("wow64_altdesk_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "user/bin/wow64_altdesk_test.exe", "gala"),
+    ("job_test", "ntdll.dll", "Windows/System32"),
+    ("job_test", "kernel32.dll", "Windows/System32"),
+    ("job_test", "user32.dll", "Windows/System32"),
+    ("job_test", "gdi32.dll", "Windows/System32"),
+    ("job_test", "advapi32.dll", "Windows/System32"),
+    ("job_test", "msvcrt.dll", "Windows/System32"),
+    ("job_test", "user/bin/job_test.exe", "gala"),
+    ("wow64_job_test", "wow64.dll", "Windows/System32"),
+    ("wow64_job_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_job_test", "user/bin/wow64_job_test.exe", "gala"),
+    ("badwindow_test", "ntdll.dll", "Windows/System32"),
+    ("badwindow_test", "kernel32.dll", "Windows/System32"),
+    ("badwindow_test", "user32.dll", "Windows/System32"),
+    ("badwindow_test", "gdi32.dll", "Windows/System32"),
+    ("badwindow_test", "msvcrt.dll", "Windows/System32"),
+    ("badwindow_test", "user/bin/badwindow_test.exe", "gala"),
+    ("wow64_badwindow_test", "wow64.dll", "Windows/System32"),
+    ("wow64_badwindow_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_badwindow_test", "user/bin/wow64_badwindow_test.exe", "gala"),
+    ("cputime_test", "ntdll.dll", "Windows/System32"),
+    ("cputime_test", "kernel32.dll", "Windows/System32"),
+    ("cputime_test", "msvcrt.dll", "Windows/System32"),
+    ("cputime_test", "user/bin/cputime_test.exe", "gala"),
+    ("wow64_cputime_test", "wow64.dll", "Windows/System32"),
+    ("wow64_cputime_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_cputime_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_cputime_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_cputime_test", "user/bin/wow64_cputime_test.exe", "gala"),
+    ("appcontainer_test", "ntdll.dll", "Windows/System32"),
+    ("appcontainer_test", "kernel32.dll", "Windows/System32"),
+    ("appcontainer_test", "kernelbase.dll", "Windows/System32"),
+    ("appcontainer_test", "advapi32.dll", "Windows/System32"),
+    ("appcontainer_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("appcontainer_test", "msvcrt.dll", "Windows/System32"),
+    ("appcontainer_test", "ole32.dll", "Windows/System32"),
+    ("appcontainer_test", "userenv.dll", "Windows/System32"),
+    ("appcontainer_test", "user32.dll", "Windows/System32"),
+    ("appcontainer_test", "gdi32.dll", "Windows/System32"),
+    ("appcontainer_test", "user/bin/appcontainer_test.exe", "gala"),
+    ("wow64_appcontainer_test", "wow64.dll", "Windows/System32"),
+    ("wow64_appcontainer_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/kernelbase.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/ole32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/userenv.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "user/bin/wow64_appcontainer_test.exe", "gala"),
+    ("thunk_test", "ntdll.dll", "Windows/System32"),
+    ("thunk_test", "kernel32.dll", "Windows/System32"),
+    ("thunk_test", "msvcrt.dll", "Windows/System32"),
+    ("thunk_test", "user/bin/thunk_test.exe", "gala"),
+    ("ntdll_test", "ntdll.dll", "Windows/System32"),
+    ("ntdll_test", "kernel32.dll", "Windows/System32"),
+    ("ntdll_test", "msvcrt.dll", "Windows/System32"),
+    ("ntdll_test", "user/bin/ntdll_test.exe", "gala"),
+    ("wow64_ntdll_test", "wow64.dll", "Windows/System32"),
+    ("wow64_ntdll_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_ntdll_test", "user/bin/wow64_ntdll_test.exe", "gala"),
+    ("mitigation_test", "ntdll.dll", "Windows/System32"),
+    ("mitigation_test", "kernel32.dll", "Windows/System32"),
+    ("mitigation_test", "advapi32.dll", "Windows/System32"),
+    ("mitigation_test", "msvcrt.dll", "Windows/System32"),
+    ("mitigation_test", "version.dll", "Windows/System32"),
+    ("mitigation_test", "user/bin/mitigation_test.exe", "gala"),
+    ("wow64_mitigation_test", "wow64.dll", "Windows/System32"),
+    ("wow64_mitigation_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/version.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "user/bin/wow64_mitigation_test.exe", "gala"),
+    ("startattr_test", "ntdll.dll", "Windows/System32"),
+    ("startattr_test", "kernel32.dll", "Windows/System32"),
+    ("startattr_test", "msvcrt.dll", "Windows/System32"),
+    ("startattr_test", "user/bin/startattr_test.exe", "gala"),
+    ("wow64_startattr_test", "wow64.dll", "Windows/System32"),
+    ("wow64_startattr_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "user/bin/wow64_startattr_test.exe", "gala"),
+    ("stdhandles_test", "ntdll.dll", "Windows/System32"),
+    ("stdhandles_test", "kernel32.dll", "Windows/System32"),
+    ("stdhandles_test", "msvcrt.dll", "Windows/System32"),
+    ("stdhandles_test", "user/bin/stdhandles_test.exe", "gala"),
+    ("wow64_stdhandles_test", "wow64.dll", "Windows/System32"),
+    ("wow64_stdhandles_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_stdhandles_test", "user/bin/wow64_stdhandles_test.exe", "gala"),
+    ("procinfo_test", "ntdll.dll", "Windows/System32"),
+    ("procinfo_test", "kernel32.dll", "Windows/System32"),
+    ("procinfo_test", "msvcrt.dll", "Windows/System32"),
+    ("procinfo_test", "user/bin/procinfo_test.exe", "gala"),
+    ("wow64_procinfo_test", "wow64.dll", "Windows/System32"),
+    ("wow64_procinfo_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "user/bin/wow64_procinfo_test.exe", "gala"),
+    ("dllpath_test", "ntdll.dll", "Windows/System32"),
+    ("dllpath_test", "kernel32.dll", "Windows/System32"),
+    ("dllpath_test", "user32.dll", "Windows/System32"),
+    ("dllpath_test", "gdi32.dll", "Windows/System32"),
+    ("dllpath_test", "msvcrt.dll", "Windows/System32"),
+    ("dllpath_test", "version.dll", "Windows/System32"),
+    ("dllpath_test", "user/bin/dllpath_test.exe", "gala"),
+    ("wow64_dllpath_test", "wow64.dll", "Windows/System32"),
+    ("wow64_dllpath_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/version.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "user/bin/wow64_dllpath_test.exe", "gala"),
+    ("sxs_test", "ntdll.dll", "Windows/System32"),
+    ("sxs_test", "kernel32.dll", "Windows/System32"),
+    ("sxs_test", "msvcrt.dll", "Windows/System32"),
+    ("sxs_test", "user/bin/sxs_test.exe", "gala"),
+    ("wow64_sxs_test", "wow64.dll", "Windows/System32"),
+    ("wow64_sxs_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "user/bin/wow64_sxs_test.exe", "gala"),
     ("netprofm_test", "ntdll.dll", "Windows/System32"),
     ("netprofm_test", "kernel32.dll", "Windows/System32"),
     ("netprofm_test", "msvcrt.dll", "Windows/System32"),
@@ -2573,6 +2873,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pk_install_inno", "msctf.dll", "Windows/System32"),
     // The UCRT: gala's ucrtbase.dll, in System32 as on Windows.
     ("pk_install_inno", "ucrtbase.dll", "Windows/System32"),
+    // pk_install_chromium: Chromium's installer in the snapshot's mirror.
+    // It, its setup.exe and the browser load what they will of the system
+    // (FULL_SYSTEM_SCENARIOS).
+    (
+        "pk_install_chromium",
+        "target/prebuilt/chromium-installer/mini_installer.exe",
+        "pk_source/installers",
+    ),
     // pk_install_https: `gala install` downloads over winhttp from
     // schannel_test's Nginx (MODULE_SETS), which serves the package; the
     // machine root store holds the public CA bundle beside the test CA.
@@ -3197,7 +3505,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pwsh", "target/prebuilt/jdk/jdk-21.0.5+11/bin/ucrtbase.dll", "pwsh"),
     // BR stage 1: headless Chromium (PREBUILT) with every gala DLL its
     // imports and delay imports name (delay-loaded ones load on first call).
-    ("chromium", "target/prebuilt/chromium/chrome-win/", "chromium"),
+    // Where a machine-wide installation puts it: app containers may read
+    // Program Files, and its network process runs in one.
+    ("chromium", "target/prebuilt/chromium/chrome-win/", "Program Files/Chromium/Application"),
     ("chromium", "user/chromium/page.html", "gala"),
     ("chromium", "user/chromium/window.html", "gala"),
     ("chromium", "user/chromium/window2.html", "gala"),
@@ -3205,7 +3515,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     (
         "chromium_driver",
         "target/prebuilt/chromedriver/chromedriver_win32/chromedriver.exe",
-        "chromium",
+        "Program Files/Chromium/Application",
     ),
     ("chromium", "ntdll.dll", "Windows/System32"),
     ("chromium", "kernel32.dll", "Windows/System32"),
@@ -4030,6 +4340,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_wintrust_test", "user/roots/microsoft-roots.pem", "Windows/System32/gala/roots"),
     ("wow64_wintrust_test", "target/prebuilt/odt/setup.exe", "gala"),
     // SetupIterateCabinetW (user/setupcab_test), x64 and x86.
+    ("cabinet_test", "ntdll.dll", "Windows/System32"),
+    ("cabinet_test", "kernel32.dll", "Windows/System32"),
+    ("cabinet_test", "cabinet.dll", "Windows/System32"),
+    ("wow64_cabinet_test", "wow64.dll", "Windows/System32"),
+    ("wow64_cabinet_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_cabinet_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_cabinet_test", "x86/cabinet.dll", "Windows/SysWOW64"),
     ("setupcab_test", "ntdll.dll", "Windows/System32"),
     ("setupcab_test", "kernel32.dll", "Windows/System32"),
     ("setupcab_test", "setupapi.dll", "Windows/System32"),
@@ -4097,6 +4414,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("display_test", "gdi32.dll", "Windows/System32"),
     ("display_test", "setupapi.dll", "Windows/System32"),
     ("display_test", "advapi32.dll", "Windows/System32"),
+    // The screen at the size and format the firmware gave (user/screen_test,
+    // FB_SHAPES), and the display configuration at that size.
+    ("screen_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("screen_test", "ntdll.dll", "Windows/System32"),
+    ("screen_test", "kernel32.dll", "Windows/System32"),
+    ("screen_test", "user32.dll", "Windows/System32"),
+    ("screen_test", "gdi32.dll", "Windows/System32"),
+    ("screen_test", "setupapi.dll", "Windows/System32"),
+    ("screen_test", "advapi32.dll", "Windows/System32"),
     // The display driver's adapter enumeration (user/d3dkmt_test).
     ("d3dkmt_test", "ntdll.dll", "Windows/System32"),
     ("d3dkmt_test", "kernel32.dll", "Windows/System32"),
@@ -4446,6 +4772,7 @@ const USER_PROGRAMS: &[&str] = &[
     "handover_test",
     "handover_k32_test",
     "handover_net_test",
+    "handover_desk_test",
     "loader_test",
     "getprocaddress_test",
     "smp_test",
@@ -4537,6 +4864,8 @@ const USER_PROGRAMS: &[&str] = &[
     "session_test",
     "presenter_test",
     "rdpsrv",
+    // Remote sessions from a browser (`gala remote allow`, ROADMAP RS).
+    "galaremote",
     "rdp_test",
     "winsta_test",
     "clipboard_test",
@@ -4582,6 +4911,7 @@ const USER_PROGRAMS: &[&str] = &[
     "replay_test",
     "kernel32_env_test",
     "winsock_test",
+    "iobench",
     "tcptimeout_test",
     "sshfwd_test",
     "hostnet_test",
@@ -4619,6 +4949,7 @@ const USER_PROGRAMS: &[&str] = &[
     "gdiplus_test",
     "uisettings_test",
     "display_test",
+    "screen_test",
     "d3dkmt_test",
     "keyedmutex_test",
     "atom_test",
@@ -4636,6 +4967,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wintrust_test",
     "cab_probe",
     "setupcab_test",
+    "cabinet_test",
     "svc_test",
     "svcrun_test",
     "msxml_test",
@@ -4689,6 +5021,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_threadpool_test",
     "wow64_wintrust_test",
     "wow64_setupcab_test",
+    "wow64_cabinet_test",
     "wow64_svc_test",
     "wow64_svcrun_test",
     "wow64_msxml_test",
@@ -4967,6 +5300,19 @@ commands:
                files given) must decode to objdump's length
   x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
                every golden word must disassemble to its text
+  micro-test   build gala micro (micro/) for a Cortex-M33 within the RP2350's RAM and
+               flash and run the programs of micro/programs.txt and, next to an
+               ntdll, micro/ntdll_programs.txt on it in QEMU:
+               micro-test [program...] [--opt-level=<s|z|1|2|3>]; for the
+               Raspberry Pi Pico 2 W: micro-test --rp2350 [program...] [--no-run]
+               writes its UF2 file (target/micro) and runs it in an emulator of
+               the chip (all the programs take it a quarter of an hour)
+  micro-demo   write target/micro/gala-micro-demo.uf2, on which Edit, vi and
+               Mines run by themselves for ever, and run a round of it in the emulator:
+               micro-demo [--only=text|mines] [--no-screen] [--no-run]
+  micro-web    the same for a browser, as the website publishes it (module, loader,
+               programs, licences, manifest.json; vi if micro/busybox.sh was run):
+               micro-web <dir>
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
@@ -5066,6 +5412,9 @@ fn main() -> ExitCode {
         Some("build") => build(release, "gala-os", "").map(drop),
         Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
         // gala-um first: it fails in seconds, before minutes of boots.
+        Some("webrtc-echo") => webrtc::echo(&root()),
+        Some("remote-page") => webrtc::remote_page(&root()),
+        Some("wasm-bindgen") => webrtc::print_wasm_bindgen(),
         Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full"))
             .and_then(|()| binaries::check(&root(), &exported_files())),
         Some("test") => lint::cli(&root(), false)
@@ -5185,6 +5534,9 @@ fn main() -> ExitCode {
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
         Some("mesa") => mesa::cli(&args[1..]),
+        Some("micro-test") => micro::cli(&args[1..]),
+        Some("micro-demo") => micro_rp2350::demo(&args[1..]),
+        Some("micro-web") => micro_web::page(&args[1..]),
         Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),
@@ -5549,6 +5901,14 @@ fn unit_tests() -> Result {
     // state machine over a loopback socket (xtask/rdp_client, a workspace
     // of its own; ROADMAP RS step B3b).
     run_cmd(cargo().args(["test", "--package", "rdpsrv"]))?;
+    // Remote sessions from a browser (ROADMAP RS): STUN, DTLS 1.2, SCTP
+    // and their endpoint against the RFCs' vectors and each other, the
+    // link and the pairing, and galaremote's PCP, NAT-PMP and QR code.
+    for package in
+        ["webrtc_stun", "webrtc_dtls", "webrtc_sctp", "webrtc_direct", "remote_link", "galaremote"]
+    {
+        run_cmd(cargo().args(["test", "--package", package]))?;
+    }
     run_cmd(
         cargo()
             .args(["test", "--manifest-path", "xtask/rdp_client/Cargo.toml", "--target-dir"])
@@ -5574,6 +5934,9 @@ fn unit_tests() -> Result {
     // llvm-objdump.
     run_cmd(cargo().args(["test", "--package", "x64jit"]))?;
     x64jit_check::check(&root())?;
+    // gala micro's translator: the encoder, then programs on the simulated
+    // Cortex-M33 against the interpreter.
+    run_cmd(cargo().args(["test", "--package", "x64thumb", "--features", "sim"]))?;
     if Command::new("objdump").arg("--version").output().is_ok() {
         x64emu_check::decode_check(&root(), &[])
     } else {
@@ -5647,6 +6010,14 @@ fn alloc_audit(release: bool, elf: Option<&Path>, all: bool) -> Result {
 fn build(release: bool, name: &str, cmdline: &str) -> Result<PathBuf> {
     build_kernel(release)?;
     make_iso(release, name, cmdline, &[])
+}
+
+/// Whether scenario `name`'s image takes aarch64's kernel build: its own
+/// machine is aarch64, or it is an update scenario, whose feeds carry both
+/// machines' releases (`make_update_feeds`, `make_release_image_feeds`)
+/// whichever machine it runs on.
+fn needs_aarch64_kernel(name: &str) -> bool {
+    is_aarch64_scenario(name) || UPDATE_SCENARIOS.contains(&scenario_base(name))
 }
 
 /// The aarch64 kernel (`AARCH64_SCENARIOS`'s), built as x86-64's is.
@@ -5777,6 +6148,8 @@ const HANDOVER_BUILD_SCENARIOS: &[(&str, bool)] = &[
     ("handover_upgrade", false),
     ("handover_upgrade_uefi", false),
     ("handover_downgrade_refused", true),
+    ("handover_desk_upgrade", false),
+    ("handover_desk_downgrade_refused", true),
 ];
 
 /// Where the `handover_next` kernel goes (its own target directory).
@@ -5893,7 +6266,11 @@ fn tree_size(dir: &Path) -> u64 {
 /// a directory tree (a trailing slash) or a 32-bit DLL (`x86=` and the
 /// SysWOW64 set), each of which names its own file.
 fn module_file_name(file: &str) -> Option<&str> {
-    if file.starts_with("kernel=") || file.starts_with("x86=") || file.ends_with('/') {
+    if file.starts_with("kernel=")
+        || file.starts_with("x86=")
+        || file.starts_with(RELEASE_PREFIX)
+        || file.ends_with('/')
+    {
         return None;
     }
     if x86_dll(file).is_some() {
@@ -5963,9 +6340,44 @@ fn make_iso_unchecked(
         Output::ReleaseTree(dir) | Output::ScenarioTree(dir) => Some(dir),
     };
     let release_tree = matches!(output, Output::ReleaseTree(_));
+    // `release=<tree>`: the image is that release's (`ReleaseImage`): its
+    // kernel and system files are the tree's, byte for byte, its manifest
+    // the tree's release number and floor, its release.tar the tree.
+    let release_image = match extra.iter().find(|(f, _)| f.starts_with(RELEASE_PREFIX)) {
+        None => None,
+        Some(_) if release_tree => {
+            return Err(format!("{name}: a release tree is made from a build, not from a release"));
+        }
+        Some((f, _)) => {
+            let tree = if *f == RELEASE_IMAGE_FEED {
+                let scenario = name.strip_prefix("test-").unwrap_or(name);
+                make_release_image_feeds(scenario, release, aarch64_image(name))?
+            } else {
+                PathBuf::from(&f[RELEASE_PREFIX.len()..])
+            };
+            Some(ReleaseImage::read(&tree, aarch64_image(name))?)
+        }
+    };
+    let owned_extra = release_image.as_ref().map(|r| r.modules_with(extra));
+    let extra: Vec<(&str, &str)> = match &owned_extra {
+        Some(m) => m.iter().map(|(f, d)| (f.as_str(), d.as_str())).collect(),
+        None => extra.to_vec(),
+    };
+    let extra = &extra[..];
+    let release_signing;
+    let signing = match &release_image {
+        Some(r) => {
+            release_signing = trust::Signing { release: r.release, floor: r.floor, ..*signing };
+            &release_signing
+        }
+        None => signing,
+    };
     let profile = if release { "release" } else { "debug" };
     let target = if aarch64_image(name) { KERNEL_TARGET_AARCH64 } else { KERNEL_TARGET };
     let mut kernel = target_dir().join(target).join(profile).join("kernel");
+    if let Some(r) = &release_image {
+        kernel = r.tree.join("boot/kernel");
+    }
     // `kernel=<path>`: another build of the kernel (a kernel hot swap
     // scenario's variant, `kernel_variant`).
     if let Some((path, _)) = extra.iter().find(|(f, _)| f.starts_with("kernel=")) {
@@ -5973,10 +6385,9 @@ fn make_iso_unchecked(
     }
     // R9 (d): the other build as a boot module, to hand over to.
     // A twin has its x64 scenario's, built for aarch64.
-    let builds = name.strip_prefix("test-").and_then(|n| {
-        let n = twin_base(n).unwrap_or(n);
-        HANDOVER_BUILD_SCENARIOS.iter().find(|s| s.0 == n).map(|s| s.1)
-    });
+    let n = image_scenario(name);
+    let n = twin_base(n).unwrap_or(n);
+    let builds = HANDOVER_BUILD_SCENARIOS.iter().find(|s| s.0 == n).map(|s| s.1);
     let mut other_kernel = None;
     if let Some(boots_next) = builds {
         let next = build_next_kernel(release, target)?;
@@ -5997,7 +6408,10 @@ fn make_iso_unchecked(
     for dir in [&efi_boot, &boot.join("limine")] {
         fs::create_dir_all(dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
     }
-    if release_tree {
+    if release_image.is_some() {
+        // The release's own file: a copy, not a strip of it.
+        copy(&kernel, &boot.join("kernel"))?;
+    } else if release_tree {
         copy_release_kernel(&kernel, &boot.join("kernel"))?;
     } else {
         copy_kernel(&kernel, &boot.join("kernel"))?;
@@ -6046,14 +6460,27 @@ fn make_iso_unchecked(
             make_wsl_rootfs()?;
         }
         // The update scenarios' feeds and the root the image ships
-        // (UPDATE_SCENARIOS), offering this image's kernel as release 4.
+        // (UPDATE_SCENARIOS), offering this image's kernel as release 4
+        // (the other machine's build beside it).
         if *file == UPDATE_ROOT {
-            make_update_feeds(name, &boot.join("kernel"))?;
+            make_update_feeds(name, &boot.join("kernel"), aarch64_image(name), release)?;
         }
         // The release an installer copies (IN step 4), of the image's
         // architecture.
         if let Some(aarch64) = [false, true].into_iter().find(|&a| *file == release_tar(a)) {
-            make_release_tar(release, aarch64)?;
+            match &release_image {
+                // A release's image installs that release: its tree.
+                Some(r) if aarch64 == aarch64_image(name) => {
+                    pack_release_tar(&r.tree, &root().join(release_tar(aarch64)))?;
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{name}: the release is another machine's than {}",
+                        release_tar(aarch64)
+                    ));
+                }
+                None => make_release_tar(release, aarch64)?,
+            }
         }
         // A path ending in a slash is a directory tree, shipped as C:\<dir>
         // with its subdirectories: packed into one USTAR archive the kernel
@@ -6203,11 +6630,28 @@ fn make_iso_unchecked(
             .join(" "),
         None => cmdline,
     };
+    // A framebuffer shape's scenario asks Limine for its mode (FB_SHAPES).
+    let resolution = match fb_shape(name.strip_prefix("test-").unwrap_or(name)) {
+        Some(shape) if !shape.resolution.is_empty() => {
+            format!("    resolution: {}\n", shape.resolution)
+        }
+        _ => String::new(),
+    };
     let config = format!(
-        "timeout: 0\nquiet: yes\n\n/gala-os\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: {cmdline}\n{modules}"
+        "timeout: 0\nquiet: yes\n\n/gala-os\n    protocol: limine\n    path: boot():/boot/kernel\n{resolution}    cmdline: {cmdline}\n{modules}"
     );
     // R8: the manifest, the config's hashes, the enrolled executables.
-    trust::seal(&iso_root, &config, signing)?;
+    let sealed = trust::seal(&iso_root, &config, signing)?;
+    if let Some(r) = &release_image {
+        let n = check_release_image(&r.config, &sealed)
+            .map_err(|e| format!("{name}: not release {}'s image: {e}", r.release))?;
+        eprintln!(
+            "xtask: {name}: release {} (floor {}) of {}: its kernel and {n} system files are the release's, byte for byte",
+            r.release,
+            r.floor,
+            r.tree.display()
+        );
+    }
     if tree.is_some() {
         return Ok(iso_root);
     }
@@ -6476,6 +6920,18 @@ fn hwreport_check_text(report: &str) -> Result {
         ("the stick on the second controller", "  port 1-1 super (5 Gb/s) "),
         ("the storage section", "[storage]"),
         ("the display section", "[display]"),
+        // The framebuffer in full (ARCHITECTURE "The firmware's
+        // framebuffer"): OVMF's GOP and the VBE mode Limine sets are both
+        // 1280x800 XRGB8888 on q35's VGA.
+        (
+            "the framebuffer",
+            "  the firmware's framebuffer: 1280x800, 32 bits a pixel, 5120 bytes a row",
+        ),
+        ("its masks", "  masks: red 8 at 16, green 8 at 8, blue 8 at 0"),
+        ("its format", "  drawn as XRGB8888 (32 bpp"),
+        ("the modes offered", "  modes offered: "),
+        ("the screen's EDID", "  EDID"),
+        ("the mode in use", "  in use: 1280x800: "),
         ("the input section", "[input]"),
         ("the ledger section", "[ledger]"),
         ("the log", "[log] the boot's log, "),
@@ -7234,7 +7690,7 @@ fn qemu_aarch64(iso: &Path, store: Option<&Path>) -> Result<Command> {
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary_aarch64());
     let cpus = telemetry::vm_cpus(iso).to_string();
-    let memory = format!("{}M", base_memory_mib(iso));
+    let memory = format!("{}M", base_memory_mib(image_mib(iso)));
     cmd.args(["-machine", "virt,gic-version=3", "-cpu", "max", "-m", &memory, "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
     if !extra.split_whitespace().any(|a| a == "-accel") {
@@ -7895,7 +8351,12 @@ const MANUAL: &[&str] = &[
     "office_word",
     "office_excel",
     "office_powerpoint",
+    // BR: a site on the internet in Chromium's window, to look at.
+    "chromium_site",
 ];
+
+/// The page `chromium_site` opens unless XTASK_SITE names another.
+const SITE: &str = "https://example.com/";
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
 fn named_only(name: &str) -> bool {
@@ -7904,11 +8365,20 @@ fn named_only(name: &str) -> bool {
 
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
+    // The screen in OVMF's GOP shapes (FB_SHAPES).
+    "screen_test",
+    "fb_rgb888_uefi",
+    "fb_1080_uefi",
+    "fb_900_uefi",
+    "fb_4k_uefi",
+    "fb_small_uefi",
     // The hardware report written to the stick booted by OVMF.
     "hwreport_uefi",
     // The firmware's boot services memory, taken back (memstatus_test).
     "memstatus_uefi",
     "presenter_test",
+    // Its picture is looked at (`DCOMP_SCREEN`).
+    "dcomp_screen_test",
     // A desktop to press Alt+F4 on (`CLOSEWIN_ALTF4_SCREEN`).
     "closewin_altf4",
     // The firmware's variables (UEFI's runtime services).
@@ -7929,6 +8399,19 @@ const UEFI_SCENARIOS: &[&str] = &[
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
+    // Updates on an installed disk (INSTALLED_UPDATE_SCENARIOS).
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
     // A framebuffer to show the installer's windows (XTASK_SHOTS).
     "office_install_gui",
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
@@ -7942,6 +8425,9 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_idle_uefi",
     "handover_k32_uefi",
     "handover_net_uefi",
+    "handover_desk_screen",
+    "handover_desk_assist",
+    "update_desktop",
     "server_profile",
     "server_profile_windows",
     "gala_cli",
@@ -7963,6 +8449,10 @@ const UEFI_SCENARIOS: &[&str] = &[
     "filezilla",
     "console_window",
     "console_attach",
+    // The QR code galaremote draws in its console window, read off the
+    // screen by the host; the owner's keys typed into the window.
+    "remote_session",
+    "remote_bad_fingerprint",
     "wsl_terminal",
     "start_menu",
     "start_menu_args",
@@ -8068,6 +8558,10 @@ enum NetClient {
     /// The same server with the session's shell (`rdp_client_check`,
     /// `desktop`): the desktop arrives (`cargo xtask serve rdp`'s).
     RdpDesktop,
+    /// `gala remote allow` reached by the connect page in headless
+    /// Chromium (webrtc.rs `client`): the forward is UDP 3390's, the
+    /// fake router xtask's (webrtc::REMOTE_ROUTERS).
+    Remote(webrtc::Remote),
 }
 
 /// usb_input's keys and clicks: a key, Shift+key, a click at screen
@@ -8132,6 +8626,31 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("kiosk_watchdog", "Server listening on", NetClient::Kiosk(true)),
     ("rdp_server", "rdpsrv: listening on port 3389", NetClient::Rdp),
     ("rdp_desktop", "rdpsrv: listening on port 3389", NetClient::RdpDesktop),
+    (
+        "remote_session",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Session),
+    ),
+    (
+        "remote_bad_fingerprint",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::BadFingerprint),
+    ),
+    (
+        "remote_expired",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Expired),
+    ),
+    (
+        "remote_cgnat",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Unreachable),
+    ),
+    (
+        "remote_no_mapping",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Unreachable),
+    ),
     ("sshd_shell", "Server listening on", NetClient::SshShell),
     ("sshd_sftp", "Server listening on", NetClient::Sftp),
     ("sshd_scp", "Server listening on", NetClient::Scp),
@@ -8207,6 +8726,9 @@ fn guest_port(name: &str) -> u16 {
         22
     } else if RDP_SCENARIOS.contains(&name) {
         3389
+    } else if webrtc::REMOTE_ROUTERS.iter().any(|(n, ..)| *n == name) {
+        // `gala remote allow`'s UDP port.
+        3390
     } else {
         7
     }
@@ -8500,6 +9022,7 @@ const ARM64_TWINS: &[&str] = &[
     "uac_manifest_test",
     "uac_manifest_user",
     "setupcab_test",
+    "cabinet_test",
     "msi_test",
     "webservices_test",
     "rstrtmgr_test",
@@ -8580,6 +9103,11 @@ const ARM64_TWINS: &[&str] = &[
     "handover_net",
     "handover_net_self",
     "handover_same",
+    // The updater on aarch64 (ROADMAP R8): the image a local feed's
+    // release, every release both machines' trees; the updater takes
+    // aarch64's (user/update_test).
+    "update_release_image",
+    "update_release_image_handover",
     "gui_test",
     "start_menu",
     "desktop_at_boot",
@@ -8953,9 +9481,11 @@ fn is_aarch64_scenario(name: &str) -> bool {
 }
 
 /// The scenario an image is for (`test-<scenario>`, `batch-<first
-/// scenario>`, `earlier-<scenario>`), or the image's name.
+/// scenario>`, `earlier-<scenario>`, galavm-test's `galavm-<scenario>`),
+/// or the image's name.
 fn image_scenario(name: &str) -> &str {
     name.strip_prefix("test-")
+        .or_else(|| name.strip_prefix("galavm-"))
         .or_else(|| name.strip_prefix("batch-"))
         .or_else(|| name.strip_prefix("earlier-"))
         .unwrap_or(name)
@@ -9388,9 +9918,52 @@ fn build_qemu() -> Result {
 /// boot modules stay in memory, and programs like a JVM map them; a
 /// GTK root did not fit beside them in 512 MiB: Limine's "High memory
 /// allocation failed").
-fn base_memory_mib(iso: &Path) -> u64 {
-    let image_mib = fs::metadata(iso).map_or(0, |m| m.len() >> 20);
+fn base_memory_mib(image_mib: u64) -> u64 {
     if image_mib > 64 { 512 + 2 * image_mib } else { 512 }
+}
+
+fn image_mib(iso: &Path) -> u64 {
+    fs::metadata(iso).map_or(0, |m| m.len() >> 20)
+}
+
+/// The memory of the machine for scenario `name` (or its image's file
+/// name), whose image is `image_mib` large, in MiB.
+fn memory_mib(name: &str, image_mib: u64) -> u64 {
+    let mut memory = base_memory_mib(image_mib);
+    // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
+    // the files it writes on C: (in memory) need more than that; with
+    // ~1.5 GiB it ran out of frames (Elastic asks for several GiB).
+    // SQL Server LocalDB asks for about 1 GB, and its 280 MB of files are
+    // in memory too. PostgreSQL: its default shared memory (128 MB of
+    // buffers), a process per backend and helper, and its cluster on C:
+    // ran the 750 MB machine out of frames.
+    if ["elasticsearch", "sqllocaldb", "postgres", "chromium"].iter().any(|s| name.contains(s)) {
+        memory = memory.max(ELASTICSEARCH_MEMORY_MIB);
+    }
+    // memload_test: a machine smaller than the default, so that what it
+    // downloads is more than the machine's memory within the slow
+    // scenarios' time (TCG's loopback HTTP moved about 1.4 MB/s).
+    if name.contains("memload") {
+        memory = MEMLOAD_MEMORY_MIB;
+    }
+    // The page file's scenarios: more private memory than the machine
+    // has, written and read back, within the scenario's time.
+    if name.contains("pagefile") {
+        memory = PAGEFILE_MEMORY_MIB;
+    }
+    if name.contains("memstatus") {
+        memory = MEMSTATUS_MEMORY_MIB;
+    }
+    if name.contains("memory_floor") {
+        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
+            .ok()
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(MEMORY_FLOOR_MIB);
+    }
+    if name.contains("linux_menu") {
+        memory = memory.max(LINUX_MENU_MEMORY_MIB);
+    }
+    memory
 }
 
 fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
@@ -9440,44 +10013,8 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if boot == Boot::UefiAarch64 {
         return qemu_aarch64(iso, store);
     }
-    let mut memory = base_memory_mib(iso);
-    // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
-    // the files it writes on C: (in memory) need more than that; with
-    // ~1.5 GiB it ran out of frames (Elastic asks for several GiB).
-    // SQL Server LocalDB asks for about 1 GB, and its 280 MB of files are
-    // in memory too. PostgreSQL: its default shared memory (128 MB of
-    // buffers), a process per backend and helper, and its cluster on C:
-    // ran the 750 MB machine out of frames.
-    if iso.file_name().is_some_and(|n| {
-        ["elasticsearch", "sqllocaldb", "postgres", "chromium"]
-            .iter()
-            .any(|s| n.to_string_lossy().contains(s))
-    }) {
-        memory = memory.max(ELASTICSEARCH_MEMORY_MIB);
-    }
-    // memload_test: a machine smaller than the default, so that what it
-    // downloads is more than the machine's memory within the slow
-    // scenarios' time (TCG's loopback HTTP moved about 1.4 MB/s).
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memload")) {
-        memory = MEMLOAD_MEMORY_MIB;
-    }
-    // The page file's scenarios: more private memory than the machine
-    // has, written and read back, within the scenario's time.
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("pagefile")) {
-        memory = PAGEFILE_MEMORY_MIB;
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memstatus")) {
-        memory = MEMSTATUS_MEMORY_MIB;
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memory_floor")) {
-        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
-            .ok()
-            .and_then(|m| m.parse().ok())
-            .unwrap_or(MEMORY_FLOOR_MIB);
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("linux_menu")) {
-        memory = memory.max(LINUX_MENU_MEMORY_MIB);
-    }
+    let name = iso.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let memory = memory_mib(&name, image_mib(iso));
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary());
     // Two processors (one for `onecpu_*` scenarios: telemetry::vm_cpus).
@@ -9516,6 +10053,11 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     }
     if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
+    }
+    // A framebuffer of its own shape: the display device in place of
+    // q35's `-vga std` (FB_SHAPES).
+    if let Some(shape) = fb_shape(iso_scenario(iso)) {
+        cmd.args(shape.qemu);
     }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
@@ -10819,6 +11361,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["bench: null_syscall ns_per_op", "bench: done", "exited with status 0x00000000"],
     },
     Scenario {
+        // The same of files and the network, `serve-page` its peer
+        // (HOST_PAGE_SCENARIOS): what it moves arrives whole.
+        name: "iobench",
+        cmdline: "qemu_exit run=iobench.exe args=10.0.2.100:80",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "bench: tcp_receive_64k ns_per_op",
+            "bench: tcp_send_64k_of_8 ns_per_op",
+            "bench: directory_list_1000 ns_per_op",
+            "iobench: done",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         name: "kernel32_test",
         cmdline: "qemu_exit run=kernel32_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -11328,7 +11884,6 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "is on WinSta0\\Default (its logon session's)",
             "is on WinSta0\\Default (STARTUPINFO.lpDesktop)",
-            "is on WinSta0\\Default (its parent's, pid",
             "asked for window station \"dummy name\": 0xc0000034",
             "winsta_test: ok",
             "exited with status 0x00000000",
@@ -11994,6 +12549,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["browser_api_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // GPU G0: what Chromium shows its pictures with without a GPU
+        // (software Direct3D 11, a DXGI swap chain, DirectComposition, a
+        // child window another process takes over), in answers and, below,
+        // on the screen (user/dcomp_test, mingw).
+        name: "dcomp_test",
+        cmdline: "qemu_exit run=dcomp_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dcomp_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same picture looked at (DCOMP_SCREEN).
+        name: "dcomp_screen_test",
+        cmdline: "qemu_exit run=dcomp_screen_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dcomp_screen_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // GPU G0: the Direct3D stubs fail cleanly (no adapter).
         name: "gpu_stub_test",
         cmdline: "qemu_exit run=gpu_stub_test.exe",
@@ -12187,7 +12759,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory3 {9A1B41C3-D3BB-466A-87FC-FE67556A3B65}): refused",
             "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
             "dwrite_test: ok",
             "exited with status 0x00000000",
@@ -12265,7 +12837,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "Hello from user mode!",
-            "boot: the boot thread's work is done; it ends",
+            "boot: the boot thread's work is done; it waits for the updater's handover requests",
             "desktop: session 1 is live",
             "xtask: screen ok",
         ],
@@ -12763,6 +13335,24 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "found-by=ProductCode",
             "installed id=JRSoftware.InnoSetup.7 version=7.1.1",
             "arp-entry-gone key=HKCU",
+            "pk_install_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // `gala install` of Chromium as the Start menu's tile installs it
+        // (winget-pkgs' manifest Hibbiki.Chromium; its installer from the
+        // snapshot's mirror): mini_installer.exe unpacks setup.exe and the
+        // browser's archive, setup.exe installs per user under
+        // %LOCALAPPDATA% and registers it; then the installed browser
+        // prints a page.
+        name: "pk_install_chromium",
+        cmdline: "qemu_exit logtee=C:/Users/gala/AppData/Local/gala/logs run=pk_install_test.exe args=chromium \
+                  dump=C:/Users/gala/AppData/Local/Temp/chromium_installer.log",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "mini_installer.exe\" /silent /install",
+            "installed id=Hibbiki.Chromium version=159.0.8154.113",
             "pk_install_test: ok",
             "exited with status 0x00000000",
         ],
@@ -14001,6 +14591,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wintrust_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // cabinet.dll's FDI functions (user/cabinet_test) with Windows'
+        // answers: what the program is told and when, MSZIP and LZX,
+        // files skipped, every way it can go wrong.
+        name: "cabinet_test",
+        cmdline: "qemu_exit run=cabinet_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["cabinet_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same through WOW64 (user/cabinet_test built for x86).
+        name: "wow64_cabinet_test",
+        cmdline: "qemu_exit run=wow64_cabinet_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_cabinet_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // SetupIterateCabinetW (user/setupcab_test): Wine's setupcab.c
         // cases (bad paths, an empty file, no callback; its MSZIP cabinet
         // iterated and extracted, a file skipped), and the stored
@@ -14164,6 +14770,130 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=display_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["display_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The screen as a program sees it and as the screen check finds
+        // it (user/screen_test), at the size and in the format the
+        // firmware's framebuffer has (ROADMAP HW step 4), then the
+        // display configuration at that size (user/display_test): OVMF's
+        // GOP as every UEFI scenario has it, 1280x800 XRGB8888. The
+        // fb_* scenarios are the other shapes (FB_SHAPES).
+        name: "screen_test",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1280x800 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 5120",
+            "framebuffer: 30 modes offered: 1280x800, 640x480, ",
+            "framebuffer: no EDID from the firmware",
+            "screen_test: screen 1280x800, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 5:6:5 pixels, a VBE mode Limine sets on a BIOS machine.
+        name: "fb_rgb565_bios",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1024x768 RGB565 (16 bpp: red 5 at 11, green 6 at 5, blue 5 at 0), pitch 2048",
+            "screen_test: screen 1024x768, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 24-bit pixels, a VBE mode.
+        name: "fb_rgb888_bios",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1024x768 RGB888 (24 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 3072",
+            "screen_test: screen 1024x768, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 24-bit pixels from a GOP (OVMF's Cirrus driver).
+        name: "fb_rgb888_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1024x768 RGB888 (24 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 3072",
+            "screen_test: screen 1024x768, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // A screen whose EDID says 2560x1600: Limine sets that mode by BIOS, and the kernel says it is the native one.
+        name: "fb_native_bios",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 2560x1600 in use: the screen's preferred (native) mode",
+            "screen_test: screen 2560x1600, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // A 1920x1080 panel the firmware starts in.
+        name: "fb_1080_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1920x1080 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 7680",
+            "screen_test: screen 1920x1080, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 1600x900 on bochs-display (no VGA ports).
+        name: "fb_900_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1600x900 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 6400",
+            "screen_test: screen 1600x900, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 3840x2160, asked of Limine by limine.conf.
+        name: "fb_4k_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 3840x2160 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 15360",
+            "screen_test: screen 3840x2160, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 800x600, asked of Limine by limine.conf.
+        name: "fb_small_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 800x600 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 3200",
+            "screen_test: screen 800x600, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
     },
     Scenario {
         // The display driver's adapter enumeration, which the Vulkan
@@ -15532,6 +16262,247 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["mlang_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // BR: what Chromium's installer calls that gala lacked, with
+        // Windows' answers: listing a module's resources, propsys'
+        // PROPVARIANT helpers and store in memory, a process under another
+        // token, waiting for a pipe's instance and the pipes' own facts
+        // (user/browser_setup_test/main.c, mingw).
+        name: "browser_setup_test",
+        cmdline: "qemu_exit run=browser_setup_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["browser_setup_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Mandatory integrity labels: setting an object's, the one a new
+        // object gets, what a Low token may do (user/label_test, mingw).
+        name: "label_test",
+        cmdline: "qemu_exit run=label_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["label_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_label_test",
+        cmdline: "qemu_exit run=wow64_label_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_label_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Another process's threads: suspended, their registers read and
+        // set, an APC and a token given to them (user/otherthread_test,
+        // mingw).
+        name: "otherthread_test",
+        cmdline: "qemu_exit run=otherthread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["otherthread_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        name: "wow64_otherthread_test",
+        cmdline: "qemu_exit run=wow64_otherthread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["times, 0 stale", "wow64_otherthread_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The x64 program and an x86 child, through Wow64GetThreadContext.
+        name: "otherthread_wow64",
+        cmdline: "qemu_exit run=otherthread_test.exe args=wow64_otherthread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["times, 0 stale", "otherthread_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // BR: window stations and desktops a program makes, as Chromium's
+        // sandbox does for its children: names, access, descriptors,
+        // lifetime, who sees which window, where children start
+        // (user/altdesk_test, mingw).
+        name: "altdesk_test",
+        cmdline: "qemu_exit run=altdesk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["altdesk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_altdesk_test",
+        cmdline: "qemu_exit run=wow64_altdesk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_altdesk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Job objects as a sandbox's broker uses them: limits, the
+        // completion port's messages, jobs within jobs, breaking away,
+        // interface limits (user/job_test, mingw).
+        name: "job_test",
+        cmdline: "qemu_exit run=job_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["job_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_job_test",
+        cmdline: "qemu_exit run=wow64_job_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_job_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // What user32's functions answer for a window that is none
+        // (user/badwindow_test, mingw).
+        name: "badwindow_test",
+        cmdline: "qemu_exit run=badwindow_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["badwindow_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_badwindow_test",
+        cmdline: "qemu_exit run=wow64_badwindow_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_badwindow_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The processor time of threads, processes and the machine, the
+        // kernel's and the programs' (user/cputime_test, mingw).
+        name: "cputime_test",
+        cmdline: "qemu_exit run=cputime_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["cputime_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_cputime_test",
+        cmdline: "qemu_exit run=wow64_cputime_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_cputime_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // ntdll's stubs, as a program that puts itself before them needs
+        // them (user/thunk_test, mingw).
+        name: "thunk_test",
+        cmdline: "qemu_exit run=thunk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["thunk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // What programs look up in ntdll by name: its C string functions,
+        // ANSI strings, signal and wait (user/ntdll_test, mingw).
+        name: "ntdll_test",
+        cmdline: "qemu_exit run=ntdll_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["ntdll_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_ntdll_test",
+        cmdline: "qemu_exit run=wow64_ntdll_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_ntdll_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // App containers: their names, tokens and access rules, and what a
+        // program started in one finds (user/appcontainer_test, mingw).
+        name: "appcontainer_test",
+        cmdline: "qemu_exit run=appcontainer_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["appcontainer_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_appcontainer_test",
+        cmdline: "qemu_exit run=wow64_appcontainer_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_appcontainer_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // What a program gives up for good, by itself or by how it was
+        // started, and what that blocks (user/mitigation_test, mingw).
+        name: "mitigation_test",
+        cmdline: "qemu_exit run=mitigation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["mitigation_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_mitigation_test",
+        cmdline: "qemu_exit run=wow64_mitigation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_mitigation_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Start-up attributes: their sizes and errors, and which handles
+        // a child gets (user/startattr_test, mingw).
+        name: "startattr_test",
+        cmdline: "qemu_exit run=startattr_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["startattr_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_startattr_test",
+        cmdline: "qemu_exit run=wow64_startattr_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_startattr_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The standard handles a child gets, and whether it holds a pipe it
+        // was not given (user/stdhandles_test, mingw).
+        name: "stdhandles_test",
+        cmdline: "qemu_exit run=stdhandles_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["stdhandles_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_stdhandles_test",
+        cmdline: "qemu_exit run=wow64_stdhandles_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_stdhandles_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Memory priorities, absolute priorities and power throttling of
+        // processes and threads (user/procinfo_test, mingw).
+        name: "procinfo_test",
+        cmdline: "qemu_exit run=procinfo_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["procinfo_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_procinfo_test",
+        cmdline: "qemu_exit run=wow64_procinfo_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_procinfo_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Where the loader looks for a library (SetDllDirectory's, the
+        // current and PATH's directories), and that it knows a module by
+        // its file, whatever the path (user/dllpath_test, mingw).
+        name: "dllpath_test",
+        cmdline: "qemu_exit run=dllpath_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dllpath_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_dllpath_test",
+        cmdline: "qemu_exit run=wow64_dllpath_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_dllpath_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // BR: a program whose libraries are found through its manifest, in
+        // a private side-by-side assembly, as Chromium's chrome.exe finds
+        // chrome_elf.dll (user/sxs_test, mingw).
+        name: "sxs_test",
+        cmdline: "qemu_exit run=sxs_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sxs_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_sxs_test",
+        cmdline: "qemu_exit run=wow64_sxs_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_sxs_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // OF: the Network List Manager (netprofm.dll) as Windows serves
         // it -- the class object and factory, the interfaces its object
         // answers, the three questions about this machine's network and
@@ -16034,7 +17005,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "handover_k32_test: ready",
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0)",
             "handover: resumed process handover_k32_test.exe",
             "handover_k32_test: slept",
@@ -16051,7 +17022,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit handover=2 run=handover_k32_test.exe args=twice",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0)",
             "handover_k32_test: writer wrote lines:",
             "handover: carrying 1 process(es), 1 thread(s)",
@@ -16060,6 +17031,188 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // R9 "Next" 2, RS B5: a desktop session across a kernel handover
+        // (user/handover_desk_test, as SYSTEM; the console session's
+        // desktop a Test frame). A window with a timer, a message posted
+        // to it and one sent to it by another program while it reads
+        // nothing, a key held down: after the handover the frame shows the
+        // same desktop, the posted message arrives once, the send gets its
+        // reply, the held key comes up (WM_KEYUP) once and the timer ticks
+        // on; keys and a click after it reach the window.
+        name: "handover_desk",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: window shown",
+            "handover_desk_test: message posted and sent",
+            "handover: carrying 3 process(es)",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: generation 1 (from generation 0)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: handed over, generation 1",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // handover_desk to the `handover_next` build (kernel-next), whose
+        // DESKTOPS is version 2 (a new field a reader must understand):
+        // it reads gala's version 1 with the field's default, and the
+        // desktop, its messages and input come across the same.
+        name: "handover_desk_upgrade",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  handover_image=kernel-next run=handover_desk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover: gala hands over to gala-next",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: this kernel is gala-next",
+            "handover: section DESKTOPS version 1 read as version 2 (new fields take their \
+             defaults)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover: session 1's desktop has come through 1 handover(s) (counted from here: \
+             an older DESKTOPS version)",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // Back from gala-next to gala (kernel-gala) with the desktop up:
+        // gala-next's record needs readers gala is not (PROCESSES 4, and
+        // DESKTOPS 2 behind it), so it refuses before stopping anything
+        // and the desktop goes on in gala-next untouched: the held key's
+        // release comes from the keyboard, input reaches the window.
+        name: "handover_desk_downgrade_refused",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  handover_image=kernel-gala run=handover_desk_test.exe args=refused",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover: refused: the next kernel (gala) reads",
+            "handover_desk_test: not handed over (refused)",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // R9 "Next" 2: a desktop with a Command Prompt open (the start
+        // menu's: cmd.exe in conhost's console window) handed over. A
+        // command typed before it (`cd \users`) and one half typed
+        // (`cd \win`, in the console's line, cmd blocked in its read)
+        // finished after it (`dows`, Enter), then `exit`: the prompts
+        // after each are in the log (a console window's output is), and
+        // the window and its messages go on as in handover_desk.
+        name: "handover_desk_console",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=console",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: Command Prompt open",
+            "C:\\users>",
+            "handover_desk_test: typed before the handover",
+            "handover: carrying console ",
+            "handover: generation 1 (from generation 0)",
+            "handover: console ",
+            "C:\\windows>",
+            "handover_desk_test: typed after the handover and seen in the window",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // handover_desk on the machine's screen (UEFI's framebuffer, the
+        // Console presenter): the next kernel attaches its console without
+        // drawing, so the screen keeps the desktop's last frame through
+        // the pause (no splash), then the desktop is drawn again in place.
+        // SCREEN_SCENARIOS reads the red window before and at the next
+        // kernel's first word about the screen. No input is injected (the
+        // Console presenter's desktop takes none from a program).
+        name: "handover_desk_screen",
+        cmdline: "qemu_exit as=system wallpaper=night handover=1 run=handover_desk_test.exe \
+                  args=screen",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "console: the screen keeps the desktop's last frame",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: messages, timer and held key came across",
+            "xtask: screen ok",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // A handover while a program holds a desktop of its own
+        // (CreateDesktop, as Chromium's sandbox makes one): its
+        // descriptor and its windows' desktop are the program's, not
+        // carried yet, so the handover refuses and says why; once the
+        // desktop is closed (and gone) the next request hands the
+        // session's desktop over.
+        name: "handover_desk_altdesk",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=altdesk",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "handover_desk_test: a desktop of its own made",
+            "has a window station or desktop a program made (not carried yet)",
+            "handover_desk_test: not handed over (a desktop of its own)",
+            "handover_desk_test: its desktop closed",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // A handover while remote assistance is under way (ROADMAP RS
+        // B5): the helper's frame and the banner are not carried, so the
+        // handover refuses and says why (as the updater's wait reason
+        // does: `desktop::handover_refusal`), the programs go on in the
+        // same kernel; once the assistance ends, the next request hands
+        // over the desktop. handover_desk_test begins the assistance as
+        // the RDP server does (GalaSession's SESSION_ASSIST) on the
+        // console's desktop (the machine's screen, the Console presenter).
+        name: "handover_desk_assist",
+        cmdline: "qemu_exit as=system wallpaper=night handover=1 run=handover_desk_test.exe \
+                  args=assist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: message posted and sent",
+            "desktop: session 1: remote assistance: galatest sees and controls this desktop",
+            "handover_desk_test: remote assistance begun",
+            "handover: refused: a remote assistance session is active (not carried yet)",
+            "handover_desk_test: not handed over (remote assistance)",
+            "desktop: session 1: remote assistance of galatest ended: its RDP connection closed",
+            "handover_desk_test: remote assistance ended",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -16082,8 +17235,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 40 section kinds; with programs)",
-            "handover: carrying 1 process(es), 10 thread(s)",
+             extended state 0xe7, 45 section kinds; with programs)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
              (no WRITER section)",
@@ -16133,14 +17286,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds; with programs)",
+             extended state 0xe7, 44 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds)",
+             extended state 0xe7, 44 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -16256,7 +17409,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 3 verified",
-            ": refused: boot/kernel: SHA-256 ",
+            ": refused: x86_64/boot/kernel: SHA-256 ",
             "update_test: tampered: refused, nothing staged or changed",
             "update_test: ok",
         ],
@@ -16332,29 +17485,323 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A machine as the downloadable images boot, installed (its disk,
+        // release 3, booted by UEFI from the disk's EFI system partition;
+        // no `qemu_exit`, no `handover=`, its desktop on the screen),
+        // takes a whole release by itself: `gala system update apply` (a
+        // `start=` program, elevated) writes release 4 beside release 3;
+        // the boot thread, its work done, waits for the updater's request
+        // and hands over with the desktop live (carried, or, empty, drawn
+        // again); the new kernel checks release 4's directory, switches
+        // the loader to it and raises the floor (gala.exe's commit). The
+        // screen check reads the taskbar after the commit; xtask stops
+        // the machine then.
+        name: "update_desktop",
+        cmdline: "persist as=admin start=gala.exe \
+                  start_args=system%20update%20apply%20--feed%20http://10.0.2.100/full/",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "manifest: release 3 verified",
+            "handover: requests are taken from the updater only",
+            "boot: the boot thread's work is done; it waits for the updater's handover requests",
+            "update: release 4 staged by pid ",
+            "asked for the handover to release 4",
+            "handover: generation 1 (from generation 0)",
+            "manifest: release 4 verified (handed over to by an update",
+            "handover: resumed process gala.exe",
+            "update: the loader is switched to release 4",
+            "release 4 is installed",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // The updater takes the sound feed's release 4: fetched, checked,
         // staged by the kernel (its manifest checked with the release
-        // key); with no `handover=` it stays staged.
+        // key); on a boot that takes no handover requests (`handover=0`)
+        // it stays staged.
         name: "update_staged",
-        cmdline: "qemu_exit as=admin run=update_test.exe args=staged",
+        cmdline: "qemu_exit handover=0 as=admin run=update_test.exe args=staged",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 3 verified",
             "boot/kernel: ",
             "update: release 4 staged by pid ",
-            "update: release 4 stays staged: this boot takes no handover requests",
+            "handover: this boot takes no handover requests (handover=0)",
+            "update: release 4 stays staged (its kernel): it waits for a live handover: this boot \
+             takes no handover requests",
             "update_test: staged: release 4 is staged and waits for a handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: the image as a feed's release, made as the
+        // downloadable image is (`iso --release-tree`; RELEASE_IMAGE_FEED):
+        // this machine's release tree of a local feed's release 2
+        // (`release-tree --feed`, `make_release_image_feeds`: every
+        // release carries both machines' trees), whose kernel and system
+        // files the image carries byte for byte, whose release number its
+        // manifest says, and whose root and feed URL it ships. `gala
+        // system update check` with nothing given finds it current,
+        // taking this machine's files alone; release 3 without this
+        // machine's tree is refused; from the feed one release later it
+        // fetches release 3 and the kernel stages it (`handover=0`: it
+        // stays staged). Its aarch64 twin, arm_update_release_image, does
+        // the same with aarch64's tree (ARM64_TWINS).
+        name: "update_release_image",
+        cmdline: "qemu_exit handover=0 as=admin run=update_test.exe args=image",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 2 verified",
+            "update_test: image: release 2 runs and is current (the root and feed it ships)",
+            "has no files for ",
+            "update_test: image: a release lacking this machine is refused, nothing staged",
+            "update: release 3 staged by pid ",
+            "update: release 3 stays staged (its kernel): it waits for a live handover: this boot \
+             takes no handover requests",
+            "update_test: image: the next release, 3, is found and staged",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // update_release_image's image where the boot takes handover
+        // requests: `gala system update apply` from the feed one release
+        // later stages release 3 (this machine's whole release tree, as
+        // release.yml publishes), the handover runs its kernel with
+        // gala.exe carried across, and the updater checks and commits it
+        // over the image's release 2 (the disk's floor stays 2: the boot
+        // files' release). Its aarch64 twin hands over to aarch64's.
+        name: "update_release_image_handover",
+        cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
+                  args=system%20update%20apply%20--feed%20http://10.0.2.100/next/,image_after",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 2 verified",
+            "update: release 3 staged by pid ",
+            "asked for the handover to release 3",
+            "handover: generation 1 (from generation 0)",
+            "manifest: release 3 verified (handed over to by an update",
+            "handover: resumed process gala.exe",
+            "update: release 3 checked by pid ",
+            "highest release seen 3 (was ",
+            "update_test: image_after: release 3 runs and is committed over the image's release 2",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: an update on an installed disk (DiskScenario
+        // update_installed: its first boot applies release 4 and commits
+        // it). This boot is cold: the loader boots release 4, whose own
+        // command line runs update_test's `release4`; release 3's
+        // directory goes now that no boot reads it.
+        name: "update_installed",
+        cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
+                  args=system%20update%20apply%20--feed%20http://10.0.2.100/full/,installed",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "releases: removed 1 older release directories and 0 old loader directories; \
+             release 4 is installed",
+            "boot table: ",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8 and R9: on an installed disk a boot that cannot take
+        // a live handover (here `handover=0`) stages the whole release on
+        // the disk and leaves it waiting; nothing is switched.
+        name: "update_waits",
+        cmdline: "qemu_exit persist handover=0 as=admin run=update_test.exe args=waits",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "update: release 4 is staged on the boot volume (/gala/4, its ",
+            "files written and checked) and waits for a live handover: this boot takes no \
+             handover requests (`handover=0`); nothing is switched: a cold boot runs \
+             release 3, the installed one",
+            "update_test: waits: release 4 is on the disk and waits for a live handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8 and R9 "Next" 2: on an installed disk whose boot takes
+        // handover requests, a desktop made live (windc_test's windows) is
+        // carried; what keeps the release waiting is what the desktop
+        // holds that a handover cannot carry yet: here the clipboard's
+        // contents (update_test puts text there first). The whole release
+        // is staged on the disk; nothing switched.
+        name: "update_waits_desktop",
+        cmdline: "qemu_exit persist handover=1 as=admin run=windc_test.exe,update_test.exe \
+                  args=,waits_desktop",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "windc_test: ok",
+            "update: release 4 staged by pid ",
+            "update: release 4 is staged on the boot volume (/gala/4, its ",
+            "files written and checked) and waits for a live handover: the desktop holds what a \
+             handover cannot carry yet: the clipboard's contents (not carried yet) (ROADMAP R9 \
+             \"Next\" 2); nothing is switched: a cold boot runs release 3, the installed one",
+            "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: a release one of whose DLLs is not its manifest's
+        // (changed after signing; the feed signed the changed file): the
+        // kernel refuses it as it is written, drops the release and
+        // removes its directory; nothing is switched.
+        name: "update_badfile",
+        cmdline: "qemu_exit persist as=admin run=update_test.exe args=badfile",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "update: release 4's /boot/kernel32.dll is refused: not the size and SHA-256 its \
+             list gives; the release is dropped (no longer staged), its directory on the boot \
+             volume removed; nothing is switched: the loader boots release 3",
+            "update_test: badfile: refused, nothing switched",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 1 (DiskScenario update_cut_1); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_1",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:1 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 2 (DiskScenario update_cut_2); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_2",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:2 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 3 (DiskScenario update_cut_3); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_3",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:3 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 4 (DiskScenario update_cut_4); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_4",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:4 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 5 (DiskScenario update_cut_5); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_5",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:5 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 6 (DiskScenario update_cut_6); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_6",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:6 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "/boot/limine switched to release 4 (a switch a power cut left half done)",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 7 (DiskScenario update_cut_7); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_7",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:7 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 8 (DiskScenario update_cut_8); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_8",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:8 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "update_test: release4: release 4 runs whole from /gala/4",
             "update_test: ok",
         ],
     },
     Scenario {
         // handover_net_test on its own (as on Windows, run-all.ps1): its
         // `self` thread plays the client over loopback, with no handover
-        // allowed (the answer to `handover` says so).
+        // allowed (the answer to `handover` says so): outside `handover=`
+        // boots only the updater asks for one, and the kernel says whom it
+        // refused.
         name: "handover_net_self",
         cmdline: "qemu_exit run=handover_net_test.exe args=self",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            "handover: requests are taken from the updater only",
+            "handover: handover_net_test.exe (pid ",
+            ") asked for a handover: refused: only the updater asks for one",
             "handover_net_test: connection 3: 3 line(s), 20 in all",
             "handover_net_test: self client ok",
             "handover_net_test: ok",
@@ -16383,7 +17830,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "firmware: UEFI x86_64",
-            "handover: carrying 1 process(es), 10 thread(s)",
+            "handover: carrying 1 process(es), 11 thread(s)",
             "handover: resumed process handover_k32_test.exe",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
@@ -16435,6 +17882,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "firmware: UEFI x86_64",
             "handover: generation 2 (from generation 1), record version 1",
             "framebuffer: 1280x800",
+            "framebuffer: modes and EDID not carried over a kernel handover",
             "handover: generation 2: 2 of 2 CPUs online again",
             "survived 2 handover(s)",
             "gala: boot ok",
@@ -16580,7 +18028,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "sshd_login",
         cmdline: "qemu_exit as=system wait=all cwd=C:/Program%20Files/OpenSSH run=ssh-keygen.exe,sshd.exe args=-A,-ddd%20-e%20-p%207",
         exit_status: XTASK_STOPS,
-        expect: &["xtask: net client: ssh ok"],
+        // The unprivileged process runs as a virtual account, on its own
+        // logon's window station.
+        expect: &["window station Service-0x0-", "xtask: net client: ssh ok"],
     },
     Scenario {
         // PostgreSQL 17.2 (EnterpriseDB's Windows binaries, PREBUILT):
@@ -16781,6 +18231,130 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "desktop: shown window 'This PC' by explorer.exe",
             "first frame sent",
             "xtask: net client: rdp ok",
+        ],
+    },
+    Scenario {
+        // A remote session from a browser (ROADMAP RS, ARCHITECTURE
+        // "Remote sessions from a browser"): remote assistance of the
+        // owner's own screen. rdp_test's window is on the console's
+        // desktop (start_as=system,user), a bystander that does not take
+        // the foreground (its arguments: the owner's Y must reach the
+        // console window, started at about the same time); `gala remote
+        // allow` in a
+        // console window asks the router (xtask's, answering PCP at
+        // 10.0.2.2:53510) for UDP port 3390, draws the link's QR code
+        // and waits. The host reads the code off the screen, gives its
+        // link to the connect page (web/, built as the website builds it)
+        // in headless Chromium through QEMU's forward of the port: ICE,
+        // DTLS, SCTP, the data channel; a wrong pairing code is refused,
+        // the right one asks the owner, who presses Y; galaremote writes
+        // the one-use ticket and the page's RDP client logs on as
+        // galatest to rdpsrv (SYSTEM, session 0) over the channel and is
+        // shown session 1, the console's, with the banner on the screen:
+        // the page's desktop is the screen pixel for pixel, a click from
+        // the page reaches rdp_test's window (beside the console window,
+        // at (860, 100)), and the owner's click on
+        // the banner's End (the PS/2 mouse) ends it; gala removes the
+        // mapping and closes the port.
+        name: "remote_session",
+        cmdline: "qemu_exit wallpaper=night events=net,logon,window logtee=C:/Users/Public/rdp_test start_as=system,user start=rdpsrv.exe,rdp_test.exe start_args=,860%20100 as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53510 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "logtee: rdp_test.log: rdp_test: started in session 1",
+            "logtee: rdp_test.log: rdp_test: window shown, its client area at (860, 100), 400x300, teal",
+            "remote: allowing a remote session to ",
+            "remote: mapping: made with PCP: 203.0.113.7:3390 -> 10.0.2.15:3390 for 120 s",
+            "remote: certificate made: ",
+            "remote: link: https://gala-os.com/connect/#",
+            "xtask: remote: the QR code on the screen reads the link gala logged",
+            "remote: ice: a browser's check from 10.0.2.2:",
+            "remote: dtls: connected with 10.0.2.2:",
+            "remote: channel: 'gala' opened",
+            "remote: pairing: a wrong code (2 attempts left)",
+            "remote: pairing: the code was right; asking the owner",
+            "remote: owner: allowed them to see and control this screen; connecting them to the RDP server",
+            "remote: assistance: a one-use ticket for session 1 (this console's) written for the RDP server",
+            "remote: session: started",
+            "rdp: connection 1: remote assistance of session 1 (galaremote's ticket, written when the owner allowed it; used up)",
+            "rdp: connection 1: galatest will see and control session 1, the console's (1280x800), as its owner allowed",
+            "desktop: session 1: remote assistance: galatest sees and controls this desktop (1280x800, its first frame drawn in ",
+            "xtask: remote: the page's desktop is the console's screen, pixel for pixel (1280x800)",
+            "logtee: rdp_test.log: rdp_test: WM_LBUTTONDOWN at (",
+            "xtask: remote: the page's click at (",
+            "desktop: session 1: remote assistance of galatest ended: the owner ended it (End on the banner)",
+            "rdp: connection 1: the remote assistance of session 1 ended on this machine",
+            "xtask: remote: connect-check: state ended:",
+            "remote: offer over: ",
+            "remote: mapping: removed",
+            "xtask: router: PCP MAP UDP port 3390 from 10.0.2.15: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // The link with another certificate's fingerprint (a forged or
+        // stale link): the browser refuses gala's certificate in DTLS
+        // and the page says the computer is not the link's; gala logs
+        // the refusal, and the owner withdraws the offer (Esc).
+        name: "remote_bad_fingerprint",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53511 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: made with PCP: ",
+            "remote: dtls: ClientHello from 10.0.2.2:",
+            "xtask: remote: connect-check: state failed: The computer at ",
+            "remote: offer over: the owner withdrew the offer",
+            "remote: mapping: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // An offer nobody takes (`--expires 10`): it ends by itself, the
+        // mapping removed and the port closed; the page, opened after,
+        // hears nothing.
+        name: "remote_expired",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53512%20--expires%2010 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: allowing a remote session to ",
+            "remote: mapping: made with PCP: ",
+            "remote: offer over: the offer expired before anyone was let in",
+            "remote: mapping: removed",
+            "xtask: router: PCP MAP UDP port 3390 from 10.0.2.15: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: remote: connect-check: state failed: gala did not answer",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // A router behind carrier-grade NAT: PCP unanswered but for
+        // NAT-PMP's "unsupported version", NAT-PMP maps the port on an
+        // address in 100.64.0.0/10. gala says the network takes no
+        // incoming connections and why, and removes the mapping.
+        name: "remote_cgnat",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53513 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: asking the router 10.0.2.2:53513 for UDP port 3390 (PCP)",
+            "; asking with NAT-PMP",
+            "remote: your network does not accept incoming connections: ",
+            "carrier-grade NAT",
+            "xtask: router: NAT-PMP map UDP port 3390: removed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // No router answers (port mapping off): gala says the network
+        // takes no incoming connections, and why, and stops.
+        name: "remote_no_mapping",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53514 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: asking the router 10.0.2.2:53514 for UDP port 3390 (PCP)",
+            "remote: your network does not accept incoming connections: ",
+            "no answer to PCP, and no answer to NAT-PMP",
+            "xtask: net client: remote ok",
         ],
     },
     Scenario {
@@ -16997,7 +18571,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // about:blank and prints its DOM: the browser process, its
         // children (renderer, network service) over Mojo, V8.
         name: "chromium_version",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<html><head></head><body></body></html>",
@@ -17008,7 +18582,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // BR stage 1: a local page whose script changes it (so V8 ran),
         // its DOM printed after the script.
         name: "chromium_dump",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "<p id=\"static\">static text</p>",
+            "<p id=\"dynamic\">V8 ran: 42</p>",
+            "chrome.exe finished with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // BR stage 3: chromium_dump with Chromium's sandbox: the browser
+        // (the broker) starts its renderers with restricted tokens, in
+        // jobs, on a desktop of their own, patched before they run.
+        name: "chromium_sandbox",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<p id=\"static\">static text</p>",
@@ -17024,8 +18611,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // through crypt32's chain engine.
         name: "chromium_https",
         cmdline: "qemu_exit start=nginx.exe start_args=-p%20C:/nginx/%20-c%20conf/nginx.conf \
-                  run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20https://127.0.0.1:8443/ \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+                  run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20https://127.0.0.1:8443/ \
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["<h1>Welcome to nginx!</h1>", "chrome.exe finished with status 0x00000000"],
     },
@@ -17036,8 +18623,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // `serve-page` on the host: HOST_PAGE_SCENARIOS); the network
         // service's sockets leave the guest through virtio-net.
         name: "chromium_host",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20http://gala-host.test/ \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20http://gala-host.test/ \
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<h1>hello from the host</h1>",
@@ -17046,16 +18633,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // BR: a site on the internet (XTASK_SITE, else SITE), checked
+        // against the public roots, in Chromium's window. MANUAL and on
+        // galavm only: it needs the host's internet, and nothing ends it
+        // (XTASK_TIMEOUT does, with a state dump), so it judges nothing:
+        // it is to look at, and for its ledger rows.
+        name: "chromium_site",
+        cmdline: "qemu_exit run=chrome.exe args=--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--window-position=0%2C0%20--window-size=1280%2C750%20https://example.com/",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["chrome.exe finished with status 0x00000000"],
+    },
+    Scenario {
         // BR stage 2: Chromium with a window (software rendering) on the
         // desktop: a page with a green background and a magenta box,
         // checked on the screen (SCREEN_SCENARIOS), then closed with
-        // Alt+F4. --disable-direct-composition: a stopgap until GPU
-        // G2/G4; --ipc-connection-timeout=120: a stopgap until guest time
+        // Alt+F4. Sandboxed, drawing as it does without a GPU
+        // (DirectComposition). --ipc-connection-timeout=120: a stopgap until guest time
         // follows the emulated CPU's work (ROADMAP "Known issues and
         // stopgaps").
         name: "chromium_window",
-        cmdline: "qemu_exit run=chrome.exe args=--no-sandbox%20--disable-gpu%20--disable-direct-composition%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--ipc-connection-timeout=120%20--window-position=0%2C0%20--window-size=800%2C600%20file:///C:/gala/window.html \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--ipc-connection-timeout=120%20--window-position=0%2C0%20--window-size=800%2C600%20file:///C:/gala/window.html \
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "gala window painted",
@@ -17074,7 +18672,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // UIAutomationCore) by ControlType and Name, invokes it
         // (window2.html's title) and closes Chromium with WM_CLOSE.
         name: "chromium_uia",
-        cmdline: "qemu_exit run=uia_chromium_test.exe dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=uia_chromium_test.exe dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "uia_chromium_test: link found",
@@ -17092,8 +18690,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // the run ends and `dump=` copies ChromeDriver's log and
         // Chromium's (ChromeDriver does not pass Chromium its stderr).
         name: "chromium_driver",
-        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--verbose%20--log-path=C:\\chromium\\chromedriver.log \
-                  dump=C:/chromium/chromedriver.log,C:/chromium/chrome_driven.log",
+        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--verbose%20--log-path=C:\\gala\\chromedriver.log \
+                  dump=C:/gala/chromedriver.log,C:/gala/chrome_driven.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["xtask: net client: webdriver ok"],
     },
@@ -17106,10 +18704,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // Each session's Chrome logs to its own file (a FATAL in one
         // stays when the next session starts), the first eight dumped.
         name: "chromium_wpt",
-        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--log-path=C:\\chromium\\chromedriver.log \
-                  dump=C:/chromium/chromedriver.log,C:/chromium/chrome_wpt-0.log,C:/chromium/chrome_wpt-1.log,\
-                  C:/chromium/chrome_wpt-2.log,C:/chromium/chrome_wpt-3.log,C:/chromium/chrome_wpt-4.log,\
-                  C:/chromium/chrome_wpt-5.log,C:/chromium/chrome_wpt-6.log,C:/chromium/chrome_wpt-7.log",
+        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--log-path=C:\\gala\\chromedriver.log \
+                  dump=C:/gala/chromedriver.log,C:/gala/chrome_wpt-0.log,C:/gala/chrome_wpt-1.log,\
+                  C:/gala/chrome_wpt-2.log,C:/gala/chrome_wpt-3.log,C:/gala/chrome_wpt-4.log,\
+                  C:/gala/chrome_wpt-5.log,C:/gala/chrome_wpt-6.log,C:/gala/chrome_wpt-7.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["xtask: wpt: summary", "xtask: net client: wpt ok"],
     },
@@ -21850,11 +23448,25 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("fb_rgb565_bios", "screen_test"),
+    ("fb_rgb888_bios", "screen_test"),
+    ("fb_rgb888_uefi", "screen_test"),
+    ("fb_native_bios", "screen_test"),
+    ("fb_1080_uefi", "screen_test"),
+    ("fb_900_uefi", "screen_test"),
+    ("fb_4k_uefi", "screen_test"),
+    ("fb_small_uefi", "screen_test"),
     ("usb_hub_input", "usb_input"),
     ("rdp_server", "rdp"),
     ("rdp_server", "rdp_server"),
     ("rdp_desktop", "rdp"),
     ("rdp_desktop", "explorer"),
+    ("remote_session", "rdp"),
+    ("remote_session", "remote"),
+    ("remote_bad_fingerprint", "remote"),
+    ("remote_expired", "remote"),
+    ("remote_cgnat", "remote"),
+    ("remote_no_mapping", "remote"),
     ("update_refused_expired", "update"),
     ("update_refused_keys", "update"),
     ("update_refused_tampered", "update"),
@@ -21863,6 +23475,21 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_refused_floor", "update"),
     ("update_staged", "update"),
     ("update_handover", "update"),
+    ("update_release_image", "update_release_image"),
+    ("update_release_image_handover", "update_release_image"),
+    ("update_installed", "update"),
+    ("update_waits", "update"),
+    ("update_waits_desktop", "update"),
+    ("update_badfile", "update"),
+    ("update_cut_1", "update"),
+    ("update_cut_2", "update"),
+    ("update_cut_3", "update"),
+    ("update_cut_4", "update"),
+    ("update_cut_5", "update"),
+    ("update_cut_6", "update"),
+    ("update_cut_7", "update"),
+    ("update_cut_8", "update"),
+    ("update_desktop", "update"),
     ("procsec_lx", "procsec_test"),
     ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
@@ -21917,6 +23544,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("pk_install_machine", "pk_install_test"),
     ("pk_install_inno", "pk_install_test"),
     ("pk_install_inno", "pk_install_inno"),
+    ("pk_install_chromium", "pk_install_test"),
+    ("pk_install_chromium", "pk_install_chromium"),
     ("pk_install_inno32", "pk_install_test"),
     ("pk_install_inno32", "wow64_inno"),
     ("pk_install_inno32", "pk_install_inno32"),
@@ -21999,6 +23628,12 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_upgrade", "handover_k32_test"),
     ("handover_upgrade_uefi", "handover_k32_test"),
     ("handover_downgrade_refused", "handover_k32_test"),
+    ("handover_desk_upgrade", "handover_desk"),
+    ("handover_desk_downgrade_refused", "handover_desk"),
+    ("handover_desk_screen", "handover_desk"),
+    ("handover_desk_assist", "handover_desk"),
+    ("handover_desk_altdesk", "handover_desk"),
+    ("handover_desk_console", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),
@@ -22059,9 +23694,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("python_mp", "python_mp"),
     ("chromium_version", "chromium"),
     ("chromium_dump", "chromium"),
+    ("chromium_sandbox", "chromium"),
     ("chromium_https", "chromium"),
     ("chromium_host", "chromium"),
     ("chromium_window", "chromium"),
+    ("chromium_site", "chromium"),
     ("chromium_uia", "chromium"),
     ("chromium_uia", "chromium_uia"),
     ("chromium_driver", "chromium"),
@@ -22188,6 +23825,7 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "install_second_disk",
     "install_free_space",
     "install_free_space_esp",
+    "pk_install_chromium",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -22196,10 +23834,77 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "office_powerpoint",
 ];
 
+/// A framebuffer of a shape a real machine's firmware gives (ROADMAP HW
+/// step 4, ARCHITECTURE "The firmware's framebuffer"): the display QEMU
+/// is given and the mode limine.conf asks Limine for. A BIOS scenario
+/// here keeps its screen (no `noscreen`): Limine sets a VBE mode, which
+/// is how 24 and 16 bits a pixel are had in QEMU (OVMF's GOP is always
+/// 32).
+struct FbShape {
+    name: &'static str,
+    /// QEMU's display device, in place of q35's default `-vga std`.
+    qemu: &'static [&'static str],
+    /// limine.conf's `resolution:` (`<w>x<h>x<bpp>`), "" for Limine's own
+    /// choice.
+    resolution: &'static str,
+}
+
+/// What a screen_test scenario runs: the bars on the night wallpaper
+/// (whose colours the check knows not to confuse with them), then the
+/// display configuration at the screen's size.
+const SCREEN_TEST_CMDLINE: &str = "qemu_exit wallpaper=night run=screen_test.exe,display_test.exe";
+
+const FB_SHAPES: &[FbShape] = &[
+    // VBE modes Limine sets on a BIOS machine: 5:6:5 and 24-bit pixels.
+    // SeaBIOS's VGA BIOS lists 15-bit modes too, but Limine sets none
+    // (`resolution: 1024x768x15` gives 1024x768x24): 1:5:5:5 is the host
+    // tests' (`display::pixel`).
+    FbShape { name: "fb_rgb565_bios", qemu: &[], resolution: "1024x768x16" },
+    FbShape { name: "fb_rgb888_bios", qemu: &[], resolution: "1024x768x24" },
+    // A GOP of 24 bits a pixel: OVMF's Cirrus driver offers 1024x768 so.
+    FbShape { name: "fb_rgb888_uefi", qemu: &["-vga", "cirrus"], resolution: "1024x768x24" },
+    // A BIOS machine whose screen says it is 2560x1600 (QEMU's EDID, which
+    // VBE's DDC call reads): Limine sets the EDID's preferred mode.
+    FbShape {
+        name: "fb_native_bios",
+        qemu: &["-vga", "none", "-device", "VGA,vgamem_mb=32,xres=2560,yres=1600"],
+        resolution: "",
+    },
+    // A laptop's panel the firmware starts in (OVMF puts the device's
+    // preferred mode first and boots in it; Limine keeps it).
+    FbShape {
+        name: "fb_1080_uefi",
+        qemu: &["-vga", "none", "-device", "VGA,xres=1920,yres=1080"],
+        resolution: "",
+    },
+    // 1600x900 on bochs-display (a PCI display with no VGA ports, as
+    // most GOPs are now). Not 1366x768: there the device's stride is not
+    // the 5464 bytes OVMF's GOP reports, and the firmware's own logo is
+    // drawn sheared (WORKFLOW "Pitfalls").
+    FbShape {
+        name: "fb_900_uefi",
+        qemu: &["-vga", "none", "-device", "bochs-display,xres=1600,yres=900"],
+        resolution: "",
+    },
+    // A 4K panel: OVMF starts at 1280x800, Limine is asked for 3840x2160.
+    FbShape {
+        name: "fb_4k_uefi",
+        qemu: &["-vga", "none", "-device", "VGA,vgamem_mb=64,xres=3840,yres=2160"],
+        resolution: "3840x2160",
+    },
+    // A small screen: 800x600.
+    FbShape { name: "fb_small_uefi", qemu: &[], resolution: "800x600" },
+];
+
+fn fb_shape(name: &str) -> Option<&'static FbShape> {
+    FB_SHAPES.iter().find(|s| s.name == name)
+}
+
 /// A scenario's kernel command line as its image has it.
 fn scenario_cmdline(s: &Scenario) -> String {
     let screen = match scenario_boot(s.name) {
         Boot::Uefi => "",
+        Boot::Bios if fb_shape(s.name).is_some() => "",
         // The firmware gives no framebuffer on `virt`: the kernel drives
         // the virtio-gpu (`aarch64_display`).
         Boot::UefiAarch64 if aarch64_display(s.name) => " display=virtio",
@@ -22679,7 +24384,7 @@ fn boot_tests(release: bool, filter: Option<&String>) -> Result {
     if selected.is_empty() {
         return Err("no boot test scenario matches the filter".into());
     }
-    if selected.iter().any(|s| is_aarch64_scenario(s.name)) {
+    if selected.iter().any(|s| needs_aarch64_kernel(s.name)) {
         build_kernel_aarch64(release)?;
     }
     if snapshot::request().is_some() && selected.len() != 1 {
@@ -23212,6 +24917,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_threadpool_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_wintrust_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_setupcab_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_cabinet_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_combase_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_svc_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_msxml_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -23219,6 +24925,15 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_winhttp_cb_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_schannel_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_wininet_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_sxs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_dllpath_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_altdesk_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_job_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_cputime_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_badwindow_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_label_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_otherthread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("otherthread_wow64", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_shlwapi_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install_gui", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -23240,6 +24955,14 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("win32_misc_test", "a child process (its 32-bit wow64_test.exe, IsWow64Process2)"),
     ("conpty_test", "child processes: the console host and the child"),
     ("process_test", "child processes (one NT process per Linux process)"),
+    ("dcomp_test", "child processes (one NT process per Linux process)"),
+    ("dcomp_screen_test", "child processes (one NT process per Linux process)"),
+    ("altdesk_test", "child processes (one NT process per Linux process)"),
+    ("dllpath_test", "child processes (one NT process per Linux process)"),
+    ("otherthread_test", "child processes (one NT process per Linux process)"),
+    ("sxs_test", "child processes (one NT process per Linux process)"),
+    ("job_test", "child processes (one NT process per Linux process)"),
+    ("cputime_test", "child processes (one NT process per Linux process)"),
     ("office_k32_test", "WinExec starts a child process (one NT process per Linux process)"),
     ("pkgview_test", "a child process in the package (one NT process per Linux process)"),
     ("quota_test", "child processes (one NT process per Linux process)"),
@@ -23344,6 +25067,18 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_appcontainer_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("mitigation_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_mitigation_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("startattr_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_startattr_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("stdhandles_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_stdhandles_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("procinfo_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_procinfo_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("thunk_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_ntdll_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("no_i8042", "a machine with no PS/2 controller: gala-um has no I/O ports and no input thread"),
 ];
 
@@ -25032,6 +26767,10 @@ fn run_vm_once(
         None
     };
     let (marker, kind) = net.unwrap_or(("", NetClient::Echo));
+    // A remote_* scenario's router (PCP, NAT-PMP or silence), answering
+    // the guest at 10.0.2.2 for the length of the boot.
+    let _ = fs::remove_file(webrtc::notes_of(&log));
+    let _router = webrtc::router(iso_scenario(iso), &log)?;
     if let Some(port) = port {
         if host_page_scenario(iso_scenario(iso)) {
             // Both: the forwarded port and the host's pages (chromium_wpt).
@@ -25253,32 +26992,7 @@ fn run_vm_once(
             let monitor = socket.clone();
             let serial = log.clone();
             client = Some(thread::spawn(move || {
-                missing_client_program(&kind)?;
-                match kind {
-                    NetClient::Echo => net_client(port),
-                    NetClient::Http(page) => http_client(port, page),
-                    NetClient::Nginx => nginx_client(port),
-                    NetClient::Tls => tls_client(port),
-                    NetClient::Contains(parts) => contains_client(port, parts),
-                    NetClient::Outbound => Ok(()),
-                    NetClient::Ssh => ssh_client(port, false),
-                    NetClient::SshPassword => ssh_client(port, true),
-                    NetClient::SshServer => ssh_server_client(port),
-                    NetClient::SshShell => ssh_shell_client(port),
-                    NetClient::Sftp => sftp_client(port),
-                    NetClient::Scp => scp_client(port),
-                    NetClient::SshForward => ssh_forward_client(port),
-                    NetClient::SshInner => ssh_inner_client(port),
-                    NetClient::Psql => psql_client(port),
-                    NetClient::Ftp => ftp_client(port),
-                    NetClient::WebDriver => webdriver_client(port),
-                    NetClient::Wpt => wpt::client(port, &serve_log, &monitor),
-                    NetClient::HandoverNet => handover_net_client(port),
-                    NetClient::Udp => udp_client(port),
-                    NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
-                    NetClient::Rdp => rdp_client_check(port, "check"),
-                    NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
-                }
+                run_net_client(kind, port, &serve_log, &serial, &monitor)
             }));
         }
         // A scenario that ends in the bootloader (R8: Limine refusing a
@@ -25460,34 +27174,21 @@ fn run_vm_once(
             guest_port(iso_scenario(iso))
         );
     }
+    // A remote_* scenario's router and browser, as they went (the
+    // browser's last lines can come after QEMU ended: before the client
+    // is joined, they are read after it).
+    let remote_notes = |serial: &mut String| {
+        if let Ok(notes) = fs::read_to_string(webrtc::notes_of(&log)) {
+            *serial += &notes;
+        }
+    };
+    if client.is_none() {
+        remote_notes(&mut serial);
+    }
     if let Some(client) = client {
-        let verdict = client.join().unwrap_or_else(|_| Err("client panicked".into()));
-        serial += &match verdict {
-            Ok(()) => format!(
-                "xtask: net client: {} ok\n",
-                match kind {
-                    NetClient::Echo => "echo",
-                    NetClient::Tls => "tls",
-                    NetClient::Ssh | NetClient::SshPassword => "ssh",
-                    NetClient::SshServer => "ssh server",
-                    NetClient::SshShell => "ssh shell",
-                    NetClient::Sftp => "sftp",
-                    NetClient::Scp => "scp",
-                    NetClient::SshForward => "ssh forward",
-                    NetClient::SshInner => "ssh client",
-                    NetClient::Psql => "psql",
-                    NetClient::Ftp => "ftp",
-                    NetClient::HandoverNet => "handover",
-                    NetClient::Udp => "udp",
-                    NetClient::WebDriver => "webdriver",
-                    NetClient::Wpt => "wpt",
-                    NetClient::Kiosk(_) => "kiosk",
-                    NetClient::Rdp | NetClient::RdpDesktop => "rdp",
-                    _ => "http",
-                }
-            ),
-            Err(e) => format!("xtask: net client: {e}\n"),
-        };
+        let verdict = client.join();
+        remote_notes(&mut serial);
+        serial += &net_client_verdict(&kind, verdict);
     }
     // The log on disk is where a run's story is read from afterwards
     // (`cargo xtask triage`, CI's artifacts, the next session): write
@@ -26473,12 +28174,78 @@ enum PixelCheck {
     /// The rectangle (x, y, w, h) holds at least this many distinct
     /// colours (a program's drawing, whatever its frame shows).
     Varied(u32, u32, u32, u32, usize),
+    /// The picture is this many pixels wide and high: the mode the
+    /// screen is in (a framebuffer shape's scenario, FB_SHAPES).
+    Size(u32, u32),
     /// At least this percentage of the rectangle (x, y, w, h) is exactly
     /// this colour: a window's flat fill (a document's page, a
     /// worksheet's cells) wherever the program puts its window, which is
     /// the program's to choose and not the desktop's.
     Most(u32, u32, u32, u32, u32, u32),
 }
+
+/// dcomp_screen_test's window at (200, 150), 400 x 300 and blue, with
+/// another process's child at (20, 30) in it whose DirectComposition
+/// picture is 200 x 100: red, its right half see-through. Each key takes
+/// it one state on.
+const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dcomp_screen_test: shown: a picture",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(210, 160, 0x0000ff), // painted, beside it
+                PixelCheck::At(221, 181, 0xff0000),
+                PixelCheck::At(319, 279, 0xff0000),
+                PixelCheck::At(321, 200, 0x80007f), // over the blue
+                PixelCheck::At(419, 279, 0x80007f),
+                PixelCheck::At(421, 200, 0x0000ff),
+                PixelCheck::At(300, 281, 0x0000ff),
+            ],
+        },
+        // A dirty rectangle, over the picture before.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[
+                PixelCheck::At(231, 191, 0x00ff00),
+                PixelCheck::At(269, 229, 0x00ff00),
+                PixelCheck::At(225, 185, 0xff0000),
+                PixelCheck::At(321, 200, 0x80007f),
+            ],
+        },
+        // The window 100 to the right, and painted again under it.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[
+                PixelCheck::At(331, 191, 0x00ff00),
+                PixelCheck::At(325, 185, 0xff0000),
+                PixelCheck::At(421, 200, 0x80007f),
+                PixelCheck::At(310, 160, 0x0000ff),
+            ],
+        },
+        // The child hidden: what is painted there.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x0000ff), PixelCheck::At(421, 200, 0x0000ff)],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x00ff00), PixelCheck::At(421, 200, 0x80007f)],
+        },
+        // The process that showed it has ended.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x0000ff), PixelCheck::At(421, 200, 0x0000ff)],
+        },
+        ScreenStep { after: "", input: &["sendkey a"], pixels: &[] },
+    ],
+};
 
 /// user/lx/wl_input_test's windows on a headless desktop (1280 x 800,
 /// the pointer starting in its middle): the first, 200 x 150 with
@@ -28644,6 +30411,49 @@ const PAINT_THREAD_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// user/screen_test's screen at `w` x `h`: the screendump that size, the
+/// window's eight bars across the top half (its client area, inside
+/// gala's frame and caption) (red, green, blue, white,
+/// yellow, cyan, magenta, grey), its bottom-right corner (drawn last),
+/// and the taskbar along the bottom edge from end to end with the start
+/// button in its middle. Colours are matched as "near" (within 0x40 a
+/// channel), so a 5:6:5 or 1:5:5:5 framebuffer's pixels match too.
+const fn screen_test_pixels(w: u32, h: u32) -> [PixelCheck; 13] {
+    // A bar's left quarter.
+    const fn bar(w: u32, i: u32) -> u32 {
+        w * i / 8 + w / 32
+    }
+    [
+        PixelCheck::Size(w, h),
+        PixelCheck::AnyIn(bar(w, 0), h / 8, 4, 4, 0xff0000),
+        PixelCheck::AnyIn(bar(w, 1), h / 8, 4, 4, 0x00ff00),
+        PixelCheck::AnyIn(bar(w, 2), h / 8, 4, 4, 0x0000ff),
+        PixelCheck::AnyIn(bar(w, 3), h / 8, 4, 4, 0xffffff),
+        PixelCheck::AnyIn(bar(w, 4), h / 4, 4, 4, 0xffff00),
+        PixelCheck::AnyIn(bar(w, 5), h / 4, 4, 4, 0x00ffff),
+        PixelCheck::AnyIn(bar(w, 6), h / 4, 4, 4, 0xff00ff),
+        PixelCheck::AnyIn(bar(w, 7), h / 4, 4, 4, 0x808080),
+        PixelCheck::AnyIn(w - 6, h / 2 - 6, 4, 4, 0x808080),
+        PixelCheck::AnyIn(2, h - 12, 24, 8, 0xe0e7f3),
+        PixelCheck::AnyIn(w - 90, h - 12, 80, 8, 0xe0e7f3),
+        PixelCheck::AnyIn(w / 2 - 100, h - 40, 100, 32, 0x167fd6),
+    ]
+}
+
+/// The screen check of a screen_test scenario at `w` x `h`: the pixels,
+/// then Esc, which ends the program.
+macro_rules! screen_test_check {
+    ($w:expr, $h:expr) => {
+        ScreenCheck {
+            marker: "screen_test: painted",
+            steps: &[
+                ScreenStep { after: "", input: &[], pixels: &screen_test_pixels($w, $h) },
+                ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+            ],
+        }
+    };
+}
+
 const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
     marker: "gui_test: painted",
     steps: &[
@@ -28960,6 +30770,7 @@ const RADV_WSI_SCREEN: ScreenCheck = radv_wsi_screen!(0x000000);
 const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
 
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
+    ("dcomp_screen_test", DCOMP_SCREEN),
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
         // below Chromium's own tab strip and toolbar: the green body, the
@@ -28977,6 +30788,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     pixels: &[
                         PixelCheck::AnyIn(20, 400, 60, 60, 0x2e8b57), // the body
                         PixelCheck::AnyIn(120, 200, 160, 160, 0xff00ff), // the box
+                        // The heading's text: the sandboxed page has a font.
+                        PixelCheck::AnyIn(5, 150, 90, 30, 0xffffff),
                     ],
                 },
                 ScreenStep {
@@ -29003,10 +30816,10 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                 ScreenStep {
                     after: "",
                     // A click in the text field (page (100, 250) -
-                    // (300, 290): 200..400 x 493..533 on the screen after
+                    // (300, 290): 200..400 x 437..482 on the screen after
                     // the drag; the pointer is at (600, 120)): it takes
                     // the focus.
-                    input: &["mouse_move -300 393", "mouse_button 1", "mouse_button 0"],
+                    input: &["mouse_move -300 340", "mouse_button 1", "mouse_button 0"],
                     pixels: &[],
                 },
                 ScreenStep {
@@ -29019,9 +30832,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                 ScreenStep {
                     after: "gala typed gala",
                     // A click on the link block's middle (the pointer is at
-                    // (300, 513); the block spans 500..700 x 343..443 now,
-                    // below the toolbar and the --no-sandbox infobar):
-                    // Chromium follows it.
+                    // (300, 460); the block spans 500..700 x 287..387 now,
+                    // below the toolbar): Chromium follows it.
                     input: &["mouse_move 300 -123", "mouse_button 1", "mouse_button 0"],
                     pixels: &[],
                 },
@@ -29042,6 +30854,38 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         },
     ),
     ("gui_test", GUI_TEST_SCREEN),
+    (
+        // The desktop on the screen after the handover the updater asked
+        // for and its commit (update_desktop): the taskbar drawn again.
+        "update_desktop",
+        ScreenCheck {
+            marker: "update: the loader is switched to release 4",
+            steps: &[ScreenStep {
+                after: "",
+                input: &[],
+                pixels: &[PixelCheck::AnyIn(880, 780, 40, 12, 0xe0e7f3)],
+            }],
+        },
+    ),
+    (
+        // handover_desk_test's red window, its client area from (101,
+        // 133) (user/handover_desk_test): shown before the handover, still
+        // there once the next kernel has its console (the screen kept, no
+        // splash). The click after it is the window's to see (the program
+        // ends right after, and QEMU with it).
+        "handover_desk_screen",
+        ScreenCheck {
+            marker: "handover_desk_test: window shown",
+            steps: &[
+                ScreenStep { after: "", input: &[], pixels: &[PixelCheck::At(121, 153, 0xff0000)] },
+                ScreenStep {
+                    after: "console: the screen keeps the desktop's last frame",
+                    input: &[],
+                    pixels: &[PixelCheck::At(121, 153, 0xff0000)],
+                },
+            ],
+        },
+    ),
     ("paint_thread_test", PAINT_THREAD_SCREEN),
     // The same program on an installed disk at the memory floor.
     ("memory_floor", PAINT_THREAD_SCREEN),
@@ -29274,6 +31118,15 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // the scanout, so the pixels got there by TRANSFER_TO_HOST_2D and
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
+    ("screen_test", screen_test_check!(1280, 800)),
+    ("fb_rgb565_bios", screen_test_check!(1024, 768)),
+    ("fb_rgb888_bios", screen_test_check!(1024, 768)),
+    ("fb_rgb888_uefi", screen_test_check!(1024, 768)),
+    ("fb_native_bios", screen_test_check!(2560, 1600)),
+    ("fb_1080_uefi", screen_test_check!(1920, 1080)),
+    ("fb_900_uefi", screen_test_check!(1600, 900)),
+    ("fb_4k_uefi", screen_test_check!(3840, 2160)),
+    ("fb_small_uefi", screen_test_check!(800, 600)),
     ("virtio_gpu_reset", GUI_TEST_SCREEN),
     ("amd_iommu_gpu", GUI_TEST_SCREEN),
     // The same on a headless desktop (`presenter=test`, a BIOS boot with
@@ -30586,9 +32439,8 @@ fn headless_screen(name: &str) -> bool {
 /// from the serial log's last `presenter: test frame for session 1:` line
 /// (the kernel logs it when it makes the frame; ARCHITECTURE
 /// "Presenters (B3a)").
-fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
+fn frame_place(text: &str) -> Result<(u64, usize, usize)> {
     const LINE: &str = "presenter: test frame for session 1: ";
-    let text = fs::read_to_string(log).map_err(|e| format!("reading {log:?}: {e}"))?;
     let rest = text
         .lines()
         .rev()
@@ -30607,7 +32459,9 @@ fn frame_place(log: &Path) -> Result<(u64, usize, usize)> {
 /// The guest's Test frame as a PPM at `ppm` (its place from the serial
 /// log, its pixels through the monitor).
 fn dump_frame(monitor: &mut std::os::unix::net::UnixStream, iso: &Path, ppm: &Path) -> Result {
-    let (address, w, h) = frame_place(&iso.with_extension("serial.log"))?;
+    let log = iso.with_extension("serial.log");
+    let text = fs::read_to_string(&log).map_err(|e| format!("reading {log:?}: {e}"))?;
+    let (address, w, h) = frame_place(&text)?;
     memsave_ppm(monitor, address, w, h, ppm)
 }
 
@@ -30647,6 +32501,11 @@ fn memsave_ppm(
             "memsave of the {size} bytes at {address:#x} gave no file; the monitor: {said:?}"
         ));
     }
+    write_ppm(&data, w, h, ppm)
+}
+
+/// `w` by `h` 0x00RRGGBB pixels as a PPM at `ppm`.
+fn write_ppm(data: &[u8], w: usize, h: usize, ppm: &Path) -> Result {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     for p in data.chunks_exact(4) {
         out.extend_from_slice(&[p[2], p[1], p[0]]);
@@ -30846,6 +32705,11 @@ fn check_pixels(w: usize, h: usize, rgb: &[u8], pixels: &[PixelCheck]) -> Result
                     return Err(format!(
                         "{n} of the {all} pixels in ({x}, {y}, {rw}, {rh}) are {want:06x}, not the {percent}% asked for"
                     ));
+                }
+            }
+            PixelCheck::Size(want_w, want_h) => {
+                if (w, h) != (want_w as usize, want_h as usize) {
+                    return Err(format!("the screen is {w}x{h}, not {want_w}x{want_h}"));
                 }
             }
             PixelCheck::Varied(x, y, rw, rh, want) => {
@@ -31061,7 +32925,7 @@ const QMP_INPUT_SCENARIOS: &[&str] = &["touch", "usb_tablet"];
 /// is found and set up, nothing connects (`add_card`); `LINK_STEPS` may
 /// take its link down.
 const CARD_SCENARIOS: &[&str] =
-    &["arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
+    &["chromium_site", "arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
 
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {
@@ -31433,6 +33297,7 @@ fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
 /// (`add_host_page_net`).
 const HOST_PAGE_SCENARIOS: &[&str] = &[
     "hostnet",
+    "iobench",
     "chromium_host",
     "chromium_wpt",
     "linux_menu",
@@ -31444,12 +33309,29 @@ const HOST_PAGE_SCENARIOS: &[&str] = &[
     "update_refused_floor",
     "update_staged",
     "update_handover",
+    "update_release_image",
+    "update_release_image_handover",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+    "update_desktop",
 ];
 
-/// The scenarios of gala's updater (user/update_test, ROADMAP R8): their
-/// image ships UPDATE_ROOT as the updater's trusted root, and serve-page
-/// serves their feeds (`feed::update_feeds`, made with the image) at
-/// `http://10.0.2.100/<feed>/`.
+/// The scenarios of gala's updater (user/update_test, ROADMAP R8):
+/// serve-page serves their feeds at `http://10.0.2.100/<feed>/`, made with
+/// the image: `feed::update_feeds` (the image ships UPDATE_ROOT as the
+/// updater's trusted root), or for the release image scenarios
+/// `make_release_image_feeds` (the image is the feed's release, its root
+/// and URL its own).
 const UPDATE_SCENARIOS: &[&str] = &[
     "update_refused_expired",
     "update_refused_keys",
@@ -31459,29 +33341,117 @@ const UPDATE_SCENARIOS: &[&str] = &[
     "update_refused_floor",
     "update_staged",
     "update_handover",
+    "update_release_image",
+    "update_release_image_handover",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+    "update_desktop",
 ];
 
 /// The root the update scenarios' images ship (their feeds' first root;
 /// every scenario's feeds have the same keys).
 const UPDATE_ROOT: &str = "target/update/update-root.json";
 
-/// Where scenario `name`'s update feeds are.
+/// Where scenario `name`'s update feeds are (those on an installed disk
+/// share theirs: a whole release is large).
 fn update_feed_dir(name: &str) -> PathBuf {
+    if INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+        return root().join("target/update/installed");
+    }
     root().join("target/update").join(name)
 }
 
-/// Makes scenario `name`'s update feeds (`feed::update_feeds`) around
-/// `kernel`, now (their timestamps last a day), and the root its image
-/// ships, written whole before it replaces the last one (another
-/// scenario's image may be reading it; its keys are the same).
-fn make_update_feeds(name: &str, kernel: &Path) -> Result {
-    let scenario = name.strip_prefix("test-").unwrap_or(name);
-    let out = update_feed_dir(scenario);
+/// Release 4's own file on C: (`C:\gala\release4.txt`), which release 3's
+/// image has not: update_test tells the releases' files apart by it.
+const RELEASE4_FILE: &str = "target/update/release4.txt";
+
+/// The whole release 4 the installed-disk feeds offer, made once a run:
+/// a release's tree (no test programs: a release's size, not an image's)
+/// with the update scenarios' DLLs and programs, signed release 4 (floor 4), its
+/// own command line (`run=update_test.exe args=release4`, what its cold
+/// boot runs) and file (RELEASE4_FILE).
+fn make_installed_feeds() -> Result {
+    static MADE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut made = MADE.lock().map_err(|_| "the installed feeds' lock")?;
+    if *made {
+        return Ok(());
+    }
+    let out = update_feed_dir("update_installed");
+    // A release directory of x86_64's tree alone (the scenarios are
+    // x86_64's): the feed lists its files under `x86_64/` (tuf::arch).
+    let release_dir = root().join("target/update/release4");
+    remove_extracted(&release_dir)?;
+    let tree = release_dir.join("x86_64");
+    fs::create_dir_all(&tree).map_err(|e| format!("creating {tree:?}: {e}"))?;
+    let marker = root().join(RELEASE4_FILE);
+    fs::write(&marker, "release 4\n").map_err(|e| format!("{marker:?}: {e}"))?;
+    let mut extra: Vec<(&str, &str)> =
+        extra_modules("update_installed").into_iter().filter(|(f, _)| *f != UPDATE_ROOT).collect();
+    extra.push((RELEASE4_FILE, "gala"));
+    // A release's tree carries no test programs: those the scenarios run.
+    extra.push(("user/bin/gala.exe", "gala"));
+    extra.push(("user/bin/update_test.exe", "gala"));
+    let signing = trust::Signing { release: 4, floor: 4, ..trust::DEFAULT };
+    let release = RELEASE.load(std::sync::atomic::Ordering::Relaxed);
+    make_iso_unchecked(
+        release,
+        "test-update_release4",
+        "qemu_exit persist as=admin run=update_test.exe args=release4",
+        &extra,
+        &signing,
+        Output::ReleaseTree(&tree),
+    )?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs() as i64;
-    feed::update_feeds(&out, kernel, now)?;
+    feed::installed_feeds(&out, &release_dir, now)?;
+    *made = true;
+    Ok(())
+}
+
+/// Makes scenario `name`'s update feeds (`feed::update_feeds`) around
+/// `kernel` (the image's, of aarch64 or x86-64 as `aarch64` says; the
+/// other machine's tree in each release is that machine's build, which
+/// the boot test builds for these scenarios), now (their timestamps last
+/// a day), and the root its image ships, written whole before it
+/// replaces the last one (another scenario's image may be reading it;
+/// its keys are the same).
+fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) -> Result {
+    let scenario = image_scenario(name);
+    let out = update_feed_dir(scenario);
+    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario) {
+        make_installed_feeds()?;
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs() as i64;
+        let profile = if release { "release" } else { "debug" };
+        let (own, other, other_target) = if aarch64 {
+            ("aarch64", "x86_64", KERNEL_TARGET)
+        } else {
+            ("x86_64", "aarch64", KERNEL_TARGET_AARCH64)
+        };
+        // Beside the feeds (`update_feeds` starts by clearing `out`).
+        let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
+        if let Some(dir) = other_kernel.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        }
+        copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
+            .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
+        feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
+    }
     let shipped = root().join(UPDATE_ROOT);
     let tmp = shipped.with_extension(format!("{}.{scenario}.tmp", std::process::id()));
     fs::copy(out.join("update-root.json"), &tmp).map_err(|e| format!("{tmp:?}: {e}"))?;
@@ -31515,20 +33485,30 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
     if exe.contains(',') || exe.contains(' ') {
         return Err(format!("xtask's path {exe:?} cannot go in a -netdev option"));
     }
-    // serve-page's standard error is the connection too: it logs each
-    // request to `log`, which the run adds to the serial log.
-    cmd.env("XTASK_SERVE_PAGE_LOG", log);
+    host_page_env(cmd, log)?;
     if log.to_string_lossy().contains("chromium_wpt") {
         return wpt::guestfwd();
     }
+    Ok(format!(",guestfwd=tcp:10.0.2.100:80-cmd:{exe} serve-page"))
+}
+
+/// What `serve-page` is told in its environment (`cmd`'s: its own, or that
+/// of who runs it), in the run whose requests go to `log`.
+fn host_page_env(cmd: &mut Command, log: &Path) -> Result {
+    // serve-page's standard error is the connection too: it logs each
+    // request to `log`, which the run adds to the serial log.
+    cmd.env("XTASK_SERVE_PAGE_LOG", log);
     // linux_menu: the suggested distributions' stand-ins, by file name,
     // held part-way until the screen check has seen the progress
     // (HELD_DOWNLOADS).
     // The update scenarios: their feeds, by path.
+    // An aarch64 twin's (`arm_<name>`) are its own, made by its image.
     let log_name = log.to_string_lossy();
     if let Some(name) =
         UPDATE_SCENARIOS.iter().filter(|n| log_name.contains(*n)).max_by_key(|n| n.len())
     {
+        let twin = format!("arm_{name}");
+        let name = if log_name.contains(&twin) { twin.as_str() } else { name };
         cmd.env("XTASK_SERVE_FEED", update_feed_dir(name).join("feeds"));
     }
     if log.to_string_lossy().contains("linux_menu") {
@@ -31537,7 +33517,7 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
         let _ = fs::remove_file(&release);
         cmd.env("XTASK_SERVE_HOLD", release);
     }
-    Ok(format!(",guestfwd=tcp:10.0.2.100:80-cmd:{exe} serve-page"))
+    Ok(())
 }
 
 /// `cargo xtask serve-page` (QEMU runs it for each connection to
@@ -31551,6 +33531,12 @@ fn serve_page() -> Result {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     let mut stdin = std::io::stdin().lock();
+    // No request begins with a small letter: user/iobench's commands do.
+    match stdin.read(&mut byte) {
+        Ok(1) if byte[0].is_ascii_lowercase() => return bench_peer(byte[0], &mut stdin),
+        Ok(n) => head.extend(&byte[..n]),
+        Err(_) => {}
+    }
     while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
         match stdin.read(&mut byte) {
             Ok(1) => head.push(byte[0]),
@@ -31631,6 +33617,37 @@ fn serve_page() -> Result {
         HOST_PAGE.len()
     );
     out.write_all(response.as_bytes()).and_then(|()| out.flush()).map_err(|e| e.to_string())
+}
+
+/// The peer of user/iobench on one connection (standard input and output),
+/// told `command` (its module's documentation).
+fn bench_peer(command: u8, from: &mut dyn std::io::Read) -> Result {
+    use std::io::{Read, Write};
+    let error = |e: std::io::Error| format!("iobench's peer: {e}");
+    let mut out = std::io::stdout().lock();
+    let mut buffer = vec![0x5a; 1 << 20];
+    match command {
+        b'e' => loop {
+            match from.read(&mut buffer).map_err(error)? {
+                0 => return Ok(()),
+                n => out.write_all(&buffer[..n]).and_then(|()| out.flush()).map_err(error)?,
+            }
+        },
+        b'd' => {
+            let mut mib = [0; 4];
+            from.read_exact(&mut mib).map_err(error)?;
+            for _ in 0..u32::from_le_bytes(mib) {
+                out.write_all(&buffer).map_err(error)?;
+            }
+            out.flush().map_err(error)
+        }
+        b'u' => {
+            let all =
+                std::io::copy(&mut from.take(u64::MAX), &mut std::io::sink()).map_err(error)?;
+            out.write_all(&all.to_le_bytes()).and_then(|()| out.flush()).map_err(error)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Scenarios with QEMU's PCI test devices (`add_pci_test_devices`; the
@@ -32163,6 +34180,215 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         check: |_| Ok(()),
         earlier_boots: &[],
         earlier_fail: false,
+    },
+    DiskScenario {
+        // The updater's handover and commit over a release image
+        // (user/update_test): C: holds the store, which takes all of
+        // release 3's files.
+        name: "update_release_image_handover",
+        size: 128 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An update on an installed disk (`boot_disk`, release 3): the first
+        // boot, from the disk, takes the whole release 4 beside release 3,
+        // hands over to its kernel, which checks its files, switches the
+        // loader to them and raises the floor; the last boot, cold, boots
+        // release 4 whole.
+        name: "update_installed",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "releases: at boot: the loader boots release 3 from /EFI/BOOT, release 3 from \
+             /boot/limine; release directories: /gala/3; release 3 booted",
+            "update: release 4 staged by pid ",
+            "update: release 4: /boot/limine/disk/gala.others written in /gala/4 (1 of ",
+            "asked for the handover to release 4",
+            "manifest: release 4 verified (handed over to by an update",
+            "update: release 4's directory /gala/4 read back: its ",
+            "update: the loader is switched to release 4 (2 loader directories, one write \
+             each): a cold boot runs release 4 whole (was 3)",
+            "the disk's floor is release 4 (was ",
+            "a cold boot runs release 4, the installed one",
+            "old loader directories; release 4 is installed (release 3's directory is kept \
+             while this boot reads its files: the next cold boot removes it)",
+            "update_test: installed: release 4 runs and the loader boots it",
+            "update_test: ok",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk without `handover=`: the release waits.
+        name: "update_waits",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk whose boot takes handovers, with a desktop
+        // live: the release waits.
+        name: "update_waits_desktop",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed machine with its desktop takes a release by itself.
+        name: "update_desktop",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk offered a release with a file not its own.
+        name: "update_badfile",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 1
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_1",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 1 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 2
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_2",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 2 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 3
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_3",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 3 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 4
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_4",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 4 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 5
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_5",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 5 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 6
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_6",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 6 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 7
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_7",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 7 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 8
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_8",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 8 (",
+        ]],
+        earlier_fail: true,
     },
     DiskScenario {
         // R8 step 6: the earlier boot is release 2 (trust::EARLIER_SIGNING).
@@ -33136,6 +35362,19 @@ const DISK_BOOT_SCENARIOS: &[&str] = &[
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
+    "update_installed",
+    "update_waits",
+    "update_desktop",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
 ];
 
 /// {21686148-6449-6E6F-744E-656564454649}, "Hah!IdontNeedEFI": a BIOS
@@ -33218,13 +35457,17 @@ fn release_image_name(aarch64: bool) -> &'static str {
     if aarch64 { "gala-aarch64-release" } else { "release" }
 }
 
+/// One writer of a release tar at a time (their paths are shared).
+static RELEASE_TAR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Makes the release tar of that architecture (`release_tar`) from the
 /// built kernel and DLLs (a boot test or `iso` has built them): the tree
-/// `make_iso_unchecked` stages for a release, packed by tar (ustar,
-/// sorted, owner 0).
+/// `make_iso_unchecked` stages for a release, release 1 with the
+/// building machine's key and no updater configuration, packed by
+/// `pack_release_tar`. A release's own image packs its tree instead
+/// (`ReleaseImage`).
 fn make_release_tar(release: bool, aarch64: bool) -> Result {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = RELEASE_TAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tar = release_tar(aarch64);
     let out = root().join(tar);
     let dir = out.with_file_name("tree");
@@ -33238,18 +35481,285 @@ fn make_release_tar(release: bool, aarch64: bool) -> Result {
         &trust::DEFAULT,
         Output::ReleaseTree(&dir),
     )?;
+    pack_tree_tar(&dir, &out)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The release tree `tree` as the installer's `release.tar` at `out`:
+/// every file of it, as it is (`--release-tree`: the tree the feed
+/// published).
+fn pack_release_tar(tree: &Path, out: &Path) -> Result {
+    let _guard = RELEASE_TAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    pack_tree_tar(tree, out)
+}
+
+/// Packs the directory `dir` into the tar `out` (ustar, sorted, owner 0:
+/// the same tree gives the same bytes).
+fn pack_tree_tar(dir: &Path, out: &Path) -> Result {
+    if let Some(d) = out.parent() {
+        fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
+    }
     run_quiet(
         Command::new("tar")
             .args(["--format=ustar", "--owner=0", "--group=0", "--numeric-owner", "--sort=name"])
             .arg("-C")
-            .arg(&dir)
+            .arg(dir)
             .arg("-cf")
-            .arg(&out)
+            .arg(out)
             .arg("."),
     )?;
+    let size = fs::metadata(out).map_or(0, |m| m.len());
+    eprintln!("xtask: {}: the release tree {}, {} MiB", out.display(), dir.display(), size >> 20);
+    Ok(())
+}
+
+/// The boot module entry `release=<tree>`: the image is the release in
+/// `<tree>` (a `release-tree` output, `ReleaseImage`). `cargo xtask iso
+/// --release-tree <tree>` makes the downloadable image so.
+const RELEASE_PREFIX: &str = "release=";
+/// The scenarios' form of it: the release of the scenario's own local
+/// feed (`make_release_image_feeds`).
+const RELEASE_IMAGE_FEED: &str = "release=feed";
+
+/// An image made as a release's (`release=<tree>`, ARCHITECTURE "The
+/// update feed": the downloadable image is the feed's latest release).
+/// What it takes from the tree: the kernel and every boot module of the
+/// release (the system DLLs, the root store, the fonts, the updater's
+/// root and feed URL), copied as they are, in place of the image's own
+/// builds of them; the release number and floor of the tree's manifest,
+/// which the image's own manifest says too (it lists the image's other
+/// files beside the release's: its programs, `release.tar`); and the
+/// tree itself as `release.tar`. `check_release_image` checks the image
+/// once sealed.
+struct ReleaseImage {
+    tree: PathBuf,
+    release: u64,
+    floor: u64,
+    /// The tree's sealed CD config (`boot/limine/limine.conf`).
+    config: String,
+}
+
+impl ReleaseImage {
+    /// The release in `tree`, for an image of that machine.
+    fn read(tree: &Path, aarch64: bool) -> Result<ReleaseImage> {
+        let tree = fs::canonicalize(tree).map_err(|e| format!("{}: {e}", tree.display()))?;
+        let efi = tree.join("EFI/BOOT").join(limine_efi(aarch64));
+        if !efi.is_file() {
+            return Err(format!(
+                "{}: not a release tree of this image's machine (no {})",
+                tree.display(),
+                efi.display()
+            ));
+        }
+        let conf = tree.join("boot/limine/limine.conf");
+        let config = fs::read_to_string(&conf).map_err(|e| format!("{}: {e}", conf.display()))?;
+        let path = tree.join("boot/gala.manifest");
+        let (release, floor) = match fs::read(&path) {
+            Ok(bytes) => {
+                let (key, source) = trust::release_key()?;
+                let m = manifest::verify(&bytes, &key.pk).map_err(|e| {
+                    format!(
+                        "{}: refused with the release key from {source}: {e} (the image's kernel would refuse its manifest too)",
+                        path.display()
+                    )
+                })?;
+                (m.release, m.floor)
+            }
+            // An unsigned build's tree has none, and its image none either.
+            Err(_) if trust::unsigned() => (1, 1),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        Ok(ReleaseImage { tree, release, floor, config })
+    }
+
+    /// `extra` with the release's boot modules (each by its path in the
+    /// tree) in place of the image's own entries for the same file in the
+    /// same directory, and without the `release=` entry.
+    fn modules_with(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let ours = sealed_modules(&self.config).1;
+        let ours: Vec<(String, String)> = ours
+            .into_iter()
+            .filter(|m| m.string != "manifest")
+            .map(|m| (self.tree.join("boot").join(&m.path).display().to_string(), m.string))
+            .collect();
+        let same = |file: &str, dir: &str| {
+            ours.iter().any(|(path, string)| {
+                string == dir && module_file_name(file) == module_file_name(path)
+            })
+        };
+        let mut out: Vec<(String, String)> = extra
+            .iter()
+            .filter(|(f, d)| !f.starts_with(RELEASE_PREFIX) && !same(f, d))
+            .map(|(f, d)| (f.to_string(), d.to_string()))
+            .collect();
+        out.extend(ours);
+        out
+    }
+}
+
+/// A boot module of a sealed limine.conf: its path under `/boot/`, its
+/// module string (empty: none) and its BLAKE2B.
+#[derive(Debug, PartialEq, Eq)]
+struct SealedModule {
+    path: String,
+    string: String,
+    hash: String,
+}
+
+/// A sealed limine.conf's kernel BLAKE2B and boot modules.
+fn sealed_modules(config: &str) -> (Option<String>, Vec<SealedModule>) {
+    let mut kernel = None;
+    let mut modules: Vec<SealedModule> = Vec::new();
+    for line in config.lines().map(str::trim) {
+        let hashed = |rest: &str| {
+            let (path, hash) = rest.split_once('#').unwrap_or((rest, ""));
+            (path.trim_start_matches('/').trim_start_matches("boot/").to_string(), hash.to_string())
+        };
+        if let Some(rest) = line.strip_prefix("path: boot():") {
+            kernel = Some(hashed(rest).1);
+        } else if let Some(rest) = line.strip_prefix("module_path: boot():") {
+            let (path, hash) = hashed(rest);
+            modules.push(SealedModule { path, string: String::new(), hash });
+        } else if let Some(s) = line.strip_prefix("module_string: ")
+            && let Some(m) = modules.last_mut()
+        {
+            m.string = s.to_string();
+        }
+    }
+    (kernel, modules)
+}
+
+/// Checks a release image's sealed config (`image`) against its
+/// release's (`release`): the same kernel, and every boot module of the
+/// release (but its manifest) there with the same module string and
+/// BLAKE2B, and no other file of that name in that directory. How many
+/// modules matched. What Limine then checks at every boot is what the
+/// feed published.
+fn check_release_image(release: &str, image: &str) -> Result<usize> {
+    let (kernel, theirs) = sealed_modules(release);
+    let (image_kernel, ours) = sealed_modules(image);
+    if kernel.is_none() || kernel != image_kernel {
+        return Err(format!(
+            "its kernel (BLAKE2B {}) is not the release's ({})",
+            image_kernel.as_deref().unwrap_or("none"),
+            kernel.as_deref().unwrap_or("none")
+        ));
+    }
+    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut n = 0;
+    for m in theirs.iter().filter(|m| m.string != "manifest") {
+        let found: Vec<&SealedModule> = ours
+            .iter()
+            .filter(|o| o.string == m.string && name(&o.path) == name(&m.path))
+            .collect();
+        if found.is_empty() {
+            return Err(format!("the release's {} (to {:?}) is not in it", m.path, m.string));
+        }
+        if let Some(o) = found.iter().find(|o| o.hash != m.hash) {
+            return Err(format!(
+                "its {} (to {:?}) is not the release's {} (BLAKE2B {} against {})",
+                o.path, m.string, m.path, o.hash, m.hash
+            ));
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// The feeds' URL as the update scenarios' guests reach them (`xtask
+/// serve-page`, XTASK_SERVE_FEED).
+const SCENARIO_FEEDS_URL: &str = "http://10.0.2.100/";
+
+/// Makes the local feeds of scenario `scenario` (`update_release_image`,
+/// `update_release_image_handover` and their aarch64 twins:
+/// user/update_test) under `update_feed_dir`, as release.yml makes the
+/// live one, every release carrying both machines' trees (`tuf::arch`),
+/// and returns the release tree of the image's machine (`aarch64`) its
+/// image is made from (`RELEASE_IMAGE_FEED`):
+/// - `feeds/live`: release 1 (the first publish, which writes root 1: a
+///   tree of each machine's kernel alone, as `feed::update_feeds`' are),
+///   then release 2, the trees `release-tree --feed` makes against it
+///   with the feed's URL as the guest reaches it (`trees/image/<arch>`:
+///   the image's release; `stage_release_tree`, from the boot test's
+///   build);
+/// - `feeds/next`: that feed one publish later, release 3 (`release-tree
+///   --feed` against it: the same build, so its kernels are release 2's,
+///   and the handover is to the same kernel, as `update_handover`'s);
+/// - `feeds/no-x86_64` and `feeds/no-aarch64`: that feed one publish
+///   later with release 3 lacking that machine's tree (the other's alone):
+///   the machine it lacks refuses it.
+///
+/// Every publish is `feed publish`'s, the manifests checked, with the
+/// test feed keys; every tree is signed with the release key
+/// (`trust::release_key`).
+fn make_release_image_feeds(scenario: &str, release: bool, aarch64: bool) -> Result<PathBuf> {
+    let dir = update_feed_dir(scenario);
     let _ = fs::remove_dir_all(&dir);
-    let size = fs::metadata(&out).map_or(0, |m| m.len());
-    eprintln!("xtask: {tar}: the release tree, {} MiB", size >> 20);
+    let feeds = dir.join("feeds");
+    let live = feeds.join("live");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    let profile = if release { "release" } else { "debug" };
+    let machines = [("x86_64", false, KERNEL_TARGET), ("aarch64", true, KERNEL_TARGET_AARCH64)];
+    let first = dir.join("trees/first");
+    for (arch, _, target) in machines {
+        let t = first.join(arch);
+        fs::create_dir_all(t.join("boot")).map_err(|e| format!("creating {t:?}: {e}"))?;
+        let kernel = target_dir().join(target).join(profile).join("kernel");
+        copy_release_kernel(&kernel, &t.join("boot/kernel"))?;
+        trust::release_manifest(&t, 1, 1, &trust::release_key()?.0)?;
+    }
+    feed::publish_test_release(&first, &live, now, true)?;
+    let image = dir.join("trees/image");
+    let url = format!("{SCENARIO_FEEDS_URL}live/");
+    for (arch, arm, _) in machines {
+        stage_release_tree(release, arm, &image.join(arch), Some((&live, &url)))?;
+    }
+    feed::publish_test_release(&image, &live, now, true)?;
+    // A feed one publish later: a copy of live, then release 3.
+    let later = |name: &str, only: Option<&str>| -> Result<PathBuf> {
+        let feed = feeds.join(name);
+        copy_tree(&live, &feed)?;
+        let trees = dir.join("trees").join(name);
+        let url = format!("{SCENARIO_FEEDS_URL}{name}/");
+        for (arch, arm, _) in machines.iter().filter(|m| only.is_none_or(|o| o == m.0)) {
+            stage_release_tree(release, *arm, &trees.join(arch), Some((&feed, &url)))?;
+        }
+        feed::publish_test_release(&trees, &feed, now, only.is_none())?;
+        Ok(feed)
+    };
+    later("next", None)?;
+    later("no-x86_64", Some("aarch64"))?;
+    later("no-aarch64", Some("x86_64"))?;
+    let own = if aarch64 { "aarch64" } else { "x86_64" };
+    eprintln!(
+        "xtask: {scenario}: feeds live (releases 1 and 2), next (release 3), no-x86_64 and \
+         no-aarch64 (release 3 lacking that machine) in {}, every release both machines' but \
+         those; the image is release 2's {own} tree",
+        dir.display()
+    );
+    Ok(image.join(own))
+}
+
+/// Copies the tree `from` to `to` (made; files and directories).
+fn copy_tree(from: &Path, to: &Path) -> Result {
+    let mut files = Vec::new();
+    tree_files(from, Path::new(""), &mut files)?;
+    fs::create_dir_all(to).map_err(|e| format!("creating {to:?}: {e}"))?;
+    for f in &files {
+        let (a, b) = (from.join(f), to.join(f));
+        if a.is_dir() {
+            fs::create_dir_all(&b).map_err(|e| format!("creating {b:?}: {e}"))?;
+        } else {
+            if let Some(d) = b.parent() {
+                fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
+            }
+            copy(&a, &b)?;
+        }
+    }
     Ok(())
 }
 
@@ -33257,10 +35767,47 @@ fn make_release_tar(release: bool, aarch64: bool) -> Result {
 /// start from an empty disk.
 const MADE_BOOT_DISKS: &[&str] =
     &["boot_from_disk", "boot_pages_tampered", "boot_from_disk_handover", "memory_floor"];
-/// An installed disk's size in those scenarios, and its EFI system
-/// partition's (FAT32: at least 32 MiB) from 1 MiB.
+/// An installed disk's size in those scenarios; its EFI system partition
+/// (FAT32: at least 32 MiB) from 1 MiB takes half of it.
 const BOOT_DISK_SIZE: usize = 256 << 20;
-const BOOT_DISK_ESP_SECTORS: u64 = 128 << 11;
+/// The update scenarios' on an installed disk (INSTALLED_UPDATE_SCENARIOS):
+/// room for the image's tree (release 3, about 60 MiB with the test
+/// programs) and a whole release 4 side by side.
+const UPDATE_DISK_SIZE: usize = 512 << 20;
+
+/// The update scenarios on an installed disk (`boot_disk` lays it out from
+/// the image, release 3; the feeds offer a whole release 4,
+/// `feed::installed_feeds`).
+const INSTALLED_UPDATE_SCENARIOS: &[&str] = &[
+    "update_installed",
+    "update_waits",
+    "update_desktop",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+];
+
+/// Of INSTALLED_UPDATE_SCENARIOS, those whose earlier boots are from the
+/// scenario's own disk too (no CD): the update applied on the disk the
+/// last boot boots cold.
+const EARLIER_FROM_DISK: &[&str] = &[
+    "update_installed",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+];
 
 /// Removes `dir` and everything under it, the owner's write permission
 /// given back first on every directory in it. `xorriso -extract` restores
@@ -33308,7 +35855,7 @@ fn make_writable(path: &Path) {
 /// `mcopy`) and gala's C:
 /// partition after it, to the end. Limine's `boot():` is the partition it
 /// was loaded from, so the tree works as it is on the CD.
-fn boot_disk(iso: &Path, disk: &Path) -> Result {
+fn boot_disk(iso: &Path, disk: &Path, size: usize) -> Result {
     let work = iso.with_extension("boot-disk");
     remove_extracted(&work)?;
     let tree = work.join("tree");
@@ -33328,7 +35875,7 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     // `gala setup` installs it.
     trust::as_installed(&tree)?;
     let esp = work.join("esp.img");
-    let esp_sectors = BOOT_DISK_ESP_SECTORS;
+    let esp_sectors = (size / 2 / 512) as u64;
     run_quiet(
         Command::new("mformat")
             .args(["-C", "-F", "-T", &esp_sectors.to_string(), "-h", "64", "-s", "32", "-i"])
@@ -33342,8 +35889,8 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
         .collect();
     run_quiet(Command::new("mcopy").args(["-s", "-i"]).arg(&esp).args(&entries).arg("::/"))
         .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
-    let mut image = vec![0u8; BOOT_DISK_SIZE];
-    let sectors = (BOOT_DISK_SIZE / 512) as u64;
+    let mut image = vec![0u8; size];
+    let sectors = (size / 512) as u64;
     let (first, last) = (2048, 2048 + esp_sectors - 1);
     write_gpt(
         &mut image,
@@ -33355,7 +35902,19 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     );
     let fat = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
     image[first as usize * 512..first as usize * 512 + fat.len()].copy_from_slice(&fat);
-    fs::write(disk, &image).map_err(|e| format!("writing {disk:?}: {e}"))?;
+    // Sparse: only the sectors that hold something take room.
+    let made = fs::File::create(disk).and_then(|mut f| {
+        use std::io::{Seek, SeekFrom, Write};
+        f.set_len(size as u64)?;
+        for (n, chunk) in image.chunks(1 << 16).enumerate() {
+            if chunk.iter().any(|&b| b != 0) {
+                f.seek(SeekFrom::Start((n << 16) as u64))?;
+                f.write_all(chunk)?;
+            }
+        }
+        Ok(())
+    });
+    made.map_err(|e| format!("writing {disk:?}: {e}"))?;
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
@@ -34035,8 +36594,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         });
         made.map_err(|e| format!("cannot write {}: {e}", at.display()))?;
     }
-    if MADE_BOOT_DISKS.contains(&name) {
-        boot_disk(iso, &path)?;
+    if MADE_BOOT_DISKS.contains(&name) || INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+        boot_disk(iso, &path, d.size)?;
     }
     if let Some(((_, lay_out, _), aarch64)) = file_disk(name) {
         lay_out(&path, aarch64)?;
@@ -34198,6 +36757,8 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
     let Some(d) = disk_scenario(name) else { return Ok(()) };
     // R8: earlier boots of another release (its own image, signed so).
     let earlier = match trust::EARLIER_SIGNING.iter().find(|(n, _)| *n == name) {
+        // Those of an update on an installed disk run from the disk too.
+        None if EARLIER_FROM_DISK.contains(&name) => None,
         // A disk-boot scenario's earlier boots run from a CD: an image of
         // their own name (`earlier-<name>`), which gets one.
         None if boots_from_disk(name) => {
@@ -34602,6 +37163,74 @@ fn client_program(kind: &NetClient) -> Option<&'static str> {
 /// as its own exit 127 ("failed to execute process"), and that reads in
 /// the log as a client that failed rather than as a host without the
 /// tool -- after a boot where the guest did its part.
+/// Runs a net scenario's client against host `port` (the guest's listener
+/// is there): `serve_log`, `serial` and `monitor` are the run's, for the
+/// clients that look at them.
+fn run_net_client(
+    kind: NetClient,
+    port: u16,
+    serve_log: &Path,
+    serial: &Path,
+    monitor: &Path,
+) -> Result {
+    missing_client_program(&kind)?;
+    match kind {
+        NetClient::Echo => net_client(port),
+        NetClient::Http(page) => http_client(port, page),
+        NetClient::Nginx => nginx_client(port),
+        NetClient::Tls => tls_client(port),
+        NetClient::Contains(parts) => contains_client(port, parts),
+        NetClient::Outbound => Ok(()),
+        NetClient::Ssh => ssh_client(port, false),
+        NetClient::SshPassword => ssh_client(port, true),
+        NetClient::SshServer => ssh_server_client(port),
+        NetClient::SshShell => ssh_shell_client(port),
+        NetClient::Sftp => sftp_client(port),
+        NetClient::Scp => scp_client(port),
+        NetClient::SshForward => ssh_forward_client(port),
+        NetClient::SshInner => ssh_inner_client(port),
+        NetClient::Psql => psql_client(port),
+        NetClient::Ftp => ftp_client(port),
+        NetClient::WebDriver => webdriver_client(port),
+        NetClient::Wpt => wpt::client(port, serve_log, monitor),
+        NetClient::HandoverNet => handover_net_client(port),
+        NetClient::Udp => udp_client(port),
+        NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
+        NetClient::Rdp => rdp_client_check(port, "check"),
+        NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
+        NetClient::Remote(r) => webrtc::client(r, port, serial, monitor),
+    }
+}
+
+/// What the serial log says of a client's end.
+fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String {
+    let name = match kind {
+        NetClient::Echo => "echo",
+        NetClient::Tls => "tls",
+        NetClient::Ssh | NetClient::SshPassword => "ssh",
+        NetClient::SshServer => "ssh server",
+        NetClient::SshShell => "ssh shell",
+        NetClient::Sftp => "sftp",
+        NetClient::Scp => "scp",
+        NetClient::SshForward => "ssh forward",
+        NetClient::SshInner => "ssh client",
+        NetClient::Psql => "psql",
+        NetClient::Ftp => "ftp",
+        NetClient::HandoverNet => "handover",
+        NetClient::Udp => "udp",
+        NetClient::WebDriver => "webdriver",
+        NetClient::Wpt => "wpt",
+        NetClient::Kiosk(_) => "kiosk",
+        NetClient::Rdp | NetClient::RdpDesktop => "rdp",
+        NetClient::Remote(_) => "remote",
+        _ => "http",
+    };
+    match ended.unwrap_or_else(|_| Err("client panicked".into())) {
+        Ok(()) => format!("xtask: net client: {name} ok\n"),
+        Err(e) => format!("xtask: net client: {e}\n"),
+    }
+}
+
 fn missing_client_program(kind: &NetClient) -> Result {
     let Some(program) = client_program(kind) else { return Ok(()) };
     if on_path(program) {
@@ -34745,7 +37374,7 @@ fn webdriver_session(port: u16) -> Result {
     // (a CPU-bound UI thread: image page faults and relocation, lockdep in
     // the test kernel, Chrome's own code), 40-70 s after launch under TCG
     // with the gate's load. Removed once Chrome starts within 60 s there.
-    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\chromium\\chrome.exe","args":["--headless","--no-sandbox","--disable-gpu","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\chromium\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
+    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\Program Files\\Chromium\\Application\\chrome.exe","args":["--headless","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\gala\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
     let (status, body) = webdriver(port, "POST", "/session", capabilities, 600)?;
     let Some(id) = json_string(&body, "sessionId").filter(|_| status == 200) else {
         return Err(format!("POST /session: {status} {body}"));
@@ -37681,12 +40310,21 @@ fn is_test_dll(file: &str) -> bool {
 /// dwrite reads from the file system, because DirectWrite hands a program
 /// the file and its path (`IDWriteFontFile::GetReferenceKey`,
 /// `GetFilePathW`) and an embedded copy would make those a lie. An image
-/// without them leaves DirectWrite with no font at all.
-const FONT_FILES: [&str; 4] = [
+/// without them leaves DirectWrite with no font at all. Noto's fonts are
+/// for the scripts Selawik has not got.
+const FONT_FILES: [&str; 12] = [
     "fonts/selawik/selawksl.ttf",
     "fonts/selawik/selawk.ttf",
     "fonts/selawik/selawksb.ttf",
     "fonts/selawik/selawkb.ttf",
+    "fonts/noto/NotoSans-Regular.ttf",
+    "fonts/noto/NotoSans-Bold.ttf",
+    "fonts/noto/NotoSansArabic-Regular.ttf",
+    "fonts/noto/NotoSansArabic-Bold.ttf",
+    "fonts/noto/NotoSansHebrew-Regular.ttf",
+    "fonts/noto/NotoSansHebrew-Bold.ttf",
+    "fonts/noto/NotoSansThai-Regular.ttf",
+    "fonts/noto/NotoSansThai-Bold.ttf",
 ];
 
 fn system_modules() -> Vec<(&'static str, &'static str)> {
@@ -37731,10 +40369,27 @@ fn release_tree_cli(release: bool, args: &[String]) -> Result {
 }
 
 /// What a release tree ships for the updater (`gala system update`,
-/// ARCHITECTURE "The updater"), written by `release_tree --feed`: the
+/// ARCHITECTURE "The updater"), written by `release_tree --feed` into a
+/// directory of the tree's own (`release_updater_dir`: two trees made at
+/// once, as the release image scenarios' are, never share one): the
 /// feed's latest root (the updater's first trust) and the feed's URL.
-const RELEASE_UPDATE_ROOT: &str = "target/update-release/update-root.json";
-const RELEASE_UPDATE_FEED: &str = "target/update-release/update-feed.txt";
+const RELEASE_UPDATE_ROOT: &str = "update-root.json";
+const RELEASE_UPDATE_FEED: &str = "update-feed.txt";
+
+/// Where `release_tree --feed` writes the updater's files of the tree
+/// `dir` before they go into it: `target/release-updater/<the tree's
+/// absolute path, each character not a letter or digit as _>`. Not
+/// beside the tree: a release directory holds the machines' trees and
+/// nothing else (`feed publish`).
+fn release_updater_dir(dir: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name: String = abs
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    Ok(root().join("target/release-updater").join(name))
+}
 
 /// The release a tree made against `feed` is (its latest release + 1, or
 /// 1 for an empty feed) and its rollback floor: the release itself, so a
@@ -37783,21 +40438,44 @@ fn release_tree(release: bool, aarch64: bool, dir: &Path, feed: Option<(&Path, &
         }
         run_cmd(&mut cmd)?;
     }
+    stage_release_tree(release, aarch64, dir, feed)
+}
+
+/// `release_tree` from what is built already: the tree staged from the
+/// built kernel and DLLs. A boot test's images use it (the release image
+/// scenarios' feeds), since a build there would rewrite the kernel file
+/// (`drop_debug_relocations`, in place) while other images copy it.
+fn stage_release_tree(
+    release: bool,
+    aarch64: bool,
+    dir: &Path,
+    feed: Option<(&Path, &str)>,
+) -> Result {
+    if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{}: not empty (release-tree writes a new tree)", dir.display()));
+    }
     let mut modules = system_modules();
     let mut signing = trust::DEFAULT;
+    let updater_files;
     if let Some((feed, url)) = feed {
         signing = next_release(feed)?;
         let root_file = feed::latest_root(feed)?
             .ok_or_else(|| format!("{}: an empty feed has no root to ship", feed.display()))?;
-        let out = root().join(RELEASE_UPDATE_ROOT);
-        if let Some(d) = out.parent() {
-            fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
-        }
+        let updater = release_updater_dir(dir)?;
+        let _ = fs::remove_dir_all(&updater);
+        fs::create_dir_all(&updater).map_err(|e| format!("creating {updater:?}: {e}"))?;
+        let out = updater.join(RELEASE_UPDATE_ROOT);
         fs::write(&out, &root_file).map_err(|e| format!("writing {out:?}: {e}"))?;
-        let url_file = root().join(RELEASE_UPDATE_FEED);
+        let url_file = updater.join(RELEASE_UPDATE_FEED);
         fs::write(&url_file, format!("{url}\n")).map_err(|e| format!("{url_file:?}: {e}"))?;
-        modules.push((RELEASE_UPDATE_ROOT, "Windows/System32/gala"));
-        modules.push((RELEASE_UPDATE_FEED, "Windows/System32/gala"));
+        // Absolute: a path with a slash is joined to the repository's.
+        let abs = |p: &Path| {
+            fs::canonicalize(p).map(|p| p.display().to_string()).map_err(|e| format!("{p:?}: {e}"))
+        };
+        updater_files = [abs(&out)?, abs(&url_file)?];
+        for file in &updater_files {
+            modules.push((file.as_str(), "Windows/System32/gala"));
+        }
         eprintln!(
             "xtask: release tree: release {} (floor {}), the next of {}; it ships the feed's \
              latest root and {url} for the updater",
@@ -37944,10 +40622,16 @@ mod release_tree_tests {
         // copies), so a full image ships them: without them a program that
         // lays its text out with dwrite has no font at all, which is what
         // Word's error 47 was.
-        for font in ["selawksl.ttf", "selawk.ttf", "selawksb.ttf", "selawkb.ttf"] {
-            let path = format!("fonts/selawik/{font}");
-            assert!(m.iter().any(|&(f, d)| f == path && d == "Windows/Fonts"), "{font}");
+        for font in FONT_FILES {
+            assert!(m.contains(&(font, "Windows/Fonts")), "{font}");
         }
+        // Every font dwrite has a row for, or the family is missing there.
+        let own = include_str!("../../user/dwrite/src/font.rs");
+        for font in FONT_FILES {
+            let name = font.rsplit('/').next().unwrap_or(font);
+            assert!(own.contains(&format!("own(\"{name}\"")), "{name}");
+        }
+        assert_eq!(own.matches("    own(\"").count(), FONT_FILES.len());
         for (file, _) in &m {
             assert!(!is_test_dll(file) && !file.ends_with(".exe"), "{file}");
             assert!(!USER_PROGRAMS.iter().any(|p| file.starts_with(p)), "{file}");
@@ -37956,6 +40640,68 @@ mod release_tree_tests {
         let iso = image_modules(&[], None).unwrap();
         assert!(m.iter().all(|f| iso.contains(f)));
         assert!(iso.contains(&("testdll.dll", "gala")));
+    }
+
+    /// A release tree's sealed config, as `seal` writes it.
+    const RELEASE_CONF: &str = "timeout: 0\nhash_mismatch_panic: yes\nquiet: yes\n\n/gala-os\n    \
+        protocol: limine\n    path: boot():/boot/kernel#k1\n    cmdline: net=dhcp\n    \
+        module_path: boot():/boot/ntdll.dll#n1\n    module_string: Windows/System32\n    \
+        module_path: boot():/boot/update-feed.txt#f1\n    module_string: Windows/System32/gala\n    \
+        module_path: boot():/boot/gala.manifest#m1\n    module_string: manifest\n";
+
+    /// An image made from that release: its kernel and system files are
+    /// the release's (wherever under boot/ they are), its own beside them.
+    #[test]
+    fn a_release_image_is_checked_against_its_release() {
+        let image = |kernel: &str, ntdll: &str, extra: &str| {
+            format!(
+                "timeout: 0\nhash_mismatch_panic: yes\n/gala-os\n    path: boot():/boot/kernel#{kernel}\n    \
+                 cmdline: run=hello.exe\n    module_path: boot():/boot/hello.exe#h1\n    \
+                 module_path: boot():/boot/windows_system32/ntdll.dll#{ntdll}\n    \
+                 module_string: Windows/System32\n{extra}    \
+                 module_path: boot():/boot/update-feed.txt#f1\n    module_string: Windows/System32/gala\n    \
+                 module_path: boot():/boot/gala.manifest#m2\n    module_string: manifest\n"
+            )
+        };
+        assert_eq!(check_release_image(RELEASE_CONF, &image("k1", "n1", "")), Ok(2));
+        let e = check_release_image(RELEASE_CONF, &image("k2", "n1", "")).unwrap_err();
+        assert!(e.contains("kernel"), "{e}");
+        let e = check_release_image(RELEASE_CONF, &image("k1", "n2", "")).unwrap_err();
+        assert!(e.contains("ntdll.dll") && e.contains("not the release's"), "{e}");
+        // Another ntdll.dll for System32 beside the release's.
+        let twice =
+            "    module_path: boot():/boot/ntdll.dll#n3\n    module_string: Windows/System32\n";
+        let e = check_release_image(RELEASE_CONF, &image("k1", "n1", twice)).unwrap_err();
+        assert!(e.contains("ntdll.dll"), "{e}");
+        let without = image("k1", "n1", "").replace("update-feed.txt", "other.txt");
+        let e = check_release_image(RELEASE_CONF, &without).unwrap_err();
+        assert!(e.contains("update-feed.txt") && e.contains("not in it"), "{e}");
+    }
+
+    /// The image's own builds of the release's files give way to the
+    /// tree's, by file name and directory; the rest stays.
+    #[test]
+    fn a_release_images_modules_are_the_trees() {
+        let r = ReleaseImage {
+            tree: PathBuf::from("/t"),
+            release: 2,
+            floor: 2,
+            config: RELEASE_CONF.into(),
+        };
+        let m = r.modules_with(&[
+            ("ntdll.dll", "Windows/System32"),
+            ("testdll.dll", "gala"),
+            ("ntdll.dll", "gala"),
+            (RELEASE_IMAGE_FEED, ""),
+        ]);
+        let has = |f: &str, d: &str| m.iter().any(|(a, b)| a == f && b == d);
+        assert!(has("/t/boot/ntdll.dll", "Windows/System32"));
+        assert!(has("/t/boot/update-feed.txt", "Windows/System32/gala"));
+        assert!(has("testdll.dll", "gala") && has("ntdll.dll", "gala"));
+        assert!(!has("ntdll.dll", "Windows/System32"));
+        assert!(!m.iter().any(|(f, d)| f.starts_with(RELEASE_PREFIX) || d == "manifest"));
+        assert_eq!(m.len(), 4);
+        assert_eq!(module_file_name(RELEASE_IMAGE_FEED), None);
     }
 
     #[test]
@@ -38027,6 +40773,27 @@ mod release_tree_tests {
         assert!(boots_from_disk("arm_install_free_space_esp"));
     }
 
+    /// Every framebuffer shape is a scenario with its screen check and
+    /// its programs, boots by the firmware its name says, keeps its screen
+    /// on BIOS, and asks Limine for its mode where it has one.
+    #[test]
+    fn framebuffer_shapes_are_scenarios() {
+        for shape in FB_SHAPES {
+            let s = BASE_SCENARIOS
+                .iter()
+                .find(|s| s.name == shape.name)
+                .unwrap_or_else(|| panic!("{} has no scenario", shape.name));
+            assert!(SCREEN_SCENARIOS.iter().any(|(n, _)| *n == shape.name), "{}", shape.name);
+            assert!(MODULE_SETS.contains(&(shape.name, "screen_test")), "{}", shape.name);
+            let uefi = shape.name.ends_with("_uefi");
+            assert!(uefi || shape.name.ends_with("_bios"), "{}", shape.name);
+            assert_eq!(UEFI_SCENARIOS.contains(&shape.name), uefi, "{}", shape.name);
+            assert!(!scenario_cmdline(s).contains("noscreen"), "{}", shape.name);
+            assert_eq!(fb_shape(shape.name).map(|f| f.name), Some(shape.name));
+        }
+        assert!(fb_shape("hello").is_none());
+    }
+
     /// The report scenarios' check names what a report lacks, and a
     /// scenario's volume id is its name's.
     #[test]
@@ -38073,11 +40840,16 @@ fn installer_modules(aarch64: bool) -> Vec<(&'static str, &'static str)> {
 }
 
 /// `cargo xtask iso [--arch x86_64|aarch64] [--name N] [--scenario S]
-/// [--file PATH[=DIR]]... [kernel cmdline...]`: a bootable hybrid ISO
+/// [--file PATH[=DIR]]... [--release-tree DIR] [kernel cmdline...]`: a
+/// bootable hybrid ISO
 /// (BIOS and UEFI; written as is to a USB stick, it boots too; aarch64's
 /// for UEFI, QEMU `virt`, DEMO_CMDLINE_AARCH64) with every program and DLL, `S`'s
 /// files, the host files given, and the command line (`S`'s, or
-/// DEMO_CMDLINE if none). Prints where it is.
+/// DEMO_CMDLINE if none). With `--release-tree`, the image is that
+/// release's (`ReleaseImage`: its kernel and system files, its release
+/// number, its updater configuration, and the tree as `release.tar`):
+/// the downloadable image, from the tree release.yml publishes. Prints
+/// where it is.
 fn iso(release: bool, args: &[String]) -> Result {
     let mut name: Option<String> = None;
     let mut cmdline = Vec::new();
@@ -38087,10 +40859,17 @@ fn iso(release: bool, args: &[String]) -> Result {
     // gala by default).
     let mut files: Vec<(String, String)> = Vec::new();
     let mut report = false;
+    let mut release_of: Option<String> = None;
     let mut it = args.iter().filter(|a| *a != "--release");
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--name" => name = Some(it.next().ok_or("--name needs a value")?.clone()),
+            // The release this image is (a `release-tree` output).
+            "--release-tree" => {
+                let dir = it.next().ok_or("--release-tree needs the tree's directory")?;
+                let full = fs::canonicalize(dir).map_err(|e| format!("{dir}: {e}"))?;
+                release_of = Some(format!("{RELEASE_PREFIX}{}", full.display()));
+            }
             // The hardware report image (README "First boot on hardware").
             "--report" => report = true,
             "--scenario" => scenario = Some(it.next().ok_or("--scenario needs a name")?.clone()),
@@ -38148,6 +40927,9 @@ fn iso(release: bool, args: &[String]) -> Result {
         }
     }
     modules.extend(files.iter().map(|(path, dir)| (path.as_str(), dir.as_str())));
+    if let Some(r) = &release_of {
+        modules.push((r.as_str(), ""));
+    }
     let path = make_iso(release, &format!("gala-{name}"), &cmdline.join(" "), &modules)?;
     println!("xtask: wrote {} (kernel command line: {})", path.display(), cmdline.join(" "));
     if aarch64 {

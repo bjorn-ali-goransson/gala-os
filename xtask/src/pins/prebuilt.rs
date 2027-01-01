@@ -25,6 +25,19 @@ pub struct Prebuilt {
 }
 
 pub const PREBUILT: &[Prebuilt] = &[
+    // wasm-bindgen's CLI (MIT OR Apache-2.0), the release of the version
+    // web/connect-wasm pins: binds the connect page's WebAssembly to
+    // JavaScript for the remote_* scenarios (xtask/src/webrtc.rs
+    // page_dist; website.yml fetches the same release). Not unpacked
+    // here: webrtc.rs takes the one binary out of the tarball. The
+    // SHA-256 measured at the first fetch.
+    Prebuilt {
+        name: "wasm-bindgen",
+        url: "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz",
+        checksum: "98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862",
+        members: &["wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz"],
+        excludes: &[],
+    },
     Prebuilt {
         name: "caddy",
         url: "https://github.com/caddyserver/caddy/releases/download/v2.8.4/caddy_2.8.4_windows_amd64.zip",
@@ -518,6 +531,18 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["innosetup-7.1.1-x64.exe"],
         excludes: &[],
     },
+    // Chromium's own installer (mini_installer.exe: setup.exe and the
+    // browser in an archive), Hibbiki's stable build for 64-bit Windows,
+    // the package behind the Start menu's Chromium (`Hibbiki.Chromium`;
+    // the SHA-256 is winget-pkgs' manifest's). Not unpacked: `gala
+    // install` runs it (scenario pk_install_chromium); inside gala only.
+    Prebuilt {
+        name: "chromium-installer",
+        url: "https://github.com/Hibbiki/chromium-win64/releases/download/v159.0.8154.113-r1739869/mini_installer.exe",
+        checksum: "5bfbcf41450645a5927d6851c17bfaa730d259a5c190670df11359a9d14bfd9a",
+        members: &["mini_installer.exe"],
+        excludes: &[],
+    },
     // The Office Deployment Tool's setup.exe (officecdn.microsoft.com's
     // current one, 16.0.20527.20150, x86; the SHA-256 is the one we
     // measured: Microsoft replaces the file at this URL with each release,
@@ -588,6 +613,39 @@ pub const PREBUILT: &[Prebuilt] = &[
         url: "https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf",
         checksum: "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
         members: &["stories260K.gguf"],
+        excludes: &[],
+    },
+    // The firmware of the Pico 2 W's radio, a CYW43439 (gala micro's
+    // Bluetooth), as embassy distributes it: Infineon's Permissive Binary
+    // License 1.0, whose text goes with every image given to others. Never
+    // in the repository, and never disassembled. The SHA-256s are the ones
+    // we measured.
+    Prebuilt {
+        name: "cyw43-firmware",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/43439A0.bin",
+        checksum: "5555e0261da2610a500d68c18d895cace0152bbefbf76f4aa683ebce77e3d7eb",
+        members: &["43439A0.bin"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "cyw43-btfw",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/43439A0_btfw.bin",
+        checksum: "ce1992c1a6a16ae51bc012439486e9fb212623eca92d9e82a8090c2acf7ef1df",
+        members: &["43439A0_btfw.bin"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "cyw43-nvram",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/nvram_rp2040.txt",
+        checksum: "6c6fa729638b8ec80349c51ed4dd67a51d7b63688fdb60707455b7b3dfa53308",
+        members: &["nvram_rp2040.txt"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "cyw43-licence",
+        url: "https://raw.githubusercontent.com/embassy-rs/embassy/210c6ec7637a74a717b65cba90e1673d2cafb401/cyw43-firmware/LICENSE-permissive-binary-license-1.0.txt",
+        checksum: "5f65b8a496ac27afda41917c18cb6e690b4a022df1f5a12ea823eb38a287f50e",
+        members: &["LICENSE-permissive-binary-license-1.0.txt"],
         excludes: &[],
     },
     // The Vulkan Runtime 1.4.341.0 for x64 (LunarG's components zip of
@@ -775,3 +833,11 @@ pub const VULKAN_HEADERS_COMMIT: &str = "b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e
 pub const MESA_DIRECTX_HEADERS_URL: &str = "https://github.com/microsoft/DirectX-Headers.git";
 pub const MESA_DIRECTX_HEADERS_TAG: &str = "v1.618.1";
 pub const MESA_DIRECTX_HEADERS_COMMIT: &str = "64c650b0c6642ab0f3cdf674e38401e02ccd2460";
+
+/// Pinned Limine release (prebuilt binary branch tag) and its expected
+/// commit, cloned into `target/limine-<tag>`. A pin here and not in
+/// main.rs: CI's prebuilt caches keep the checkout and are keyed on
+/// these files, so a new tag is a new cache.
+pub const LIMINE_TAG: &str = "v11.4.1-binary";
+pub const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
+pub const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";

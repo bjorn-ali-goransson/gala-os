@@ -66,8 +66,12 @@ pub fn sign(size: u8) -> u64 {
     1u64 << (size * 8 - 1)
 }
 
-fn parity(v: u64) -> u64 {
-    if (v as u8).count_ones().is_multiple_of(2) { PF } else { 0 }
+/// PF of a result: set when its low byte has an even number of ones.
+pub fn parity(v: u64) -> u64 {
+    // Bit n of the constant: whether n (4 bits) has an odd number.
+    let v = v as u32 & 0xff;
+    let odd = 0x6996u32 >> ((v ^ v >> 4) & 15) & 1;
+    u64::from((odd ^ 1) << 2)
 }
 
 impl Default for Flags {
@@ -179,23 +183,43 @@ impl Flags {
         self.put((now & !which) | (value & which));
     }
 
+    /// The top bit of a value of the operation's size.
+    #[inline(always)]
+    fn top(&self, v: u64) -> bool {
+        let shift = u32::from(self.size) * 8;
+        // 32 bits at a time: a 64-bit shift is dear on a 32-bit processor.
+        if shift == 64 { ((v >> 32) as i32) < 0 } else { v as u32 >> (shift - 1) & 1 != 0 }
+    }
+
+    #[inline(always)]
+    fn sf(&self) -> bool {
+        if self.op == Op::Bits { self.bits & SF != 0 } else { self.top(self.res) }
+    }
+
+    #[inline(always)]
+    fn of(&self) -> bool {
+        match self.op {
+            Op::Bits => self.bits & OF != 0,
+            Op::Add | Op::Adc => self.top((self.a ^ self.res) & (self.b ^ self.res)),
+            Op::Sub | Op::Sbb => self.top((self.a ^ self.b) & (self.a ^ self.res)),
+            Op::Logic => false,
+            Op::Inc => self.res == sign(self.size),
+            Op::Dec => self.res == sign(self.size) - 1,
+        }
+    }
+
     /// The condition of a Jcc/SETcc/CMOVcc (its low four opcode bits).
     pub fn cond(&self, cc: u8) -> bool {
-        let r = match cc >> 1 {
-            0 => self.status() & OF != 0,
+        let r = match cc >> 1 & 7 {
+            0 => self.of(),
             1 => self.cf(),
             2 => self.zf(),
             3 => self.cf() || self.zf(),
-            4 => self.status() & SF != 0,
-            5 => self.status() & PF != 0,
-            6 => {
-                let s = self.status();
-                (s & SF != 0) != (s & OF != 0)
-            }
-            _ => {
-                let s = self.status();
-                s & ZF != 0 || (s & SF != 0) != (s & OF != 0)
-            }
+            4 => self.sf(),
+            5 if self.op == Op::Bits => self.bits & PF != 0,
+            5 => parity(self.res) != 0,
+            6 => self.sf() != self.of(),
+            _ => self.zf() || self.sf() != self.of(),
         };
         r != (cc & 1 != 0)
     }
@@ -275,6 +299,44 @@ mod tests {
         assert!(f.cond(0xc)); // L
         f.set(Op::Sub, 8, 5, 5, 0);
         assert!(f.cond(0x4) && f.cond(0x6) && f.cond(0xd) && !f.cond(0xf));
+    }
+
+    #[test]
+    fn conditions_are_those_of_the_flags() {
+        let values = [0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+        let wide = [i64::MAX as u64, i64::MIN as u64, u64::MAX, 0xffff_ffff_0000_0000];
+        let mut rng = 1u64;
+        let mut value = |k: usize| {
+            rng = rng.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(k as u64);
+            values.iter().chain(&wide).nth(k % 16).copied().unwrap_or(rng >> 7)
+        };
+        for k in 0..40_000 {
+            let (a, b, cin) = (value(k), value(k / 16), k / 256 % 2 == 1);
+            for size in [1, 2, 4, 8] {
+                let (sum, less) = (a.wrapping_add(b), a.wrapping_sub(b));
+                let c = u64::from(cin);
+                for (op, b, res) in [
+                    (Op::Add, b, sum),
+                    (Op::Adc, b, sum.wrapping_add(c)),
+                    (Op::Sub, b, less),
+                    (Op::Sbb, b, less.wrapping_sub(c)),
+                    (Op::Logic, b, a & b),
+                    (Op::Inc, 1, a.wrapping_add(1)),
+                    (Op::Dec, 1, a.wrapping_sub(1)),
+                ] {
+                    let mut f = Flags::default();
+                    f.set_carry(op, size, a, b, res, cin);
+                    let known = Flags::new(f.get());
+                    assert_eq!(f.cf(), known.cf());
+                    for cc in 0..16 {
+                        assert_eq!(f.cond(cc), known.cond(cc), "{f:x?} {cc:x}");
+                    }
+                }
+            }
+        }
+        for v in 0..=255u8 {
+            assert_eq!(parity(v.into()) != 0, v.count_ones() % 2 == 0);
+        }
     }
 
     #[test]

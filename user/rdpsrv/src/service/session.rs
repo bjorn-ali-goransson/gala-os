@@ -16,7 +16,9 @@ pub const SESSION_PRESENT: u64 = 1;
 pub const SESSION_FRAME: u64 = 2;
 pub const SESSION_INPUT: u64 = 3;
 pub const SESSION_DAMAGE: u64 = 5;
+pub const SESSION_ASSIST: u64 = 6;
 pub const PRESENTER_NONE: u64 = 0;
+pub const PRESENTER_CONSOLE: u64 = 1;
 pub const PRESENTER_REMOTE: u64 = 3;
 pub const STATUS_NOT_FOUND: u32 = 0xc000_0225;
 
@@ -74,6 +76,22 @@ pub fn frame(session: u32, area: (u32, u32, u32, u32), pixels: &mut Vec<u32>) ->
             record.as_mut_ptr() as u64,
             pixels.as_mut_ptr() as u64,
             4 * pixels.len() as u64,
+        )
+    }
+}
+
+/// SESSION_ASSIST: remote assistance of `session` (the console's)
+/// begins for `helper` (`on`) or ends.
+pub fn assist(session: u32, on: bool, helper: &str) -> u32 {
+    let name: Vec<u16> = helper.encode_utf16().take(64).collect();
+    // SAFETY: the name's UTF-16 units, their byte length.
+    unsafe {
+        GalaSession(
+            SESSION_ASSIST,
+            session,
+            u64::from(on),
+            name.as_ptr() as u64,
+            if on { 2 * name.len() as u64 } else { 0 },
         )
     }
 }

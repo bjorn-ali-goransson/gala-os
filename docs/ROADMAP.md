@@ -217,7 +217,7 @@ has a section under "Open items".
 | Virtual memory: VAD, demand-zero paging, allocate/free/protect/query, guard pages and stack growth, copy-on-write | `vm_test`, `guard_test`, `cow_test`, `vmcycle_test`, `commit_test` |
 | Objects, handles, names, symbolic links; pool and handle quotas | `object_test`, `symlink_test`, `quota_test` |
 | Waits, events, mutants, semaphores, keyed events, timers | `wait_test`, `sync_test`, `keyed_event_test`, `timer_test`, `smpsem_test`, `smprace_test` |
-| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test` (a thread that ends itself takes the stack it was created with, as on Windows), `threadinfo_test`, `context_test`, `kuser_test`, `peb_test`, `startup_test` |
+| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test` (a thread that ends itself takes the stack it was created with, as on Windows), `threadinfo_test`, `context_test`, `otherthread_test` (those of another process, also of a 32-bit one), `kuser_test`, `peb_test`, `startup_test` |
 | Sections, image sections, memory-mapped files | `section_test`, `image_test`, `filemap_test` |
 | Files, directories, async I/O, APCs, IOCP, file locks, change notification, reparse points and NT symbolic links | `file_test`, `dir_test`, `async_test`, `apc_test`, `ioapc_test`, `iocp_test`, `lock_test`, `dirchange_test`, `reparse_test` |
 | User-mode exceptions, SEH and unwinding, C++ exceptions, x87/SSE | `exception_test`, `seh_test`, `cxx_eh_test`, `cxx_throw`, `fpu_test`, `safepoint_test`; watchpoints in the debug registers, a program's own and the kernel's (`watch=`) `watch_test` |
@@ -255,6 +255,7 @@ has a section under "Open items".
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`), busybox-w32's commands at its Command Prompt, Nginx as a package the page fetches when its start menu tile is clicked |
 | HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2 done: `galavm.exe` (CI artifact) boots the same kernel on a Windows PC through the Windows Hypervisor Platform, `hello.exe` run and exit 33; step 3 begun: the desktop in a window (`galavm.exe --window`), repainted only where it changed, with the keyboard and mouse, and served over RDP (`--rdp`); then a disk and the network ("HV") |
+| MI | gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W | in progress | a kernel of its own for 520 KB of RAM (`micro/`): Microsoft Edit, BusyBox's vi and Mines, a Windows program with a window, run unmodified in the chip's emulator, with a monitor and a Bluetooth keyboard, and in a browser tab; next: a real board |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -275,7 +276,7 @@ has a section under "Open items".
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
-| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
+| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; B6's first version (remote assistance from any browser: `gala remote allow`, a QR code to gala-os.com/connect, WebRTC Direct with no server between, a pairing code and the owner's yes, then the owner's own screen with a banner and its End) done; a relay (TURN) for networks that take no incoming connections next, mstsc on real Windows as the reference |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
 | AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with the virtio, AHCI, NVMe and xHCI devices in translated domains, aliases behind bridges and IVMD ranges from the IVRS, faults logged on the unit's MSI, and their interrupts remapped); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
@@ -302,8 +303,8 @@ has a section under "Open items".
 | R5 | Deterministic simulation in gala-um | done | `cargo xtask sim-test`; one refinement open |
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
-| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
+| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (registry keys) |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -1069,7 +1070,14 @@ them from, GDI's two fakes among them (`gdi32_test`'s
    embedded beside Selawik would make them scalable faces like the rest,
    and is what a program laying out a monospaced run at a size between
    the baked ones wants.
-3. Later: resizing windows by the frame, keyboard focus per window
+3. Text in more scripts. DirectWrite has fonts for Latin, Greek,
+   Cyrillic, Arabic, Hebrew and Thai (ARCHITECTURE "DirectWrite"); there
+   is none for Chinese, Japanese, Korean or emoji (tens of megabytes in
+   Noto's files: a download on demand, like Windows' optional fonts,
+   rather than a part of every image). gdi32 and the kernel's captions
+   draw Latin alone, and a DirectWrite text layout does not join Arabic
+   letters or set right to left (Chromium shapes for itself).
+4. Later: resizing windows by the frame, keyboard focus per window
    (SH's step 1 needs it); the shell itself leaves the kernel in item SH.
 
 **Design**: ARCHITECTURE "Windows on the screen".
@@ -1083,7 +1091,18 @@ apps that are not installed yet: a click installs them through
 installed program. The first: Microsoft Office (`Microsoft.Office`, the
 Office Deployment Tool: item OF), FileZilla (`TimKosse.FileZilla.Client`),
 .NET (`Microsoft.DotNet.SDK.9`), Python (`Python.Python.3.13`), Chromium
-(`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`).
+(`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`). Chromium's
+tile installs it from the internet on galavm and starts it (a click, 135 MB
+at the line's speed, 9 s of installing). Its graphics process then starts
+six times in 0.4 s, once for each way Chromium knows to draw (Direct3D 11,
+its software device, none), before it draws without a GPU: gala lists no
+display adapter and its software Direct3D 11 is feature level 9_1
+(ARCHITECTURE "DirectComposition"), and ANGLE, inside chrome.dll, starts on
+neither ("Initialization of all (1) EGL display types failed"). Open: a
+Direct3D 11 device ANGLE takes, or its Vulkan backend on lavapipe. To see
+the graphics process's own log, which its sandbox keeps from a console:
+`--enable-logging --log-file=C:\tmp\gpu.log --no-sandbox` and `dump=` of
+the file, in a run that ends by itself (`--headless --dump-dom`).
 
 **Done**: steps 1 and 2, and the Command Prompt's prompt. The start menu lists gala's Command Prompt
 (System32's cmd.exe, else C:\gala's) and the catalog: each entry a name,
@@ -1415,6 +1434,11 @@ patterns and read their state, so one test runs on Windows and on gala
    LegacyIAccessible, RangeValue and Text patterns; HWND_BROADCAST,
    SMTO_ERRORONEXIT, IsHungAppWindow, owned windows destroyed and
    hidden with their owner, minimized windows moved to -32000,-32000.
+6. The client area of another program's window (GetClientRect,
+   ClientToScreen, ScreenToClient, MapWindowPoints, which fail with a
+   ledger row): the window record's 4 reserved bytes have room for the
+   frame's insets, the sides' and the top's as two 16-bit numbers.
+   Chromium's graphics process asks for it once it draws with a GPU.
 
 **Design**: ARCHITECTURE "UI Automation", "Plan: windows across
 processes"; WORKFLOW "FlaUI".
@@ -1510,7 +1534,8 @@ server, an interactive shell, file transfer, forwarding, a client.
 
 **Done when**: each step's scenario passes; host keys persist across
 boots (`persist`) and sessions survive a kernel handover (R9 (e)
-carries sockets and pipes; consoles not yet).
+carries sockets, pipes and console windows, `handover_desk_console`; a
+pseudo console's session across one is not tested yet).
 
 **Design**: ARCHITECTURE "Pseudo consoles"; SECURITY "Accounts and
 logon".
@@ -1623,8 +1648,7 @@ does not keep STARTF_USESTDHANDLES, so AllocConsole/AttachConsole
 replace only NULL and console standard handles (Windows replaces a pipe
 too when the process was started without the flag); a process created
 with DETACHED_PROCESS has the serial line's console, not none; a
-handover does not carry FreeConsole's "no console" (and refuses a
-process in a console window, as before).
+handover does not carry FreeConsole's "no console".
 
 **Next** (each step test first):
 3. The output before the attach: the session's window starts with what
@@ -1666,7 +1690,9 @@ already have (mstsc, the Windows App, FreeRDP).
   Open/CloseWindowStation, SetProcessWindowStation, EnumWindowStationsW,
   GetThreadDesktop, SetThreadDesktop, OpenDesktop, OpenInputDesktop,
   CloseDesktop, EnumDesktopsW, GetUserObjectInformationW/A over gala
-  calls (`winsta_test`, `winsta_service`).
+  calls (`winsta_test`, `winsta_service`); CreateWindowStation and
+  CreateDesktop with descriptors, access checks and windows of the
+  desktop's own (`altdesk_test`, also through WOW64).
 - B3a, presenters (`desktop/present.rs`, GalaSession): every session's
   desktop keeps its windows and their pixels whether or not anything
   shows it (a session-2 window kept while not shown, `presenter_test`);
@@ -1719,6 +1745,34 @@ already have (mstsc, the Windows App, FreeRDP).
   NegTokenInit preferring Kerberos as Windows' clients send it; FreeRDP's
   `/auth-only` logs on and is refused a wrong password. `rdp_desktop`
   (`cargo xtask serve rdp`): Explorer's desktop over RDP.
+- B6, a remote session from any browser, first version (ARCHITECTURE
+  "Remote sessions from a browser", SECURITY "Remote sessions from a
+  browser"): `gala remote allow` (galaremote.exe) asks the router for a
+  UDP port (PCP, then NAT-PMP; a public address needs none), shows a QR
+  code and link to `https://gala-os.com/connect/#<link>` (the address,
+  port, gala's long-lived certificate fingerprint and a fresh secret,
+  only in the fragment), and answers WebRTC Direct as libp2p specifies
+  it: ICE-lite with credentials derived from the link, DTLS 1.2 with
+  both certificates checked, SCTP and one data channel (user/webrtc,
+  each layer a no_std crate tested against the RFCs' vectors). The
+  browser pairs with SPAKE2 on a six-digit code shown on gala's screen
+  (bound to both fingerprints; three wrong codes end the offer), the
+  owner presses Y, and the page's RDP client (IronRDP in WebAssembly,
+  web/connect-wasm) logs on to rdpsrv through gala's bridge on the
+  channel and sees and controls the owner's own console session (remote
+  assistance: galaremote's one-use ticket, GalaSession's SESSION_ASSIST,
+  the screen mirrored into a frame and the helper's input beside the
+  local one, an amber banner naming the helper with an End button that
+  ends it); the mapping is removed and the port closed at the end, at
+  expiry (10 minutes) or when the owner withdraws or ends it. No address the
+  browser can reach (no answer to PCP or NAT-PMP, carrier-grade NAT):
+  gala says so and why, and stops. `remote_session` (the QR code read
+  off the screen, a wrong code, the right one, Y, the page's desktop the
+  console's screen pixel for pixel, a click from the page reaching
+  rdp_test's window on the console, the owner's End with the local
+  mouse; headless Chromium), `remote_bad_fingerprint`, `remote_expired`,
+  `remote_cgnat`, `remote_no_mapping`; `cargo xtask webrtc-echo` and
+  `cargo xtask remote-page` without a VM.
 
 **Next**:
 1. B3a: `presenter=` in gala-um
@@ -1729,11 +1783,8 @@ already have (mstsc, the Windows App, FreeRDP).
    a switch without a screen (`presenter=test`), held keys released with
    WM_KEYUP. The presenter seam is also where the compositor later
    leaves the kernel (SH step 4).
-   Window stations' open ends: DACLs on stations and desktops;
-   CreateWindowStationW and CreateDesktopW stay unsupported until BR
-   stage 3 (Chromium's sandbox) needs them, with SwitchDesktop and
-   desktops with windows of their own; UOI_USER_SID; atoms per station
-   (the clipboard is the station's: LD step 3).
+   Window stations' open ends: SwitchDesktop (a made desktop is never
+   shown); atoms per station (the clipboard is the station's: LD step 3).
 2. B3b's rest (ARCHITECTURE "The RDP server", its limits), in this
    order: mstsc and the Windows App on real Windows, the reference
    (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
@@ -1759,10 +1810,33 @@ already have (mstsc, the Windows App, FreeRDP).
    `Global\` file mappings outside session 0, DACLs on session directories
    and on processes (a standard user's ProcessIdToSessionId of a SYSTEM
    process succeeds).
-4. B5: sessions across a kernel handover (session, desktop and window
-   state carried; the window registry is refused today), remote clients
-   reconnecting after it.
-5. Later: several desktops per session, a secure desktop; H.264 in
+4. B6's rest, in this order: a relay (TURN, RFC 8656) for networks that
+   take no incoming connections (carrier-grade NAT, no port mapping),
+   where the offer today stops with the reason; UPnP-IGD port mapping
+   (routers that offer only it are refused today); a global IPv6
+   address (the link carries one; galaremote does not look for it yet);
+   a helper with no account here, let in by the pairing and the owner's
+   yes alone (the page's RDP logon today needs an account's password);
+   a start menu tile "Allow a remote session" without an administrator:
+   a service (rdpsrv, or galaremote's own as SYSTEM) keeping the DTLS
+   key and writing the ticket, the unprivileged program in the owner's
+   session asking it over a pipe whose client session it checks (today
+   galaremote needs an administrator for both, and the tile would
+   elevate through UAC); a tray icon while an offer is open; the
+   helper's view following their window's size and the screen's
+   (Deactivate-Reactivate) instead of ending on a size change.
+5. B5: sessions across a kernel handover. Done: a session's window
+   registry, hooks, window state and shasha's own, its window stations
+   and the processes' connections (`handover_desk`, ARCHITECTURE
+   "Desktops across a handover"); a non-console session's Test or Remote
+   frame is attached again; console windows (`handover_desk_console`,
+   "Console windows across a handover"). A handover refuses while
+   remote assistance is under way (`handover_desk_assist`), so the
+   updater waits. Next: carrying remote assistance (the helper's frame
+   and banner remade by the next kernel), registry keys (R9
+   "Next" 2), remote clients reconnecting after it (rdpsrv reads the new
+   frame; its TCP connection is carried as any program's).
+6. Later: several desktops per session, a secure desktop; H.264 in
    RDP's graphics pipeline (an encoder and its licence); remote shasha,
    gala's own protocol (the server owning window state, the client the
    chrome), only if a need RDP cannot carry is shown (a GUI kept across
@@ -1774,9 +1848,14 @@ mstsc on real Windows) connects through a forwarded port with network
 level authentication, sees a test program's window, clicks, the program
 reports WM_LBUTTONDOWN at the right client coordinates, and a reconnect
 after a disconnect gets the same session back. B4: two remote clients
-each log on to their own session and shell.
+each log on to their own session and shell. B6: a browser on a network
+of its own reaches a gala behind a home router through the QR code,
+pairs, is let in by the owner and sees and controls the owner's screen
+(done for routers that map ports); and behind carrier-grade NAT, through
+the relay.
 
-**Design**: ARCHITECTURE "Plan: sessions and remote desktops".
+**Design**: ARCHITECTURE "Plan: sessions and remote desktops", "Remote
+sessions from a browser".
 
 ### GPU. Graphics and GPU
 
@@ -1934,7 +2013,12 @@ AMD's RDNA 4 cards (item AMD).
    with DXVK: vkd3d-shader's HLSL compiler (Wine's d3dcompiler is built
    on it) behind this DLL's exports, PREBUILT.
 3. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
-   composes; then BR stage 5.
+   composes; then BR stage 5. In software they are there for
+   DirectComposition (ARCHITECTURE "Direct3D 11 in software"). Left of
+   that: CreateSwapChainForHwnd, IDXGIDevice and IDXGISurface of a device,
+   and a feature level above 9.1. **Stopgap**: a program that does not
+   list 9.1 gets no device, which is how Chromium's ANGLE falls back to
+   its software path; it goes with a device that has shaders.
 4. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
    until there is spare capacity). Hardware partitioning of a host's GPU
    between guests (SR-IOV, mediated devices) is out of scope; a whole
@@ -2133,8 +2217,8 @@ in ARCHITECTURE "AMD compute driver"):
 - Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm.
 
 **Development**: one card passed through (VFIO) to a gala VM under QEMU
-on the Linux host on the Threadripper (galavm has no PCI devices or
-VFIO), the other card left to the host's amdgpu, where Linux's
+on the Linux host on the Threadripper (galavm passes no host device
+through), the other card left to the host's amdgpu, where Linux's
 reference results come from. The `amd_*` scenarios run where the host
 names a card and are skipped otherwise, so CI stays green; a
 self-hosted runner on that host runs them on main. QEMU cannot save a
@@ -2724,24 +2808,24 @@ samples).
    `api-ms-win-appmodel-runtime-l1-1-2.dll` (looked up, absent),
    `NtQueryInformationToken` class 39, `CoGetClassObject` of an
    unregistered class. The goal of the stage: `chrome.exe --headless
-   --no-sandbox --disable-gpu
    --dump-dom file:///C:/gala/page.html` prints the DOM (done; and an
    `https://` page from the guest's nginx); then a page from the host
    network. Needs: Mojo IPC over named pipes, many threads, large
-   virtual memory (V8's reservations, the commit charge), DirectWrite or
-   Chromium's font fallback, CNG, Winsock, the JIT (add to
+   virtual memory (V8's reservations, the commit charge), DirectWrite with
+   its font fallback, CNG, Winsock, the JIT (add to
    `SINGLE_THREAD_TCG`).
-2. Headful with software rendering (`--disable-gpu`; scenario
-   `chromium_window`: a page's colours checked on the screen, then
+2. Headful, started with no switch that turns anything of it off
+   (scenario `chromium_window`: a page's colours checked on the screen, then
    Alt+F4). Done: the GPU stubs (GPU G0; the GPU process crashed on
    dxgi.dll's delay import), the renderer's font proxy (DirectWrite
    custom collections over the system's fonts: the renderer found no
    font and ended in `FontCache::CrashWithFontInfo`), the GPU process
    drawing into the browser's window (shared window surfaces, GetDC of
    another process's window; CreateDIBSection over a file mapping).
-   Glyph run analysis and outlines (DirectWrite: Skia's text). With
-   `--disable-direct-composition` (a stopgap: "Known issues and
-   stopgaps"). Chromium's own frame (WM_NCCALCSIZE, custom frames);
+   Glyph run analysis and outlines (DirectWrite: Skia's text). Its
+   pictures go through Direct3D 11 textures, a DXGI swap chain and
+   DirectComposition, all in software (ARCHITECTURE "DirectComposition").
+   Chromium's own frame (WM_NCCALCSIZE, custom frames);
    foreign DCs present only what they drew (GetBoundsRect) and keep
    their mapping: whole-window presents per spinner frame starved the
    renderer. Window activation (WM_ACTIVATE gives the focus: Chromium's
@@ -2813,10 +2897,28 @@ samples).
    the ledger lines behind them. Run by a sub-agent, widened as the
    speed allows; Acid3 and Speedometer/JetStream alongside (performance
    only with KVM or a release kernel).
-3. The sandbox: renderers in restricted, low-integrity and
-   AppContainer/LowBox tokens, job objects, process mitigation policies,
-   handle inheritance lists, desktop and window station checks (RS);
-   `--no-sandbox` dropped.
+3. The sandbox, `--no-sandbox` dropped (scenario `chromium_sandbox`).
+   Done: the hidden window station and desktop the children start on
+   (`altdesk_test`), mandatory labels set, passed on and given to what a
+   low program makes (`label_test`), what the broker and Crashpad's
+   handler do to another process's threads: suspend, resume, context,
+   impersonation token (`otherthread_test`), the jobs the children
+   run in, with their messages, limits and nesting (`job_test`), the
+   attributes they are started with (`startattr_test`), the abilities
+   they give up for good (`mitigation_test`), and app containers, which
+   the network service runs in (`appcontainer_test`), and ntdll's system
+   call stubs in the layout the broker compares before it patches them
+   (`thunk_test`), and what its processes ask of files, handles and
+   ntdll's C functions (`ntdll_test`, `procinfo_test`): `chromium_sandbox`
+   passes, and `pk_install_chromium` runs the installed browser so, its
+   network service in the app container the installer grants the folder.
+   Left:
+   - the renderer's life without window and drawing calls: the policy is
+     kept, the kernel does not hold a program to it yet, and user32 and
+     gdi32 do not load then on Windows.
+   Not needed by it: CreatePipe's pipes without a name (Windows' have
+   none, and NtQueryObject answers STATUS_OBJECT_PATH_INVALID for them;
+   kernel32 gives them `Win32Pipes.<pid>.<n>`).
 4. Stock Edge: the offline enterprise MSI (PK stage 5) or the standalone
    setup, installed as on Windows (updater and elevation service may stay
    off), the first-run experience, sign-in off; then WebView2 programs.
@@ -8176,6 +8278,67 @@ real program's download (an installer's).
 **Done when**: milestone 5's page boots gala and runs a GUI program in
 a current Chrome and Edge. Firefox and Safari are not supported for now.
 
+### MI. gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W
+
+gala on a microcontroller of about $7 (RP2350: two Cortex-M33 cores,
+520 KB of RAM, 4 MB of flash), bare as it is: one program at a time, in
+an address space made by software, its x86-64 code translated
+(`kernel/x64thumb`) or interpreted (`kernel/x64emu`) and its pages left
+in flash until they are written.
+The code is `micro/` (`micro/src/lib.rs` starts its description), its
+commands `cargo xtask micro-test` and `micro-demo`, its CI job `micro`.
+
+Done, in QEMU and in an emulator of the chip: 38 of gala's test programs;
+Microsoft's own edit.exe and BusyBox's vi, one after the other on the same
+file, and Mines (Simon Tatham's, for Windows) with its window, menus and
+dialogs, played by a script, round after round (`micro-demo`; GALA_MICRO
+"Windows and pictures"); the free RAM always on the last row; USB serial; a DVI monitor at GP12 to GP19.
+
+Next, in this order:
+
+1. **The Bluetooth keyboard's bond in flash.** The keyboard (Low Energy
+   only: the CYW43439's driver `micro/src/board/rp2350/cyw43.rs`, HID over
+   GATT in `micro/src/ble`, joined in `micro/src/board/keyboard.rs`; feature
+   `bluetooth`, which the demonstration has) pairs in the chip's emulator
+   and types a line into Edit's and vi's files (`micro-test --rp2350`), and
+   comes back by itself while the board has power. After that it has to be
+   paired again: `Ble::bond` and `remember` are there, but the kernel runs
+   from the flash it would have to write, with the monitor's picture going
+   on.
+2. **A real board.** None has run it: the boot ROM's judgement of the
+   image, the true speed, USB with a PC and a monitor's picture are open.
+   So is the radio: whether its firmware runs as it is loaded, without the
+   regulatory file (CLM), whether 25 MHz suits the wire, whether the
+   controller has the P-256 commands (the log's `ble: the controller is`
+   line says when it does not; pairing is then the older, weaker kind),
+   and every real keyboard. A `gap: ble: an ATT message before encryption` there
+   would mean that the controller gives data before the event that
+   encrypts it.
+3. **A Bluetooth mouse.** Programs with windows take a pointer, which only
+   the script and a terminal send so far. It is HID over GATT like the
+   keyboard, so what is missing is a second connection beside the
+   keyboard's, or a keyboard with a pointer in it, and the reading of its
+   reports (`micro/src/ble/report.rs`). The arrow is there already.
+4. **Mines' largest board** (30x16) starts in 12.9 s in the emulator.
+   What would shorten it, by the profile: packed and compared doubles
+   without a call to Rust each (`x64emu::vector`, `double::<COMPARE>`,
+   1.6 s of it), code that is not thrown away and made again (673
+   pages of it in a start: more instructions to a page), and SBB with live
+   flags and INC of two bytes in memory as generated code (some 0.3 s).
+5. **Speed**: GALA_MICRO "Speed" has the times. Left are Edit's start and
+   the first use of anything new, which is translation, and the
+   instructions the interpreter still does (ARCHITECTURE "gala micro's
+   translator", "Limits").
+6. **The website's section** (`micro` in `web/src/content.ts`) says what
+   the emulator shows; a real board and the image change it.
+7. **The web version**, once the above is done (the owner): the same
+   kernel and the same demonstration in a browser page, with its 520 KB
+   and the row that counts them, and the visitor's own keyboard. The
+   library has no hardware in it (`Platform`), so the page needs a module
+   for WebAssembly and a screen for its text (`micro/src/vt.rs` has one).
+8. **Who may use the image**: gala's licence grants nothing, so an image
+   given to others needs a permission of its own (the owner's decision).
+
 ### XT. 64-bit Windows programs on ARM64
 
 **Goal**: x64 Windows programs run on ARM64 gala (the owner: needed,
@@ -8779,9 +8942,9 @@ wow64.dll converts 32-bit system calls in user mode).
    the System32 programs a 32-bit program may start by their System32
    path (cmd.exe and the rest: redirected to SysWOW64, where gala has
    none yet); nested exceptions and collided unwinds in the x86
-   dispatcher; ThreadWow64Context for 64-bit debuggers. Stage 2's
-   leftovers, each in the ledger: the job information classes,
-   CONTEXT_FLOATING_POINT on NtSetContextThread.
+   dispatcher. Stage 2's leftovers, each in the ledger: the job
+   information classes, CONTEXT_FLOATING_POINT on a thread's own
+   NtSetContextThread.
    The 32-bit advapi32's own gaps: its service SIDs load bcrypt, which
    has no 32-bit build yet (LoadLibrary fails: NT SERVICE names do not
    resolve in a 32-bit process); its exports include ntrt's runtime
@@ -8801,7 +8964,12 @@ wow64.dll converts 32-bit system calls in user mode).
    NtCreateThread. So: NtCreateThreadEx in the kernel (the kernel
    allocates the stack and TEB, and the thread starts at ntdll's
    RtlUserThreadStart), kernel32 moved onto it (64-bit too, as Windows
-   does), then NtCreateThread refused for WOW64 and `wow64_thread_test`
+   does) with CreateRemoteThread (a thread in another process, one that
+   has not run yet included), a new program's first thread shown as
+   Windows shows it (ip at RtlUserThreadStart, rcx or eax the entry
+   point, rdx or ebx the PEB), the stack's guard region as large as
+   Windows' (three pages for x64, two for x86, where gala has one: a
+   program may skip a page), then NtCreateThread refused for WOW64 and `wow64_thread_test`
    creating its thread with NtCreateThreadEx (checking CS, TEB, TID and
    stack bounds from inside the thread). **testdll32's static TLS** is
    never set up on Windows: no TLS callback, `_tls_index` never written,
@@ -9114,23 +9282,99 @@ and an update's floor raised only after the updater's self-check
    Scenarios `update_refused_expired`, `_keys`, `_tampered`, `_rollback`
    (TUF's refusals), `_otherkey`, `_floor` (the kernel's), each refused
    with nothing staged or changed; `update_staged` (no handover on that
-   boot: it stays staged); `update_handover` (taken, carried, checked,
-   committed). Next:
+   boot, `handover=0`: it stays staged); `update_handover` (taken,
+   carried, checked, committed); `update_desktop` (a machine booted as
+   the downloadable images are takes the updater's request: the boot
+   thread waits for it once its work is done). Only the updater may ask
+   for a handover (ARCHITECTURE "The updater", "Who may ask for a
+   handover"). Done, one release for both machines (the owner: one
+   release number, so the same gala on both, one signing step, one
+   rollback floor): release.yml builds x86_64's and aarch64's trees
+   from the same commit against the same pulled feed and `feed publish`
+   publishes them as one release, each tree's manifest verified with
+   the release key and all of the same number, floor and key; the
+   targets list each machine's files under its directory (`x86_64/`,
+   `aarch64/`) and the machines in `custom.architectures`, and
+   x86_64's files again at their own paths for the updaters from before
+   (`tuf::arch`, ARCHITECTURE "The update feed"); the updater takes its
+   own machine's files (the native machine, IsWow64Process2), logs
+   which, and refuses a release with none for it (`release N has no
+   files for aarch64: it carries x86_64's`), nothing staged; `feed
+   check` reports and checks each machine's files. Done, the
+   downloadable images are the feed's latest release: release.yml's
+   publish makes `gala-x86_64.iso` and `gala-report.iso` from x86_64's
+   tree and `gala-aarch64.iso` from aarch64's, the very trees it
+   publishes (`cargo xtask iso --release-tree`): the tree's kernel and
+   system files byte for byte (xtask checks the sealed configs against
+   each other), the release's number signed with the release key, the
+   feed's root and `https://updates.gala-os.com` shipped, and the tree
+   itself as `C:\gala\release.tar`, so a machine installed from the
+   stick runs that release and finds itself current on the feed from
+   its first boot; images.yml builds the page bundle alone. Scenarios
+   `update_release_image` and its aarch64 twin
+   `arm_update_release_image` (an image made so from a local feed of
+   two-machine releases finds itself current with the root and URL it
+   ships, fetching its own machine's files alone, refuses a release
+   lacking its machine, then stages the next release once the feed has
+   it), `update_release_image_handover` and
+   `arm_update_release_image_handover` (hands over to that whole release
+   tree of its machine and commits it); the `update_*` scenarios' feeds
+   carry both machines' trees too. Done, the rest of a release on an
+   installed disk (ARCHITECTURE "The updater", "The boot volume"), the
+   same on both machines (their release trees share the layout): each
+   release's boot files in `/gala/<release>/` on the EFI system
+   partition; apply writes the new release's files there beside the old
+   ones, each checked by the kernel against the signed manifest and the
+   signed list of the other files (staging: nothing the loader reads
+   changes); the switch is made only by a live handover (the owner: a
+   machine that cannot take one waits rather than takes the release at
+   its next cold boot), at the commit after the new kernel's self-check:
+   the release's directory read back and checked, each loader directory
+   exchanged for its new copy in one sector write, the floor raised to
+   the installed release, the old loaders and releases removed (the one
+   this boot reads stays until the next cold boot). Where no handover
+   can be taken (`handover=0`, or what the desktop holds that a handover
+   cannot carry yet, such as the clipboard's contents: R9 "Next" 2) apply
+   stages and says the release waits for a live handover, why, and that
+   nothing is switched (`gala system update status`, the hardware
+   report's `release:` line, the log). Scenarios `update_installed`
+   (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
+   `update_waits` (staged, waits, cold boot runs release 3),
+   `update_waits_desktop` (a boot that takes handovers, its live
+   desktop's clipboard holding text: staged, waits), `update_desktop`
+   (an installed machine with its desktop on the screen and no test
+   options takes release 4 by itself: the boot thread takes the
+   updater's request, the new kernel switches the loader and raises the
+   floor), `update_badfile` (a file not the manifest's:
+   refused, nothing switched), `update_cut_1` to `_8` (a power cut at
+   each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`
-     as SYSTEM every 6 hours (and at boot), once R9 carries a running
-     desktop across a handover (R9 "Next" 2) and real machines take
-     handover requests (today only `handover=` boots do).
-   - The rest of a release: an update swaps the kernel alone today; the
-     system DLLs, programs and the boot files on the disk come with R9's
-     user-mode half (R9 "Next" 7), and until then a cold boot runs the
-     installed release again (which is why a commit keeps the floor at
-     or below the boot files' release).
-   - The downloadable images and the installer's `release.tar`
-     (`images.yml`, `make_release_tar`) are still signed with the
-     building runner's test key as release 1 and ship no updater
-     configuration: they must be the feed's latest release (its tree,
-     its root and URL) for item HW's laptop to take every release by
-     itself.
+     as SYSTEM every 6 hours (and at boot), once R9 carries the rest a
+     running desktop's programs hold (registry keys, R9 "Next" 2).
+   - C:'s files in the running boot: after the commit, programs started
+     before the next cold boot still map the old release's DLLs (C:'s
+     boot files are the boot's); the Windows way (new processes get the
+     new files, running ones keep theirs, the old freed once unused) is
+     R9 "Next" 7, which needs the handover's image digests to follow a
+     swapped file.
+   - A disk installed before release directories (its files at the
+     volume's root) takes the kernel alone: reinstalling moves it to
+     release directories.
+   - The x86_64 files listed a second time at their own paths (beside
+     `x86_64/`) are for the updaters from before per-architecture
+     releases, which take `boot/kernel` and fetch every file listed
+     (aarch64's too: about 26 MB the first time, its changed files at
+     each release after). Those updaters take the kernel alone (they
+     came before whole-release installs, and their disks before release
+     directories), so those machines keep that gala.exe until they are
+     installed again; once none is left, a release can stop listing
+     them (a change of `tuf::arch::listing` and `check`).
+   - The running release counted as held: a machine installed from
+     the image downloads its own release's files (about 26 MB) into the
+     store on its first `check`, because the client fetches every file
+     of the latest release that the store lacks, even when that release
+     is the one running; files whose hashes match the running release's
+     manifest should be taken from the boot volume instead.
    - Root keys offline and a key rotation (`feed` can only renew root
      with the same keys today).
    - A staged rollout field in targets (a share of machines by
@@ -9165,20 +9409,42 @@ with busy programs on gala's DLLs, blocked in waits and I/O
 newer build with a changed state format and back
 (`handover_upgrade`, `handover_upgrade_uefi`,
 `handover_downgrade_refused`); (e) with open TCP and UDP connections
-(`handover_net`, `handover_net_uefi`). What cannot be carried makes the
+(`handover_net`, `handover_net_uefi`); (f) with a desktop: windows and
+their pixels, the window registry with messages posted and sent in
+flight, timers, hooks, input queued and keys held (released once), the
+pointer, the start menu's recent programs and the tray, window stations
+and processes' connections to them, the screen kept through the pause
+on a framebuffer (`handover_desk`, `handover_desk_upgrade`,
+`handover_desk_downgrade_refused`, `handover_desk_screen`), and console
+windows with what they show, the keys typed and a half-typed line
+(`handover_desk_console`). What cannot be carried makes the
 handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
 1. Carry what is refused today: threads blocked over 3 s in calls that
-   are not restartable (pipe writes on a full pipe, console reads, pipe
-   listens); files and pipes bound to completion ports and asynchronous
-   pipe requests in flight (carry the request: status block, event,
-   port, APC); console windows and conhost sessions; jobs; registry keys;
+   are not restartable (pipe writes on a full pipe, pipe listens); files
+   and pipes bound to completion ports and asynchronous pipe requests in
+   flight (carry the request: status block, event, port, APC); `gala
+   console attach`'s attachments; jobs; registry keys;
    program-made object directories and links; writable file views; a
    handle to the AFD device.
-2. Carry what is neither carried nor refused today: byte-range locks, a
-   pipe client's security context, the window registry, the desktop
-   (shasha), volatile registry keys (RS B5 for the window state).
+2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
+   "Refused"), in this order: open registry keys (Task Manager,
+   Explorer) -- what keeps a typical desktop from being carried today;
+   the clipboard; a Linux program's windows (the
+   Wayland server's connections); the Wi-Fi agent's state; window
+   stations and desktops a program made (a sandbox's: Chromium's;
+   `handover_desk_altdesk`) and a
+   window's composition layers (DirectComposition); remote
+   assistance under way (`handover_desk_assist`: the helper's frame and
+   banner; galaremote's UDP socket and rdpsrv's TCP connection already
+   cross a handover, their DTLS and SCTP state is the programs'
+   memory); no blank
+   screen on virtio-gpu (the next kernel resets the device). Real
+   machines take the updater's handover request (only the updater's:
+   `syscalls::take_handover_requests`, `update_desktop`). Also neither
+   carried nor refused today: byte-range
+   locks, a pipe client's security context, volatile registry keys.
 3. Image pages as frames across a loader change (refused today; the
    layout digest catches a difference only after the point of no
    return, so a newer loader must keep the layout until then).
@@ -9188,21 +9454,29 @@ handover refuse cleanly with the reason.
    after the image is prepared).
 5. Free the first kernel's image and Limine's reclaimable memory.
 6. R8's rest (Secure Boot). The updater's handover (`gala system
-   update apply`, scenario `update_handover`) is R9's first user: it
-   is offered only where the boot takes handover requests, which a
-   machine with a desktop cannot until item 2 carries the desktop.
+   update apply`, scenarios `update_handover`, `update_desktop`) is R9's
+   first user and its only requester outside test boots; a machine with
+   a desktop takes it, and refuses it while a program holds what item 2
+   does not carry yet (registry keys).
 7. The user-mode half: versioned system images behind an atomic
-   pointer, processes restarted one at a time. On an installed disk the
-   running kernel serves the boot files from the EFI system partition
-   (MEM step 2c): a new release's files go beside the old ones and the
-   config switches to them; a served file is never rewritten in place
-   (ARCHITECTURE "The boot volume", Invariant).
+   pointer, processes restarted one at a time. Done: on an installed
+   disk a release's boot files go into a release directory beside the
+   old ones, and the commit after a handover switches the loader to it
+   in one sector write per loader directory (R8, ARCHITECTURE "The boot
+   volume"), so the next cold boot runs the new release whole. Left: in
+   the running boot, C:'s system DLLs and programs swapped the Windows
+   way (new processes map the new release's files, running ones keep
+   what they mapped, the old freed once unused), which needs the
+   handover's image digests (IMAGE_SECTIONS) to name the file a mapping
+   came from; until then a process started after the commit maps the
+   boot's files.
 
 **Done when**: a running gala serving sshd and Nginx updates its
 system image and its kernel and every connection and session goes on.
 
 **Design**: ARCHITECTURE "Kernel handover", "Programs across a
-handover", "Versions and negotiation", "Sockets across a handover";
+handover", "Versions and negotiation", "Sockets across a handover",
+"Desktops across a handover";
 WORKFLOW "Debugging a kernel handover (R9)".
 
 ### SN. Snapshots: whole machines, then single programs
@@ -9967,15 +10241,14 @@ among the slowest hand-offs.
    commands on `events_ipc`, each standard query against known
    answers. Its follow-ups, which make the data worth querying: a
    metrics registry in the kernel (counters and histograms kept at the
-   source, OBSERVABILITY "Volume", instead of derived from events) and
-   kernel time accounting (TM's statistics; ThreadTimes returns zeros
-   today); a failure becoming span status wherever it happens, as
+   source, OBSERVABILITY "Volume", instead of derived from events); a
+   failure becoming span status wherever it happens, as
    system calls' NTSTATUS does. After that a live view (`cargo xtask
    observe --stack`: streaming OTLP into a collector and Grafana's stack with
    provisioned dashboards: overview, system (Task Manager's Performance
    tab: per-CPU user, kernel and interrupt time, per-process CPU and
-   memory, from kernel time accounting that ThreadTimes and
-   NtQuerySystemInformation also return), hot paths, impact table,
+   memory, from the times ThreadTimes and NtQuerySystemInformation
+   return too), hot paths, impact table,
    service map; volume bounded per signal: metrics aggregated, traces
    sampled per transaction at the root and at its end by sampling rules
    (matching name, type, process, status, duration; OBSERVABILITY
@@ -10420,8 +10693,9 @@ tests in `nt::tasks`, `nt::desktop` and `cargo test -p taskmgr`):
    stacks (the state dump's walker), its open handles or fds, and
    "Create dump file" through the crash report's writer.
 2. Images: `taskmgr.exe` in System32 of every desktop image (it ships
-   per scenario now, as `wsl.exe`), and ProcessTimes/GetSystemTimes
-   from the same CPU accounting.
+   per scenario now, as `wsl.exe`); its CPU figures divided into kernel
+   and user time, which the kernel counts (ARCHITECTURE "Processor
+   time").
 3. The statistics the kernel does not count yet, in the same view and
    the same histograms (step 5 built the primitive and the view; these
    are rows it cannot fill, each ledgered under `tasks`):
@@ -10683,9 +10957,10 @@ volume instead).
       `installer_modules`), so `gala setup` has a release to copy;
       aarch64's is `release-tree --arch aarch64` (the aarch64 kernel,
       the DLLs' ARM64 builds, `EFI/BOOT/BOOTAA64.EFI`, `net=dhcp
-      display=virtio`). Open: the update feed publishes x64's release
-      only (`release.yml`), so an installed aarch64 gala has no feed to
-      update from.
+      display=virtio`). The downloadable images, x86_64's and
+      aarch64's, carry the update feed's latest release, the tree of
+      their machine release.yml published (`iso --release-tree`, R8), so
+      an installed gala updates from the feed.
    b. Done: a way to start it from the desktop. The start menu's
       "Install gala" tile (on an image with the release) asks UAC, then
       opens the graphical installer elevated (pick a disk, type ERASE;
@@ -10766,8 +11041,8 @@ machine together. It reads the image tree's limine.conf, checks every
 file's BLAKE2B as Limine does, loads the kernel and its modules and
 enters the kernel in the Limine protocol's state; the machine is RAM,
 local APICs (the hypervisor's), ACPI tables and the few I/O ports the
-kernel touches. gala's drivers poll, so no interrupt controller is
-modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
+kernel touches, and virtio disks and a network card. They raise no
+interrupt (the drivers poll), so no interrupt controller is modelled. One core, two backends: KVM on Linux (CI runs it: the Linux
 runners have KVM) and WHP on Windows.
 
 **Steps** (each test first):
@@ -10819,7 +11094,11 @@ runners have KVM) and WHP on Windows.
    protocol, one more viewer of the same screen, sharing it; FreeRDP
    connects, sees and drives it. Open there: Unicode input, the client's
    window size, the clipboard. Sessions of their own are RS's B3b,
-   inside gala.
+   inside gala. A visitor from a browser without a server (`--share`,
+   ARCHITECTURE "galavm", "Sharing with a browser"). Open there: a
+   dialog in the window instead of the terminal; the first picture of a
+   photograph on a slow line (lossless: 4 s at 4 Mbit/s, 15 s at 1, and
+   nothing shows before: JPEG, or in bands); the page in Arabic; coming back after a broken connection, the clipboard.
 4. A disk (virtio-blk on a file) and the network (virtio-net, the host's
    network through a user-mode stack); the installed disk boots.
 5. More than one processor (the MADT lists them, the kernel starts
@@ -10845,7 +11124,7 @@ ledger and the whole log; no serial numbers or MAC addresses), in
 stages, so a boot that stops leaves what it gathered; scenarios
 `hwreport_uefi` and `hwreport_bios` boot it as a USB stick behind xHCI
 and read the report back. It is a download of its own, `gala-report.iso`,
-built nightly by `images.yml` beside the other images (WORKFLOW
+made by release.yml with every release beside the other images (WORKFLOW
 "Downloadable images") and offered on the website with its steps; the
 downloadable system images carry no report partition and never write
 to their stick. Not yet run on a physical machine. The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
@@ -10886,10 +11165,38 @@ owner's laptop):
    left: the owner's
    laptop's keyboard and touchpad.
 3. A network: a wired USB Ethernet adapter (CDC-ECM/NCM), done in
-   QEMU (`usb_net`); left: WF layer 1's DHCP (the address is still
-   QEMU's static one), a real adapter on the laptop; then Wi-Fi (item WF).
-4. The screen: the firmware's framebuffer (GOP) on x86-64; on ARM
-   laptops what their firmware gives.
+   QEMU (`usb_net`, with a DHCP lease and the link's state from the
+   adapter: `usb_dhcp_link`); the release and demo images take their
+   address by DHCP (`net=dhcp` in `RELEASE_CMDLINE`). Left: a real
+   adapter on the laptop, and with it the question of its class (many
+   adapters are vendor-specific, not CDC: gala drives only CDC-ECM and
+   CDC-NCM); then Wi-Fi (item WF).
+4. The screen: the firmware's framebuffer. Done in QEMU (ARCHITECTURE
+   "The firmware's framebuffer"): every RGB mask layout of 15 to 32
+   bits a pixel and any pitch drawn (`display::pixel`; XRGB8888,
+   XBGR8888, 10-bit, RGB888, RGB565, XRGB1555 host-tested), what cannot
+   be drawn refused with its reason and the console left on the serial
+   port, the modes offered and the screen's EDID logged and in the
+   hardware report's `[display]`, the mode in use compared with the
+   EDID's preferred one; booted in each shape QEMU's firmware gives
+   (`screen_test` and the `fb_*` scenarios: 24- and 16-bit VBE modes, a
+   24-bit GOP, 800x600 to 3840x2160, a panel's native mode by EDID on
+   BIOS). Left: the laptop's own GOP (the report's `[display]` is the
+   first check: format, pitch, modes, whether its mode is the panel's
+   native one); a firmware that boots below the panel's native mode
+   (Limine keeps the firmware's mode on UEFI, which passes it no EDID:
+   an installed `limine.conf` would then carry `resolution:` for the
+   panel); and the DPI: gala answers 96 whatever the panel
+   (LOGPIXELSX, GetDpiForSystem), so a 2560x1600 laptop panel of 34 cm
+   (about 189 pixels an inch) shows everything at half the size Windows would choose
+   (it would scale to 200%). Open question: scale from the EDID's size,
+   ask the user, or stay at 96 until programs are DPI-aware (each needs
+   the scaled metrics, fonts and the per-monitor messages). ARM
+   laptops: Windows on ARM machines boot by UEFI and give the same GOP
+   as x86-64 ones (Windows requires one); gala's aarch64 kernel draws
+   on a framebuffer from Limine the same way, but QEMU's `virt` firmware
+   gives none, so aarch64's screen is tested on virtio-gpu
+   (`aarch64_display`).
 5. Power: the lid, the battery's state, the backlight, sleep (ACPI).
    First the AML interpreter they all need: done as a crate of gala's
    own (`kernel/aml`, ARCHITECTURE "ACPI: the AML interpreter"),
@@ -11320,27 +11627,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   profile-hotspots item: the start-up's kernel share, fewer page
   faults); then the capability goes. Item BR.
 
-- **`--no-sandbox` in the Chromium scenarios**: Chromium's renderers
-  normally run in a sandbox (restricted, low-integrity and
-  AppContainer/LowBox tokens, job objects, process mitigation
-  policies, handle inheritance lists, an alternate desktop); gala lacks
-  parts of it (CreateDesktopW, LowBox tokens, mitigation policies), so
-  sandbox set-up would fail and no renderer would start. The switch,
-  Chromium's own, runs every Chromium process on the user's ordinary
-  token (the browser shows its "unsupported command-line flag" bar).
-  Structural fix: BR stage 3, the sandbox's pieces; then the switch
-  goes.
-
-- **`--disable-direct-composition` in `chromium_window`**: on Windows 11
-  22H2 and later Chromium draws even software frames through a D3D11
-  DXGI swap chain under DirectComposition (`kRemoveRedirectionBitmap`),
-  which gala's GPU stubs refuse (its GPU process then CHECKs for
-  E_ACCESSDENIED, session 0's answer). The switch, Chromium's own, keeps
-  its GDI path (GetDC and BitBlt into the window), which every Windows
-  also has. Structural fix: DXGI swap chains and DirectComposition
-  surfaces that shasha composes (GPU G2 for the device, G4 for
-  presentation); then the switch goes. Item BR stage 2.
-
 - **`--ipc-connection-timeout=120` in `chromium_window`**: a Chromium
   child process ends itself when its browser has not answered its first
   ping within 15 s ("Terminating current process after 15 seconds with
@@ -11376,6 +11662,36 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
+- **Windows programs are always at the same addresses** (open): images
+  go to their preferred base where it is free, and stacks, heaps and
+  views are placed by the address space's own order, the same at each
+  start. gala says so (GetProcessMitigationPolicy's ASLR shows
+  randomisation as off, even to a program that asked for it), but an
+  attacker who knows a build knows where everything is. Fix: a random
+  start for the allocator per process, images moved per boot as Windows
+  does (relocated pages are shared by base already: `ImageLayout`), and
+  the policy's bits then held to. Costs to look at first: pages of moved
+  images are built twice, and a kernel handover must keep the places.
+- **A program that asks for strict handles is not stopped by a bad one**
+  (open): with the policy StrictHandleCheckPolicy on, Windows raises
+  STATUS_INVALID_HANDLE as an exception in many services when a value is
+  not in the table (not for NULL, pseudo handles, a handle of the wrong
+  type, CloseHandle or DuplicateHandle's source); gala keeps the flag,
+  writes a ledger row and answers with the error as before. Fix: raise it
+  where a service looks the handle up, one rule per service as measured.
+- **No sparse files** (open): FSCTL_SET_SPARSE is refused and the volume
+  says it has none (`VOLUME_ATTRIBUTES`); a program that writes far
+  beyond a file's end takes the memory or disk for all of it.
+- **A child's standard handles are the parent's, at its values, always**
+  (open). On Windows: with STARTF_USESTDHANDLES and handles inherited the
+  values are passed as they are (and are valid only if really inherited),
+  without inheriting they become NULL. Without the flag a console program
+  on the same console gets duplicates (new values, the same inherit flag)
+  when nothing is inherited or a handle list is given, and the bare
+  values when all are; a program with windows gets the bare values only
+  when all are inherited; a detached one gets NULL, one with a new hidden
+  console that console's where its own would be NULL. Fix: the rule in
+  `gala_create_process`, with the flags kernel32 already has.
 - **A laptop's battery and lid answer with errors** (open, HW step 5):
   their `_BST`, `_PSR` and `_LID` read the embedded controller's
   operation region, which gala refuses (no EC driver), so on such a
@@ -11781,19 +12097,19 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   devices over them.
 - **Smaller gaps with no item yet** (each stated as a limit in its
   ARCHITECTURE section; cross-cutting ones in its "Known limits"):
-  - Scheduler: processor time accounting (thread times are 0,
-    GetSystemTimes reports all idle); thread priorities are not
-    scheduled on.
+  - Scheduler: thread priorities are not scheduled on; a process has no
+    affinity of its own (SetProcessAffinityMask); Linux programs' clocks
+    of processor time (clock_gettime's 2 and 3, getrusage) are refused
+    although the times are counted.
   - Loader and threads: relocating an executable whose preferred base
     is taken (`process::map_image`); LOAD_WITH_ALTERED_SEARCH_PATH's
     dependency search; NtCreateThread applying FltSave beyond MxCsr and
     the XSTATE area; SEH's nested exceptions and collided unwinds.
   - Waits: wait-all satisfied only when all objects are signaled at its
-    re-check; an atomic SignalObjectAndWait; the thread pool's
+    re-check; the thread pool's
     persistent callbacks (TP_CALLBACK_ENVIRON's Persistent, recorded)
     and ntdll's Tp* exports (gala's pool is kernel32's).
-  - Pipes: WaitNamedPipe, TransactNamedPipe, PIPE_NOWAIT, pipe
-    security, asynchronous writes that pend.
+  - Pipes: PIPE_NOWAIT, pipe security.
   - Access checks for processes, threads, pipes, devices and traversal;
     labels on objects a low-integrity token creates; SetSecurityInfo's
     inheritance propagation; auditing.
@@ -11801,9 +12117,9 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
     process groups, READCONSOLE_CONTROL wake-up keys, the scroll bar,
     rewrap on resize; ConPTY rendering of cell-based console APIs into
     VT, OSC 0 titles, mouse, bracketed paste, VT input.
-  - Resources: job limit messages,
-    charging copy-on-write section views, limits on kernel commits;
-    nested jobs, job time accounting and the other job limits.
+  - Resources: charging copy-on-write section views, limits on kernel
+    commits; the job limits that are kept and not enforced (working sets,
+    processor time and rate, affinity, priority).
   - Files: directory notification filters for attributes and times.
   - DLLs: msvcrt printing inf/nan as `inf`/`nan` instead of `1.#INF00`;
     ncrypt's persistent named keys, ECDSA, key generation and export;

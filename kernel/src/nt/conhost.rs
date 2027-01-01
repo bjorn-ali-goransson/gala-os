@@ -177,6 +177,16 @@ impl Session {
     }
 
     pub fn with(pseudo: bool, owner: u64, size: (u16, u16)) -> Result<KArc<Session>, NtStatus> {
+        Self::with_id(pseudo, owner, size, None)
+    }
+
+    /// `with`, with id `id` (a carried session's) or the next one.
+    fn with_id(
+        pseudo: bool,
+        owner: u64,
+        size: (u16, u16),
+        id: Option<u32>,
+    ) -> Result<KArc<Session>, NtStatus> {
         let mut ring = Vec::new();
         ring.try_reserve_exact(RING).map_err(|_| NtStatus::NO_MEMORY)?;
         ring.resize(RING, 0);
@@ -201,7 +211,7 @@ impl Session {
             dispatcher: Dispatcher::new(0),
         }))
         .map_err(|_| NtStatus::NO_MEMORY)?;
-        let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let id = id.unwrap_or_else(|| NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
         KArc::try_new(Session {
             id,
             pseudo,
@@ -582,6 +592,19 @@ impl Session {
 
 impl Inner {
     /// Bytes into the output ring (the oldest go when it is full).
+    /// The output the host has not taken, in order: the ring from `head`
+    /// to its end, then from its start.
+    fn pending(&self) -> Result<Vec<u8>, crate::mm::heap::AllocError> {
+        use crate::mm::heap::AllocError;
+        let first = self.len.min(RING - self.head);
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.len).map_err(|_| AllocError)?;
+        out.try_extend_from_slice(&self.ring[self.head..self.head + first])
+            .map_err(|_| AllocError)?;
+        out.try_extend_from_slice(&self.ring[..self.len - first]).map_err(|_| AllocError)?;
+        Ok(out)
+    }
+
     fn append(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if self.len == RING {
@@ -720,6 +743,188 @@ pub fn find(id: u32) -> Option<KArc<Session>> {
     SESSIONS.lock().iter().find(|s| s.id == id).cloned()
 }
 
+/// A console session as a kernel handover carries it (ARCHITECTURE
+/// "Console windows across a handover"), objects named as `O` (the
+/// host's event). The screen itself is the host's (conhost.exe draws it
+/// from the output it took): a program, carried as any. What the kernel
+/// keeps is here: the output the host has not taken yet, the keys queued,
+/// the line being typed and the finished lines, the modes, the Ctrl+C
+/// bookkeeping, the size, and the processes in it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Carried<O> {
+    pub id: u32,
+    pub pseudo: bool,
+    pub owner: u64,
+    pub origin: u8,
+    /// The user SID's bytes (padded) and integrity level it is for.
+    pub user: Option<([u8; 68], u32)>,
+    /// The output not taken yet, oldest first.
+    pub output: Vec<u8>,
+    pub input: Vec<Key>,
+    pub host: u64,
+    pub event: Option<O>,
+    pub editing: Vec<u16>,
+    pub ready: Vec<u8>,
+    pub mode: u32,
+    pub ctrl_count: u32,
+    pub takers: Vec<(u64, u32, u32)>,
+    pub output_mode: u32,
+    pub after_cr: bool,
+    pub size: (u16, u16),
+    pub closed: bool,
+    /// Its three events' states: bit 0 `input_ready`, 1 `ctrl_event`,
+    /// 2 `ctrl_taken`.
+    pub signals: u32,
+    /// The processes in it.
+    pub members: Vec<u64>,
+}
+
+impl<O> Carried<O> {
+    pub fn map<P, E>(self, f: impl FnOnce(O) -> Result<P, E>) -> Result<Carried<P>, E> {
+        let event = match self.event {
+            Some(o) => Some(f(o)?),
+            None => None,
+        };
+        Ok(Carried {
+            id: self.id,
+            pseudo: self.pseudo,
+            owner: self.owner,
+            origin: self.origin,
+            user: self.user,
+            output: self.output,
+            input: self.input,
+            host: self.host,
+            event,
+            editing: self.editing,
+            ready: self.ready,
+            mode: self.mode,
+            ctrl_count: self.ctrl_count,
+            takers: self.takers,
+            output_mode: self.output_mode,
+            after_cr: self.after_cr,
+            size: self.size,
+            closed: self.closed,
+            signals: self.signals,
+            members: self.members,
+        })
+    }
+}
+
+/// The sessions a handover carries (those open, or with a process or
+/// output left), and the next session id. `members` lists each process
+/// in a session (pid, session id).
+pub fn carry(
+    members: &[(u64, u32)],
+) -> Result<(Vec<Carried<ObjectRef>>, u32), crate::mm::heap::AllocError> {
+    let sessions = crate::mm::heap::try_to_vec(&SESSIONS.lock()[..])?;
+    let mut out = Vec::new();
+    for session in sessions.iter() {
+        let mut pids = Vec::new();
+        for &(pid, _) in members.iter().filter(|m| m.1 == session.id) {
+            pids.try_push(pid)?;
+        }
+        if session.is_closed() && pids.is_empty() && session.pending_output() == 0 {
+            continue;
+        }
+        let signals = u32::from(signaled(&session.input_ready))
+            | u32::from(signaled(&session.ctrl_event)) << 1
+            | u32::from(signaled(&session.ctrl_taken)) << 2;
+        let user = session.user.lock().map(|(sid, level)| (sid.to_padded(), level));
+        let s = session.inner.lock();
+        let output = s.pending()?;
+        out.try_push(Carried {
+            id: session.id,
+            pseudo: session.pseudo,
+            owner: session.owner,
+            origin: session.origin() as u8,
+            user,
+            output,
+            input: crate::mm::heap::try_to_vec(&s.input)?,
+            host: s.host,
+            event: s.event.clone(),
+            editing: crate::mm::heap::try_to_vec(&s.editing)?,
+            ready: crate::mm::heap::try_to_vec(&s.ready)?,
+            mode: s.mode,
+            ctrl_count: s.ctrl_count,
+            takers: crate::mm::heap::try_to_vec(&s.takers)?,
+            output_mode: s.output_mode,
+            after_cr: s.after_cr,
+            size: s.size,
+            closed: s.closed,
+            signals,
+            members: pids,
+        })?;
+    }
+    Ok((out, NEXT_ID.load(core::sync::atomic::Ordering::Relaxed)))
+}
+
+fn signaled(o: &ObjectRef) -> bool {
+    match &o.body {
+        ObjectBody::Event(e) => e.dispatcher.signal_state() != 0,
+        _ => false,
+    }
+}
+
+/// Makes carried session `c` again (the next kernel; its processes are
+/// put in it by the caller). Session ids go on from `next_id`.
+pub fn adopt(c: Carried<ObjectRef>, next_id: u32) -> Result<KArc<Session>, NtStatus> {
+    use core::sync::atomic::Ordering::Relaxed;
+    NEXT_ID.fetch_max(next_id.max(c.id.saturating_add(1)), Relaxed);
+    let session = Session::with_id(c.pseudo, c.owner, c.size, Some(c.id))?;
+    let s = &*session;
+    s.set_origin(match c.origin {
+        1 => Origin::Alloc,
+        2 => Origin::Attach,
+        _ => Origin::Start,
+    });
+    if let Some((sid, level)) = c.user {
+        let sid = super::token::Sid::parse(&sid).ok_or(NtStatus::INVALID_PARAMETER)?;
+        *s.user.lock() = Some((sid, level));
+    }
+    {
+        let mut i = s.inner.lock();
+        if c.output.len() > RING
+            || c.input.len() > MAX_INPUT
+            || c.editing.len() > MAX_LINE
+            || c.ready.len() > 4 * MAX_LINE + 2
+        {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        i.append(&c.output);
+        i.input.try_extend_from_slice(&c.input).map_err(|_| NtStatus::NO_MEMORY)?;
+        i.editing.try_extend_from_slice(&c.editing).map_err(|_| NtStatus::NO_MEMORY)?;
+        i.ready.try_extend_from_slice(&c.ready).map_err(|_| NtStatus::NO_MEMORY)?;
+        i.host = c.host;
+        i.event = c.event;
+        i.mode = c.mode;
+        i.ctrl_count = c.ctrl_count;
+        i.takers = c.takers;
+        i.output_mode = c.output_mode;
+        i.after_cr = c.after_cr;
+        i.closed = c.closed;
+    }
+    for (bit, event) in [(0, &s.input_ready), (1, &s.ctrl_event), (2, &s.ctrl_taken)] {
+        if c.signals & (1 << bit) != 0 {
+            super::wait::set_signal(event, 1);
+        }
+    }
+    SESSIONS.lock().try_push(session.clone()).map_err(|_| NtStatus::NO_MEMORY)?;
+    Ok(session)
+}
+
+/// Whether anything is under way that a handover cannot carry: a
+/// console window still being made for a program (the start menu's
+/// launch waits for its host), or `gala console attach`'s attachments.
+pub fn carry_refusal() -> Option<&'static str> {
+    if super::action::console_launch_pending() {
+        return Some("a program waiting for its console window");
+    }
+    if super::conattach::attached() {
+        return Some("a console attached to a running program (gala console attach)");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,6 +979,26 @@ mod tests {
         let mut all = alloc::vec![0u8; RING + 10];
         assert_eq!(s.read(&mut all), RING);
         assert_eq!(&all[..RING], &big[10..]);
+    }
+
+    #[test]
+    fn carried_output_is_the_ring_in_order_where_it_wraps() {
+        let s = Session::new().unwrap();
+        let big: Vec<u8> = (0..RING - 4).map(|i| (i % 251) as u8).collect();
+        s.write(&big);
+        let mut taken = alloc::vec![0u8; RING - 8];
+        assert_eq!(s.read(&mut taken), RING - 8);
+        // Four bytes left at the ring's end, then ten from its start.
+        s.write(b"0123456789");
+        let pending = s.inner.lock().pending().unwrap();
+        assert_eq!(&pending[..4], &big[RING - 8..]);
+        assert_eq!(&pending[4..], b"0123456789");
+        // The next kernel's session holds the same bytes, in order.
+        let again = Session::new().unwrap();
+        again.inner.lock().append(&pending);
+        let mut out = [0u8; 32];
+        assert_eq!(again.read(&mut out), 14);
+        assert_eq!(&out[..14], &pending[..]);
     }
 
     #[test]

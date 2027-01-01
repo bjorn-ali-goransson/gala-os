@@ -2030,10 +2030,10 @@ fn kind_of(kind: u32) -> &'static str {
 /// a debugger's write, and what keeps the program's own view of its
 /// memory the one it would have had.
 fn put(process: &Process, slot: u64, value: u64) -> Result<(), PutFailed> {
-    let (old, base, size) = vm::protect(process, slot, 8, vad::PAGE_READWRITE)
+    let (old, base, size) = vm::protect(process, slot, 8, vad::PAGE_READWRITE, true)
         .map_err(|status| PutFailed { step: PutStep::Relax, status, page: None })?;
     let written = process.write_u64(slot, value);
-    let back = vm::protect(process, base, size, old);
+    let back = vm::protect(process, base, size, old, true);
     if let Err(fault) = written {
         // The write faulted, whatever the page's protection says now;
         // the restore above ran whether it did or not, so the page is

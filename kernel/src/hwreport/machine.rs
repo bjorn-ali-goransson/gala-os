@@ -37,7 +37,6 @@ struct Facts {
     regions: usize,
     kinds: [(&'static str, u64); RegionKind::KNOWN.len()],
     unknown: u64,
-    framebuffer: Option<(u64, u64, u64, u16)>,
     acpi_root: [u8; 4],
     acpi: [Table; ACPI_MAX],
     acpi_n: usize,
@@ -56,7 +55,6 @@ static FACTS: IrqMutex<Facts> = IrqMutex::new(Facts {
     regions: 0,
     kinds: [("", 0); RegionKind::KNOWN.len()],
     unknown: 0,
-    framebuffer: None,
     acpi_root: [0; 4],
     acpi: [([0; 4], 0, [0; 6], [0; 8], 0); ACPI_MAX],
     acpi_n: 0,
@@ -92,8 +90,6 @@ pub fn note_boot(info: &BootInfo, summary: &MemorySummary, id: u32) {
     for (slot, kind) in f.kinds.iter_mut().zip(RegionKind::KNOWN) {
         *slot = (kind.name(), summary.bytes_of(kind));
     }
-    f.framebuffer =
-        info.framebuffer.as_ref().map(|fb| (fb.width(), fb.height(), fb.pitch(), fb.bpp()));
     f.boot_volume = info.boot_volume;
     f.firmware_cpus = match &info.firmware_cpus {
         Some(Ok(c)) => Some(c.len()),
@@ -503,6 +499,10 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn firmware(o: &mut Text) {
+    // Read before FACTS is locked (other locks).
+    let installed = crate::fs::bootvol::installed();
+    let on_disk = crate::fs::bootvol::staged_on_disk();
+    let running = crate::trust::running().map_or(0, |m| m.release);
     let f = FACTS.lock();
     let _ = writeln!(o, "[firmware]");
     let kind = match f.firmware {
@@ -525,6 +525,31 @@ fn firmware(o: &mut Text) {
         Some(BootVolume::Network) => writeln!(o, "  boot volume: network"),
         None => writeln!(o, "  boot volume: not said"),
     };
+    // gala's releases on the boot volume (fs::release): the one the
+    // loader boots, one written beside it, the one that runs.
+    if installed != 0 {
+        let _ = match on_disk {
+            0 => writeln!(
+                o,
+                "  release: {running} runs; installed {installed}, nothing staged; boots next: \
+                 {installed}"
+            ),
+            n => match crate::nt::syscalls::update_waiting() {
+                Some(why) => writeln!(
+                    o,
+                    "  release: {running} runs; installed {installed}, release {n} staged on \
+                     the boot volume, waiting for a live handover: {why}; boots next: \
+                     {installed}"
+                ),
+                None => writeln!(
+                    o,
+                    "  release: {running} runs; installed {installed}, release {n} staged on \
+                     the boot volume; boots next: {installed} until `gala system update apply` \
+                     hands over to it"
+                ),
+            },
+        };
+    }
     match f.smbios {
         Some((a, b, c)) => {
             let _ = writeln!(o, "  SMBIOS {a}.{b}.{c}");
@@ -976,17 +1001,15 @@ fn disks(o: &mut Text) {
 }
 
 fn screen(o: &mut Text) {
-    let f = FACTS.lock();
     let _ = writeln!(o, "[display]");
-    let _ = match f.framebuffer {
-        Some((w, h, pitch, bpp)) => {
-            writeln!(
-                o,
-                "  the firmware's framebuffer: {w}x{h}, {bpp} bits a pixel, {pitch} bytes a row"
-            )
+    match &*crate::display::BOOT_SCREEN.lock() {
+        Some(s) => {
+            let _ = s.report(o);
         }
-        None => writeln!(o, "  no framebuffer from the firmware"),
-    };
+        None => {
+            let _ = writeln!(o, "  no framebuffer from the firmware");
+        }
+    }
     let _ = writeln!(o);
 }
 

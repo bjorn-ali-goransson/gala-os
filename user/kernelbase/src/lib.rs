@@ -10,6 +10,7 @@
 
 #![no_std]
 
+mod container;
 mod path;
 
 /// MSVC-target codegen references this marker symbol directly, so it cannot

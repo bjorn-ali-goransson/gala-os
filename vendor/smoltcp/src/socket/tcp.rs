@@ -2036,12 +2036,11 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
 
+            // gala: here and in the states below, `acknowledged` for the timer.
             // ACK packets in ESTABLISHED state reset the retransmit timer,
             // except for duplicate ACK packets which preserve it.
             (State::Established, TcpControl::None) => {
-                if !self.timer.is_retransmit() || ack_all {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
-                }
+                self.acknowledged(cx.now(), ack_all, ack_len > 0);
             }
 
             // FIN packets in ESTABLISHED state indicate the remote side has closed.
@@ -2049,7 +2048,7 @@ impl<'a> Socket<'a> {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 self.set_state(State::CloseWait);
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+                self.acknowledged(cx.now(), ack_all, ack_len > 0);
             }
 
             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
@@ -2058,9 +2057,7 @@ impl<'a> Socket<'a> {
                 if ack_of_fin {
                     self.set_state(State::FinWait2);
                 }
-                if ack_all {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
-                }
+                self.acknowledged(cx.now(), ack_all || ack_of_fin, ack_len > 0);
             }
 
             // FIN packets in FIN-WAIT-1 state change it to CLOSING, or to TIME-WAIT
@@ -2073,7 +2070,7 @@ impl<'a> Socket<'a> {
                     self.timer.set_for_close(cx.now());
                 } else {
                     self.set_state(State::Closing);
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.acknowledged(cx.now(), ack_all, ack_len > 0);
                 }
             }
 
@@ -2096,13 +2093,13 @@ impl<'a> Socket<'a> {
                     self.set_state(State::TimeWait);
                     self.timer.set_for_close(cx.now());
                 } else {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.acknowledged(cx.now(), ack_all, ack_len > 0);
                 }
             }
 
             // ACK packets in CLOSE-WAIT state reset the retransmit timer.
             (State::CloseWait, TcpControl::None) => {
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+                self.acknowledged(cx.now(), ack_all, ack_len > 0);
             }
 
             // ACK packets in LAST-ACK state change it to CLOSED.
@@ -2112,7 +2109,7 @@ impl<'a> Socket<'a> {
                     self.set_state(State::Closed);
                     self.tuple = None;
                 } else {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.acknowledged(cx.now(), ack_all, ack_len > 0);
                 }
             }
 
@@ -2309,6 +2306,28 @@ impl<'a> Socket<'a> {
         }
     }
 
+    // gala: begin (see gala's THIRD_PARTY.md). smoltcp 0.12.0 turned the
+    // timer off on any acknowledgement in the closing states, so that what
+    // was lost there was never sent again, and let it run on from an
+    // acknowledgement of more in the others, so that what was still under way
+    // was sent twice.
+    /// gala: the retransmission timer after an acknowledgement (RFC 6298, 5.2
+    /// and 5.3): off if it is of `all` that was sent, set anew if it is of
+    /// `more` than the one before, as it was otherwise.
+    fn acknowledged(&mut self, now: Instant, all: bool, more: bool) {
+        let rto = self.rtte.retransmission_timeout();
+        match &mut self.timer {
+            Timer::Retransmit { expires_at, delay } if !all => {
+                if more {
+                    (*expires_at, *delay) = (now + rto, rto);
+                }
+            }
+            Timer::FastRetransmit if !all => {}
+            _ => self.timer.set_for_idle(now, self.keep_alive),
+        }
+    }
+    // gala: end
+
     fn timed_out(&self, timestamp: Instant) -> bool {
         match (self.remote_last_ts, self.timeout) {
             (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
@@ -2469,7 +2488,10 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
-        } else if !self.seq_to_transmit(cx) {
+        } else {
+            // gala: smoltcp 0.12.0 first sent all that the window let out, and
+            // sending the last of it set the timer anew: a fast retransmission
+            // never was one.
             if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 net_debug!("retransmitting at t+{}", retransmit_delta);
@@ -5039,6 +5061,9 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closing);
+        // gala: the timer runs on, for the FIN may have been lost.
+        assert!(s.timer.is_retransmit());
+        s.timer = socket_closing().timer;
         sanity!(s, socket_closing());
     }
 

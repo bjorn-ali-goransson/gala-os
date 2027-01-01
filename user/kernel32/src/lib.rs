@@ -41,12 +41,14 @@ mod actctx;
 mod ansi;
 mod appmodel;
 mod atom;
+mod attributes;
 mod buf;
 mod calendar;
 // The code page tables the converters and GetStringTypeW work from.
 mod codepages;
 mod comm;
 mod console;
+mod container;
 // CONTEXT buffers and the XState functions (the architecture's layout).
 mod context;
 mod files;
@@ -163,6 +165,12 @@ pub static _fltused: i32 = 0;
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn NtWaitForSingleObject(h: Handle, alertable: u8, timeout: *const i64) -> u32;
+    fn NtSignalAndWaitForSingleObject(
+        signal: Handle,
+        wait: Handle,
+        alertable: u8,
+        timeout: *const i64,
+    ) -> u32;
     fn NtWriteFile(
         h: Handle,
         event: usize,
@@ -816,6 +824,12 @@ pub extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32
     }
     let flags = flags & !REQUIRE_SIGNED;
     if flags & DATA_FLAGS != 0 {
+        // A bare name is the file the activation contexts name, here too.
+        let place = match redirected_dll(name) {
+            Ok(place) => place,
+            Err(e) => return fail_with(e, core::ptr::null_mut()),
+        };
+        let name = place.as_ref().map_or(name, |p| p.as_slice().as_ptr());
         return match mapping::map_image_file(name) {
             Ok(base) => (base | if flags & 0x20 != 0 { 2 } else { 1 }) as Handle,
             Err(e) => fail_with(e, core::ptr::null_mut()),
@@ -836,6 +850,26 @@ pub extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32
     // is passed on as LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR.
     let search = (flags & SEARCH_FLAGS) | if altered { DLL_LOAD_DIR } else { 0 };
     load_library(name, wide_len(name), search)
+}
+
+/// The file the activation contexts name for the DLL `name` as LoadLibrary
+/// is given it (`.dll` is added to one without an extension), with a NUL;
+/// None if they name none, or `name` has a directory.
+fn redirected_dll(name: *const u16) -> Result<Option<buf::Buf<u16>>, u32> {
+    let name = wide_slice(name);
+    if name.iter().any(|&c| matches!(c, 0x2f | 0x3a | BACKSLASH)) {
+        return Ok(None);
+    }
+    let mut whole = buf::Buf::<u16>::new();
+    let ext: &[u16] = if name.contains(&0x2e) { &[] } else { &[0x2e, 0x64, 0x6c, 0x6c] };
+    if !(whole.push_all(name) && whole.push_all(ext)) {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let mut place = actctx::redirected(whole.as_slice())?;
+    if place.as_mut().is_some_and(|p| !p.push(0)) {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    Ok(place)
 }
 
 /// SetDefaultDllDirectories' flags (0: none set).
@@ -2301,11 +2335,45 @@ pub extern "system" fn GetFileInformationByHandleEx(
 
 // ---- FindFirstFileW / FindNextFileW ----
 
-/// What a find handle points at (allocated with VirtualAlloc).
+/// What a find handle points at (on the process heap).
 #[repr(C)]
 struct FindState {
     directory: Handle,
+    /// The entries FindNextFile has not given yet: `buffer` holds what one
+    /// call to the system listed (null until the second entry is asked
+    /// for: most searches are for one name), the next at `at` (`NONE` left:
+    /// the system is asked again).
+    buffer: *mut u8,
+    at: usize,
+    /// `buffer`'s size: FIND_LARGE's with FIND_FIRST_EX_LARGE_FETCH.
+    size: usize,
 }
+
+impl FindState {
+    /// A find handle, which FindClose takes, for the entries of `directory`
+    /// (null: there are none), `size` bytes of them at a time.
+    fn handle(directory: Handle, size: usize) -> Handle {
+        let state = heap::HeapAlloc(heap::GetProcessHeap(), 0, size_of::<Self>()).cast::<Self>();
+        if state.is_null() {
+            if !directory.is_null() {
+                CloseHandle(directory);
+            }
+            return fail_with(ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE_VALUE);
+        }
+        // SAFETY: a fresh allocation.
+        unsafe {
+            state.write(Self { directory, buffer: core::ptr::null_mut(), at: NONE, size });
+        }
+        state.cast()
+    }
+}
+
+/// `FindState::at` when every entry in the buffer has been given.
+const NONE: usize = usize::MAX;
+/// How much FindNextFile lists at a time, and with
+/// FIND_FIRST_EX_LARGE_FETCH.
+const FIND_BUFFER: usize = 4 << 10;
+const FIND_LARGE: usize = 64 << 10;
 
 /// Fills WIN32_FIND_DATAW from one FILE_FULL_DIR_INFORMATION entry.
 fn fill_find_data(entry: &[u8], data: *mut u16) {
@@ -2334,12 +2402,16 @@ fn fill_find_data(entry: &[u8], data: *mut u16) {
     }
 }
 
-/// One entry from the directory (FileFullDirectoryInformation), matching
-/// `mask` on the first call.
-fn next_entry(directory: Handle, mask: Option<&UnicodeString>, data: *mut u16) -> Result<(), u32> {
-    let mut entry = [0u8; 68 + 520];
+/// Lists what comes next in the directory (FileFullDirectoryInformation)
+/// into `buffer`: the first entry that matches `mask`, or, without one, as
+/// many as fit.
+fn list_entries(
+    directory: Handle,
+    mask: Option<&UnicodeString>,
+    buffer: &mut [u8],
+) -> Result<(), u32> {
     let mut iosb = [0usize; 2];
-    let restart = mask.is_some();
+    let one = u8::from(mask.is_some());
     let mask = mask.map_or(core::ptr::null(), |m| m as *const UnicodeString);
     // SAFETY: valid buffer and pointers.
     let status = unsafe {
@@ -2349,19 +2421,18 @@ fn next_entry(directory: Handle, mask: Option<&UnicodeString>, data: *mut u16) -
             0,
             0,
             &mut iosb,
-            entry.as_mut_ptr(),
-            entry.len() as u32,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
             2,
-            1,
+            one,
             mask,
-            u8::from(restart),
+            one,
         )
     };
     if status != STATUS_SUCCESS {
         // SAFETY: plain call.
         return Err(unsafe { RtlNtStatusToDosError(status) });
     }
-    fill_find_data(&entry, data);
     Ok(())
 }
 
@@ -2388,6 +2459,11 @@ fn dos_wildcards(mask: &[u16], out: &mut [u16]) -> usize {
 /// entry matching its last component (`dos_wildcards`).
 #[unsafe(no_mangle)]
 pub extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut u16) -> Handle {
+    find_first(pattern, data, FIND_BUFFER)
+}
+
+/// The same; what follows is listed `size` bytes at a time.
+fn find_first(pattern: *const u16, data: *mut u16, size: usize) -> Handle {
     let full = match full_path(wide_slice(pattern)) {
         Ok(f) => f,
         Err(e) => return fail_with(e, INVALID_HANDLE_VALUE),
@@ -2416,39 +2492,58 @@ pub extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut u16) -> Ha
         maximum_length: (n * 2) as u16,
         buffer: dos.as_ptr(),
     };
-    if let Err(e) = next_entry(directory, Some(&mask), data) {
+    let mut entry = [0u8; 68 + 520];
+    if let Err(e) = list_entries(directory, Some(&mask), &mut entry) {
         CloseHandle(directory);
         // No match: ERROR_FILE_NOT_FOUND (as FindFirstFile reports it).
         return fail_with(if e == 18 { 2 } else { e }, INVALID_HANDLE_VALUE);
     }
-    let state = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 4) as *mut FindState;
-    if state.is_null() {
-        CloseHandle(directory);
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: a fresh allocation.
-    unsafe { state.write(FindState { directory }) };
-    state.cast()
+    fill_find_data(&entry, data);
+    FindState::handle(directory, size)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn FindNextFileW(find: Handle, data: *mut u16) -> Bool {
-    // SAFETY: `find` came from FindFirstFileW.
-    let directory = unsafe { (*find.cast::<FindState>()).directory };
-    match next_entry(directory, None, data) {
-        Ok(()) => TRUE,
-        Err(e) => fail_with(e, FALSE),
+    // SAFETY: `find` came from FindFirstFileW; one thread uses it at a time.
+    let state = unsafe { &mut *find.cast::<FindState>() };
+    if state.buffer.is_null() {
+        state.buffer = heap::HeapAlloc(heap::GetProcessHeap(), 0, state.size).cast();
+        if state.buffer.is_null() {
+            return fail_with(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+        }
     }
+    // SAFETY: an allocation of that size, this handle's own.
+    let buffer = unsafe { core::slice::from_raw_parts_mut(state.buffer, state.size) };
+    if state.at == NONE {
+        if let Err(e) = list_entries(state.directory, None, buffer) {
+            return fail_with(e, FALSE);
+        }
+        state.at = 0;
+    }
+    let entry = &buffer[state.at..];
+    fill_find_data(entry, data);
+    // NextEntryOffset: 0 in the last one.
+    state.at = match u32_at(entry, 0) {
+        0 => NONE,
+        next => state.at + next as usize,
+    };
+    TRUE
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn FindClose(find: Handle) -> Bool {
     // SAFETY: `find` came from FindFirstFileW.
-    let directory = unsafe { (*find.cast::<FindState>()).directory };
+    let (directory, buffer) = unsafe {
+        let state = find.cast::<FindState>();
+        ((*state).directory, (*state).buffer)
+    };
     if !directory.is_null() {
         CloseHandle(directory);
     }
-    VirtualFree(find, 0, 0x8000)
+    if !buffer.is_null() {
+        heap::HeapFree(heap::GetProcessHeap(), 0, buffer.cast());
+    }
+    heap::HeapFree(heap::GetProcessHeap(), 0, find)
 }
 
 /// FindFirstStreamW(name, FindStreamInfoStandard, *WIN32_FIND_STREAM_DATA,
@@ -2482,13 +2577,7 @@ pub extern "system" fn FindFirstStreamW(
         }
     }
     // A find handle FindClose takes (no directory behind it).
-    let state = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 4) as *mut FindState;
-    if state.is_null() {
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: a fresh allocation.
-    unsafe { state.write(FindState { directory: core::ptr::null_mut() }) };
-    state.cast()
+    FindState::handle(core::ptr::null_mut(), FIND_BUFFER)
 }
 
 /// FindNextStreamW: the only stream was the first (ERROR_HANDLE_EOF).
@@ -2546,13 +2635,7 @@ pub extern "system" fn FindFirstFileNameW(
         *link.add(n) = 0;
     }
     // A find handle FindClose takes (no directory behind it).
-    let state = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 4) as *mut FindState;
-    if state.is_null() {
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: a fresh allocation.
-    unsafe { state.write(FindState { directory: core::ptr::null_mut() }) };
-    state.cast()
+    FindState::handle(core::ptr::null_mut(), FIND_BUFFER)
 }
 
 /// FindNextFileNameW: the only name was the first (ERROR_HANDLE_EOF).
@@ -2900,27 +2983,33 @@ pub extern "system" fn GetProcessAffinityMask(
 
 // ---- Environment variables (the block in the process parameters) ----
 
-/// Serializes changes to the environment block (and readers against them).
-static ENV_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "system" {
+    safe fn RtlAcquirePebLock();
+    safe fn RtlReleasePebLock();
+}
+
 /// The block this DLL allocated last (freed when replaced), or 0.
 static ENV_OWNED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// `f` with the environment block kept as it is: the PEB's lock, which the
+/// loader reads PATH with too.
 fn with_env<R>(f: impl FnOnce() -> R) -> R {
-    use core::sync::atomic::Ordering;
-    while ENV_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
-    {
-        core::hint::spin_loop();
-    }
+    RtlAcquirePebLock();
     let r = f();
-    ENV_LOCK.store(false, Ordering::Release);
+    RtlReleasePebLock();
     r
 }
 
 /// The environment block's strings (without the final empty one).
 fn env_entries() -> impl Iterator<Item = &'static [u16]> {
     // SAFETY: ProcessParameters->Environment: NUL-terminated
-    // strings ending with an empty one, alive until replaced (callers hold
-    // ENV_LOCK).
+    // strings ending with an empty one, alive until replaced (callers are
+    // in `with_env`).
     let block = unsafe { *((process_parameters() + PARAMS_ENVIRONMENT) as *const *const u16) };
     let mut i = 0;
     core::iter::from_fn(move || {
@@ -3149,7 +3238,7 @@ pub extern "system" fn SetEnvironmentVariableW(name: *const u16, value: *const u
         put(&[0]);
         let params = process_parameters();
         // SAFETY: Environment and EnvironmentSize of this
-        // process's parameters, writable; readers hold ENV_LOCK.
+        // process's parameters, writable; readers are in `with_env`.
         unsafe {
             *((params + PARAMS_ENVIRONMENT) as *mut *mut u16) = block;
             *((params + PARAMS_ENVIRONMENT_SIZE) as *mut usize) = chars * 2;
@@ -3551,10 +3640,12 @@ pub extern "system" fn RaiseFailFastException(
 
 type StartRoutine = extern "system" fn(*mut c_void) -> u32;
 
-/// Every thread CreateThread makes starts here (with the start routine
-/// and its parameter as arguments: `thread_context`), like Windows' thread
-/// start thunk: run the routine, exit with its result.
-extern "system" fn thread_start(start: StartRoutine, param: *mut c_void) -> ! {
+/// Every thread CreateThread makes starts here (with the start routine,
+/// its parameter and the activation context it inherits as arguments:
+/// `thread_context`), like Windows' thread start thunk: run the routine,
+/// exit with its result.
+extern "system" fn thread_start(start: StartRoutine, param: *mut c_void, context: usize) -> ! {
+    actctx::thread_starts(context);
     // The thread's TLS blocks and DLL_THREAD_ATTACH (Windows does this in
     // ntdll before the thread's start routine).
     // SAFETY: a plain call.
@@ -3650,8 +3741,10 @@ pub extern "system" fn CreateThread(
         VirtualFree(stack as *mut c_void, 0, 0x8000);
         return core::ptr::null_mut();
     }
-    let context =
-        thread_context(thread_start as *const () as usize, [start as usize, param as usize], top);
+    // It starts in the activation context its maker is in.
+    let inherited = actctx::inherited();
+    let args = [start as usize, param as usize, inherited];
+    let context = thread_context(thread_start as *const () as usize, args, top);
     // INITIAL_TEB: OldStackBase, OldStackLimit, StackBase, StackLimit,
     // StackAllocationBase.
     let initial_teb = [0, 0, top, limit, stack];
@@ -3675,6 +3768,7 @@ pub extern "system" fn CreateThread(
     })
     .unwrap_or(0xc000_000d); // STATUS_INVALID_PARAMETER
     if status != STATUS_SUCCESS {
+        actctx::not_inherited(inherited);
         VirtualFree(stack as *mut c_void, 0, 0x8000);
         return fail(status, core::ptr::null_mut());
     }
@@ -3703,6 +3797,7 @@ pub extern "system" fn ExitThread(code: u32) -> ! {
     // DLL_THREAD_DETACH, then the thread's TLS is freed.
     // SAFETY: a plain call.
     unsafe { LdrShutdownThread() };
+    actctx::thread_ends();
     // SAFETY: ends the current thread (-2 = the current thread).
     unsafe { NtTerminateThread(-2, code) };
     loop {
@@ -4282,6 +4377,8 @@ pub extern "system" fn mainCRTStartup(_instance: usize, reason: u32, _reserved: 
         unsafe {
             RtlSetUnhandledExceptionFilter(sysmem::UnhandledExceptionFilter as *const () as usize)
         };
+        // The loader asks the activation contexts from here on.
+        actctx::register();
         // A process in a console window gets its control events (Ctrl+C)
         // on a thread of its own, as on Windows.
         console::start_ctrl_thread();

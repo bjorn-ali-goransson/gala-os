@@ -6,9 +6,13 @@
 //!
 //! - COM1 (0x3f8): the kernel's log, written to galavm's standard output;
 //!   the line status always says the transmitter is empty. No input yet.
+//!   It is a 16750: a FIFO of 64 bytes for a driver that asks for it, so
+//!   that a log line is two exits, not eight.
 //! - QEMU's isa-debug-exit (0xf4): a write ends the machine with status
 //!   `(value << 1) | 1`, as QEMU does, so scenarios judge it the same way.
-//! - QEMU's debug console (0xe9): the event stream, to a file if asked.
+//! - QEMU's debug console (0xe9): the event stream, to a file if asked. KVM
+//!   hands string output over a byte at a time, so a line may also be
+//!   written by its address (`line`).
 //! - The boot phase port (0x403, OBSERVABILITY "Early boot"): the
 //!   kernel's boot phases, to a file if asked, so the last step reached
 //!   is on the host when the machine dies before the serial log says why.
@@ -17,7 +21,8 @@
 //! - The CMOS clock (0x70, 0x71): the host's UTC time, BCD, 24-hour.
 //! - The PS/2 controller (0x60, 0x64), on a machine with a keyboard and
 //!   mouse (`input`); its reset line ends the machine.
-//! - PCI configuration mechanism #1 (0xcf8, 0xcfc): no devices (all ones).
+//! - PCI configuration mechanism #1 (0xcf8, 0xcfc): the bus's (`pci`), on a
+//!   machine that has one; else no devices (all ones).
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -25,15 +30,35 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::acpi::PM_TIMER_PORT;
+use crate::events::Events;
 use crate::input::{self, Input};
+use crate::memory::Ram;
+use crate::pci::Pci;
+use crate::portio;
 
 const COM1: u16 = 0x3f8;
+/// The UART's registers past its data (Texas Instruments' TL16C750 data
+/// sheet): FIFO control when written, interrupt identification when read.
+const FIFO: u16 = COM1 + 2;
+const FIFO_ON: u8 = 1 << 0;
+const FIFO_64: u8 = 1 << 5;
+/// Interrupt identification: none pending, and which FIFO is on.
+const NONE_PENDING: u8 = 1;
+const FIFOS_ENABLED: u8 = 0b11 << 6;
+const LINE_CONTROL: u16 = COM1 + 3;
+const DIVISOR_LATCH: u8 = 1 << 7;
 const DEBUG_EXIT: u16 = 0xf4;
-const DEBUGCON: u16 = 0xe9;
+pub const DEBUGCON: u16 = 0xe9;
+/// What a 32-bit read of the debug console gives: it takes a line by its
+/// address (the kernel's `arch::debugcon`).
+const BY_ADDRESS: u32 = u32::from_le_bytes(*b"gala");
+/// Where such a line is held: at a multiple of this, its longest.
+const LINE: u64 = 1024;
 const PHASES: u16 = 0x403;
 const CMOS_INDEX: u16 = 0x70;
 const CMOS_DATA: u16 = 0x71;
 const PCI_ADDRESS: u16 = 0xcf8;
+const PCI_DATA: u16 = 0xcfc;
 const PM_TIMER_HZ: u128 = 3_579_545;
 
 /// What a port access asks the machine to do next.
@@ -46,12 +71,19 @@ pub enum Action {
 
 pub struct Ports {
     serial: Box<dyn Write + Send>,
-    events: Option<Box<dyn Write + Send>>,
+    events: Option<Events>,
+    /// Where the last line written by its address was: its address, and that
+    /// in the machine's memory.
+    line_at: Option<(u64, u64)>,
     phases: Option<Box<dyn Write + Send>>,
     input: Option<Arc<Input>>,
+    pci: Option<Arc<Pci>>,
     started: Instant,
     cmos_index: u8,
+    /// The UART's scratch, line control and FIFO control registers.
     scratch: u8,
+    line_control: u8,
+    fifo: u8,
     pci_address: u32,
     unknown: BTreeSet<(u16, bool)>,
     /// Log lines galavm itself adds (unmodelled ports), written to the
@@ -63,12 +95,16 @@ impl Ports {
     pub fn new(serial: Box<dyn Write + Send>, events: Option<Box<dyn Write + Send>>) -> Ports {
         Ports {
             serial,
-            events,
+            events: events.map(Events::new),
+            line_at: None,
             phases: None,
             input: None,
+            pci: None,
             started: Instant::now(),
             cmos_index: 0,
             scratch: 0,
+            line_control: 0,
+            fifo: 0,
             pci_address: 0,
             unknown: BTreeSet::new(),
             notes: Vec::new(),
@@ -87,6 +123,20 @@ impl Ports {
         self
     }
 
+    /// Gives the machine a PCI bus.
+    pub fn with_pci(mut self, pci: Arc<Pci>) -> Ports {
+        self.pci = Some(pci);
+        self
+    }
+
+    /// An event of galavm's own, that happened `at`: `fields` is the JSON
+    /// object's inside but for its time.
+    pub fn event(&mut self, at: Instant, fields: String) {
+        if let Some(e) = self.events.as_mut() {
+            e.add(at, fields);
+        }
+    }
+
     /// galavm's own lines so far (and clears them).
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
@@ -102,6 +152,34 @@ impl Ports {
         }
     }
 
+    /// Whether `port` takes any number of bytes in a row, for which
+    /// `write` may then be called once.
+    pub fn takes_stream(port: u16) -> bool {
+        matches!(port, COM1 | DEBUGCON | PHASES)
+    }
+
+    /// A 32-bit `out` to the debug console: a line of the event stream by
+    /// its address, whose upper half is all ones, its length less one in the
+    /// low 10 bits. It is one place in the kernel's image, looked up in the
+    /// page tables at `cr3` the first time.
+    pub fn line(
+        &mut self,
+        value: u32,
+        ram: &Ram,
+        cr3: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<(), String> {
+        let at = !u64::from(u32::MAX) | u64::from(value) & !(LINE - 1);
+        let len = u64::from(value) % LINE + 1;
+        let pa = match self.line_at {
+            Some((known, pa)) if known == at => pa,
+            _ => portio::physical(ram, cr3()?, at, false)?,
+        };
+        self.line_at = Some((at, pa));
+        let bytes = ram.read(pa, len).ok_or(format!("an event at {pa:#x}, which is not RAM"))?;
+        self.write(DEBUGCON, &bytes);
+        Ok(())
+    }
+
     /// An `out` of `data` (a string instruction's bytes for `rep outs`).
     pub fn write(&mut self, port: u16, data: &[u8]) -> Action {
         match port {
@@ -109,9 +187,17 @@ impl Ports {
                 let _ = self.serial.write_all(data);
                 let _ = self.serial.flush();
             }
-            // The UART's other registers: the scratch register holds a
-            // byte; the rest (divisor, FIFO and line control) do nothing.
+            // The UART's other registers: some hold a byte; the rest (the
+            // divisor, the modem's) do nothing.
             p if p == COM1 + 7 => self.scratch = data.last().copied().unwrap_or(0),
+            LINE_CONTROL => self.line_control = data.last().copied().unwrap_or(0),
+            FIFO => {
+                // The long FIFO is turned on only with the divisor latch
+                // open, so that no driver of a 16550 does it by accident.
+                let value = data.last().copied().unwrap_or(0);
+                let long = if self.line_control & DIVISOR_LATCH != 0 { value } else { self.fifo };
+                self.fifo = value & !FIFO_64 | long & FIFO_64;
+            }
             p if (COM1 + 1..COM1 + 7).contains(&p) => {}
             DEBUG_EXIT => {
                 let value = i32::from(data.first().copied().unwrap_or(0));
@@ -119,7 +205,7 @@ impl Ports {
             }
             DEBUGCON => {
                 if let Some(e) = self.events.as_mut() {
-                    let _ = e.write_all(data);
+                    e.guest(data);
                 }
             }
             PHASES => {
@@ -133,7 +219,11 @@ impl Ports {
             PCI_ADDRESS if data.len() == 4 => {
                 self.pci_address = u32::from_le_bytes(data.try_into().unwrap_or([0; 4]));
             }
-            0xcfc..=0xcff => {}
+            PCI_DATA..=0xcff => {
+                if let Some(pci) = &self.pci {
+                    pci.config_write(self.pci_address, usize::from(port - PCI_DATA), data);
+                }
+            }
             input::DATA | input::COMMAND if self.input.is_some() => {
                 let (Some(i), Some(&byte)) = (&self.input, data.first()) else {
                     return Action::Continue;
@@ -155,22 +245,30 @@ impl Ports {
 
     /// An `in` filling `data`.
     pub fn read(&mut self, port: u16, data: &mut [u8]) {
+        if let (Some(pci), PCI_DATA..=0xcff) = (&self.pci, port) {
+            return pci.config_read(self.pci_address, usize::from(port - PCI_DATA), data);
+        }
         let value: u64 = match port {
             COM1 => 0,
             // Line status: transmitter empty and idle (THRE, TEMT).
             p if p == COM1 + 5 => 0x60,
             p if p == COM1 + 7 => u64::from(self.scratch),
+            LINE_CONTROL => u64::from(self.line_control),
+            FIFO if self.fifo & FIFO_ON == 0 => u64::from(NONE_PENDING),
+            FIFO => u64::from(NONE_PENDING | FIFOS_ENABLED | self.fifo & FIFO_64),
             p if (COM1 + 1..COM1 + 7).contains(&p) => 0,
             p if p == PM_TIMER_PORT => {
                 let ns = self.started.elapsed().as_nanos();
                 (ns * PM_TIMER_HZ / 1_000_000_000) as u64 & 0xffff_ffff
             }
             CMOS_DATA => u64::from(self.cmos()),
+            DEBUGCON if data.len() == 4 => u64::from(BY_ADDRESS),
             input::DATA | input::COMMAND if self.input.is_some() => {
                 self.input.as_ref().map_or(0xff, |i| {
                     u64::from(if port == input::DATA { i.data() } else { i.status() })
                 })
             }
+            PCI_ADDRESS if self.pci.is_some() => u64::from(self.pci_address),
             // No PCI device answers.
             0xcf8..=0xcff => u64::MAX,
             _ => {
@@ -251,6 +349,21 @@ mod tests {
         p.write(COM1 + 7, &[0x5a]);
         p.read(COM1 + 7, &mut lsr);
         assert_eq!(lsr[0], 0x5a);
+        // A 16550's driver gets a 16550; one that asks for the 64 bytes as
+        // the 16750's data sheet says is told that it has them.
+        let id = |p: &mut Ports| {
+            let mut b = [0u8];
+            p.read(FIFO, &mut b);
+            b[0]
+        };
+        assert_eq!(id(&mut p), 0x01);
+        p.write(FIFO, &[0xe7]);
+        assert_eq!(id(&mut p), 0xc1);
+        p.write(LINE_CONTROL, &[DIVISOR_LATCH]);
+        p.write(FIFO, &[0xe7]);
+        assert_eq!(id(&mut p), 0xe1);
+        p.write(LINE_CONTROL, &[0x03]);
+        assert_eq!(id(&mut p), 0xe1);
         // qemu_exit's success: QEMU's (code << 1) | 1.
         assert_eq!(p.write(DEBUG_EXIT, &[0x10]), Action::Exit(33));
         let mut b = [0u8; 2];

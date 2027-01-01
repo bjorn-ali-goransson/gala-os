@@ -431,6 +431,9 @@ struct Cluster {
     /// LF when a line reports its newline's length.
     c: char,
     width: f32,
+    /// The font it is drawn in: the one asked for, or the system's that
+    /// has the character.
+    face: usize,
     /// The line height and baseline of the font this cluster is in; a
     /// line takes the tallest of its own.
     height: f32,
@@ -598,7 +601,11 @@ fn lay(l: &Layout) -> Option<Laid> {
         if l.ranges.family.at(start).0.is_some() {
             gap!(b"dwrite.dll!IDWriteTextLayout::SetFontFamilyName: the weight picks the face");
         }
-        let face = font::nearest(weight);
+        let asked = font::nearest(weight);
+        let face = match c {
+            _ if whitespace || default_ignorable(c) => asked,
+            _ => font::font_with(asked, c).unwrap_or(asked),
+        };
         if base.face != face || base.size != size {
             base = Measure::new(face, size, l.ppd)?;
         }
@@ -630,6 +637,7 @@ fn lay(l: &Layout) -> Option<Laid> {
             flags,
             c,
             width,
+            face,
             height: base.height,
             baseline: base.baseline,
         });
@@ -1808,14 +1816,14 @@ unsafe fn method<F: Copy>(this: *const c_void, slot: usize) -> F {
 
 /// The face and em size the character at `pos` is drawn in, and the
 /// drawing effect over it: what breaks the text into runs. The face is
-/// picked the way `lay` picks it, because a run must advance the pen by
+/// the one `lay` measured it in, because a run must advance the pen by
 /// what the same text was measured at.
-fn run_font(l: &Layout, pos: u32) -> (usize, f32, *const c_void) {
+fn run_font(l: &Layout, c: &Cluster) -> (usize, f32, *const c_void) {
     let own = l.fmt.values;
+    let pos = c.start;
     let size = l.ranges.size.at(pos).0.copied().unwrap_or(own.size);
-    let weight = l.ranges.weight.at(pos).0.copied().unwrap_or(own.weight);
     let effect = l.ranges.effect.at(pos).0.map_or(core::ptr::null(), |h| h.0);
-    (font::nearest(weight), size, effect)
+    (c.face, size, effect)
 }
 
 /// Whether the character at `pos` is underlined, and whether it is
@@ -1904,12 +1912,12 @@ extern "system" fn layout_Draw(
             let mut i = line.first;
             while i < line.last {
                 let c = laid.clusters[i];
-                let (face, size, effect) = run_font(l, c.start);
+                let (face, size, effect) = run_font(l, &c);
                 let mut end = i + 1;
                 if !c.newline() {
                     while end < line.last {
                         let next = laid.clusters[end];
-                        if next.newline() || run_font(l, next.start) != (face, size, effect) {
+                        if next.newline() || run_font(l, &next) != (face, size, effect) {
                             break;
                         }
                         end += 1;
@@ -1994,7 +2002,7 @@ extern "system" fn layout_Draw(
                     }
                     pen += width;
                     if on {
-                        let (face, size, effect) = run_font(l, c.start);
+                        let (face, size, effect) = run_font(l, &c);
                         let Some(f) = font::face(face) else { return E_FAIL };
                         let upem = f32::from(f.units_per_em().max(1));
                         let (position, thickness) = if underline {

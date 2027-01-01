@@ -2,7 +2,8 @@
 // index.html by prerender.mjs (title, descriptions, the address and its
 // alternates). English is index.html's own; the Arabic comes from ar.ts
 // like the page's.
-import { pagePath, translate, tryPath, type Lang } from "./i18n";
+import { connectPath, microPath, pagePath, translate, tryPath, type Lang } from "./i18n";
+import { connect } from "./content";
 
 const SITE = "https://gala-os.com";
 
@@ -52,5 +53,37 @@ export function tryHead(lang: Lang): Head {
     ),
     imageAlt: t("gala's desktop with the start menu open: pinned Windows apps, and Ubuntu under Linux distributions."),
     alternates: (["en", "ar"] as Lang[]).map((l) => ({ lang: l, url: SITE + tryPath[l] })),
+  };
+}
+
+/** The head of gala micro's page (Micro.tsx), per language. */
+export function microHead(lang: Lang): Head {
+  const t = (s: string) => translate(lang, s);
+  return {
+    lang,
+    dir: lang === "ar" ? "rtl" : "ltr",
+    url: SITE + microPath[lang],
+    title: t("gala micro in your browser"),
+    description: t(
+      "gala micro, the kernel that runs Windows and Linux programs on a $7 chip, compiled for the browser: use Microsoft Edit and play Mines in the 416 KB of RAM the chip has for them.",
+    ),
+    shortDescription: t("The kernel for a $7 chip, in a browser tab: Microsoft Edit and Mines in 416 KB of RAM."),
+    imageAlt: t("Microsoft Edit on gala micro's monitor, with the free RAM on the last row."),
+    alternates: (["en", "ar"] as Lang[]).map((l) => ({ lang: l, url: SITE + microPath[l] })),
+  };
+}
+
+/** The remote session page's head (Connect.tsx), per language. */
+export function connectHead(lang: Lang): Head {
+  const t = (s: string) => translate(lang, s);
+  return {
+    lang,
+    dir: lang === "ar" ? "rtl" : "ltr",
+    url: SITE + connectPath[lang],
+    title: t(connect.title),
+    description: t(connect.description),
+    shortDescription: t(connect.description),
+    imageAlt: t("gala's desktop with the start menu open: pinned Windows apps, and Ubuntu under Linux distributions."),
+    alternates: (["en", "ar"] as Lang[]).map((l) => ({ lang: l, url: SITE + connectPath[l] })),
   };
 }
