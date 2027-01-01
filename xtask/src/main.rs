@@ -17169,6 +17169,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "The clipboard across a
+        // handover": handover_desk with a third child holding WinSta0's
+        // clipboard (the owner, a format listener, text and a registered
+        // format of its own). After the handover its sequence number and
+        // owner are the same, a new process reads the same formats and
+        // bytes from the kernel, and its change reaches the listener.
+        name: "handover_desk_clipboard",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=clipboard",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: the clipboard holds text and bytes",
+            "handover: carrying WinSta0's clipboard in session 1: 5 format(s) (",
+            "handover: generation 1 (from generation 0)",
+            "handover: WinSta0's clipboard in session 1 resumed: 5 format(s) (",
+            "handover: session 1's desktop resumed: ",
+            "handover_desk_test: the clipboard came across",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
         // handover_desk on the machine's screen (UEFI's framebuffer, the
         // Console presenter): the next kernel attaches its console without
         // drawing, so the screen keeps the desktop's last frame through
@@ -17265,7 +17291,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 47 section kinds; with programs)",
+             extended state 0xe7, 48 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17316,14 +17342,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 46 section kinds; with programs)",
+             extended state 0xe7, 47 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 46 section kinds)",
+             extended state 0xe7, 47 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17674,8 +17700,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "update: release 4 staged by pid ",
             "update: release 4 is staged on the boot volume (/gala/4, its ",
             "files written and checked) and waits for a live handover: the desktop holds what a \
-             handover cannot carry yet: the clipboard's contents (not carried yet) (ROADMAP R9 \
-             \"Next\" 2); nothing is switched: a cold boot runs release 3, the installed one",
+             handover cannot carry yet: a program's composition layers on its window \
+             (DirectComposition: Chromium's GPU process; not carried yet) (ROADMAP R9 \"Next\" \
+             2); nothing is switched: a cold boot runs release 3, the installed one",
             "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
             "update_test: ok",
         ],
@@ -23649,6 +23676,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_altdesk", "handover_desk"),
     ("handover_desk_console", "handover_desk"),
     ("handover_desk_registry", "handover_desk"),
+    ("handover_desk_clipboard", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),

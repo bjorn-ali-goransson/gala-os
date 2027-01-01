@@ -570,7 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 47 and 46 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 48 and 47 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -7763,8 +7763,9 @@ handover"):
   windows on the screen and in the registry, the messages and the input
   carried; a count that differs between them is the place to look
   (`collect_desktops`, `restore_desktops`). A refusal names the
-  desktop's state (`a mouse button held down on the desktop`, `the
-  clipboard's contents (not carried yet)`, ...): `desktop::carry_refusal`.
+  desktop's state (`a mouse button held down on the desktop`, `a
+  program's composition layers on its window`, ...):
+  `desktop::carry_refusal`.
 - A window that comes back blank or at the wrong place: its pixels are
   winstate's `client` in DESKTOPS (checked against its client size on
   reading: `INVALID_PARAMETER` in `cannot resume the programs` with

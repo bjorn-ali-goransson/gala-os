@@ -153,7 +153,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   changes the next kernel's boot would not make again, the key objects
 ///   programs hold with their change notifications; written only when
 ///   there is such state.
-pub const KINDS: [Kind; 47] = [
+/// - CLIPBOARDS 1 (R9 "Next" 2): the window stations' clipboards anyone
+///   used, written only when there is one.
+pub const KINDS: [Kind; 48] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -204,6 +206,7 @@ pub const KINDS: [Kind; 47] = [
     present(tag::POLICIES, "POLICIES", 1, 0),
     present(tag::REGISTRY, "REGISTRY", 1, 0),
     present(tag::REGISTRY_KEYS, "REGISTRY_KEYS", 1, 0),
+    present(tag::CLIPBOARDS, "CLIPBOARDS", 1, 0),
     present(tag::DESKTOPS, "DESKTOPS", if NEXT { 2 } else { 1 }, if NEXT { 2 } else { 0 }),
     present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 1, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),

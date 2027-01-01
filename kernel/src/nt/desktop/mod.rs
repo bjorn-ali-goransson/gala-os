@@ -4737,8 +4737,7 @@ impl<O> CarriedShell<O> {
 /// What a kernel handover would refuse now on the desktops, asked before
 /// one is (the updater's status, `update_calls::wait_reason`): a busy
 /// console window (`conhost::carry_refusal`), a desktop's state
-/// (`carry_refusal`: remote assistance under way among them), a
-/// session's clipboard holding anything. None when
+/// (`carry_refusal`: remote assistance under way among them). None when
 /// nothing is; the handover checks again with everything stopped (what
 /// programs hold, such as a job or a desktop a program made, only it can
 /// tell).
@@ -4754,10 +4753,6 @@ pub fn handover_refusal() -> Option<&'static str> {
             && let Some(why) = carry_refusal(&d)
         {
             return Some(why);
-        }
-        drop(d);
-        if super::winsta::interactive_clipboard_in_use(desk.session) {
-            return Some("the clipboard's contents (not carried yet)");
         }
     }
     None

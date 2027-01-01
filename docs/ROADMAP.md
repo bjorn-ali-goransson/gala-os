@@ -303,7 +303,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows and the registry keys programs hold too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (the clipboard, program-made desktops) |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold and the clipboard too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (program-made desktops) |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -9265,14 +9265,15 @@ and an update's floor raised only after the updater's self-check
    the installed release, the old loaders and releases removed (the one
    this boot reads stays until the next cold boot). Where no handover
    can be taken (`handover=0`, or what the desktop holds that a handover
-   cannot carry yet, such as the clipboard's contents: R9 "Next" 2) apply
+   cannot carry yet, such as a window's composition layers: R9 "Next" 2) apply
    stages and says the release waits for a live handover, why, and that
    nothing is switched (`gala system update status`, the hardware
    report's `release:` line, the log). Scenarios `update_installed`
    (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
    `update_waits` (staged, waits, cold boot runs release 3),
    `update_waits_desktop` (a boot that takes handovers, its live
-   desktop's clipboard holding text: staged, waits), `update_desktop`
+   desktop holding a window's composition layer: staged, waits),
+   `update_desktop`
    (an installed machine with its desktop on the screen and no test
    options takes release 4 by itself: the boot thread takes the
    updater's request, the new kernel switches the loader and raises the
@@ -9352,7 +9353,9 @@ windows with what they show, the keys typed and a half-typed line
 (Task Manager's and Explorer's): the registry's volatile keys and,
 without `persist`, its changes since boot, open keys by name (deleted
 ones as deleted), their change notifications with the requests waiting
-and the changes kept (`handover_desk_registry`). What cannot be carried
+and the changes kept (`handover_desk_registry`); every window station's
+clipboard with its formats and bytes, owner, listeners and sequence
+numbers (`handover_desk_clipboard`). What cannot be carried
 makes the handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
@@ -9365,7 +9368,7 @@ makes the handover refuse cleanly with the reason.
    program-made object directories and links; writable file views; a
    handle to the AFD device.
 2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
-   "Refused"), in this order: the clipboard; a Linux program's windows (the
+   "Refused"), in this order: a Linux program's windows (the
    Wayland server's connections); the Wi-Fi agent's state; window
    stations and desktops a program made (a sandbox's: Chromium's;
    `handover_desk_altdesk`) and a

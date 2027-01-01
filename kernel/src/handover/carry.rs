@@ -31,6 +31,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::clipboard;
 use super::consoles;
 use super::desktop;
 use super::programs::{
@@ -157,6 +158,8 @@ pub struct Programs {
     registry: registry::Changes,
     /// The key objects reached, with their watches (objects by id).
     keys: Vec<registry::Key>,
+    /// The window stations' clipboards anyone used (`handover::clipboard`).
+    clipboards: Vec<clipboard::Board>,
 }
 
 impl Programs {
@@ -465,6 +468,7 @@ fn collect_stopped(
         consoles: None,
         registry: registry::Changes { whole: false, ops: Vec::new() },
         keys: Vec::new(),
+        clipboards: Vec::new(),
     };
     // The network stops before anything is written down: from here no
     // frame is taken and nothing acknowledged that the record would not
@@ -499,6 +503,7 @@ fn collect_stopped(
     // the programs' objects.
     collect_desktops(&mut p)?;
     collect_consoles(&mut p)?;
+    collect_clipboards(&mut p)?;
     // Every object reached: what it needs (objects it names get ids too,
     // so the list grows while it is walked), and its frames.
     let mut i = 0;
@@ -1009,6 +1014,80 @@ fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Every window station's clipboard anyone used, by the station's name:
+/// its formats and bytes, owner, opener, listeners and sequence numbers
+/// (`nt::clipboard::Clipboard::carry`). The windows and processes it
+/// names are the desktops' and the programs' own, carried with the same
+/// numbers.
+fn collect_clipboards(p: &mut Programs) -> Result<(), Refusal> {
+    use crate::nt::winsta::{self, Plain};
+    let sessions = crate::nt::session::ids().map_err(|_| Refusal::NoMemory)?;
+    for session in sessions {
+        let names = match winsta::station_names(session) {
+            Ok(n) => n,
+            Err(NtStatus::NO_MEMORY) => return Err(Refusal::NoMemory),
+            // No stations in it (yet).
+            Err(_) => continue,
+        };
+        for name in names {
+            let Ok(station) = winsta::station_by_name(session, &name) else { continue };
+            let Some(s) = winsta::station_of(&station) else { continue };
+            let Some(clip) = s.clipboard.carry().map_err(|_| Refusal::NoMemory)? else { continue };
+            if !station.permanent {
+                crate::warn!(
+                    "handover: the clipboard of window station {} in session {session} is on a \
+                     station a program made",
+                    Plain(&name)
+                );
+                return Err(Refusal::Kernel(
+                    "a clipboard on a window station a program made (not carried yet)",
+                ));
+            }
+            let owner =
+                winsta::named(&station).map_err(|_| Refusal::NoMemory)?.and_then(|n| n.owner);
+            crate::info!(
+                "handover: carrying {}'s clipboard in session {session}: {} format(s) ({} \
+                 bytes), sequence number {}, owner {}, {} listener(s){}",
+                Plain(&name),
+                clip.formats.len(),
+                clip.bytes(),
+                clip.sequence,
+                OwnerOf(clip.owner),
+                clip.listeners.len(),
+                OpenBy(clip.open)
+            );
+            p.clipboards.try_push(clipboard::Board { session, station: name, owner, clip })?;
+        }
+    }
+    Ok(())
+}
+
+/// A clipboard's owner, for the log.
+struct OwnerOf(Option<(u32, u64)>);
+
+impl fmt::Display for OwnerOf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            None => f.write_str("none"),
+            Some((pid, hwnd)) => write!(f, "pid {pid} window {hwnd:#x}"),
+        }
+    }
+}
+
+/// Who has a clipboard open, for the log.
+struct OpenBy(Option<crate::nt::clipboard::Opener>);
+
+impl fmt::Display for OpenBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            None => Ok(()),
+            Some(o) => {
+                write!(f, ", open by thread {} of pid {} (window {:#x})", o.tid, o.pid, o.hwnd)
+            }
+        }
+    }
+}
+
 /// The console sessions of the carried processes (`nt::conhost::carry`),
 /// the hosts' events carried with the programs' objects.
 fn collect_consoles(p: &mut Programs) -> Result<(), Refusal> {
@@ -1167,17 +1246,12 @@ fn check_object(
         // a logon session's, with their descriptors). One a program made
         // (CreateWindowStation, CreateDesktop: a sandbox's) has the
         // program's descriptor, and its desktop's windows would need it
-        // made again: not carried yet. A station's clipboard is not
-        // carried yet either.
+        // made again: not carried yet. A station's clipboard is carried
+        // by the station's name (CLIPBOARDS, `collect_clipboards`).
         ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) if !object.permanent => {
             return Err(refuse("a window station or desktop a program made (not carried yet)"));
         }
-        ObjectBody::WindowStation(st) => {
-            if st.clipboard.in_use() {
-                return Err(refuse("the clipboard's contents (not carried yet)"));
-            }
-        }
-        ObjectBody::Desktop(_) => {}
+        ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) => {}
         // The service control manager's handles are not carried yet.
         ObjectBody::ScManager(_) | ObjectBody::Service(_) => {
             return Err(refuse("a service control manager handle"));
@@ -1380,6 +1454,12 @@ impl Programs {
             programs::section(w, tag::REGISTRY_KEYS)?;
             for k in &self.keys {
                 registry::write_key(w, k)?;
+            }
+        }
+        if !self.clipboards.is_empty() {
+            programs::section(w, tag::CLIPBOARDS)?;
+            for b in &self.clipboards {
+                clipboard::write(w, b)?;
             }
         }
         if let Some((sessions, next_id)) = &self.consoles {
@@ -2423,6 +2503,14 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             status,
         })?;
     }
+    // The clipboards, over the stations and windows now there.
+    if let Some(r) = rec.section(tag::CLIPBOARDS) {
+        restore_clipboards(r, &find).map_err(|(index, status)| Failed {
+            section: tag::CLIPBOARDS,
+            index,
+            status,
+        })?;
+    }
 
     // Go. The pause is published first: a thread may run on another CPU
     // as soon as it starts and ask GalaHandoverPause at once (a sleep
@@ -2531,6 +2619,54 @@ fn restore_consoles(
 /// DESKTOPS: each session's registry, hooks and desktop given back (the
 /// desktop made live and shown whole), HWNDs going on from where the
 /// writer's were, the same wallpaper.
+/// CLIPBOARDS: each clipboard onto its station (found or made by name, as
+/// WINDOW_STATIONS' are), its charged bytes charged to their setters
+/// again. A station not found is named; the index is the entry's.
+fn restore_clipboards(
+    mut r: Reader<'_>,
+    find: &dyn Fn(u64) -> Option<KArc<Process>>,
+) -> Result<(), (u32, NtStatus)> {
+    use crate::nt::winsta::{self, Named, Plain};
+    let mut i = 0;
+    while let Some(mut e) = r.entry() {
+        let at = |status| (i, status);
+        let b = clipboard::read(&mut e).map_err(|_| at(NtStatus::NO_MEMORY))?;
+        let named = Named { session: b.session, station: b.station, desktop: None, owner: b.owner };
+        let station = winsta::find_named(&named).map_err(|st| {
+            crate::warn!(
+                "handover: the clipboard's window station {} in session {} is not in this \
+                 kernel: {st:?}",
+                Plain(&named.station),
+                named.session
+            );
+            at(st)
+        })?;
+        let s = winsta::station_of(&station).ok_or(at(NtStatus::OBJECT_TYPE_MISMATCH))?;
+        let (count, bytes, sequence) = (b.clip.formats.len(), b.clip.bytes(), b.clip.sequence);
+        let charge = |pid: u32, len: usize| {
+            let process = find(u64::from(pid))?;
+            crate::nt::clipboard::charge(&process.quota, len).ok()
+        };
+        let uncharged = s.clipboard.adopt(b.clip, charge).map_err(at)?;
+        crate::info!(
+            "handover: {}'s clipboard in session {} resumed: {count} format(s) ({bytes} bytes), \
+             sequence number {sequence}",
+            Plain(&named.station),
+            named.session
+        );
+        if uncharged != 0 {
+            crate::warn!(
+                "handover: {uncharged} format(s) on {}'s clipboard in session {} not charged \
+                 again: their setter is not carried or its paged pool quota refused them",
+                Plain(&named.station),
+                named.session
+            );
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn restore_desktops(r: Reader<'_>, objects: &Objects) -> Result<(), NtStatus> {
     let d = desktop::read(r)?;
     crate::nt::window::continue_hwnds_from(d.next_hwnd);

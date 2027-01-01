@@ -164,6 +164,9 @@ pub mod tag {
     /// The key objects programs hold (by their keys' full names), with
     /// their change notifications and the requests waiting on them.
     pub const REGISTRY_KEYS: u32 = 43;
+    /// The window stations' clipboards anyone used, by their stations'
+    /// names (`handover::clipboard`).
+    pub const CLIPBOARDS: u32 = 44;
     // Desktops (ROADMAP R9 "Next" 2, RS B5; `handover::desktop` has their
     // formats). REQUIRED, written only when a session has a desktop with
     // windows, a window station or desktop object is carried, or a

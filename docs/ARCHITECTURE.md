@@ -25316,7 +25316,8 @@ to each other). ROADMAP LD step 3.
   processes and the bitmap and metafile synthesized formats, the viewer
   chain (SetClipboardViewer), registered formats per process
   (user32's table), CF_LOCALE's code pages (the system's), no DACL check
-  for WINSTA_ACCESSCLIPBOARD (stations have none).
+  for WINSTA_ACCESSCLIPBOARD (stations have none). A kernel handover
+  carries it ("The clipboard across a handover").
 - **Observability**: events (category `ipc`, `"ev":"clipboard"`, each
   with pid, tid, session and station): `open` (hwnd), `open denied`
   (the holder's pid, tid and window), `empty` (the previous owner),
@@ -32378,6 +32379,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 41 | POLICIES | REQUIRED, written only when a program gave something up: per process its mitigation policies (a word each, by their number) and the ids of the threads that may make code all the same ("Mitigation policies"). A policy more is a new version that must be read |
 | 42 | REGISTRY | REQUIRED, written only when there is any: what the next kernel's boot would not make again of the registry, as the change log's records ("Registry keys across a handover") |
 | 43 | REGISTRY_KEYS | REQUIRED, written only when a program holds a key: the key objects by their keys' full names, with their change notifications |
+| 44 | CLIPBOARDS | REQUIRED, written only when a clipboard was used: each window station's clipboard by the station's name, formats and bytes, owner, opener, listeners and sequence numbers ("The clipboard across a handover") |
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name (REQUIRED, written only when one is carried) |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
@@ -32937,8 +32939,7 @@ own, handed over once it is closed), on
   touch screen, UAC's consent prompt up, an install or a launch from the
   start menu under way, the Wi-Fi agent's state on the taskbar (not
   carried yet), a Linux program's windows (served by the Wayland server,
-  whose connections are kernel state), a window station whose clipboard
-  holds anything (not carried yet), a window station or desktop a
+  whose connections are kernel state), a window station or desktop a
   program made (CreateWindowStation, CreateDesktop: a sandbox's, with
   the program's descriptor; not carried yet), a window's composition
   layers (DirectComposition's pictures, Chromium's GPU process: not
@@ -32947,8 +32948,9 @@ own, handed over once it is closed), on
   the record: carried, the next kernel would end it without a word;
   its end not yet logged counts too), and what programs hold that the
   programs' rules refuse (a console window still being made: "Console
-  windows across a handover"). The registry keys programs hold are
-  carried ("Registry keys across a handover").
+  windows across a handover"). The registry keys programs hold and the
+  window stations' clipboards are carried ("Registry keys across a
+  handover", "The clipboard across a handover").
 - **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
   REQUIRED and written only when there is such state (`version::present`),
   so programs without a desktop still go to a kernel that predates them,
@@ -32960,7 +32962,54 @@ own, handed over once it is closed), on
   version)`).
 - **Limits**: the record holds every window's client pixels and the
   programs' heap copies of them while it is written (a few megabytes per
-  full-screen window); the clipboard is refused, not carried.
+  full-screen window).
+
+#### The clipboard across a handover
+
+Every window station's clipboard that anyone used comes across whole:
+its formats in their order with their bytes, serials and setters (a
+synthesized format still made from its source), the owner, the thread
+that has it open, the format listeners, the sequence number and the
+one of the last EmptyClipboard; a program's GetClipboardSequenceNumber,
+GetClipboardOwner and GetClipboardData answer the same after it, and
+the next change reaches the listeners. Code: `handover::clipboard`
+(the format; host tests: a clipboard comes back the same to every
+caller, a logon station's owner and the charges, an unused clipboard is
+not carried), `nt::clipboard` (`Clipboard::carry`, `Clipboard::adopt`),
+`handover::carry` (`collect_clipboards`, `restore_clipboards`).
+Scenario `handover_desk_clipboard` (`user/handover_desk_test`
+`clipboard`).
+
+- **By the station's name** (CLIPBOARDS, tag 44): each session's
+  stations are walked (`winsta::station_names`), not only those a
+  carried handle names, since a clipboard outlives the handles to its
+  station (a program that set it may be the only one connected, or
+  gone). The entry names the station as WINDOW_STATIONS does (session,
+  name, a logon station's owner), and the next kernel finds or makes
+  it (`winsta::find_named`) after the desktops are back, so the owner's
+  and listeners' windows are there, with the same HWNDs, and the pids
+  and thread ids are the programs' own.
+- **Charges**: bytes a program's SetClipboardData copied are charged to
+  its paged pool quota again (`clipboard::charge`); a setter not carried
+  (it ended: its bytes stay, as on Windows) or a quota that refuses
+  leaves them uncharged, logged (`handover: N format(s) on WinSta0's
+  clipboard in session 1 not charged again: ...`).
+- **Not there to carry**: the viewer chain (SetClipboardViewer is not
+  modelled, "The clipboard"); delayed rendering's and GDI handles'
+  formats are carried as they are (a handle value, or nothing), valid
+  in their setter as before.
+- **Refused**: a clipboard on a window station a program made (such a
+  station is refused itself: "Desktops across a handover").
+- **Logs**: `handover: carrying WinSta0's clipboard in session 1: 5
+  format(s) (37 bytes), sequence number 3, owner pid 32 window 0x20010,
+  1 listener(s)` (and `, open by thread T of pid P (window W)`) before,
+  `handover: WinSta0's clipboard in session 1 resumed: 5 format(s) (37
+  bytes), sequence number 3` after; a station the next kernel cannot
+  find or make is named (`handover: the clipboard's window station X in
+  session N is not in this kernel: ...`) and the programs' rebuild fails
+  at CLIPBOARDS.
+- **Versions**: CLIPBOARDS 1, REQUIRED and written only when a
+  clipboard was used (`version::present`).
 
 #### Console windows across a handover
 
@@ -33114,7 +33163,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 47 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 48 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

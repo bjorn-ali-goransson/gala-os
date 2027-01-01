@@ -70,6 +70,19 @@
 //! ERROR_KEY_DELETED, the waiting notification fires at a value set, and
 //! a new request on the second key completes at once.
 //!
+//! With `clipboard` a third child in the console's session (`clip`)
+//! holds the clipboard of its window station (WinSta0) across the
+//! handover (`handover_desk_clipboard`): a hidden window of its own is a
+//! format listener (AddClipboardFormatListener) and the clipboard's
+//! owner, with "gala handover" as CF_UNICODETEXT and five bytes in a
+//! registered format of its own. After the handover, with Windows'
+//! results: its sequence number and owner are the same; a new process
+//! (`clipget`) finds the same formats in the same order (the two set,
+//! then CF_LOCALE and the synthesized CF_TEXT and CF_OEMTEXT), reads the
+//! same bytes from the kernel, CF_TEXT made from the text, and the owner
+//! is the first child's window; it then puts text of its own there, and
+//! the listener gets WM_CLIPBOARDUPDATE, the sequence number grown.
+//!
 //! With `screen` (the desktop on the machine's framebuffer, the Console
 //! presenter) the frame is not read here: xtask's screen check reads the
 //! screen before and during the handover (`handover_desk_screen`). No
@@ -144,6 +157,10 @@ unsafe extern "system" {
     fn GetModuleFileNameW(module: Handle, name: *mut u16, size: u32) -> u32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+    fn GlobalLock(mem: Handle) -> *mut c_void;
+    fn GlobalUnlock(mem: Handle) -> Bool;
+    fn GlobalSize(mem: Handle) -> usize;
     fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
     fn CreateEventW(
@@ -289,6 +306,16 @@ unsafe extern "system" {
     fn FindWindowW(class: *const u16, name: *const u16) -> Hwnd;
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
     fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn OpenClipboard(owner: Hwnd) -> Bool;
+    fn CloseClipboard() -> Bool;
+    fn EmptyClipboard() -> Bool;
+    fn SetClipboardData(format: u32, mem: Handle) -> Handle;
+    fn GetClipboardData(format: u32) -> Handle;
+    fn EnumClipboardFormats(format: u32) -> u32;
+    fn GetClipboardSequenceNumber() -> u32;
+    fn GetClipboardOwner() -> Hwnd;
+    fn AddClipboardFormatListener(hwnd: Hwnd) -> Bool;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -441,9 +468,18 @@ fn say_number(what: &str, n: u64) {
     out(&line[..at + 2]);
 }
 
+/// The children, by the word after the program's name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Child {
+    Window,
+    Poster,
+    Clip,
+    ClipGet,
+}
+
 /// The word after the program's name and the numbers after it, if this
-/// is a child (`win` or `post`).
-fn child_args() -> Option<(bool, [usize; 6])> {
+/// is a child (`win`, `post`, `clip` or `clipget`).
+fn child_args() -> Option<(Child, [usize; 6])> {
     // SAFETY: the process's command line, NUL-terminated.
     let line = unsafe {
         let p = GetCommandLineW();
@@ -453,10 +489,15 @@ fn child_args() -> Option<(bool, [usize; 6])> {
     let rest = line.iter().skip(1).position(|&c| c == u16::from(b'"')).map(|i| &line[i + 2..])?;
     let mut words = rest.split(|&c| c == u16::from(b' ')).filter(|w| !w.is_empty());
     let first = words.next()?;
-    let win = if first.iter().copied().eq("win".encode_utf16()) {
-        true
-    } else if first.iter().copied().eq("post".encode_utf16()) {
-        false
+    let is = |word: &str| first.iter().copied().eq(word.encode_utf16());
+    let child = if is("win") {
+        Child::Window
+    } else if is("post") {
+        Child::Poster
+    } else if is("clip") {
+        Child::Clip
+    } else if is("clipget") {
+        Child::ClipGet
     } else {
         return None;
     };
@@ -467,7 +508,7 @@ fn child_args() -> Option<(bool, [usize; 6])> {
             Some(v * 10 + usize::from(d))
         })?;
     }
-    Some((win, numbers))
+    Some((child, numbers))
 }
 
 /// Whether the parent was started with `word` after its name: `refused`
@@ -1087,6 +1128,7 @@ fn run() -> Result<bool, u32> {
         altdesk_handover_refused(&c)?;
     }
     let keys = if asked("registry") { Some(open_keys(&c)?) } else { None };
+    let clip = if asked("clipboard") { Some(clipboard_set(&c)?) } else { None };
     c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
     let refused = asked("refused");
     if refused {
@@ -1125,6 +1167,10 @@ fn run() -> Result<bool, u32> {
     if let Some(k) = keys {
         keys_came_across(&c, k)?;
     }
+    if let Some(clip) = clip {
+        clipboard_came_across(&c, clip)?;
+    }
+
     if !screen {
         c.eq(u64::from(pixel(&c, red_at.0, red_at.1)?), RED.1.into())?;
         let after = frame_sum(&c)?;
@@ -1400,8 +1446,13 @@ fn reset_event(event: Handle) -> bool {
 }
 
 fn main() -> u32 {
-    if let Some((win, args)) = child_args() {
-        return if win { child_window(args) } else { child_poster(args) };
+    if let Some((child, args)) = child_args() {
+        return match child {
+            Child::Window => child_window(args),
+            Child::Poster => child_poster(args),
+            Child::Clip => child_clip(args),
+            Child::ClipGet => child_clipget(args),
+        };
     }
     match run() {
         Ok(true) => {
@@ -1437,4 +1488,227 @@ fn line_text(line: u32) -> ([u8; 18], usize) {
     }
     b[7 + len] = b')';
     (b, 8 + len)
+}
+
+const CLIP_CLASS: &str = "GalaHandoverClip";
+const CF_TEXT: u32 = 1;
+const CF_OEMTEXT: u32 = 7;
+const CF_UNICODETEXT: u32 = 13;
+const CF_LOCALE: u32 = 16;
+const GMEM_MOVEABLE: u32 = 2;
+const WM_CLIPBOARDUPDATE: u32 = 0x031d;
+/// "gala handover" with its NUL.
+const CLIP_TEXT: &str = "gala handover\0";
+/// The registered format's bytes.
+const CLIP_BYTES: [u8; 5] = [1, 2, 3, 4, 5];
+const CLIP_FORMAT: &str = "GalaHandoverBytes";
+/// What `clipget` puts there after the handover.
+const CLIP_AFTER: &str = "after\0";
+
+/// WM_CLIPBOARDUPDATE's count at the clipboard child's window.
+static CLIP_UPDATES: AtomicU32 = AtomicU32::new(0);
+
+extern "system" fn clip_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == WM_CLIPBOARDUPDATE {
+        CLIP_UPDATES.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    // SAFETY: the default for the rest.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// A movable HGLOBAL holding `bytes`.
+fn global(c: &Checks, bytes: &[u8]) -> Result<Handle, u32> {
+    // SAFETY: a fresh block of its size, written within it.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        c.ok(!mem.is_null(), last_error())?;
+        let at = GlobalLock(mem).cast::<u8>();
+        c.ok(!at.is_null(), last_error())?;
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+        GlobalUnlock(mem);
+        Ok(mem)
+    }
+}
+
+/// `text` as UTF-16 bytes.
+fn wide_bytes<const N: usize>(text: &str) -> ([u8; N], usize) {
+    let mut out = [0u8; N];
+    let mut n = 0;
+    for u in text.encode_utf16() {
+        out[n..n + 2].copy_from_slice(&u.to_le_bytes());
+        n += 2;
+    }
+    (out, n)
+}
+
+/// Whether `format`'s data on the (open) clipboard begins with `want`.
+fn data_is(c: &Checks, format: u32, want: &[u8]) -> Result<(), u32> {
+    // SAFETY: the clipboard's handle, read within its size.
+    unsafe {
+        let mem = GetClipboardData(format);
+        c.ok(!mem.is_null(), u64::from(format))?;
+        c.ok(GlobalSize(mem) >= want.len(), GlobalSize(mem) as u64)?;
+        let at = GlobalLock(mem).cast::<u8>();
+        c.ok(!at.is_null(), last_error())?;
+        let got = core::slice::from_raw_parts(at, want.len());
+        let same = got == want;
+        GlobalUnlock(mem);
+        c.ok(same, u64::from(got[0]))
+    }
+}
+
+/// Pumps the clipboard child's messages until `n` updates came.
+fn clip_updates(n: u32, ms: u32) -> bool {
+    pump_until(ms, || CLIP_UPDATES.load(Ordering::Relaxed) >= n)
+}
+
+/// The clipboard child (`clip set check checked _ _ _`): see the module
+/// comment.
+fn child_clip([set, check, checked, ..]: [usize; 6]) -> u32 {
+    let c = Checks::new(0x200, true);
+    let run = || -> Result<(), u32> {
+        let class = w::<32>(CLIP_CLASS);
+        let null = core::ptr::null_mut();
+        // SAFETY: plain calls with our structures, names and inherited
+        // handles throughout.
+        unsafe {
+            let instance = GetModuleHandleW(core::ptr::null());
+            let wc = WndClassExW {
+                size: core::mem::size_of::<WndClassExW>() as u32,
+                style: 0,
+                proc_: clip_proc,
+                class_extra: 0,
+                window_extra: 0,
+                instance,
+                icon: null,
+                cursor: null,
+                background: null,
+                menu_name: core::ptr::null(),
+                class_name: class.as_ptr(),
+                icon_small: null,
+            };
+            c.ok(RegisterClassExW(&wc) != 0, last_error())?;
+            // Hidden: nothing on the screen changes.
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                null,
+                null,
+                instance,
+                null,
+            );
+            c.ok(!hwnd.is_null(), last_error())?;
+            c.ok(AddClipboardFormatListener(hwnd) != 0, last_error())?;
+            let name = w::<32>(CLIP_FORMAT);
+            let mine = RegisterClipboardFormatW(name.as_ptr());
+            c.ok(mine >= 0xc000, last_error())?;
+            let (text, n) = wide_bytes::<64>(CLIP_TEXT);
+            c.ok(OpenClipboard(hwnd) != 0, last_error())?;
+            c.ok(EmptyClipboard() != 0, last_error())?;
+            c.ok(!SetClipboardData(CF_UNICODETEXT, global(&c, &text[..n])?).is_null(), 1)?;
+            c.ok(!SetClipboardData(mine, global(&c, &CLIP_BYTES)?).is_null(), 2)?;
+            c.ok(CloseClipboard() != 0, last_error())?;
+            c.ok(clip_updates(1, 10_000), 3)?;
+            let before = GetClipboardSequenceNumber();
+            c.ok(SetEvent(set as Handle) != 0, last_error())?;
+            // Across the handover.
+            c.eq(WaitForSingleObject(check as Handle, 180_000).into(), 0)?;
+            c.eq(GetClipboardSequenceNumber().into(), before.into())?;
+            c.eq(GetClipboardOwner() as u64, hwnd as u64)?;
+            c.eq(CLIP_UPDATES.load(Ordering::Relaxed).into(), 1)?;
+            c.ok(SetEvent(checked as Handle) != 0, last_error())?;
+            // `clipget` puts its text there: the listener is told.
+            c.ok(clip_updates(2, 30_000), u64::from(CLIP_UPDATES.load(Ordering::Relaxed)))?;
+            c.ok(GetClipboardSequenceNumber() > before, u64::from(GetClipboardSequenceNumber()))?;
+            c.ok(GetClipboardOwner() != hwnd, 4)?;
+            c.ok(DestroyWindow(hwnd) != 0, last_error())?;
+        }
+        Ok(())
+    };
+    run().err().unwrap_or(0)
+}
+
+/// The reader after the handover (`clipget _ _ _ _ _ _`): see the module
+/// comment.
+fn child_clipget(_: [usize; 6]) -> u32 {
+    let c = Checks::new(0x280, true);
+    let run = || -> Result<(), u32> {
+        let class = w::<32>(CLIP_CLASS);
+        let name = w::<32>(CLIP_FORMAT);
+        // SAFETY: plain calls with our names and buffers.
+        unsafe {
+            let owner = FindWindowW(class.as_ptr(), core::ptr::null());
+            c.ok(!owner.is_null(), last_error())?;
+            c.eq(GetClipboardOwner() as u64, owner as u64)?;
+            // The format's number is the other process's: the name is
+            // registered again here, and is asked for by its place.
+            RegisterClipboardFormatW(name.as_ptr());
+            c.ok(OpenClipboard(core::ptr::null_mut()) != 0, last_error())?;
+            let mut formats = [0u32; 8];
+            let mut n = 0;
+            let mut f = EnumClipboardFormats(0);
+            while f != 0 && n < formats.len() {
+                formats[n] = f;
+                n += 1;
+                f = EnumClipboardFormats(f);
+            }
+            // The two set, then CF_LOCALE and the text formats made at
+            // the close (Windows' order).
+            c.eq(n as u64, 5)?;
+            c.eq(formats[0].into(), CF_UNICODETEXT.into())?;
+            c.ok(formats[1] >= 0xc000, u64::from(formats[1]))?;
+            c.eq(formats[2].into(), CF_LOCALE.into())?;
+            c.eq(formats[3].into(), CF_TEXT.into())?;
+            c.eq(formats[4].into(), CF_OEMTEXT.into())?;
+            let (text, len) = wide_bytes::<64>(CLIP_TEXT);
+            data_is(&c, CF_UNICODETEXT, &text[..len])?;
+            data_is(&c, formats[1], &CLIP_BYTES)?;
+            data_is(&c, CF_TEXT, CLIP_TEXT.as_bytes())?;
+            c.ok(CloseClipboard() != 0, last_error())?;
+            // Text of its own: the first child's listener is told.
+            let (after, len) = wide_bytes::<16>(CLIP_AFTER);
+            c.ok(OpenClipboard(core::ptr::null_mut()) != 0, last_error())?;
+            c.ok(EmptyClipboard() != 0, last_error())?;
+            c.ok(!SetClipboardData(CF_UNICODETEXT, global(&c, &after[..len])?).is_null(), 1)?;
+            c.ok(CloseClipboard() != 0, last_error())?;
+        }
+        Ok(())
+    };
+    run().err().unwrap_or(0)
+}
+
+/// `clipboard`, before the handover: the clipboard child sets its
+/// clipboard (the events: set, check, checked). Its process handle and
+/// events.
+fn clipboard_set(c: &Checks) -> Result<(Handle, [Handle; 3]), u32> {
+    let inherit = SecurityAttributes { length: 24, descriptor: core::ptr::null_mut(), inherit: 1 };
+    // SAFETY: plain calls.
+    let events = unsafe { [(); 3].map(|_| CreateEventW(&inherit, 1, 0, core::ptr::null())) };
+    c.ok(!events.iter().any(|h| h.is_null()), last_error())?;
+    let numbers = [events[0] as usize, events[1] as usize, events[2] as usize, 0, 0, 0];
+    let child = spawn(c, "clip", numbers)?;
+    wait_for(c, events[0], child, 30_000)?;
+    out(b"handover_desk_test: the clipboard holds text and bytes\r\n");
+    Ok((child, events))
+}
+
+/// `clipboard`, after the handover: the child finds its clipboard as it
+/// was, a new process reads it, and the child's listener hears of the
+/// new process's change.
+fn clipboard_came_across(c: &Checks, (child, events): (Handle, [Handle; 3])) -> Result<(), u32> {
+    // SAFETY: our event.
+    c.ok(unsafe { SetEvent(events[1]) } != 0, last_error())?;
+    wait_for(c, events[2], child, 30_000)?;
+    let reader = spawn(c, "clipget", [0; 6])?;
+    ends_well(c, reader)?;
+    ends_well(c, child)?;
+    out(b"handover_desk_test: the clipboard came across\r\n");
+    Ok(())
 }
