@@ -87,6 +87,10 @@ const NOT_RECORDED: &[(&str, &str)] = &[
         "drm_test",
         "needs an amdgpu render node: its expected.txt is amdgpu's semantics (lx_drm on the sim backend)",
     ),
+    (
+        "urgent_test",
+        "needs the real uid 0 (CAP_SYS_NICE); its expected.txt was recorded as root (lx_urgent)",
+    ),
 ];
 
 /// The programs that run against Linux roots of pinned Ubuntu packages

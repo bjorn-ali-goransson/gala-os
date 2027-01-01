@@ -438,6 +438,30 @@ pub fn view_at(process: &Process, addr: u64) -> Option<(crate::nt::object::Objec
     views.iter().find(|v| v.base == addr).map(|v| (v.section.clone(), v.size, v.offset))
 }
 
+/// mlock(2) and munlock(2): a range stays in memory, or need not any more.
+/// A Linux program's memory always stays (`nt::pagefile` takes pages of NT
+/// programs only), so there is nothing to do but to check the range. Not
+/// done: giving the untouched pages their frames now (each gets it at its
+/// first use).
+pub fn mlock(process: &Process, addr: u64, len: u64) -> Result<u64, u16> {
+    let start = addr & !(PAGE - 1);
+    let end = addr.checked_add(len).and_then(round_up).ok_or(EINVAL)?;
+    if len != 0 && !process.vad.lock().all_committed(start, end) {
+        return Err(ENOMEM);
+    }
+    Ok(0)
+}
+
+/// mlockall(2): `mlock` for all there is (MCL_CURRENT) and all there will
+/// be (MCL_FUTURE); MCL_ONFAULT only beside one of them.
+pub fn mlockall(flags: u64) -> Result<u64, u16> {
+    const CURRENT_OR_FUTURE: u64 = 3;
+    const ON_FAULT: u64 = 4;
+    let flags = u64::from(flags as u32);
+    let known = flags & !(CURRENT_OR_FUTURE | ON_FAULT) == 0;
+    if known && flags & CURRENT_OR_FUTURE != 0 { Ok(0) } else { Err(EINVAL) }
+}
+
 /// munmap(2).
 pub fn munmap(process: &Process, addr: u64, len: u64) -> Result<u64, u16> {
     if !addr.is_multiple_of(PAGE) || len == 0 {

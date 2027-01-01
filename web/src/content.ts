@@ -60,7 +60,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Threads and processors",
         path: "kernel/src/sched",
         status: "works",
-        what: "Kernel stacks, context switches and the scheduler, on every CPU, with priorities and affinity as Windows programs set them.",
+        what: "Kernel stacks, context switches and the scheduler, on every CPU, with affinity as Windows programs set it. A Linux program can make a thread urgent: it then goes before the others, and still leaves them a twentieth of the processor.",
       },
       {
         name: "One clock",
@@ -249,7 +249,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Linux system calls",
         path: "kernel/src/lx",
         status: "works",
-        what: "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP and Unix sockets, shared memory and memfd. Each test's output must match real Linux.",
+        what: "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP and Unix sockets, shared memory and memfd, file locks, real-time priorities. Each test's output must match real Linux.",
       },
       {
         name: "The rest of Linux",

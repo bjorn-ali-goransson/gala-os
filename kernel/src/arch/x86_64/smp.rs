@@ -505,10 +505,14 @@ fn has_rdtscp() -> bool {
 }
 
 /// Sets the boot CPU's processor number (0) for RDTSCP and the reschedule
-/// vector (its handler does nothing: the interrupt itself ends `hlt`).
+/// vector (the interrupt itself ends an idle CPU's `hlt`; a busy one makes
+/// room for a more urgent thread).
 pub fn init_bsp() {
     APIC_IDS[0].store(apic::id(), Ordering::Relaxed);
-    interrupts::set_handler(RESCHEDULE_VECTOR, |_| apic::eoi());
+    interrupts::set_handler(RESCHEDULE_VECTOR, |_| {
+        apic::eoi();
+        crate::sched::on_reschedule();
+    });
     interrupts::set_handler(TLB_FLUSH_VECTOR, on_flush_ipi);
     interrupts::set_handler(STOP_VECTOR, on_stop_ipi);
     record_interrupt_stacks(0, gdt::bsp_interrupt_stacks());

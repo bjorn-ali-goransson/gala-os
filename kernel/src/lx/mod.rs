@@ -65,6 +65,7 @@ pub mod errno;
 pub mod eventfd;
 pub mod exec;
 pub mod file;
+pub mod flock;
 pub mod fork;
 pub mod futex;
 pub mod identity;
@@ -100,6 +101,7 @@ pub mod threads;
 pub mod time;
 pub mod timer;
 pub mod timerfd;
+pub mod turns;
 pub mod unix;
 pub mod wait;
 

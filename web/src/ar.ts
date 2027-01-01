@@ -242,8 +242,8 @@ export const ar: Record<string, string> = {
     "كل ما يخص المعالج يقبع خلف واجهة واحدة: x86_64، وaarch64 التي تُقلع حتى سطح المكتب على آلة virt في QEMU وتشغّل هناك برامج Windows لـ ARM64 وx64 وx86 ذات 32 بت، وبرامج Linux أيضًا. وتأتي بعدها لوحات ARM64 الحقيقية.",
   "Physical frames, page tables, address spaces with demand-zero paging, guard pages and copy-on-write. Every allocation can fail without the kernel panicking.":
     "الإطارات الفيزيائية وجداول الصفحات وفضاءات العناوين مع ترحيل الصفحات الصفرية عند الطلب والصفحات الحارسة والنسخ عند الكتابة. يمكن لأي تخصيص أن يفشل دون أن تنهار النواة.",
-  "Kernel stacks, context switches and the scheduler, on every CPU, with priorities and affinity as Windows programs set them.":
-    "مكدسات النواة وتبديل السياق والمُجدول، على كل معالج، مع الأولويات والتقارب كما تضبطها برامج Windows.",
+  "Kernel stacks, context switches and the scheduler, on every CPU, with affinity as Windows programs set it. A Linux program can make a thread urgent: it then goes before the others, and still leaves them a twentieth of the processor.":
+    "مكدسات النواة وتبديل السياق والمُجدول، على كل معالج، مع التقارب كما تضبطه برامج Windows. ويمكن لبرنامج لينكس أن يجعل خيطًا عاجلًا: فيتقدّم على غيره، ويترك له مع ذلك جزءًا من عشرين من المعالج.",
   "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time. A Linux program's waits end when they are due, not at the next millisecond.":
     "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت. وتنتهي فترات انتظار برامج لينكس في موعدها، لا عند الميلي ثانية التالية.",
   "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily; every disk the machine has is driven and named as Windows names it.":
@@ -288,8 +288,8 @@ export const ar: Record<string, string> = {
     "شخصية Linux",
   "A second system call layer on the same core. Linux programs run beside Windows ones and share the same files, scheduler and screen.":
     "طبقة استدعاءات نظام ثانية على اللبّ نفسه. تعمل برامج Linux بجانب برامج Windows وتتشارك معها الملفات والمُجدول والشاشة.",
-  "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP and Unix sockets, shared memory and memfd. Each test's output must match real Linux.":
-    "البرامج المربوطة ساكنًا وديناميكيًا (glibc): fork وexec، والإشارات، والخيوط وfutex، وepoll، ومقابس TCP وUnix، والذاكرة المشتركة وmemfd. يجب أن يطابق ناتج كل اختبار نظام Linux الحقيقي.",
+  "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP and Unix sockets, shared memory and memfd, file locks, real-time priorities. Each test's output must match real Linux.":
+    "البرامج المربوطة ساكنًا وديناميكيًا (glibc): fork وexec، والإشارات، والخيوط وfutex، وepoll، ومقابس TCP وUnix، والذاكرة المشتركة وmemfd، وأقفال الملفات، وأولويات الزمن الحقيقي. يجب أن يطابق ناتج كل اختبار نظام Linux الحقيقي.",
   "Job control (stopping and continuing, process groups), vfork, ptys, /proc, and Linux's hard and symbolic links seen from Windows programs.":
     "التحكم في المهام (الإيقاف والاستئناف، ومجموعات العمليات)، وvfork، والطرفيات الزائفة، و/proc، وروابط Linux الصلبة والرمزية كما تراها برامج Windows.",
   "Built into the kernel. GTK programs such as GIMP and Inkscape open their windows on the same desktop as Windows programs.":

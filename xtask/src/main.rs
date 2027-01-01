@@ -1943,6 +1943,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_fdbits_pie", "user/lx/bin/fdbits_test-pie", "lx"),
     ("lx_alarm", "user/lx/bin/alarm_test", "lx"),
     ("lx_alarm_pie", "user/lx/bin/alarm_test-pie", "lx"),
+    ("lx_sched", "user/lx/bin/sched_test", "lx"),
+    ("lx_sched_pie", "user/lx/bin/sched_test-pie", "lx"),
+    ("lx_flock", "user/lx/bin/flock_test", "lx"),
+    ("lx_flock_pie", "user/lx/bin/flock_test-pie", "lx"),
+    ("lx_urgent", "user/lx/bin/urgent_test", "lx"),
+    ("lx_urgent_pie", "user/lx/bin/urgent_test-pie", "lx"),
     ("lx_timerfd", "user/lx/bin/timerfd_test", "lx"),
     ("lx_timerfd_pie", "user/lx/bin/timerfd_test-pie", "lx"),
     ("lx_caps", "user/lx/bin/caps_test", "lx"),
@@ -8544,6 +8550,9 @@ const ARM64_TWINS: &[&str] = &[
     "lx_seccomp",
     "lx_fdbits",
     "lx_alarm",
+    "lx_sched",
+    "lx_flock",
+    "lx_urgent",
     "lx_timerfd",
     "lx_caps",
     "lx_fdioctl",
@@ -20309,6 +20318,54 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/alarm_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/sched_test: what an ordinary user's program is told about
+        // policies, priorities and memory that stays; its transcript must be
+        // its expected.txt (real Linux's).
+        name: "lx_sched",
+        cmdline: "qemu_exit lxrun=/lx/sched_test lxargs=./sched_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/sched_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/sched_test as a static-pie.
+        name: "lx_sched_pie",
+        cmdline: "qemu_exit lxrun=/lx/sched_test-pie lxargs=./sched_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/sched_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/flock_test: whole-file locks by open file description, on a
+        // file, a pipe and a pty; its transcript must be its expected.txt
+        // (real Linux's).
+        name: "lx_flock",
+        cmdline: "qemu_exit lxrun=/lx/flock_test lxargs=./flock_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/flock_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/flock_test as a static-pie.
+        name: "lx_flock_pie",
+        cmdline: "qemu_exit lxrun=/lx/flock_test-pie lxargs=./flock_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/flock_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/urgent_test as uid 0: urgent threads get a processor at once
+        // among more busy ones than processors, and the others get on; its
+        // transcript must be its expected.txt (real Linux's).
+        name: "lx_urgent",
+        cmdline: "qemu_exit as=system lxrun=/lx/urgent_test lxargs=./urgent_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/urgent_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/urgent_test as a static-pie.
+        name: "lx_urgent_pie",
+        cmdline: "qemu_exit as=system lxrun=/lx/urgent_test-pie lxargs=./urgent_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/urgent_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/timerfd_test (LD: Ubuntu 26.04's glycin waits with one in
         // epoll): timerfds on the monotonic, real-time and boot clocks, a
         // blocking read, poll, epoll, interval and absolute timers and the
@@ -23770,6 +23827,10 @@ const INTERP_PROGRAMS: &[&str] = &[
     "lx_fdbits_pie",
     "lx_alarm",
     "lx_alarm_pie",
+    "lx_sched",
+    "lx_sched_pie",
+    "lx_flock",
+    "lx_flock_pie",
     "lx_timerfd",
     "lx_timerfd_pie",
     "lx_caps",

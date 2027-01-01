@@ -1,0 +1,43 @@
+-- two opens of a file
+a: EX = 0
+a: EX again = 0
+b: EX|NB = -11 (EAGAIN)
+b: SH|NB = -11 (EAGAIN)
+a: to SH = 0
+b: SH|NB = 0
+a: back to EX|NB = -11 (EAGAIN)
+b: UN = 0
+b: UN without a lock = 0
+a: EX|NB = 0
+-- a dup shares it
+dup: EX|NB = 0
+close a = 0
+b: EX|NB, while the dup is open = -11 (EAGAIN)
+dup: UN = 0
+b: EX|NB = 0
+dup: SH|NB = -11 (EAGAIN)
+close b, and with it its lock = 0
+dup: SH|NB = 0
+dup: UN = 0
+-- a child shares it, and waiting for one
+dup: EX = 0
+the child still waits = 0
+UN = 0
+the child got it: exited 7
+its end freed it: EX|NB = 0
+-- a signal ends the wait
+EX = -4 (EINTR)
+signal = 14
+-- refused for what they say
+no kind = -22 (EINVAL)
+NB alone = -22 (EINVAL)
+SH|EX = -22 (EINVAL)
+closed fd = -9 (EBADF)
+a pipe = 0
+another end of it = -11 (EAGAIN)
+-- a pseudo-terminal
+first: EX|NB = 0
+second: EX|NB = -11 (EAGAIN)
+second, once the first is closed = 0
+flock_test: ok
+-- exit status 0

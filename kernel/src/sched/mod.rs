@@ -1,5 +1,9 @@
 //! Kernel threads and a round-robin, preemptive scheduler for all CPUs.
 //!
+//! Urgent threads (`Urgency`) go before the others: a CPU takes the most
+//! urgent thread it may run, and one that becomes ready takes a CPU from a
+//! less urgent thread at once. `urgent` says how long they may.
+//!
 //! One run queue, shared by every CPU under `SCHED` (an `IrqMutex`, so a
 //! spinlock with interrupts off). Each CPU has its current and idle thread
 //! and quantum in `Scheduler::cpus`, indexed by `percpu::cpu_index()`,
@@ -23,6 +27,7 @@ pub mod stats;
 #[allow(unsafe_code)]
 mod switch;
 mod table;
+mod urgent;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -42,6 +47,7 @@ use crate::sync::IrqMutex;
 use crate::time;
 
 pub use stats::{Hist, ThreadStats, WaitClass};
+pub use urgent::{MOST_LEVEL, Urgency};
 
 /// Timer ticks a thread may run before it is preempted (also the web
 /// platform's processors' quantum, `cpus`).
@@ -170,6 +176,8 @@ struct Thread {
     on_cpu: bool,
     /// CPUs this thread may run on.
     affinity: u64,
+    /// Whether it goes before others.
+    urgency: Urgency,
     /// A CPU's idle thread: never queued, run when nothing else is.
     is_idle: bool,
     /// Registers the current system call returns with (NtContinue).
@@ -229,6 +237,8 @@ struct Cpu {
     idle: Option<ThreadId>,
     quantum_left: u32,
     need_resched: bool,
+    /// How much of its time went to urgent threads.
+    share: urgent::Share,
     /// The thread this CPU just switched away from, whose `on_cpu` is
     /// cleared by `finish_switch` on this CPU.
     prev: Option<ThreadId>,
@@ -249,6 +259,7 @@ const OFFLINE: Cpu = Cpu {
     idle: None,
     quantum_left: QUANTUM_TICKS,
     need_resched: false,
+    share: urgent::Share::NEW,
     prev: None,
     reaping: false,
     since: 0,
@@ -279,6 +290,20 @@ struct Scheduler {
     /// itself for it, or its tick comes sooner and looks again.
     alarm_cpu: usize,
     alarm_stats: AlarmStats,
+    /// Threads with an urgency (none of them dead): while there is none,
+    /// the first thread of the queue that may run is the one to run.
+    urgent: usize,
+    urgent_stats: UrgentStats,
+}
+
+/// What urgent threads did to others, since boot.
+#[derive(Clone, Copy)]
+pub struct UrgentStats {
+    /// Times one became ready and took a CPU from a less urgent thread.
+    pub took: u64,
+    /// Times they had used up their share of a CPU and shared the rest of
+    /// the second with everybody (`urgent::Share`).
+    pub used_up: u64,
 }
 
 /// How the alarms went, since boot.
@@ -385,7 +410,54 @@ impl Scheduler {
             c != here && cpu.online && Some(cpu.current) == cpu.idle && affinity & (1 << c) != 0
         }) {
             smp::send_reschedule(cpu as u32);
+        } else if self.thread(id).urgency.is_urgent() {
+            self.take_cpu(id, affinity);
         }
+    }
+
+    /// `id`, urgent and just queued with no idle CPU to go to: the CPU with
+    /// the least urgent thread below it makes room, as soon as it may be
+    /// interrupted. (An idle CPU found here is this one: it looks at the
+    /// queue before it halts, and needs no telling.)
+    fn take_cpu(&mut self, id: ThreadId, affinity: u64) {
+        let least = (0..smp::MAX_CPUS)
+            .filter(|&c| self.cpus[c].online && affinity & (1 << c) != 0)
+            .map(|c| (self.level(self.cpus[c].current, c), c))
+            .min();
+        let Some((level, cpu)) = least else { return };
+        let c = &mut self.cpus[cpu];
+        if Some(c.current) != c.idle && level < self.level(id, cpu) {
+            self.cpus[cpu].need_resched = true;
+            self.urgent_stats.took += 1;
+            smp::send_reschedule(cpu as u32);
+        }
+    }
+
+    /// How urgent thread `id` is on CPU `cpu` now: 0 for an ordinary one,
+    /// and for all while the CPU's urgent threads have used up their share.
+    fn level(&self, id: ThreadId, cpu: usize) -> u8 {
+        if self.cpus[cpu].share.used_up() {
+            return 0;
+        }
+        self.threads.get(id).map_or(0, |t| t.urgency.level())
+    }
+
+    /// The most urgent level among the queued threads CPU `cpu` may run;
+    /// None when it may run none of them.
+    fn best(&self, cpu: usize) -> Option<u8> {
+        let mut may_run = self.ready.iter().filter(|&&id| self.runnable_here(id, cpu));
+        if self.urgent == 0 {
+            return may_run.next().map(|_| 0);
+        }
+        may_run.map(|&id| self.level(id, cpu)).max()
+    }
+
+    /// Sets how urgent a thread is, and keeps the count of those that are.
+    fn set_urgency(&mut self, id: ThreadId, urgency: Urgency) {
+        let Some(t) = self.threads.get_mut(id).filter(|t| t.state != State::Dead) else { return };
+        let was = core::mem::replace(&mut t.urgency, urgency);
+        self.urgent += usize::from(urgency.is_urgent());
+        self.urgent -= usize::from(was.is_urgent());
     }
 
     /// `id` (running here) stops until its time comes or a `wake`: `state`
@@ -444,9 +516,13 @@ impl Scheduler {
         self.ready.iter().any(|&id| self.runnable_here(id, cpu))
     }
 
-    /// Takes the first queued thread that may run on `cpu`.
+    /// Takes the most urgent queued thread that may run on `cpu`, and among
+    /// equals the first.
     fn pick(&mut self, cpu: usize) -> Option<ThreadId> {
-        let i = self.ready.iter().position(|&id| self.runnable_here(id, cpu))?;
+        let best = self.best(cpu)?;
+        let i = self.ready.iter().position(|&id| {
+            self.runnable_here(id, cpu) && (self.urgent == 0 || self.level(id, cpu) == best)
+        })?;
         self.ready.remove(i)
     }
 
@@ -490,6 +566,7 @@ fn adopted(name: &'static str, is_idle: bool, affinity: u64) -> Result<Thread, S
         in_wait: false,
         on_cpu: true,
         affinity,
+        urgency: Urgency::ORDINARY,
         is_idle,
         pending_continue: None,
         switches: 0,
@@ -511,6 +588,8 @@ pub fn init() -> Result<(), SpawnError> {
         alarms: due::Due::new(),
         alarm_cpu: 0,
         alarm_stats: AlarmStats { set: 0, interrupts: 0, idle: 0, late: Hist::new() },
+        urgent: 0,
+        urgent_stats: UrgentStats { took: 0, used_up: 0 },
     };
     let boot = sched.add(adopted("boot", false, ALL_CPUS)?)?;
     sched.cpus[0] = Cpu { online: true, current: boot, ..OFFLINE };
@@ -638,6 +717,7 @@ fn spawn_inner(
         in_wait: false,
         on_cpu: false,
         affinity: ALL_CPUS,
+        urgency: Urgency::ORDINARY,
         is_idle: false,
         pending_continue: None,
         switches: 0,
@@ -682,6 +762,7 @@ pub fn exit() -> ! {
         for j in joiners {
             s.make_ready(j);
         }
+        s.set_urgency(id, Urgency::ORDINARY);
         s.thread(id).state = State::Dead;
     });
     schedule();
@@ -951,6 +1032,37 @@ pub fn set_affinity(id: ThreadId, mask: u64) {
     }
 }
 
+/// Sets how urgent thread `id` is. It counts from now: one that waits for a
+/// CPU may take one at once, and the running one may have to give its up.
+pub fn set_urgency(id: ThreadId, urgency: Urgency) {
+    let look = with(|s| {
+        s.set_urgency(id, urgency);
+        let Some(t) = s.threads.get(id) else { return false };
+        let (state, affinity) = (t.state, t.affinity);
+        if state == State::Ready && urgency.is_urgent() {
+            s.take_cpu(id, affinity);
+        }
+        state == State::Running
+    });
+    // The caller itself: whoever is more urgent now goes first. (A thread
+    // that runs on another CPU is looked at when its turn ends.)
+    if look && current() == id {
+        schedule_if_outranked();
+    }
+}
+
+/// Gives up the CPU if a queued thread is more urgent than this one.
+fn schedule_if_outranked() {
+    let outranked = with(|s| {
+        let here = me();
+        let level = s.level(s.cpus[here].current, here);
+        s.best(here).is_some_and(|best| best > level)
+    });
+    if outranked {
+        schedule();
+    }
+}
+
 /// Clears `on_cpu` of the thread this CPU just switched away from. Runs
 /// on the new thread right after every switch (and first thing in new
 /// threads).
@@ -995,7 +1107,16 @@ fn switch_away(preempt: bool) {
         let slice = s.account(here, now);
         let state = s.thread(cur).state;
         if state == State::Running {
+            let keeps_place = preempt && s.level(cur, here) > 0 && {
+                let t = s.thread(cur);
+                !t.urgency.in_turns()
+            };
             s.make_ready(cur);
+            // An urgent thread without turns that had to make room for a
+            // more urgent one goes on before its equals.
+            if keeps_place && s.ready.back() == Some(&cur) {
+                s.ready.rotate_right(1);
+            }
         } else if preempt && matches!(state, State::Waiting { .. }) {
             s.make_ready(cur);
             let t = s.thread(cur);
@@ -1351,6 +1472,28 @@ pub(crate) fn on_alarm() {
     preempt_here(false);
 }
 
+/// Called from the handler of the reschedule interrupt (after EOI): a
+/// thread more urgent than this CPU's has become ready. An idle CPU sees to
+/// its work itself (`idle_loop`), which the interrupt only ended its halt
+/// for.
+pub fn on_reschedule() {
+    let asked = {
+        let guard = SCHED.lock();
+        guard.as_ref().is_some_and(|s| {
+            let c = &s.cpus[me()];
+            c.online && c.need_resched && Some(c.current) != c.idle
+        })
+    };
+    if asked {
+        preempt_here(false);
+    }
+}
+
+/// What urgent threads did to others, since boot.
+pub fn urgent_stats() -> UrgentStats {
+    with(|s| s.urgent_stats)
+}
+
 /// How the alarms went, since boot (the end-of-run statistics).
 pub fn alarm_stats() -> AlarmStats {
     with(|s| s.alarm_stats)
@@ -1376,9 +1519,23 @@ fn preempt_here(tick: bool) {
         if tick && s.alarm_cpu == here {
             s.ring();
         }
-        let has_work = s.has_work(here);
+        if tick {
+            let urgent = s.threads.get(s.cpus[here].current).is_some_and(|t| t.urgency.is_urgent());
+            s.urgent_stats.used_up += u64::from(s.cpus[here].share.tick(urgent));
+        }
+        let best = s.best(here);
+        let has_work = best.is_some();
+        // Whether the best of the queue may go before the current thread:
+        // a more urgent one always, an equal one when turns are taken.
+        let level = s.level(s.cpus[here].current, here);
+        let in_turns =
+            level == 0 || s.threads.get(s.cpus[here].current).is_none_or(|t| t.urgency.in_turns());
+        let goes_first = best.is_some_and(|b| b > level || b == level && in_turns);
         let cpu = &mut s.cpus[here];
         cpu.quantum_left = cpu.quantum_left.saturating_sub(u32::from(tick));
+        if best.is_some_and(|b| b > level) {
+            cpu.need_resched = true;
+        }
         let idle_with_work = Some(cpu.current) == cpu.idle && has_work;
         if cpu.quantum_left == 0 || idle_with_work {
             cpu.need_resched = true;
@@ -1395,7 +1552,7 @@ fn preempt_here(tick: bool) {
         if must_move {
             cpu.need_resched = true;
         }
-        cpu.need_resched && (has_work || must_move)
+        cpu.need_resched && (goes_first || must_move)
     };
     if preempt {
         switch_away(true);

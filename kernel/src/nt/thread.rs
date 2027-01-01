@@ -547,6 +547,15 @@ impl NtThread {
         }
     }
 
+    /// How far it goes before other threads, from now on (a Linux thread's
+    /// policy and priority: `lx::turns`). Nothing for one that has ended.
+    pub fn set_urgency(&self, urgency: platform::Urgency) {
+        let tid = *self.sched_id.lock();
+        if let Some(tid) = tid {
+            platform::set_urgency(tid, urgency);
+        }
+    }
+
     /// SYSTEM_THREAD_INFORMATION's WaitReason (KWAIT_REASON) while it is
     /// in a dispatcher wait or a delay; None otherwise.
     pub fn wait_reason(&self) -> Option<u8> {

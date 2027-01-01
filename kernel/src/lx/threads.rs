@@ -110,6 +110,7 @@ pub fn clone_thread(
     let added = call.lx.add_thread(tid, mask_of(call), call.lx.comm(call.tid));
     // A new thread gets its creator's seccomp state.
     call.lx.set_seccomp(tid, call.lx.seccomp(call.tid));
+    super::turns::inherit(call, &call.lx, tid, &object);
     if added.is_err() {
         // It never ran: it ends at once, never entering user mode.
         thread::request_termination(&object, NtStatus::NO_MEMORY);

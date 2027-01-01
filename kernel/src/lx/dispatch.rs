@@ -423,6 +423,17 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
         nr::CAPGET => super::caps::capget(call, a(0), a(1)),
         nr::CAPSET => super::caps::capset(call, a(0), a(1)),
         nr::SYSINFO => super::sysinfo::sysinfo(call, a(0)),
+        nr::SCHED_SETSCHEDULER => super::turns::setscheduler(call, a(0), a(1), a(2)),
+        nr::SCHED_GETSCHEDULER => super::turns::getscheduler(call, a(0)),
+        nr::SCHED_SETPARAM => super::turns::setparam(call, a(0), a(1)),
+        nr::SCHED_GETPARAM => super::turns::getparam(call, a(0), a(1)),
+        nr::SCHED_GET_PRIORITY_MAX => super::turns::priorities(a(0)).map(|(_, most)| most),
+        nr::SCHED_GET_PRIORITY_MIN => super::turns::priorities(a(0)).map(|(least, _)| least),
+        nr::MLOCK => super::mm::mlock(&call.process, a(0), a(1)),
+        nr::MUNLOCK => super::mm::mlock(&call.process, a(0), a(1)),
+        nr::MLOCKALL => super::mm::mlockall(a(0)),
+        nr::MUNLOCKALL => Ok(0),
+        nr::FLOCK => super::flock::flock(call, a(0), a(1)),
         nr::SCHED_GETAFFINITY => super::sysinfo::sched_getaffinity(call, a(0), a(1), a(2)),
         // The one user: setting the ids it has is allowed, anything else
         // is EPERM (an unprivileged process).

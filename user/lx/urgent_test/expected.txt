@@ -1,0 +1,25 @@
+uid = 0
+-- asking
+setscheduler(0, FIFO, 2) = 0
+getscheduler(0) = 1
+priority = 2
+setparam(0, 3) = 0
+priority = 3
+setparam(0, 0) = -22 (EINVAL)
+a child's policy and priority: exited 13
+setscheduler(0, RR | RESET_ON_FORK, 1) = 0
+getscheduler(0) = 0x40000002
+priority = 1
+a child of it: exited 0
+setscheduler(0, OTHER, 0) = 0
+-- another process
+setscheduler(child, FIFO, 5) = 0
+getscheduler(child) = 1
+its priority = 5
+getscheduler(0) = 0
+-- among busy ones
+setscheduler(0, FIFO, 10) = 0
+the urgent one got its turn at once = yes
+most busy ones got on = yes
+urgent_test: ok
+-- exit status 0

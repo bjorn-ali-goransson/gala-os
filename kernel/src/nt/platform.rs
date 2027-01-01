@@ -70,7 +70,7 @@ pub use crate::personality::Personality;
 pub use crate::sched::stats::{BUCKETS as WAIT_BUCKETS, CLASSES as WAIT_CLASSES};
 pub use crate::sched::stats::{Hist, ThreadStats, WaitClass, WaitNote, note_for};
 pub use crate::sched::thread_counts;
-pub use crate::sched::{SpawnError, ThreadId, WakeReason};
+pub use crate::sched::{SpawnError, ThreadId, Urgency, WakeReason};
 #[cfg(feature = "web")]
 pub use crate::web::memory::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 
@@ -169,6 +169,9 @@ pub trait Threads {
     fn interrupt(id: ThreadId);
     /// The processors `id` may run on (bit n: processor n).
     fn set_affinity(id: ThreadId, mask: u64);
+    /// How far `id` goes before other threads. A platform whose host gives
+    /// the processors has no say in it (gala-um, the browser).
+    fn set_urgency(_id: ThreadId, _urgency: Urgency) {}
     /// How many times `id` was switched to (SYSTEM_THREAD_INFORMATION's
     /// ContextSwitches).
     fn context_switches(id: ThreadId) -> u32;
@@ -700,6 +703,9 @@ pub fn interrupt(id: ThreadId) {
 #[inline]
 pub fn set_affinity(id: ThreadId, mask: u64) {
     <P as Threads>::set_affinity(id, mask)
+}
+pub fn set_urgency(id: ThreadId, urgency: Urgency) {
+    <P as Threads>::set_urgency(id, urgency)
 }
 #[inline]
 pub fn context_switches(id: ThreadId) -> u32 {

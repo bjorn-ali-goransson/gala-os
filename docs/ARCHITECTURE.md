@@ -4507,8 +4507,39 @@ ending threads back to back) would otherwise fill the stack window's
 1024 slots with dead threads' stacks. API: `spawn`, `yield_now`, `sleep_ms`,
 `join`, `exit`, `reap`, `set_affinity`. The boot CPU's 1 kHz tick keeps
 time and wakes the sleepers and waiters that are due; every CPU's tick preempts
-after a 10-tick quantum. There are no priorities: every thread is
-scheduled round robin.
+after a 10-tick quantum. Threads take turns, round robin, after the
+urgent ones.
+
+**Urgent threads** (`sched::Urgency`, `sched/urgent.rs`). A program with
+a rhythm to keep (sound, video, a device's control loop) cannot wait for
+ten quanta of others. Its thread gets a level from 1 to 99; 0 is an
+ordinary thread.
+
+- `pick` takes the highest level that may run on the CPU, and the first
+  among equals. Without urgent threads (`Scheduler::urgent` is 0) that
+  is the first of the queue, found as before.
+- One that becomes ready (`make_ready`) takes an idle CPU, or else the
+  CPU with the least urgent thread below it (`take_cpu`): that CPU gets
+  `need_resched` and the reschedule interrupt, whose handler
+  (`on_reschedule`) switches at once.
+- It keeps the CPU until it waits, yields, or a more urgent one comes.
+  With `in_turns`, equals take turns of a quantum. One that had to make
+  room goes on before its equals.
+- The limit (`urgent::Share`): of each 1000 ticks of a CPU, urgent
+  threads get at most 950; then all threads share the rest in turns. A
+  thread in an endless loop makes the machine slow, and it still
+  answers.
+- Who asks: the Linux personality's sched_setscheduler (`lx::turns`).
+  NT's priorities are kept and reported, and nothing is scheduled by them
+  yet (ROADMAP UP). gala-um and the web platform leave it to their host
+  (`platform::set_urgency` does nothing there).
+- Not done: a lock's holder does not inherit the urgency of who waits
+  for it. A kernel thread an urgent thread depends on has its ordinary
+  turns.
+- `stats: urgent threads: ...` at the end of a run: how often one took a
+  CPU, and how often they had used up their share.
+- Test: `lx_urgent` (more busy threads than CPUs: the urgent one runs
+  within 3 ms, and the busy ones get on).
 
 All CPUs schedule from the one ready queue under the `SCHED` lock. Per CPU
 (`Scheduler::cpus[percpu::cpu_index()]`, read only with the lock held):
@@ -4545,8 +4576,9 @@ Invariants:
   there are.
 - Affinity: a thread is only picked by CPUs in its mask; `set_affinity`
   moves the caller at once and others at their CPU's next tick.
-- Waking: `make_ready` sends a reschedule IPI (vector 0x31, empty handler:
-  it only ends `hlt`) to one idle CPU allowed to run the thread.
+- Waking: `make_ready` sends a reschedule IPI (vector 0x31) to one idle
+  CPU allowed to run the thread: it ends the `hlt`. A busy CPU gets one
+  only to make room for an urgent thread.
 - Per-CPU hardware state (MSRs, APIC, CR4, XCR0) is set up in each CPU's
   own setup path, never from a thread after scheduling starts: threads
   move between CPUs (the boot thread too).
@@ -25510,6 +25542,27 @@ The running parts (milestone 1; `lxrun=`):
   longs), ESRCH for no such thread. glibc's `_SC_PHYS_PAGES` is
   sysinfo's (GIMP sizes its undo memory from it), GLib's processor count
   the mask's (GEGL's threads).
+- **Policies and priorities** (`lx::turns`; sched_test, urgent_test,
+  `lx_sched`, `lx_urgent`): sched_setscheduler, sched_getscheduler,
+  sched_setparam, sched_getparam, sched_get_priority_min and _max.
+  SCHED_FIFO and SCHED_RR are the scheduler's urgent threads ("Threads and
+  scheduling"); only uid 0 may ask for them or for more of them, else
+  EPERM. SCHED_OTHER, SCHED_BATCH and SCHED_IDLE are reported as set and
+  get the same turns. Threads and children inherit them, unless
+  SCHED_RESET_ON_FORK is set; execve keeps them. Each change of urgency is
+  a log line. Not built: SCHED_DEADLINE, sched_setattr.
+- **Memory that stays** (`lx::mm::mlock`, `mlockall`; sched_test): a
+  Linux program's memory is never paged out (`nt::pagefile` takes NT
+  programs' pages only), so these check their arguments (ENOMEM, EINVAL)
+  and succeed. Untouched pages get their frames at their first use, not
+  at the call.
+- **flock** (`lx::flock`; flock_test, `lx_flock`): a lock on a whole file,
+  held by the open file description, so a dup and a fork's child share it
+  and a second open does not; it goes with the description. Shared and
+  exclusive, LOCK_NB (EWOULDBLOCK), a wait that a signal ends (EINTR). On
+  files, devices, serial ports and ptys every open of the same one
+  counts; a pipe is locked by both its ends. A kernel handover does not
+  carry the locks. fcntl's record locks are separate, as on Linux.
 - **System V shared memory** (`lx::shm`; shm_test, `lx_shm`): a segment
   is a pagefile-backed section held by a registry (ids a slot below
   SHMMNI plus 32768 times a sequence number, keys, Linux's ipcperms);

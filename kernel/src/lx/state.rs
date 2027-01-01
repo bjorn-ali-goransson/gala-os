@@ -230,6 +230,7 @@ impl Drop for Fd {
         for e in watchers {
             e.forget(self.id());
         }
+        super::flock::closed(self);
         match &self.object {
             // Its watches see no more changes.
             Object::Inotify(n) => super::inotify::closed(n),
@@ -277,6 +278,9 @@ pub struct Fd {
     /// The epoll instances whose sets hold this description: told when it
     /// goes (`Drop`).
     pub watchers: IrqMutex<Vec<KArc<super::epoll::Epoll>>>,
+    /// It may hold a lock on what it opened (`lx::flock`), which its drop
+    /// gives back.
+    pub locks: AtomicBool,
 }
 
 impl Fd {
@@ -299,7 +303,12 @@ impl Fd {
             | Object::Drm(_)
             | Object::Nt(_) => {}
         }
-        Fd { object, nonblock: AtomicBool::new(nonblock), watchers: IrqMutex::new(Vec::new()) }
+        Fd {
+            object,
+            nonblock: AtomicBool::new(nonblock),
+            watchers: IrqMutex::new(Vec::new()),
+            locks: AtomicBool::new(false),
+        }
     }
 
     /// The description's identity while it lives (epoll's key with the fd
@@ -366,6 +375,9 @@ pub struct LxThread {
     /// Its seccomp state (`lx::seccomp`): a thread it makes and a fork's
     /// child get its own; execve keeps it.
     pub seccomp: super::seccomp::Seccomp,
+    /// Its policy and priority (`lx::turns`): a thread it makes and a
+    /// fork's child have the same; execve keeps it.
+    pub turns: super::turns::Turns,
 }
 
 /// No alternate signal stack (a new thread's, after execve).
@@ -799,6 +811,7 @@ impl LxProcess {
             comm,
             altstack: DISABLED_STACK,
             seccomp: super::seccomp::Seccomp::default(),
+            turns: super::turns::Turns::default(),
         })?;
         if let Err(e) = self.signals.lock().add_thread(tid, mask) {
             self.threads.lock().retain(|t| t.tid != tid);
@@ -834,6 +847,17 @@ impl LxProcess {
     /// Thread `tid`'s name (an unknown thread's is empty).
     pub fn comm(&self, tid: u64) -> Comm {
         self.threads.lock().iter().find(|t| t.tid == tid).map(|t| t.comm).unwrap_or_default()
+    }
+
+    /// Thread `tid`'s policy and priority; None when it is gone.
+    pub fn turns(&self, tid: u64) -> Option<super::turns::Turns> {
+        self.threads.lock().iter().find(|t| t.tid == tid).map(|t| t.turns)
+    }
+
+    pub fn set_turns(&self, tid: u64, turns: super::turns::Turns) {
+        if let Some(t) = self.threads.lock().iter_mut().find(|t| t.tid == tid) {
+            t.turns = turns;
+        }
     }
 
     /// Names thread `tid` (prctl's PR_SET_NAME, execve).

@@ -101,6 +101,9 @@ impl Threads for Kernel {
     fn set_affinity(id: ThreadId, mask: u64) {
         sched::set_affinity(id, mask)
     }
+    fn set_urgency(id: ThreadId, urgency: sched::Urgency) {
+        sched::set_urgency(id, urgency)
+    }
     fn context_switches(id: ThreadId) -> u32 {
         sched::context_switches(id)
     }

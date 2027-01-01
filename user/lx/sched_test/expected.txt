@@ -1,0 +1,68 @@
+SCHED_OTHER
+  min = 0
+  max = 0
+SCHED_FIFO
+  min = 1
+  max = 99
+SCHED_RR
+  min = 1
+  max = 99
+SCHED_BATCH
+  min = 0
+  max = 0
+SCHED_IDLE
+  min = 0
+  max = 0
+policy 77
+  min = -22 (EINVAL)
+  max = -22 (EINVAL)
+-- as it starts
+getscheduler(0) = 0
+getscheduler(own pid) = 0
+getparam(0) = 0
+  priority = 0
+-- refused for what they say
+getscheduler(-1) = -22 (EINVAL)
+getscheduler(no such pid) = -3 (ESRCH)
+getparam(-1) = -22 (EINVAL)
+getparam(no such pid) = -3 (ESRCH)
+getparam(0, NULL) = -22 (EINVAL)
+getparam(0, bad pointer) = -14 (EFAULT)
+setscheduler(0, FIFO, NULL) = -22 (EINVAL)
+setscheduler(0, FIFO, bad pointer) = -14 (EFAULT)
+setscheduler(-1, FIFO, 1) = -22 (EINVAL)
+setscheduler(0, -1, 0) = -22 (EINVAL)
+setscheduler(0, 77, 0) = -22 (EINVAL)
+setscheduler(0, FIFO, 0) = -22 (EINVAL)
+setscheduler(0, FIFO, 100) = -22 (EINVAL)
+setscheduler(0, OTHER, 1) = -22 (EINVAL)
+setscheduler(no such pid, OTHER, 0) = -3 (ESRCH)
+setparam(0, 1) as OTHER = -22 (EINVAL)
+-- refused to an ordinary user
+setscheduler(0, FIFO, 1) = -1 (EPERM)
+setscheduler(0, RR, 99) = -1 (EPERM)
+getscheduler(0) = 0
+-- allowed
+setscheduler(0, OTHER, 0) = 0
+setscheduler(0, OTHER | RESET_ON_FORK, 0) = 0
+getscheduler(0) has RESET_ON_FORK = 1
+the child has it no more: exited 0
+setscheduler(0, BATCH, 0), without it = -1 (EPERM)
+setscheduler(0, BATCH | RESET_ON_FORK, 0) = 0
+getscheduler(0) = 0x40000003
+-- memory that stays
+mlock(one page) = 0
+mlock(part of two pages) = 0
+mlock(nothing) = 0
+munlock(one page) = 0
+munlock(never locked) = 0
+mlock(not mapped) = -12 (ENOMEM)
+munlock(not mapped) = -12 (ENOMEM)
+mlock(past the end) = -22 (EINVAL)
+mlockall(0) = -22 (EINVAL)
+mlockall(8) = -22 (EINVAL)
+mlockall(ONFAULT alone) = -22 (EINVAL)
+mlockall(CURRENT) = 0
+munlockall() = 0
+sched_test: ok
+-- exit status 0

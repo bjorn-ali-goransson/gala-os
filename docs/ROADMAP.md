@@ -801,9 +801,18 @@ item PS asks, and dropped if nothing measurable shows it.
      waits keep to the tick, as on Windows.
    - Then no tick on an idle CPU other than the boot CPU: it wakes by
      IPI or by its own alarm. Then the boot CPU, when every CPU is idle.
-   - A thread an alarm wakes waits for the quantum to end when every CPU
-     it may use is busy. A program with a steady rhythm (sound, video, a
-     device's control loop) needs a CPU of its own, or priorities.
+   - Done: a thread with a steady rhythm (sound, video, a device's
+     control loop) goes before the others when its time comes, also when
+     every CPU is busy (ARCHITECTURE "Threads and scheduling", "Urgent
+     threads"; `lx_urgent`). Linux programs ask for it with
+     sched_setscheduler.
+   - Next, NT threads on the same levels: REALTIME_PRIORITY_CLASS's base
+     priorities (16 to 31) first, with its privilege. The levels below 16
+     need Windows' boosts as well, or a busy program would starve the
+     others: measure first.
+   - Then the kernel threads an urgent thread depends on (a serial port's
+     reader, the network's): they keep their ordinary turns today, and
+     should have the urgency of who waits for them.
 
    What the tick does today and something must go on doing:
    KUSER_SHARED_DATA's clocks, which programs read without a system call
@@ -11782,8 +11791,8 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
 - **Smaller gaps with no item yet** (each stated as a limit in its
   ARCHITECTURE section; cross-cutting ones in its "Known limits"):
   - Scheduler: processor time accounting (thread times are 0,
-    GetSystemTimes reports all idle); thread priorities are not
-    scheduled on.
+    GetSystemTimes reports all idle); NT thread priorities are not
+    scheduled on (item UP).
   - Loader and threads: relocating an executable whose preferred base
     is taken (`process::map_image`); LOAD_WITH_ALTERED_SEARCH_PATH's
     dependency search; NtCreateThread applying FltSave beyond MxCsr and

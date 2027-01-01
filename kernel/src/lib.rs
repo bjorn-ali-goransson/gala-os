@@ -975,6 +975,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             a.late.quantile(500) / 1000,
             a.late.quantile(990) / 1000
         );
+        let u = sched::urgent_stats();
+        info!(
+            "stats: urgent threads: {} times one took a CPU, {} times they had used up their share",
+            u.took, u.used_up
+        );
     }
     // R8 step 6: this release has booted and done its work; the disk's
     // rollback floor goes up to what its manifest says.

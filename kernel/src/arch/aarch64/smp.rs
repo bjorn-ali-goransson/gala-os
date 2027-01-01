@@ -372,12 +372,12 @@ pub fn send_nmi(hw_id: u32) {
     super::gic::send_sgi(super::gic::NMI_SGI, u64::from(hw_id));
 }
 
-/// The boot CPU online (index 0), and the reschedule SGI's handler: its
-/// IRQ's return is the point (the scheduler runs then).
+/// The boot CPU online (index 0), and the reschedule SGI's handler: it ends
+/// an idle CPU's halt, and a busy one makes room for a more urgent thread.
 pub fn init_bsp() {
     HW_IDS[0].store(super::gic::my_affinity(), Ordering::Relaxed);
     ONLINE.fetch_or(1, Ordering::AcqRel);
-    super::gic::enable_private(RESCHEDULE_SGI, |_| {});
+    super::gic::enable_private(RESCHEDULE_SGI, |_| crate::sched::on_reschedule());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
