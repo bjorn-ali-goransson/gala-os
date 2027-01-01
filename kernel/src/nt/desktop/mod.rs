@@ -6704,6 +6704,30 @@ pub fn tick() {
     }
 }
 
+/// WM_POWERBROADCAST.
+const WM_POWERBROADCAST: u32 = 0x0218;
+
+/// WM_POWERBROADCAST with `event` (a PBT_ value: PBT_APMSUSPEND before a
+/// sleep, PBT_APMRESUMEAUTOMATIC after it), posted to every top-level
+/// window of every session, shown or not (not the message-only ones), as
+/// Windows broadcasts it; how many windows it went to.
+pub fn power_broadcast(event: u64) -> usize {
+    let Ok(ids) = super::session::ids() else { return 0 };
+    ids.into_iter()
+        .filter_map(super::session::desk)
+        .map(|desk| desk.windows.broadcast(WM_POWERBROADCAST, event, 0))
+        .sum()
+}
+
+/// Whether a message of `power_broadcast`'s still waits for its program,
+/// in any session.
+pub fn broadcast_waiting() -> bool {
+    let Ok(ids) = super::session::ids() else { return false };
+    ids.into_iter()
+        .filter_map(super::session::desk)
+        .any(|desk| desk.windows.waiting(WM_POWERBROADCAST))
+}
+
 /// The battery icon's change in the log and as a `window` event.
 fn tell_battery(session: u32, now: Option<&battery::Shown>) {
     let mut b = [0u8; 160];

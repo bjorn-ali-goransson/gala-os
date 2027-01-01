@@ -26,6 +26,7 @@ pub mod ps2;
 pub mod qemu;
 pub mod refclock;
 pub mod serial;
+pub mod sleep;
 pub mod smp;
 mod sync;
 pub mod syscall;

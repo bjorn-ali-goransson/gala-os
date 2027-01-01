@@ -3928,22 +3928,91 @@ routing (`acpi` boot phase).
   status; a lid's reads `_LID` (closed: Windows' default is to sleep,
   below); a control-method power button's 0x80 is a press, a sleep
   button's asks to sleep.
-- **Sleep (S3)** (chapter 16; `acpi::sleep`; ROADMAP HW step 5 (i)):
-  the FACS the FADT names is read at boot (`boot::acpi::read_facs`:
-  its version, hardware signature and waking vectors; `acpi: FACS at
-  0x1ffe0000: version 0, 64 bytes, ...`). The lid's close and the
-  sleep button ask to sleep (Windows' default action); sleeping is
-  only sound when everything that loses its state in S3 comes back on
-  `_WAK`, and nothing does yet, so the request is refused before
-  anything is committed (no `\_TTS(3)`, `\_PTS(3)` or SLP_EN): `\_S3`'s
-  sleep types and the FACS are read and logged with times, then each
-  part that could not come back is named (`acpi: S3: the processor (no
-  real-mode entry for the FACS waking vector back to the 64-bit kernel
-  yet): cannot come back from sleep`, then the other processors, the
-  interrupt controllers and timers, and each PCI function with a
-  driver, `acpi: S3: AHCI (SATA) at 00:1f.2 (8086:2922: ...)`), and
-  `acpi: S3 refused after N us: ...; the machine stays on` with a
-  `sleep refused` event (`acpi_sleep`).
+- **Sleep (S3)** (chapter 16 and chapter 4's FACS; `acpi::sleep`,
+  `handover::sleep`, `arch::x86_64::sleep`; ROADMAP HW step 5 (i)): a
+  sleep is a kernel handover to this kernel's own file (Kernel
+  handover), entered through the firmware instead of a jump. The lid's
+  close and the sleep button (Windows' default action) and a program's
+  SetSuspendState (powrprof, NtInitiatePowerAction(PowerActionSleep),
+  gala's number 0x7f7b until verified; SeShutdownPrivilege enabled,
+  else STATUS_PRIVILEGE_NOT_HELD) ask the boot thread through the
+  handover request event (`acpi::sleep::request`; a boot with
+  `handover=0` takes none and refuses). Its steps, each logged with
+  its time since the request:
+  - On the acpi thread (`begin`): the FADT's PM1 or sleep control
+    registers, `\_S3`'s sleep types, the FACS, then each PCI function
+    a driver holds, asked whether it comes back (`cannot_come_back`):
+    every driver of a device the wake resets and the woken kernel sets
+    up afresh (virtio net, block, GPU, input, sound and console, AHCI,
+    NVMe, xHCI, the AMD IOMMU), and the standard VGA (1234:1111) when it
+    holds the screen (its mode set again through its DISPI registers).
+    Any other driver (a test device's, a display gala cannot set up
+    again) refuses the sleep with its reason while it is in use; an
+    unclaimed function is not in use. Then `\_TTS(3)`.
+  - On the boot thread (`handover::sleep::sleep`): 5-level paging
+    refuses (the waking entry builds 4-level tables), so do fewer than 8
+    usable pages below 1 MiB (the entry takes the highest 4, the
+    processors' trampoline the lowest 4); PBT_APMSUSPEND posted to every
+    top-level window of every session (`desktop::power_broadcast`, not
+    the message-only ones), the programs given up to 2 s to take it, as
+    Windows gives them; then the handover as any (`go_for`,
+    `Purpose::Sleep`): the programs and their waits carried (a thread
+    waiting in NtInitiatePowerAction is carried as returning
+    STATUS_SUCCESS: its call returns TRUE after the wake), the new
+    tables mapping the waking entry's page at its own address, no CPU
+    parked (the woken kernel starts them all from the MADT), and the
+    SLEEP section written. Then `\_PTS(3)` (`prepared`): past it a
+    failure still returns (`\_WAK(3)`, `\_TTS(0)`, the reason logged,
+    STATUS_NOT_SUPPORTED to a waiting program, PBT_APMRESUMEAUTOMATIC).
+  - The point of no return (`arch::handover::quiesce_and_sleep`): the
+    other CPUs stopped, the devices quiesced as for a handover, bus
+    mastering off on every PCI function, the waking entry written into
+    its 4 low pages (its GDT, the new kernel's page tables, the
+    trampoline's entry, stack, record and HHDM), the FACS's
+    FIRMWARE_WAKING_VECTOR set to it (the 64-bit X_ vector cleared, so
+    the firmware enters it in real mode), WAK_STS cleared, the TSC, the
+    monotonic clock and the RTC noted in the entry's page, the caches
+    written back (wbinvd), SLP_TYP then SLP_TYP | SLP_EN into PM1a/b_CNT
+    (or the sleep control register). A machine still running 1 s later
+    did not sleep: the new kernel is entered directly (the entry's
+    `reached` is 0 and it says so).
+  - The wake: the firmware (SeaBIOS, OVMF) jumps to the waking vector
+    in real mode (CS = vector >> 4); the entry prints `gala: wake: real
+    mode`, `protected mode` and `long mode, into the kernel` to COM1
+    (with a bounded wait on the UART: a failed wake leaves on the
+    serial port how far it got), goes to protected mode on its own GDT,
+    to long mode on its own identity tables (PAE, EFER.LME|NXE,
+    CR0.PG|WP), loads the new kernel's CR3 and enters the handover's
+    trampoline as a handover does. The kernel that starts sets up its
+    own GDT, IDT, TSS, MSRs, local APICs, I/O APIC, HPET and drivers as
+    after any handover (nothing of them is saved); before anything
+    draws or probes (`wake_early`) it reads the SLEEP section: how far
+    the entry got, every PCI function's header as before the sleep
+    (dwords 0x00-0x3f, a bridge's bus numbers first and the command
+    register last; a function whose ids no longer answer is logged and
+    left), the standard VGA's DISPI mode and the chipset registers the
+    firmware's resume leaves reset (`CHIPSET_REGISTERS`: q35's PCIEXBAR,
+    the ECAM window, which SeaBIOS's resume does not set again). Its
+    clock goes on by the sleep (`handover::sleep::clock`): the TSC's
+    count when it went on through the sleep and agrees with the RTC's
+    within 2 s, else the RTC's whole seconds; the monotonic clock, and
+    so GetTickCount and a program's timers, count the time asleep, as
+    Windows' interrupt time does. After the AML is loaded, `\_WAK(3)`
+    and `\_TTS(0)`; after the programs resume, PBT_APMRESUMEAUTOMATIC
+    to every top-level window and a `woke` event (`sleep`, `sleep
+    refused` and `woke` in the event stream).
+  - The kernel's own file, which a sleep needs, is kept from the
+    bootloader's memory on every boot that takes handover requests,
+    and freed once the AML says the machine offers no S3 (`sleep: the
+    machine offers no S3 (...): the kernel's file freed`).
+  Tested on q35 with `-global ICH9-LPC.disable_s3=0` and the monitor's
+  `system_wakeup` (xtask's `SYSTEM_WAKEUP` step): `acpi_sleep` (the
+  lid; power_test's 100 ms wait across the sleep takes over a second),
+  `shutdown_sleep` and `shutdown_sleep_refused` (SetSuspendState, the
+  broadcasts, a machine without `\_S3`), `handover_net_sleep` (TCP
+  connections, the listener's backlog and a UDP port across the sleep)
+  and `desktop_sleep` (OVMF's resume; the desktop drawn again and the
+  start menu answering a key).
 - **The power button**: the fixed event's PWRBTN_STS or the device's
   Notify takes Windows' default action, shutting down
   (`nt::power::power_button`): on a `shutdown` kernel thread (the acpi
@@ -3980,8 +4049,12 @@ routing (`acpi` boot phase).
   I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
   its burst mode not used, and its region's accesses answered from the
   acpi thread only (by polling IBF/OBF); a GPE
-  block 1 is not read; sleep (S3) is refused (above), and neither
-  hibernation (S4) nor modern standby exists;
+  block 1 is not read; sleep (S3) is x86-64's only (aarch64's PSCI
+  SYSTEM_SUSPEND is not used: refused, logged), PBT_APMRESUMESUSPEND
+  (sent once a person is at the machine again) is not sent, the wake
+  sources (`_PRW`, `_PSW`, the GPEs' wake enables) are not armed, and a
+  wake that fails past the serial lines leaves no record on disk;
+  neither hibernation (S4) nor modern standby exists;
   a Generic Event Device's interrupts are taken on aarch64 only, at
   most 64 of them; one panel (the first display output device with
   `_BCL`), `_DOS` not called (so firmware that changes the brightness
@@ -32556,6 +32629,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
+| 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 
 #### Memory
 
@@ -33350,7 +33424,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 48 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 49 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

@@ -11173,21 +11173,28 @@ owner's laptop):
    with a level for AC power and one for battery and the brightness
    keys' Notify 0x86/0x87 (`acpi_backlight`; the answer's policy byte and
    the levels' order are gala's reading of the documentation, to be
-   checked on Windows); (i) S3, which the lid's default needs, begun:
-   the FACS read, the lid's close and the sleep button asking to
-   sleep, `\_S3`'s sleep types read, and the sleep refused before
-   anything is committed with each part that could not come back
-   named (`acpi_sleep`, on QEMU's S3, `-global
-   ICH9-LPC.disable_s3=0`). Next, in this order: the waking path (a
-   real-mode entry at the FACS waking vector that comes back to the
-   64-bit kernel through the boot path's trampoline, the BSP's
-   registers, GDT, IDT, TSS, MSRs and CR3 restored), the application
-   processors parked before and started again after, the local APICs,
-   the I/O APIC and the HPET saved and restored, then each driver's
-   save and restore (AHCI, xHCI, virtio, NVMe, the display), each one
-   taken off `acpi::sleep`'s refusals as it lands; then `\_TTS(3)`,
-   `\_PTS(3)`, the waking vector written, SLP_EN, and `\_WAK(3)` on
-   the way back, tested with the monitor's `system_wakeup`.
+   checked on Windows); (i) done on x86-64: sleep (S3) as a kernel
+   handover to this kernel's own file entered through the firmware
+   (ARCHITECTURE "ACPI in the kernel", Sleep): the lid's close, the
+   sleep button and SetSuspendState (NtInitiatePowerAction) ask it;
+   `\_TTS(3)`, each driver in use asked whether it comes back (the ones
+   the woken kernel sets up afresh do; any other refuses the sleep with
+   its reason), PBT_APMSUSPEND, the programs carried, `\_PTS(3)`, the
+   waking vector and SLP_EN; after the wake the real-mode entry back to
+   the 64-bit kernel through the handover's trampoline, every CPU
+   started again from the MADT, the PCI headers, the standard VGA's
+   mode and q35's ECAM window set again, the clock moved on by the
+   sleep, `\_WAK(3)`, `\_TTS(0)` and PBT_APMRESUMEAUTOMATIC
+   (`acpi_sleep`, `shutdown_sleep`, `shutdown_sleep_refused`,
+   `handover_net_sleep`, `desktop_sleep`; q35 with `-global
+   ICH9-LPC.disable_s3=0`, woken by the monitor's `system_wakeup`,
+   under SeaBIOS and OVMF). Next: the wake sources armed (`_PRW`,
+   `_PSW`, the GPEs' wake enables: today only the host's
+   `system_wakeup` wakes the machine), PBT_APMRESUMESUSPEND once a
+   person is at the machine again, a record on disk of a wake that
+   fails past the serial port's lines, aarch64's PSCI SYSTEM_SUSPEND
+   (refused today, logged), and the owner's laptop (step 6), whose
+   firmware and devices QEMU's do not stand for.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
 
@@ -11646,10 +11653,11 @@ Each entry: what, why it matters, the structural fix, the owning item.
   when all are inherited; a detached one gets NULL, one with a new hidden
   console that console's where its own would be NULL. Fix: the rule in
   `gala_create_process`, with the flags kernel32 already has.
-- **A laptop does not sleep** (open, HW step 5 (i)): closing the lid
-  or pressing the sleep button is refused, logged with every part that
-  could not come back from S3; the machine stays on. Fix: step 5 (i)'s
-  waking path and drivers.
+- **Only the host wakes a sleeping machine** (open, HW step 5 (i)):
+  gala sleeps (S3) and wakes, but arms no wake source (`_PRW`, `_PSW`,
+  the GPEs' wake enables), so on real hardware the power button alone
+  may wake it, as the firmware has it; QEMU is woken by the monitor's
+  `system_wakeup`. Fix: step 5 (i)'s next item.
 - **The embedded controller is tested on a model, not a machine's**
   (open, HW step 5): QEMU has no EC, so gala's EC driver has only met
   gala's own model of one (`ec=sim`); a laptop's EC, with its own
@@ -12134,9 +12142,10 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   on resume; programs told as on Windows (power broadcasts). What a
   handover refuses, hibernation refuses with the same reason (R9's and
   SN's list). It also gives CS a fallback: on a fatal error, try to
-  hibernate before restarting. Sleep (suspend to RAM) is apart and
-  harder: ACPI sleep states and drivers that save and restore device
-  state.
+  hibernate before restarting. Sleep (suspend to RAM, HW step 5 (i))
+  already works this way, the handover entered through the firmware's
+  waking vector; hibernation adds the image on disk and the resume at
+  boot.
 - **Updates that change data layouts, in place**: migrations, as a
   database has for its schema, for the two paths that cannot change a
   layout today. R9's handover needs none (the new kernel rebuilds its

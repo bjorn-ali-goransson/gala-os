@@ -158,7 +158,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   there is such state.
 /// - CLIPBOARDS 1 (R9 "Next" 2): the window stations' clipboards anyone
 ///   used, written only when there is one.
-pub const KINDS: [Kind; 48] = [
+/// - SLEEP 1: a sleep's waking stub, PCI headers and display mode, written
+///   only for a sleep (`handover::sleep`).
+pub const KINDS: [Kind; 49] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -214,6 +216,7 @@ pub const KINDS: [Kind; 48] = [
     present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 2, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),
     present(tag::CONSOLE_SESSIONS, "CONSOLE_SESSIONS", 1, 0),
+    present(tag::SLEEP, "SLEEP", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

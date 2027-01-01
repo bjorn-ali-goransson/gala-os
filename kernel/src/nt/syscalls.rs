@@ -232,6 +232,8 @@ pub const NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f63;
 /// the pinned build (reached through ntdll's export).
 pub const NT_SHUTDOWN_SYSTEM: u32 = 0x7f79;
 pub const NT_POWER_INFORMATION: u32 = 0x7f7a;
+/// NtInitiatePowerAction (gala's number until verified).
+pub const NT_INITIATE_POWER_ACTION: u32 = 0x7f7b;
 pub const GALA_WINDOW_REGISTER: u32 = 0x7f41;
 pub const GALA_WINDOW_UPDATE: u32 = 0x7f42;
 pub const GALA_WINDOW_UNREGISTER: u32 = 0x7f43;
@@ -462,6 +464,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     ),
     (NT_SHUTDOWN_SYSTEM, "NtShutdownSystem", 1, power_calls::nt_shutdown_system),
     (NT_POWER_INFORMATION, "NtPowerInformation", 5, power_calls::nt_power_information),
+    (NT_INITIATE_POWER_ACTION, "NtInitiatePowerAction", 4, power_calls::nt_initiate_power_action),
     (NT_SET_INFORMATION_THREAD, "NtSetInformationThread", 4, nt_set_information_thread),
     (NT_YIELD_EXECUTION, "NtYieldExecution", 0, nt_yield_execution),
     (NT_QUEUE_APC_THREAD, "NtQueueApcThread", 5, nt_queue_apc_thread),
@@ -5679,6 +5682,13 @@ pub fn keyed_event_kind(number: u32) -> Option<bool> {
         NT_RELEASE_KEYED_EVENT => Some(true),
         _ => None,
     }
+}
+
+/// Asks the boot thread for a sleep (S3), which it takes as a handover
+/// (`acpi::sleep::request` has noted the cause): false where this boot
+/// takes no handover requests (`handover=0`).
+pub fn request_sleep() -> bool {
+    request_handover()
 }
 
 /// GalaRequestHandover(): asks the kernel to hand the machine over to a

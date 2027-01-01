@@ -809,12 +809,34 @@ Lines that tools and agents rely on:
   lids (\_SB_.LID0), 0 power button devices, 0 sleep button devices`,
   each lid's state (`acpi: lid \_SB_.LID0: closed`), the FACS (`acpi:
   FACS at 0x...: version V, 64 bytes, hardware signature 0x...`), each
-  sleep asked, by whom, its steps with their times and the refusal
-  naming every part that could not come back (`acpi: sleep (S3) asked
-  by the lid's close ...`, `acpi: S3: \_S3 SLP_TYPa 1, SLP_TYPb 1 (N
-  us)`, `acpi: S3: AHCI (SATA) at 00:1f.2 (...): cannot come back from
-  sleep`, `acpi: S3 refused after N us: ...`; a `sleep refused` event,
-  and the dump's count), each
+  sleep asked, by whom, and each of its steps with its time since the
+  request (`acpi: sleep (S3) asked by the lid's close ...`, `sleep: S3
+  asked by ...: a handover to this kernel through the firmware`,
+  `acpi: S3: \_S3 SLP_TYPa 1, SLP_TYPb 1 (N us)`, each driver in use
+  and whether it comes back, `acpi: S3: 00:1f.2 (8086:2922) ahci: comes
+  back (set up again after the wake)` or a warning `...: cannot come
+  back from sleep`, `sleep: PBT_APMSUSPEND to N window(s), taken (N ms
+  after the request)`, the handover's own lines, `sleep: \_PTS(3)
+  called; the devices stop now (N ms ...)`, `acpi: S3: waking stub at
+  0x9b000 ...; bus mastering off on N PCI function(s)`, `acpi: S3: FACS
+  waking vector <- 0x9b000; SLP_TYP 1/1, then SLP_EN`, `acpi: S3:
+  SLP_EN`); a refusal says why (`acpi: S3 refused: ...; the machine
+  stays on`, with a `sleep refused` event), and a machine that did not
+  sleep says so (`acpi: S3: the machine did not sleep: ...; the new
+  kernel is entered directly`, then `wake: the machine did not sleep`).
+  The wake: the waking entry's own lines on COM1 (`gala: wake: real
+  mode`, `protected mode`, `long mode, into the kernel`: a wake that
+  fails leaves on the serial port how far it got), then the woken
+  kernel's `wake: woke from S3: the waking stub at ... reached the
+  handover's trampoline`, each PCI header set again with what the wake
+  left (`wake: PCI 00:01.0 (1234:1111): header restored (the wake left
+  command 0x0000, BAR0 0x8; now 0x0103, 0xfd000008)`), the display's
+  mode and the chipset's registers, how the clock went on (`wake: the
+  TSC counted on through the sleep: N ms (the RTC: N s)` or `... the
+  clock goes on by the RTC's N s`), `wake: \_WAK(3) and \_TTS(0)
+  called` and `wake: PBT_APMRESUMEAUTOMATIC to N window(s)`; a `sleep`
+  event per program's request and a `woke` event (`"slept":true`), and
+  the dump's count of sleeps asked, refused and entered), each
   adapter's and battery's (`acpi: AC adapter \_SB_.ADP1: off line`,
   `acpi: battery \_SB_.BAT0: 40000 of 50000 mWh designed at its last
   full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)`;

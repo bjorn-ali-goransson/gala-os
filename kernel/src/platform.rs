@@ -361,6 +361,18 @@ impl Firmware for Kernel {
         }
         crate::arch::power::power_off()
     }
+    fn request_sleep(cause: &'static str) -> Result<(), &'static str> {
+        // ACPI's S3, taken by the boot thread as a handover (`acpi::sleep`).
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::sleep::request(cause)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = cause;
+            Err("this architecture has no sleep")
+        }
+    }
     fn power_status() -> crate::nt::platform::PowerStatus {
         // The firmware's AC adapters and batteries (`_PSR`, `_BST`).
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

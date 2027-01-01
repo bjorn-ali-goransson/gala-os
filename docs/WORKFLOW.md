@@ -573,7 +573,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 48 and 47 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 49 and 48 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -4421,6 +4421,27 @@ monitor's `o` and `i` take `/b` or `/w`, not `/l`; without pc-testdev
 the port reads 0xff, which the model ignores. The battery's numbers
 live in `acpi::ec`'s `sim_world_init`, in ec.asl's units (10 mWh):
 change them, power_test's `ec` checks and the expected lines together.
+
+Sleep (S3; `S3_SCENARIOS`: `acpi_sleep`, `shutdown_sleep`,
+`handover_net_sleep`, `desktop_sleep`) runs on q35 with `-global
+ICH9-LPC.disable_s3=0` (QEMU 11's default as well: `NO_S3_SCENARIOS`,
+`shutdown_sleep_refused`, set it to 1 for a machine without `\_S3`).
+The wake is a `LINK_STEPS` step of its own, `SYSTEM_WAKEUP` on the
+line `acpi: S3: SLP_EN`: xtask polls the monitor's `info status` until
+QEMU says `suspended` (QEMU refuses `system_wakeup` before), keeps the
+machine asleep `SLEEP_HOLD` (2 s) and wakes it, noting both times
+(`xtask: link: the guest suspended at N s; "system_wakeup" at N s`).
+Pitfalls: a screen check holds the run's loop while it waits for its
+lines, so a scenario with both starts its screen check at the wake
+(`DESKTOP_SLEEP_SCREEN`'s marker), or the wakeup step is never sent;
+QEMU resets the whole machine at `system_wakeup` (every PCI BAR and
+command register, the standard VGA back to text mode, q35's PCIEXBAR),
+SeaBIOS's resume sets up none of it again and OVMF's only the chipset,
+so what the woken kernel needs is in the SLEEP record section
+(ARCHITECTURE "ACPI in the kernel", Sleep); a wake that goes wrong
+early shows in the `gala: wake:` lines on the serial port and in the
+firmware's own log (`test-<scenario>.bios.log`: `In resume`, `Jump to
+resume vector`).
 
 ### Reproducible user binaries
 

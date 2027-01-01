@@ -635,6 +635,80 @@ pub fn log_inventory() {
     );
 }
 
+/// Turns bus mastering off on every function that has it on (a sleep's
+/// last step before SLP_EN: no device writes memory from there, whichever
+/// driver had it); how many.
+#[cfg(target_arch = "x86_64")]
+pub fn stop_bus_mastering() -> u32 {
+    let mut n = 0;
+    for_each(|f| {
+        let command = f.config_u32(COMMAND) as u16;
+        if command & COMMAND_BUS_MASTER != 0 {
+            write_u16(f.address, u16::from(COMMAND), command & !COMMAND_BUS_MASTER);
+            n += 1;
+        }
+    });
+    n
+}
+
+/// Dwords of a function's configuration header a sleep keeps (0x00 to
+/// 0x3f: ids, command, BARs, bridges' bus numbers and windows, interrupt
+/// line), which S3 loses: the firmware wakes the machine with every
+/// function reset and, as a rule, sets up only its chipset again.
+pub const HEADER_DWORDS: usize = 16;
+
+/// `at`'s header as it is now.
+#[cfg(target_arch = "x86_64")]
+pub fn save_header(at: Address) -> [u32; HEADER_DWORDS] {
+    let mut h = [0u32; HEADER_DWORDS];
+    for (i, d) in h.iter_mut().enumerate() {
+        *d = read_u32(at, i as u16 * 4);
+    }
+    h
+}
+
+/// What `restore_header` found and did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restored {
+    /// Another function (or none) answers at the address: nothing written.
+    NotThere(u32),
+    /// Written back; the command register and the first BAR as the wake
+    /// left them (what the firmware set up again).
+    Done { command: u16, bar0: u32 },
+}
+
+/// Writes `saved` (`save_header`'s) back to `at` if the same function
+/// answers there (its ids): a bridge's bus numbers first (the functions
+/// behind it answer only then; `saved` headers go back in the order they
+/// were found, bridges before what is behind them), then the BARs,
+/// windows, expansion ROM and interrupt line (0x10 to 0x3c), the cache
+/// line size and latency timer (bytes 0x0c and 0x0d only: 0x0f's BIST
+/// would start a self test), and the command register last (decoding
+/// and bus mastering on as before).
+#[cfg(target_arch = "x86_64")]
+pub fn restore_header(at: Address, saved: &[u32; HEADER_DWORDS]) -> Restored {
+    use super::pci_config::{write_u8, write_u32};
+    let ids = read_u32(at, 0);
+    if ids != saved[0] {
+        return Restored::NotThere(ids);
+    }
+    let command = read_u32(at, u16::from(COMMAND)) as u16;
+    let bar0 = read_u32(at, 0x10);
+    let bridge = (saved[3] >> 16) & 0x7f == 1;
+    if bridge {
+        write_u32(at, 0x18, saved[6]);
+    }
+    for (i, &d) in saved.iter().enumerate().skip(4) {
+        if !(bridge && i == 6) {
+            write_u32(at, i as u16 * 4, d);
+        }
+    }
+    write_u8(at, 0x0c, saved[3] as u8);
+    write_u8(at, 0x0d, (saved[3] >> 8) as u8);
+    write_u16(at, u16::from(COMMAND), saved[1] as u16);
+    Restored::Done { command, bar0 }
+}
+
 /// The functions a driver took (`claim`): the hardware report's "driver"
 /// column (ARCHITECTURE "The hardware report").
 static CLAIMS: crate::sync::IrqMutex<[Option<(Address, &'static str)>; 32]> =
