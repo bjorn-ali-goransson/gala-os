@@ -2230,6 +2230,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // of the scenario's own local feed, which brings the whole system,
     // the updater's root and the feed's URL (ReleaseImage).
     ("update_release_image", RELEASE_IMAGE_FEED, ""),
+    // Its release tree, as every downloadable image carries it
+    // (installer_modules): the updater takes its own release's files
+    // from it rather than fetch them.
+    ("update_release_image", "target/install/release.tar", "gala"),
     ("linux_menu", "winhttp.dll", "Windows/System32"),
     ("linux_menu", "ws2_32.dll", "Windows/System32"),
     ("linux_menu", "mswsock.dll", "Windows/System32"),
@@ -17631,6 +17635,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 2 verified",
+            // Its own release's files come from its release tree, none
+            // from the feed.
+            "taken from the image's release tree (C:\\gala\\release.tar), checked: not fetched",
+            "release 2: 0 of this machine's ",
             "update_test: image: release 2 runs and is current (the root and feed it ships)",
             "has no files for ",
             "update_test: image: a release lacking this machine is refused, nothing staged",
@@ -34372,6 +34380,9 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
             "manifest: release 3 verified",
             "releases: at boot: the loader boots release 3 from /EFI/BOOT, release 3 from \
              /boot/limine; release directories: /gala/3; release 3 booted",
+            // Release 4's files that release 3 has too come from its
+            // directory on the disk, not the feed.
+            "taken from the running release's directory on the boot volume, checked: not fetched",
             "update: release 4 staged by pid ",
             "update: release 4: /boot/limine/disk/gala.others written in /gala/4 (1 of ",
             "asked for the handover to release 4",

@@ -302,7 +302,7 @@ impl W {
 
 /// `gala`'s output (stdout and stderr together).
 struct Output {
-    b: [u8; 16384],
+    b: [u8; 65536],
     n: usize,
 }
 
@@ -315,7 +315,7 @@ impl Output {
 /// Runs `gala.exe system update <words>`: its exit code and output, the
 /// output printed as it is (each line prefixed).
 fn gala(words: &[&[u8]]) -> (u32, Output) {
-    let mut o = Output { b: [0; 16384], n: 0 };
+    let mut o = Output { b: [0; 65536], n: 0 };
     let null = core::ptr::null_mut();
     let sa = SecurityAttributes { length: 24, descriptor: null, inherit: 1 };
     let (mut r, mut w) = (null, null);
@@ -790,7 +790,19 @@ fn image(c: &mut Checks, before: &[u64; 16]) -> Result<(), u32> {
         o.has(concat(&mut b1, &[b"are this machine's, under ", ARCH, b"/"])),
         b"it takes this machine's files of the release",
     )?;
-    c.ok(o.has(concat(&mut b1, &[ARCH, b"/boot/kernel: "])), b"this machine's kernel is fetched")?;
+    // The image's own release: every file taken from its release tree
+    // (C:\gala\release.tar, checked against the signed targets), none
+    // fetched.
+    c.ok(
+        o.has(concat(&mut b1, &[ARCH, b"/boot/kernel: "])) && o.has(b" taken from the image's release tree (C:\\gala\\release.tar), checked: not fetched"),
+        b"this machine's kernel is taken from the image's release tree",
+    )?;
+    c.ok(
+        o.has(b"release 2: 0 of this machine's "),
+        b"the first check fetches none of the release's files",
+    )?;
+    c.ok(o.has(b" files fetched (0 bytes), "), b"no byte of them")?;
+    c.ok(!o.has(b"bytes fetched and checked"), b"no file is fetched")?;
     c.ok(!o.has(concat(&mut b1, &[OTHER, b"/"])), b"none of the other machine's files is")?;
     let s = status();
     c.ok(s[4] == 0 && s[0] == 2, b"a check stages nothing")?;

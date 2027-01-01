@@ -66,6 +66,8 @@ const UPDATE_APPLY: u64 = 2;
 const UPDATE_COMMIT: u64 = 3;
 const UPDATE_REPORT: u64 = 4;
 const UPDATE_INSTALL: u64 = 5;
+const UPDATE_RUNNING: u64 = 6;
+const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 const REPORT_STEP: u64 = 0;
 const REPORT_REFUSED: u64 = 1;
 const BY_UPDATE: u64 = 2;
@@ -230,6 +232,33 @@ impl Files for Disk {
     fn exists(&mut self, path: &str) -> bool {
         self.0.exists(path) == Some(false)
     }
+    fn read_at(&mut self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+        super::pkg::read_range(path, offset, len).ok()
+    }
+    /// The kernel's copy (UPDATE_RUNNING): an installed disk's running
+    /// release directory.
+    fn running(&mut self, tree: &str, length: u64) -> Option<(Vec<u8>, String)> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(usize::try_from(length).ok()?).ok()?;
+        data.resize(length as usize, 0);
+        // SAFETY: our buffers with their lengths.
+        let s = unsafe {
+            GalaUpdate(
+                UPDATE_RUNNING,
+                tree.as_ptr() as u64,
+                tree.len() as u64,
+                data.as_mut_ptr() as u64,
+                length,
+            )
+        };
+        let from = || String::from("the running release's directory on the boot volume");
+        match s {
+            STATUS_SUCCESS => Some((data, from())),
+            // Another file there: the check says so.
+            STATUS_INFO_LENGTH_MISMATCH => Some((Vec::new(), from())),
+            _ => None,
+        }
+    }
     fn make_dirs(&mut self, path: &str) -> Result<(), String> {
         let mut at = 0;
         while let Some(i) = path[at..].find('\\') {
@@ -306,6 +335,14 @@ impl Run {
         for l in &lines {
             step(l);
         }
+        if let Ok(o) = &r {
+            let kept = o.files - o.fetched - o.local;
+            step(&format!(
+                "release {}: {} of this machine's {} files fetched ({} bytes), {} taken from the \
+                 copies this machine holds ({} bytes), {kept} in the store already",
+                o.release.number, o.fetched, o.files, o.fetched_bytes, o.local, o.local_bytes
+            ));
+        }
         match r {
             Ok(o) => Ok(o),
             Err(up::tuf::update::Error::Missing { file }) => Err(refused(&format!(
@@ -373,8 +410,8 @@ pub fn run(a: &Args, p: &gala::commands::Parsed) -> u32 {
         }
         Found::Newer { release: n } => {
             step(&format!(
-                "release {n} (floor {}) fetched and checked: {} files, {} bytes fetched; release {} runs",
-                release.floor, outcome.fetched, outcome.bytes, kernel.running
+                "release {n} (floor {}) fetched and checked: {} files ({} bytes); release {} runs",
+                release.floor, outcome.files, outcome.bytes, kernel.running
             ));
             if action == Action::Check {
                 return 0;

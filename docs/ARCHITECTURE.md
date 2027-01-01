@@ -33676,8 +33676,27 @@ x86_64's).
   `status` prints it.
 - **check**: `tuf::update::update` over the feed and the store (every
   rule in "The update feed": signatures, expiry, rollback, lengths and
-  hashes); a newer release's files of this machine are fetched, each
-  checked before it is kept. Nothing reaches the kernel.
+  hashes); the release's files of this machine the store lacks are
+  fetched, each checked before it is kept. Nothing reaches the kernel.
+  **The machine's own copies first** (`Store::local`): a file the
+  machine holds already is taken from there once it is the signed
+  target byte for byte (length and SHA-256, the same check a fetched
+  file passes), and fetched only when it is not: on an installed disk
+  the running release's directory (`/gala/<release>/` on the boot
+  volume, which the kernel reads for any caller: GalaUpdate
+  UPDATE_RUNNING, the file only at the length the caller expects), else
+  the image's release tree (`C:\gala\release.tar`, the tree the feed
+  published, which `gala setup` installs from: a ustar archive read
+  header by header). A machine running the feed's latest release
+  fetches none of its files on its first check (`update_release_image`:
+  `release 2: 0 of this machine's N files fetched (0 bytes)`), and one
+  taking a newer release fetches only what changed from the release it
+  runs (`update_installed`). Each file's line says why it was fetched
+  (`not held here`, `... holds another file there`) or not (`taken
+  from ...`, `kept already`), and a summary counts each and the bytes
+  fetched. A copy is no way round the checks: one that differs is
+  fetched and checked as any file (host tests in `tuf` and
+  `gala::update`).
 - **apply** (an administrator: GalaUpdate's stage, apply and commit are
   refused, STATUS_PRIVILEGE_NOT_HELD, to anyone else): a check, then
   `boot/gala.manifest` and `boot/kernel` of the machine's tree of the
