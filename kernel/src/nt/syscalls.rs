@@ -2112,15 +2112,18 @@ fn gala_window_create(call: &mut Call<'_>) -> NtStatus {
 }
 
 /// GalaWindowShow(id, show): 0 hides, 1 shows, 2 shows minimized (on the
-/// taskbar only: user32's SC_MINIMIZE), 3 makes a shown one the foreground
-/// window (SetForegroundWindow).
+/// taskbar only: user32's SC_MINIMIZE), 3 shows without activating
+/// (ShowWindow's SW_SHOWNOACTIVATE and SW_SHOWNA: the keyboard stays with
+/// the active window), 4 makes a shown one the foreground window
+/// (SetForegroundWindow).
 fn gala_window_show(call: &mut Call<'_>) -> NtStatus {
     let (id, show) = (arg!(call, 0) as u32, arg!(call, 1) as u8);
     let owner = call.process.id;
     tri!(super::desktop::with(&call.process.desk.shell, |d| {
         let r = match show {
             2 => d.show_minimized(id, owner)?,
-            3 => d.foreground(id, owner)?,
+            3 => d.show_inactive(id, owner)?,
+            4 => d.foreground(id, owner)?,
             _ => d.show(id, owner, show != 0)?,
         };
         Ok(((), Some(r)))
@@ -10984,6 +10987,7 @@ mod session_calls;
 
 #[path = "update_calls.rs"]
 mod update_calls;
+pub use update_calls::waiting as update_waiting;
 
 #[path = "sound_calls.rs"]
 mod sound_calls;

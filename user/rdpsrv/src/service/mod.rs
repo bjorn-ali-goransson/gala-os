@@ -21,6 +21,12 @@
 //!    damage is read and sent as bitmaps, and the client's input goes to
 //!    the session's desktop.
 //!
+//! A connection galaremote bridges for remote assistance (`gala remote
+//! allow`, the owner's Y: `rdpsrv::assist`'s ticket and line before the
+//! X.224 request) shows the owner's console session instead, as it is on
+//! the machine's screen and at its size, through GalaSession's
+//! SESSION_ASSIST; the owner's End on the screen's banner ends it.
+//!
 //! Its log (`rdpsrv:` the service, `rdp:` each connection) goes to
 //! standard output and %ProgramData%\gala\rdp\rdpsrv.log; keys typed are
 //! never logged, only counted.
@@ -38,7 +44,7 @@ use core::ptr::null_mut;
 
 use rdpsrv::connection::{Connection, Event};
 use rdpsrv::input::{Button, Event as Input};
-use rdpsrv::{credssp, share, x224};
+use rdpsrv::{assist, credssp, share, x224};
 
 use ffi::*;
 
@@ -224,6 +230,9 @@ struct Conn {
     why: String,
     /// When the first frame was queued, until it is on the wire.
     first_frame: Option<u64>,
+    /// Remote assistance (`rdpsrv::assist`): the console session the
+    /// owner lets the helper see and control.
+    assist: Option<u32>,
 }
 
 /// What was noted once for a connection (bits of `Conn::noted`).
@@ -277,8 +286,61 @@ struct Server {
 }
 
 impl Server {
+    /// galaremote's line before the X.224 request (remote assistance):
+    /// false while more is needed or when the connection is refused.
+    fn assist_line(c: &mut Conn) -> bool {
+        let (n, secret) = match assist::start(&c.raw) {
+            assist::Start::Rdp => return true,
+            assist::Start::More => return false,
+            assist::Start::Line(n, secret) => (n, secret),
+            assist::Start::Bad => {
+                log!("rdp: connection {} refused: a malformed remote assistance line", c.id);
+                c.close("bad assistance line", None);
+                return false;
+            }
+        };
+        c.raw.drain(..n);
+        if !c.peer.starts_with("127.0.0.1:") {
+            log!(
+                "rdp: connection {} from {} refused: remote assistance is asked for by galaremote on this machine only",
+                c.id,
+                c.peer
+            );
+            c.close("assistance from afar", None);
+            return false;
+        }
+        let ticket = store::take(assist::TICKET);
+        match ticket.as_deref().and_then(assist::parse_ticket) {
+            Some((kept, session)) if assist::same(&kept, &secret) => {
+                log!(
+                    "rdp: connection {}: remote assistance of session {session} (galaremote's ticket, written when the owner allowed it; used up)",
+                    c.id
+                );
+                c.assist = Some(session);
+                true
+            }
+            other => {
+                log!(
+                    "rdp: connection {} refused: its remote assistance line matches no ticket ({})",
+                    c.id,
+                    match (ticket.is_some(), other) {
+                        (false, _) =>
+                            "none was written: only galaremote, run by an administrator, writes one",
+                        (true, None) => "the ticket is not one",
+                        (true, Some(_)) => "another secret",
+                    }
+                );
+                c.close("no ticket", None);
+                false
+            }
+        }
+    }
+
     fn x224(&mut self, i: usize) {
         let c = &mut self.conns[i];
+        if c.assist.is_none() && !Self::assist_line(c) {
+            return;
+        }
         let n = match x224::pdu_length(&c.raw) {
             Ok(Some(n)) if c.raw.len() >= n => n,
             Ok(_) => return,
@@ -502,10 +564,36 @@ impl Server {
             c.id,
             now() - c.started
         );
+        let mut rdp = Connection::new(c.requested, c.selected);
+        if let Some(s) = c.assist {
+            // The helper sees the console's screen as it is: its size.
+            match session::query(s) {
+                Ok(q) if q[0] == session::PRESENTER_CONSOLE as u32 && q[2] > 0 => {
+                    log!(
+                        "rdp: connection {}: {user} will see and control session {s}, the console's ({}x{}), \
+                         as its owner allowed",
+                        c.id,
+                        q[2],
+                        q[3]
+                    );
+                    rdp.fix_desktop(q[2] as u16, q[3] as u16);
+                }
+                other => {
+                    // SAFETY: our token.
+                    unsafe { CloseHandle(token) };
+                    log!(
+                        "rdp: connection {} refused: session {s} is not on the console ({other:?}): no screen to share",
+                        c.id
+                    );
+                    Self::early_result(c, AUTHZ_ACCESS_DENIED);
+                    return c.close("not on the console", None);
+                }
+            }
+        }
         Self::early_result(c, AUTHZ_SUCCESS);
         c.user = user;
         c.token = token;
-        c.rdp = Some(Connection::new(c.requested, c.selected));
+        c.rdp = Some(rdp);
         c.phase = Phase::Rdp;
         self.rdp_step(i);
     }
@@ -607,7 +695,44 @@ impl Server {
         }
     }
 
+    /// Remote assistance begins: the console session's frame is the
+    /// helper's (SESSION_ASSIST), its banner on the owner's screen.
+    fn begin_assist(&mut self, i: usize, s: u32) {
+        self.close_token(i);
+        let c = &mut self.conns[i];
+        log!(
+            "rdp: connection {}: active (+{} ms); remote assistance of session {s} begins",
+            c.id,
+            now() - c.started
+        );
+        let st = session::assist(s, true, &c.user);
+        if st != 0 {
+            log!(
+                "rdp: connection {} refused: remote assistance of session {s} did not begin: 0x{st:08x}{}",
+                c.id,
+                match st {
+                    0x8000_0011 => " (someone else is helping already)",
+                    0xc000_0184 => " (the console no longer shows it)",
+                    _ => "",
+                }
+            );
+            return c.close("no assistance", Some(share::ERRINFO_SERVER_DENIED_CONNECTION));
+        }
+        c.session = Some(s);
+        c.shown = true;
+        log!(
+            "rdp: connection {}: remote assistance: {} sees and controls session {s}, the console's; its banner on the \
+             screen says so (+{} ms)",
+            c.id,
+            c.user,
+            now() - c.started
+        );
+    }
+
     fn activate(&mut self, i: usize) {
+        if let Some(s) = self.conns[i].assist {
+            return self.begin_assist(i, s);
+        }
         let user = self.conns[i].user.to_ascii_lowercase();
         let id = self.conns[i].id;
         // The user's session, if it is still there.
@@ -778,6 +903,18 @@ impl Server {
                         self.send_area(i, area);
                     }
                 }
+                Err(st) if c.assist.is_some() => {
+                    log!(
+                        "rdp: connection {}: the remote assistance of session {s} ended on this machine (the owner's \
+                         End, or the console left the session: 0x{st:08x}); ended",
+                        c.id
+                    );
+                    c.shown = false;
+                    c.close(
+                        "the owner ended the assistance",
+                        Some(share::ERRINFO_DISCONNECTED_BY_OTHERCONNECTION),
+                    );
+                }
                 Err(st) => {
                     log!(
                         "rdp: connection {}: session {s} is no longer shown by its remote presenter (0x{st:08x}); ended",
@@ -871,7 +1008,14 @@ impl Server {
     /// disconnected).
     fn finish(&mut self, i: usize) {
         let c = self.conns.remove(i);
-        if let (Some(s), true) = (c.session, c.shown) {
+        if let (Some(s), true, true) = (c.session, c.shown, c.assist.is_some()) {
+            let st = session::assist(s, false, "");
+            log!(
+                "rdp: connection {}: remote assistance of session {s} ended (the banner goes){}",
+                c.id,
+                if st == 0 { String::new() } else { alloc::format!("; ending it: 0x{st:08x}") }
+            );
+        } else if let (Some(s), true) = (c.session, c.shown) {
             let st = session::present(s, session::PRESENTER_NONE, 0, 0);
             log!(
                 "rdp: connection {}: session {s} disconnected (kept: its programs run on){}",
@@ -1072,6 +1216,7 @@ pub fn run() -> u32 {
                         user: String::new(),
                         token: null_mut(),
                         session: None,
+                        assist: None,
                         attaching: None,
                         shown: false,
                         suppressed: false,

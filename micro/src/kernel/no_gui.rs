@@ -7,7 +7,9 @@ impl<P: Platform> Kernel<'_, P> {
 
     pub(super) fn end_gui(&mut self) {}
 
-    pub(super) fn watch_close(&mut self) {}
+    pub(super) fn watch_close(&mut self, _from: usize) {}
+
+    pub(super) fn look_ahead(&mut self) {}
 
     pub(super) fn until_closed(&mut self, next: Option<u64>) -> Option<u64> {
         next

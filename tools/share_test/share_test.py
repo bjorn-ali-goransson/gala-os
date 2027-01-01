@@ -1,4 +1,4 @@
-"""galavm --share with a real browser: the page (web/public/connect) in Chrome
+"""galavm --share with a real browser: the page (web/public/share) in Chrome
 or Firefox behind one home router, galavm behind another, and nothing else on
 their internet but two STUN servers (lab.py).
 
@@ -60,9 +60,9 @@ def fail(why):
 link = until("invited", lambda: re.search(r'link: "([^"]+)"', mon("share?")))[1]
 print("link", len(link), "characters", flush=True)
 if which == "chrome":
-    p = A.page("about:blank"); p.go("http://localhost:8000/connect/")
+    p = A.page("about:blank"); p.go("http://localhost:8000/share/")
 else:
-    p = A; A.go("http://localhost:8000/connect/")
+    p = A; A.go("http://localhost:8000/share/")
 val = lambda e: p.js("return " + e)
 t = now()
 p.js("window.STUN = [{urls: ['stun:52.0.0.10:3478', 'stun:52.0.0.11:3478']}]; document.getElementById('invitation').value = %s; document.querySelector('#open button').click(); return 1" % json.dumps(link))

@@ -924,8 +924,8 @@ bootloader and the machine at once (its options are listed at the top of
   the machine's screen and works it from a web page, over a direct
   WebRTC connection. No server takes part and there is no relay.
   - **Introduction**: galavm makes an invitation, a link to
-    gala-os.com/connect/ whose text is behind the `#` (browsers send that
-    part to nobody); the page (`web/public/connect/index.html`, one file,
+    gala-os.com/share/ whose text is behind the `#` (browsers send that
+    part to nobody); the page (`web/public/share/index.html`, one file,
     no script of anyone else's, no analytics) answers with a text to send
     back. Each (`block.rs`: base64url, a checksum) holds its side's DTLS
     fingerprint, ICE credentials and addresses, about 100 characters;
@@ -3293,7 +3293,7 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   operands (`context::lazy`).
 - **Memory**: a call of a thunk (4.4 KB, generated when a program starts)
   with a halfword or two that name the operand. It compares the address
-  with the page at hand in one of 32 slots for reads or 32 for writes; the
+  with the page at hand in one of 64 slots for reads or 32 for writes; the
   platform fills a slot (`Host::reach`) with pages the access is allowed
   for. An access across a page's end, to a page that is never at hand (the
   clock's, a file's last, code that may be written) or that faults leaves
@@ -3301,11 +3301,25 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   interpreter's. A guest address never becomes a host address without this.
   The slot is the low bits of the page's number, so two pages a program
   uses by turns can want the same one. With the feature `partners` (which
-  gala micro's `graphics` turns on; 160 bytes) the page that has to go moves
-  to a second place, where a miss looks before it leaves generated code.
+  gala micro's `graphics` turns on) the page that has to go moves
+  to a second place, where a miss looks before it leaves generated code,
+  and there are 64 slots for reads instead of 32 (672 bytes for both).
   Without it such a pair costs some 600 cycles an access and more than
   doubles the time of a move in Mines: many `for a page to read` in the
   log's `translated` line are the sign.
+- **Arithmetic of numbers** is functions called through a table in the
+  `Context` (`x64emu`'s `single`, `double` and `vector`, in integers). A
+  platform may put its processor's own there (`Processor::prepare`,
+  `Jit::set_double`): the RP2350's coprocessor adds, subtracts,
+  multiplies, divides and takes roots of doubles
+  (`micro/src/board/rp2350/dcp.rs`). It has no flags and no denormals, so
+  `x64emu::double::by` asks it only for a program whose MXCSR says that a
+  result was inexact already, with normal numbers in and out; the rest is
+  the function's as before. Each program's start has it work out a few
+  numbers next to Rust, and an operation that differs stays Rust's, which
+  a `double coprocessor` line in the log says. NaNs, infinities and
+  divisions by zero have a short way of their own (`x64emu::fp::special`)
+  once their flag is raised.
 - **Between blocks**: an exit whose target is not known leaves to Rust,
   which makes the block and patches the exit to a branch; RET and indirect
   jumps look in a table of 256. Each branch back counts the instructions
@@ -3319,10 +3333,11 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   (`micro/rp2350/hot.ld`) and the interpreter, but for its decoder, from the
   flash.
 - **Limits**: parity conditions, ADC and SBB with live flags or memory,
-  rotations with live flags, BT and its kin, 64-bit division, REP and all
-  SSE but moves, logic, scalar single precision and, with the feature
-  `doubles`, double precision and some packed forms are the interpreter's,
-  one instruction at a time. The branch ring (`Cpu::branches`) does not see
+  rotations with live flags, INC of two bytes in memory, BT and its kin,
+  signed division by -1 and of what CDQ did not make, 64-bit division, REP
+  and all SSE but moves, logic, scalar single precision and, with the
+  feature `doubles`, double precision and some packed forms are the
+  interpreter's, one instruction at a time. The branch ring (`Cpu::branches`) does not see
   generated code's branches.
 
 ## Boot
@@ -3993,7 +4008,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `run=<file>[,<file>...]` | run those boot modules as user processes, one after another (each between `run: begin` and `run: end` log lines) |
 | `args=<percent-encoded>[,...]` | their command-line arguments, in the same order (`%2C` for a comma) |
 | `start=<file>[,<file>...]`, `start_args=...` | start those programs first without waiting for them (a server for the `run=` programs); they end with the boot (`start: <name> (pid <n>, as <account>)`) |
-| `start_as=system` | the `start=` programs run as SYSTEM (services, session 0) while the `run=` programs stay the boot user's (`filezilla_sftp`: sshd beside a desktop program) |
+| `start_as=system` | the `start=` programs run as SYSTEM (services, session 0) while the `run=` programs stay the boot user's (`filezilla_sftp`: sshd beside a desktop program); `start_as=system,user`, one each in order (the last for the rest): `user` runs as the boot user on the console's desktop (`remote_session`: rdpsrv as a service, rdp_test's window on the owner's screen) |
 | `start_wait=<file>[,...]` | those `start=` programs are waited for before the next one starts (`ssh-keygen -A` before sshd), logged as `start: <name> (pid <n>) finished with status <s>` (a warning every minute it has not) |
 | `console=<program>` | that `start=`/`run=` program (module or file name) gets a console window ("Console windows") |
 | `cwd=C:/dir` | their current directory (default `C:\gala\`) |
@@ -4051,7 +4066,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `schedtest` | the scheduler's check, just after it starts: two kernel threads yield to each other 100 rounds each, spin until each other arrives and leaves (only the tick's preemption moves them on, also on the thread a tick switched to), sleep 10 ms and are joined; `schedtest: ok: ...` if they took turns and ended, else `schedtest: failed: ...` (scenarios `arm_sched`, `sched_selftest`) |
 | `early_fault=<ud\|pagefault\|stackoverflow>` | provoke that fault right after the exception vectors are installed, before anything else is up (`fault=` is the same later, on a scheduler thread); scenarios `arm_fault_ud`, `arm_fault_pagefault` |
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
-| `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`; modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
+| `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`, `power_cut` (`nth:<step>`, "The updater"); modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
 | `failpoint=disk_io:delay:<ms>` | added latency: each disk request waits that long first, nothing fails (debug builds; R7) |
 | `failpoint=serial_gone:delay:<ms>` | a widened window: each serial port whose adapter went waits that long between being claimed and its names' removal, nothing fails (debug builds; `usb_serial_slow_gone`) |
 | `failpoint=unix_wait:spin:<ms>` | a widened window: each AF_UNIX wait that would block spins that long (1-1000) before its `prepare` and again after it, interrupts on, nothing fails (debug builds; `onecpu_lx_unix_wait`) |
@@ -4320,11 +4335,49 @@ a test image's, 12 MB of a release's, not loaded):
   backing's end); a snapshot of a changed file reads its other pages in
   first (`with_pages(snapshot)`, and a read stopping short at such a
   page is a page-in, not zeros).
+- **Release directories**: an installed disk keeps each release's boot
+  files in `/gala/<release>/` (its kernel, modules, `gala.pages`, a
+  copy of its loaders and `boot/limine/disk/gala.others`, the signed
+  list of the files beside the manifest's); the loader directories
+  (`/EFI/BOOT`, `/EFI/gala` where there is one, `/boot/limine`) hold
+  the EFI application or `limine-bios.sys` and a `limine.conf` whose
+  paths are `boot():/gala/<release>/...` (`xtask::trust::seal`, the
+  installer's `install::installed`). The kernel takes its directory
+  from the manifest module's path (`/gala/3/boot/gala.manifest`: the
+  prefix `/gala/3`, which a handover carries with the modules) and
+  reads the boot table's paths under it (`boot volume: ..., its boot
+  files in /gala/3`). A disk of the older layout (files at the root)
+  boots as before and takes the kernel alone from an update.
+- **The switch** (`fs::release`, over `fs::fatwrite`, host-tested on
+  the installer's FAT32 images cut after every write): a loader
+  directory's new copy is made as `<NAME>.NXT` in the same directory
+  sector as the directory itself, its files written and flushed; then
+  the two entries' first cluster and size are exchanged in one sector
+  write between flushes (`FatWriter::swap`). A sector write is whole
+  or not at all, so after a power cut at any moment each loader
+  directory boots the old release or the new one, whole: the config,
+  its enrolled hash and the paths it names change together. A loader
+  directory whose entry sector has no room for a neighbour refuses
+  (nothing switched). Each loader directory is exchanged in turn, the
+  UEFI one first.
+- **At boot** (`releases_at_boot`, not after a handover): `releases: at
+  boot: the loader boots release 4 from /EFI/BOOT, release 3 from
+  /boot/limine; release directories: /gala/3 /gala/4; release 4
+  booted`. A loader directory left behind by a power cut whose `.NXT`
+  boots the release that booted is exchanged (`releases: /boot/limine
+  switched to release 4 (a switch a power cut left half done)`); once
+  every loader directory boots it, the release directories below it and
+  the `.NXT` copies are removed (`releases: removed 1 older release
+  directories and 0 old loader directories; release 4 is installed`).
+  Directories above it (a release staged on the disk, waiting for a
+  live handover) are kept.
 - **Invariant**: the served files do not change on the volume while a
   kernel serves them (a page read after a change fails its check, it is
   not taken). An update writes a release's files beside the old ones
-  and switches configs at the next boot; it does not rewrite a served
-  file in place (ROADMAP OTA).
+  in its own directory and switches the loader at its commit, after a
+  live handover; it never rewrites a served file in place, and the
+  directory a boot reads is removed only by a later cold boot (ROADMAP
+  OTA).
 - **Locks**: anything reading a boot file may now wait for the disk;
   a cache filled from one loads with its lock released and keeps the
   first result (`nt::ntdll::cached`, `nt::wow64::dll`), since lockdep
@@ -16417,8 +16470,9 @@ first boots on hardware report back without a serial cable.
   header the root table lists, read before the boot's memory is taken
   back).
 - **The report** (`hwreport::machine::build`), plain text in sections:
-  `[firmware]` (UEFI or BIOS, the bootloader, the boot volume, SMBIOS
-  types 0-4 and 17: the BIOS's vendor, version and date, the system's
+  `[firmware]` (UEFI or BIOS, the bootloader, the boot volume, gala's
+  releases on an installed disk ("The updater"), SMBIOS types 0-4 and
+  17: the BIOS's vendor, version and date, the system's
   and board's manufacturer, product and version, the chassis, the
   processor's socket and name, the memory devices; serial numbers, the
   UUID and asset tags are not read), `[cpu]` (CPUID's vendor, brand,
@@ -19223,7 +19277,7 @@ registry ("Plan: windows across processes").
 | Number | Call | What it does |
 |---|---|---|
 | 0x7f30 | GalaWindowCreate(x, y, w, h, title, title_len, *id, style) | a top-level window (style 1: popup) |
-| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized, 3 make a shown one the foreground window (SetForegroundWindow: a popup is active only so). A key pressed while no window is active is noted in the state dump as lost |
+| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized, 3 shown without activating (SW_SHOWNOACTIVATE, SW_SHOWNA), 4 make a shown one the foreground window (SetForegroundWindow: a popup is active only so). A key pressed while no window is active is noted in the state dump as lost |
 | 0x7f32 | GalaWindowPresent(id, x, y, w, h, pixels, stride) | copies a client rectangle in |
 | 0x7f33 | GalaWindowDestroy(id) | |
 | 0x7f34 | GalaWindowListen(event) | the event set when input is queued |
@@ -25387,7 +25441,16 @@ alone in `winstate/tests.rs`.
     frame's width and height, its flushes (u64); the area is then
     forgotten. Attaching draws the desktop whole, so the first call
     gives the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
-    presenter shows the desktop.
+    presenter shows the desktop or remote assistance is under way on it;
+  - SESSION_ASSIST (6): remote assistance ("Remote sessions from a
+    browser"): `arg` 1 begins it on the desktop the Console presenter
+    shows, the buffer the helper's name (UTF-16, at most 64 units), and
+    SESSION_DAMAGE, SESSION_FRAME and SESSION_INPUT then work on it at
+    the screen's size, as with a Remote presenter, while the Console
+    presenter keeps showing it; `arg` 0 ends it.
+    STATUS_INVALID_DEVICE_STATE unless the console shows the desktop,
+    STATUS_DEVICE_BUSY while someone else helps, STATUS_NOT_FOUND to
+    end one that is not under way.
 
   user/ntrt has `gala_session`, `session_query`, `session_frame` and
   `session_input`; ntdll (testntdll) exports GalaSession for gala.exe.
@@ -25590,6 +25653,149 @@ client to the state machine over a socket.
   nothing can show them (the server profile, a machine with no screen
   and no `presenter=`): such a machine takes RDP once booted with
   `presenter=none`.
+
+### Remote sessions from a browser (B6)
+
+A remote user on another network sees and controls the owner's own
+screen - the console session, as it is on the machine - from any
+browser, through a QR code, with nothing but gala's computer and the
+browser in the path: remote assistance, as Quick Assist and TeamViewer
+give it (ROADMAP RS step B6; the rules in SECURITY "Remote sessions
+from a browser"). The parts:
+
+- **galaremote.exe** (`user/galaremote`; `gala remote allow [--port N]
+  [--router a.b.c.d[:port]] [--expires secs] [--rdp N]` runs it, so the
+  crypto stays out of gala.exe): a console program, run by an
+  administrator. It finds the router (the default gateway, GetAdaptersInfo,
+  or `--router`) and its own address toward it (a UDP socket connected
+  there: getsockname gives the route's local address, as on Windows),
+  then asks for UDP port 3390: PCP MAP (RFC 6887), then NAT-PMP
+  (RFC 6886), each sent at 250 ms, 500 ms, 1 s and 2 s; an address that
+  is already public needs no mapping. The mapping lives 120 s and is
+  renewed at half its life; if the router moves it, the offer is
+  withdrawn. An external address in 100.64.0.0/10 (carrier-grade NAT) or
+  a private range, or no answer at all, ends the offer before it starts
+  with "remote: your network does not accept incoming connections:
+  <why>" (exit 3). Then it draws the link's QR code in the console
+  (`qrcodegen-no-heap`, byte mode, error correction L: the 104-character
+  link is version 5, 37 modules and a quiet zone of 2, drawn two rows per
+  line with the half blocks U+2580, U+2584 and U+2588 in black on bright
+  white; gdi32 draws the block elements U+2580-U+2590 itself as filled
+  rectangles, which the console's bitmap font lacks) and the link as
+  text, and waits.
+- **The link** (`user/remote_link`, no_std): `https://gala-os.com/connect/#`
+  and base64url of version 1, the address (IPv4 or IPv6), the port, the
+  certificate's SHA-256 and a 16-byte secret (56 or 68 bytes). The
+  fragment never leaves the browser.
+- **WebRTC Direct** (`user/webrtc`: `stun`, `dtls`, `sctp`, `direct`,
+  each a no_std crate with host tests against its RFC's vectors), as
+  libp2p specifies it: gala is ICE-lite at the link's address; the page
+  makes an offer and sets as the answer an SDP it synthesises from the
+  link (`remote_link::answer_sdp`), so there is no signalling server.
+  ICE's ufrag and password are derived from the secret (HMAC-SHA-256);
+  checks are verified with MESSAGE-INTEGRITY and FINGERPRINT and
+  answered only when they verify (RFC 8445, 8489; RFC 7983 demultiplexes
+  STUN and DTLS on the one port). DTLS 1.2 server (RFC 6347), suite
+  ECDHE-ECDSA-AES128-GCM-SHA256 with the extended master secret, use_srtp
+  answered as browsers require, the client's certificate required and
+  recorded, no HelloVerifyRequest (ICE has already checked the peer).
+  SCTP over DTLS (RFC 8261, 9260: congestion control, retransmission,
+  RE-CONFIG for closing streams) and DCEP (RFC 8832) for the one data
+  channel, `gala`. One browser at a time; another is answered Busy.
+- **The offer** (`galaremote::offer::Offer`, sans-I/O, tested on the host
+  by `cargo xtask remote-page`): Waiting, Pairing, Asking (60 s),
+  Connecting, Bridged, Over. The pairing (`remote_link::pair`): gala
+  sends HELLO (its name, attempts left); the browser and gala exchange
+  SPAKE2 messages (PAKE_A, PAKE_B) on the six-digit code, with the
+  secret and both DTLS fingerprints in the transcript, then key
+  confirmations (CONFIRM_A, CONFIRM_B) or WRONG with the attempts left;
+  three wrong codes per offer, then DENIED. A right code asks the owner
+  ("Let them see and control this screen, everything on it? They log on
+  with an account of this computer. Press Y to allow, N to refuse.");
+  APPROVED or DENIED (owner, attempts, timed out, withdrawn) follow. A
+  browser that leaves before approval resets the endpoint and the offer
+  stands; after approval its leaving ends the offer.
+- **The bridge**: once approved, galaremote writes a one-use ticket
+  (`rdpsrv::assist`: a fresh 32-byte secret and its own session's id,
+  the console's) in `%ProgramData%\gala\remote\assist.ticket`, where
+  only SYSTEM and Administrators can write, connects to rdpsrv on
+  127.0.0.1:3389 (`--rdp`), sends one line, `GALA-ASSIST <secret in
+  hex>`, and copies bytes both ways between the TCP connection and the
+  data channel (16 KiB messages, at most 256 KiB buffered toward the
+  browser). rdpsrv takes the line from a loopback peer only, reads the
+  ticket, deletes it and compares the secrets in constant time; no
+  ticket, another secret, a malformed line or a peer from afar refuses
+  the connection. RDP after the line is unchanged, NLA included: the
+  helper logs on with an account of this machine, which names them on
+  the banner.
+- **Remote assistance** (`kernel/src/nt/desktop/assist.rs`, GalaSession's
+  SESSION_ASSIST): the RDP desktop's size is the console's screen
+  (`Connection::fix_desktop`, whatever the client asked; the Demand
+  Active's Bitmap Capability Set tells the client), and when the
+  connection is active rdpsrv begins the assistance on the ticket's
+  session for the logon's user. The Console presenter keeps showing
+  the desktop; every area composed for the screen is also written to the
+  assistance's frame, a Remote frame's twin (damage, flushes), drawn
+  whole first, which SESSION_DAMAGE and SESSION_FRAME read as for a
+  Remote presenter. The helper's input comes back as SESSION_INPUT,
+  beside the machine's keyboard and mouse: one pointer, one focus,
+  whoever moves last; the helper's input is refused while UAC's prompt
+  is up (the owner answers it on their screen). An amber banner at the
+  screen's top says "Remote session: <name> is connected and sees and
+  controls this screen" with an End button; it is composed above the
+  windows on both the screen and the helper's frame, and presses on it
+  go to it alone. The owner's End, the console leaving the session (a
+  console switch) or the screen's size changing ends the assistance:
+  the frame goes, SESSION_DAMAGE answers STATUS_INVALID_DEVICE_STATE,
+  rdpsrv closes the connection, galaremote ends the offer. rdpsrv's
+  own-session mode stays for plain RDP logons (mstsc on port 3389):
+  a connection with no ticket gets the user's session, made or kept,
+  as before. One helper at a time (STATUS_DEVICE_BUSY).
+- **The page** (`web/connect`, `web/src/connect.ts`, its texts in
+  `web/src/content.ts` and `ar.ts`; WebAssembly in `web/connect-wasm`,
+  a workspace of its own, bound with wasm-bindgen's CLI by
+  `web/build-connect.mjs`): RTCPeerConnection with no ICE servers, the
+  pairing form, the logon form, then IronRDP's connector and session
+  crates driven sans-I/O over the channel (TLS by rustls with
+  RustCrypto's provider, CredSSP with NTLM by sspi), the desktop drawn
+  on a canvas, mouse, wheel and keys (scan codes) sent as fast-path
+  input. A PDU is taken only once all of it has arrived (a hint's size
+  is known from the header alone). A panic in the module is written to
+  the console before the abort.
+
+Invariants: nothing listens unless an offer is open; every way an offer
+ends removes the mapping and closes the port; the screen is shown only
+after the link (ICE), the right certificate (DTLS), the code (SPAKE2),
+the owner's Y, the ticket only an administrator's galaremote writes and
+an account's password (CredSSP), in that order; while anyone sees the
+screen the banner is on it, and the owner's End ends it.
+
+Observability: every step is a `remote:` line on galaremote's console
+and the serial log (`remote: mapping:`, `remote: link:`, `remote: ice:`,
+`remote: dtls:` with the browser's certificate and the alert that ended
+a refused handshake, `remote: sctp:`, `remote: channel:`,
+`remote: pairing:` with the attempts left, `remote: owner:`,
+`remote: assistance:` (the ticket written), `remote: session:`,
+`remote: offer over: <why>`, the SCTP statistics, `remote: mapping:
+removed`, `remote: UDP port N closed`); rdpsrv's `rdp: connection N:
+remote assistance of session S ...` (the ticket taken, or why the
+connection was refused), `... will see and control session S, the
+console's (WxH)`, `... the remote assistance of session S ended on this
+machine`; the kernel's `desktop: session S: remote assistance: <name>
+sees and controls this desktop` and `... remote assistance of <name>
+ended: <why> (N frames shown)`, with `assist` window events (start,
+end); OBSERVABILITY "Serial log" lists them. The page's states and console lines
+(`connect: ...`) are what xtask's driver records.
+
+Limits: IPv4 port mapping only (UPnP-IGD and a global IPv6 address
+next); no relay, so carrier-grade NAT and routers that map nothing get
+no session; the helper needs an account of this machine with a
+password (CredSSP; a helper with none is the next step); the helper's
+view is the screen's size, not resized to their window (the page
+scales it); a screen size change ends the assistance; one browser per
+offer and one helper at a time; galaremote needs an administrator (the
+DTLS key and the ticket are where only administrators can write), so
+no start menu tile yet (ROADMAP RS step B6's next).
 
 ### Target design (B3-B5)
 
@@ -31351,6 +31557,7 @@ the caller then fails as it would for real.
 | `pageout` | each write of a batch of pages to the page file (`nt::pagefile`) | the write fails as the disk's would: the batch stays in memory, its slots free again (`pagefile_fail`) |
 | `unix_wait` | each AF_UNIX wait that would block (`lx::unix::wait_on`) | nothing fails: `spin` mode only, `failpoint::spin_ms` |
 | `serial_gone` | each serial port let go (`nt::serial::let_go`), between its claim and its names' removal | nothing fails: `delay` mode only (`usb_serial_slow_gone`) |
+| `power_cut` | each step of an update's install and switch (`fs::bootvol::power_cut`, `fs::release::Step`); the occurrence is the step's number, the same in both kernels of a handover (`failpoint::hit_at`) | the machine stops as if its power went (QEMU's exit, nothing pending written): `update_cut_<n>`, "The updater" |
 
 - **Syntax**: kernel command line `failpoint=<point>:<mode>:<n>[,...]`,
   `failseed=<n>`, `failtrace`; gala-um takes `um --failpoint=...
@@ -32794,10 +33001,15 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
      lower floor allows going back to it.
    - A release that came by an update ("The updater") is committed by
      the updater after its self-check: the highest release seen goes to
-     its number, the floor to the lower of its floor and the boot
-     files' release (`trust::update::committed_floor`): the boot volume
-     still holds the release the machine booted, which the next cold
-     boot runs, and a floor above it would refuse that boot.
+     its number, the floor to the lower of its floor and the installed
+     release (`trust::update::committed_floor`): the release the loader
+     boots, which the next cold boot runs (the new one where the commit
+     switched the loader to it, "The updater"), and a floor above it
+     would refuse that boot.
+   - `persist::floor` answers from the floor the volume was mounted with
+     or last raised to, not from the volume itself, which a sync takes
+     out while it writes: read then, the disk would seem never to have
+     committed, and an updater would commit its release again.
    - Limits: a disk wiped or rewritten offline loses the floor (no TPM
      NV index yet; a TPM index the kernel can only increase is the
      design); a kernel from before R8 rewrites the superblock without
@@ -33094,12 +33306,16 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 `_otherkey`, `_floor`, `update_staged` and `update_handover`
 (user/update_test, against feeds xtask makes with the `feed publish`
 machinery and serves from the host: `feed::update_feeds`,
-`XTASK_SERVE_FEED`), and `update_release_image` and
+`feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
+`update_installed`, `update_waits`, `update_waits_desktop`,
+`update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
 image a local feed's release, as the downloadable image is, with nothing
 given to the updater but what the image ships: "The update feed").
-Every scenario feed's release carries both machines' trees.
+Every scenario feed's release carries both machines' trees but the
+installed-disk ones', which carry x86_64's alone (the scenarios are
+x86_64's).
 
 - **What it trusts**: the root the image ships
   (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
@@ -33144,24 +33360,68 @@ Every scenario feed's release carries both machines' trees.
   this kernel is its /boot/kernel; the boot files are release 3's`);
   one that does not verify is logged and the kernel runs as the boot
   files' release.
+- **The whole release, on an installed disk** (the boot files in
+  release directories, "The boot volume"): after the stage, every file
+  of this machine's tree (its `<arch>/` targets, given by their paths
+  in the tree) goes to the kernel (UPDATE_INSTALL), its list of other
+  files (`boot/limine/disk/gala.others`) first. The
+  kernel checks each before it writes it into `/gala/<new>/` beside the
+  release that runs: `gala.manifest` the staged manifest's bytes,
+  `gala.pages` the manifest's lists, a manifest file its entry's size
+  and SHA-256, the list of other files verified with the release key
+  (flag OTHERS: it is no manifest) and of the same release, each file
+  it lists its entry's; a path in neither list
+  (STATUS_OBJECT_NAME_NOT_FOUND: the CD's own files) is not an
+  installed disk's and is skipped. A file that is not its list's drops
+  the release (`trust::unstage`, its pages given back), removes its
+  directory and refuses (STATUS_INVALID_IMAGE_HASH: `update: release 4's
+  /boot/kernel32.dll is refused: ...; nothing is switched`, exit 4).
+  One already there with its bytes is kept, so an install a power cut
+  stopped goes on where it was. Nothing the loader reads changes:
+  writing is staging. UPDATE_APPLY then refuses
+  (STATUS_INVALID_DEVICE_STATE) until every file is there. On a CD
+  boot, or a disk whose boot files are not in release directories,
+  UPDATE_INSTALL is STATUS_NOT_SUPPORTED and only the kernel is taken.
+- **Waiting for a live handover**: the switch to a new release is made
+  only by a live handover, never at a cold boot. A boot that cannot
+  take one (`wait_reason`: no `handover=`, or a desktop is live, which
+  a handover cannot carry yet, R9 "Next" 2: once a program's window
+  has made one live, `nt::desktop::any_live`, for the rest of the
+  boot, `update_waits_desktop`) leaves the
+  release staged and its files on the disk, and nothing is switched: a
+  cold boot runs the installed release, which a later `apply` with a
+  handover replaces (the files already written are kept). Said in
+  `apply`'s output and the log (`update: release 4 is staged on the
+  boot volume (/gala/4, its 26 files written and checked) and waits for
+  a live handover: <why>; nothing is switched: a cold boot runs release
+  3, the installed one`, exit 3), and in `status`.
 - **Self-check and commit**: the updater checks that the kernel that
   runs is the staged release, come by the update, and that the feed
   still checks out and names it (fetched again from the new kernel,
-  its network carried); then UPDATE_COMMIT raises the disk's highest
-  release seen to it and the floor to `committed_floor` (Chain of
-  trust, step 6). Nothing is committed before the self-check; a run of
-  `apply` that finds a release that came by an update and was never
-  committed commits it.
-- **What is swapped and what is not**: the kernel, and the release
-  number the machine runs as. Not swapped: the system DLLs, programs and
-  every other file of the release (the boot files on C: stay the boot
-  release's: R9 "Next" 7, the user-mode half), and the boot volume:
-  the next cold boot runs the installed release again (its floor is
-  why the committed floor stays at or below the boot release). Where
-  the boot takes no handover requests (no `handover=`; R9 "Next" 2:
-  the desktop is not carried yet), apply stops after staging (`update:
-  release 4 stays staged: this boot takes no handover requests`, exit
-  3), and nothing else changes.
+  its network carried); then UPDATE_COMMIT. On an installed disk the
+  new kernel reads its release's directory back and checks every file
+  against its lists again (`release::check_release`; one that does not
+  check out refuses the commit with nothing switched and the floor
+  kept), switches the loader to it (`bootvol::switch_to`: the loader
+  directories' new copies written beside them, then each exchanged in
+  one sector's write), raises the disk's floor (`committed_floor`:
+  the running manifest's, never above the installed release, which is
+  now this one) and highest release seen, and removes what no boot
+  needs: the old loaders and every release directory but the new one
+  and the one this boot's files are still read from (the next cold
+  boot removes that one: one previous release is kept for as long as a
+  running boot reads it, and no longer, as the floor forbids booting
+  it). Elsewhere (a CD, a disk of the old layout) it raises the floor
+  alone, never above the boot release. Nothing is committed before the
+  self-check; a run of `apply` that finds a release that came by an
+  update and was never committed commits it.
+- **What is swapped and what is not**: the kernel and the release
+  number the machine runs as at once; on an installed disk the boot
+  volume's loader at commit, so the next cold boot runs the new
+  release whole (its kernel, DLLs and programs from `/gala/<new>/`).
+  Not swapped in the running boot: C:'s boot files (DLLs, programs)
+  stay those the boot started with until the next cold boot (R9 "Next"
+  7: a live swap of C:'s files is not built).
 - **Refusals**: each is printed with its reason (`gala: update
   refused: timestamp.json: refused: timestamp: expired at ... : nothing
   is staged`), said to the kernel (UPDATE_REPORT: an `update: pid N:
@@ -33177,21 +33437,50 @@ Every scenario feed's release carries both machines' trees.
   refused: <why>; nothing is staged` with STATUS_INVALID_SIGNATURE
   (another key, damage), STATUS_REVISION_MISMATCH (below the floor, not
   newer), STATUS_INVALID_IMAGE_HASH (a kernel not the manifest's).
-- **Exit codes**: 0 done or nothing newer, 1 usage, 3 staged but this
-  boot takes no handover, 4 refused or failed, 6 needs an
+- **status**: what runs (and whether by an update), the boot files'
+  release, what is staged in memory, `installed:` (the release the
+  loader boots), `staged on the disk:` (a release directory beyond it,
+  with what it waits for or how many files are written), `boots next:`,
+  the disk's floor, the handover's state, the store's release. The
+  hardware report's `[firmware]` section has a `release:` line on an
+  installed disk (what runs, what is installed, what is staged on the
+  boot volume and what it waits for, what boots next), and the
+  log a `releases:` line at boot and after a commit.
+- **Exit codes**: 0 done or nothing newer, 1 usage, 3 staged and
+  waiting for a live handover, 4 refused or failed, 6 needs an
   administrator.
 - **GalaUpdate(op, a, b, c, d)**: UPDATE_STATUS (eleven u64: running
   release, floor, key id, boot release, staged release and floor, disk
   floor and highest, kernel generation, flags SIGNED, BY_UPDATE,
-  HANDOVER_OFFERED, staged kernel size), UPDATE_STAGE (manifest and
-  kernel buffers, at most 1 and 64 MiB), UPDATE_APPLY, UPDATE_COMMIT,
+  HANDOVER_OFFERED, staged kernel size; five more given 128 bytes: the
+  installed release, the release staged on the disk, the one a cold
+  boot runs next, the wait reason (1 no handover, 2 a desktop), the
+  files written and to be written), UPDATE_STAGE (manifest and kernel
+  buffers, at most 1 and 64 MiB), UPDATE_APPLY, UPDATE_COMMIT,
   UPDATE_REPORT (a line of the updater's for the log, at most 512
-  bytes).
+  bytes), UPDATE_INSTALL (a tree path, at most 256 bytes, and the
+  file, at most 64 MiB).
+- **Power cuts**: `failpoint=power_cut:nth:<step>` stops the machine
+  at a step of the install and switch (`fs::release::Step`, numbered
+  the same in both kernels: 1 before the first file, 2 half the files
+  written, 3 all written before the handover, 4 the release checked
+  after it, 5 the new loaders written, 6 the first loader directory
+  switched, 7 the floor raised, 8 half the old removed), as a power
+  failure would, nothing pending written. `update_cut_<n>` boots the
+  disk cold after each: steps 1 to 5 boot release 3 whole, 6 to 8
+  release 4 whole; a boot that finds a loader directory behind whose
+  new copy beside it boots the release it booted finishes the switch
+  (`releases: /boot/limine switched to release 4 (a switch a power cut
+  left half done)`), and only once every loader directory boots it
+  removes the older releases.
 - **Limits**: nothing runs it periodically yet (the plan: a service
   running `gala system update apply` as SYSTEM every 6 hours, once the
-  handover carries a running desktop); only the kernel is swapped; one
-  release staged per boot; the staged kernel and manifest stay in
-  memory until the handover.
+  handover carries a running desktop); a machine with a desktop waits
+  until a handover carries the desktop (R9 "Next" 2); C:'s boot files
+  of the running boot are not swapped live (the next cold boot takes
+  the new release's); one release staged per boot; the staged kernel
+  and manifest stay in memory until the handover; a disk installed
+  before release directories takes the kernel alone.
 
 ## Known limits
 

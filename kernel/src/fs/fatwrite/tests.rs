@@ -302,3 +302,142 @@ fn a_volume_mkfs_made_takes_reports_fsck_and_mtools_agree() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// fsck.fat's verdict on the image (None: the host has no dosfstools).
+pub(crate) fn fsck(img: &[u8], tag: &str) -> Option<std::string::String> {
+    let has = std::process::Command::new("fsck.fat").arg("--help").output().is_ok();
+    if !has {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(std::format!("kernel-fsck-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("v.img");
+    std::fs::write(&path, img).unwrap();
+    let out = std::process::Command::new("fsck.fat").arg("-n").arg(&path).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    // What the installer's volumes always draw (no label entry, FSInfo's
+    // counts unknown, which is never wrong) is not damage.
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let benign = |l: &str| {
+        l.starts_with("fsck.fat")
+            || l.starts_with("Label in boot sector")
+            || l.trim_start().starts_with("Auto-removing label")
+            || l.starts_with("Free cluster summary uninitialized")
+            || l.starts_with("Leaving filesystem unchanged")
+            || l.contains(" files, ")
+            || l.trim().is_empty()
+    };
+    Some(if text.lines().all(benign) { String::new() } else { text })
+}
+
+#[test]
+fn nested_directories_are_made_and_a_tree_is_removed_with_its_clusters() {
+    let mut img = volume(&[("EFI/BOOT/BOOTX64.EFI", b"efi")]);
+    let mut w = Writer::open(&mut img, SECTORS).unwrap();
+    let free = w.free();
+    let d = w.directories(&mut img, "gala/4/boot/x86", STAMP).unwrap();
+    w.put(&mut img, d, "kernel32.dll", &report(9000, 3), STAMP).unwrap();
+    let b = w.directories(&mut img, "/gala/4/boot", STAMP).unwrap();
+    w.put(&mut img, b, "kernel", &report(3000, 4), STAMP).unwrap();
+    assert_eq!(read(&img.0, "gala/4/boot/x86/kernel32.dll").unwrap(), report(9000, 3));
+    assert_eq!(read(&img.0, "gala/4/boot/kernel").unwrap(), report(3000, 4));
+    // A directory below the root names its parent in "..".
+    let n = w.resolve(&mut img, "gala/4/boot").unwrap().unwrap();
+    assert!(n.dir && n.first == b);
+    assert_eq!(w.resolve(&mut img, "gala/5").unwrap(), None);
+    assert_eq!(w.resolve(&mut img, "gala/4/boot/kernel/x").unwrap(), None);
+    let mut dirs = vec![];
+    let g = w.resolve(&mut img, "gala").unwrap().unwrap();
+    w.dir_names(&mut img, g.first, |u| dirs.push(String::from_utf16_lossy(u))).unwrap();
+    assert_eq!(dirs, ["4"]);
+    if let Some(bad) = fsck(&img.0, "nested") {
+        assert!(bad.is_empty(), "{bad}");
+    }
+    // Removed whole: every cluster it took free again.
+    assert!(w.remove(&mut img, g.first, "4").unwrap());
+    assert!(!w.remove(&mut img, g.first, "4").unwrap());
+    assert_eq!(read(&img.0, "gala/4/boot/kernel"), None);
+    assert_eq!(free - w.free(), 1, "only gala's own cluster is left");
+    let again = Writer::open(&mut img, SECTORS).unwrap();
+    assert_eq!(again.free(), w.free());
+    assert_eq!(read(&img.0, "EFI/BOOT/BOOTX64.EFI").unwrap(), b"efi");
+    if let Some(bad) = fsck(&img.0, "removed") {
+        assert!(bad.is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn two_entries_of_one_sector_are_swapped_in_one_write_cut_anywhere() {
+    let mut img =
+        volume(&[("EFI/BOOT/BOOTX64.EFI", b"old loader"), ("EFI/BOOT/limine.conf", b"old")]);
+    let mut w = Writer::open(&mut img, SECTORS).unwrap();
+    let efi = w.resolve(&mut img, "EFI").unwrap().unwrap().first;
+    let next = w.directory_beside(&mut img, efi, "BOOT.NXT", "BOOT", STAMP).unwrap();
+    w.put(&mut img, next, "BOOTX64.EFI", b"new loader", STAMP).unwrap();
+    w.put(&mut img, next, "limine.conf", b"new", STAMP).unwrap();
+    // Asked for a name that is there, or beside one that is not.
+    assert_eq!(w.directory_beside(&mut img, efi, "BOOT.NXT", "BOOT", STAMP), Err(Error::Name));
+    assert_eq!(w.directory_beside(&mut img, efi, "X.NXT", "NONE", STAMP), Err(Error::Name));
+    let swap = |io: &mut Cut| {
+        let mut w = Writer::open(io, SECTORS).unwrap();
+        let _ = w.swap(io, efi, "BOOT", "BOOT.NXT");
+    };
+    let total = writes(&img, &swap);
+    assert_eq!(total, 1, "a swap is one write");
+    for left in 0..=total {
+        let mut cut = Cut { image: Image(img.0.clone()), left, writes: 0 };
+        swap(&mut cut);
+        let (loader, conf) = (
+            read(&cut.image.0, "EFI/BOOT/BOOTX64.EFI").unwrap(),
+            read(&cut.image.0, "EFI/BOOT/limine.conf").unwrap(),
+        );
+        let (old_l, old_c) = (
+            read(&cut.image.0, "EFI/BOOT.NXT/BOOTX64.EFI").unwrap(),
+            read(&cut.image.0, "EFI/BOOT.NXT/limine.conf").unwrap(),
+        );
+        if left == 0 {
+            assert_eq!((loader.as_slice(), conf.as_slice()), (&b"old loader"[..], &b"old"[..]));
+        } else {
+            assert_eq!((loader.as_slice(), conf.as_slice()), (&b"new loader"[..], &b"new"[..]));
+            assert_eq!((old_l.as_slice(), old_c.as_slice()), (&b"old loader"[..], &b"old"[..]));
+        }
+    }
+    w.swap(&mut img, efi, "BOOT", "BOOT.NXT").unwrap();
+    if let Some(bad) = fsck(&img.0, "swapped") {
+        assert!(bad.is_empty(), "{bad}");
+    }
+    assert!(w.remove(&mut img, efi, "BOOT.NXT").unwrap());
+    assert_eq!(read(&img.0, "EFI/BOOT/limine.conf").unwrap(), b"new");
+}
+
+#[test]
+fn an_entry_whose_sector_is_full_cannot_get_a_neighbour() {
+    let mut img = volume(&[]);
+    let mut w = Writer::open(&mut img, SECTORS).unwrap();
+    let root = w.root();
+    let d = w.directory_in(&mut img, root, "DIR", STAMP).unwrap();
+    // "." and "..", then 14 one-slot entries: the first sector is full,
+    // TARGET in it.
+    w.directory_in(&mut img, d, "TARGET", STAMP).unwrap();
+    for n in 0..13 {
+        w.put(&mut img, d, &std::format!("F{n}"), b"x", STAMP).unwrap();
+    }
+    let before = img.0.clone();
+    assert_eq!(
+        w.directory_beside(&mut img, d, "TARGET.NXT", "TARGET", STAMP),
+        Err(Error::NotOneSector)
+    );
+    assert!(img.0 == before, "nothing is written");
+    // One freed in that sector: its slot is taken.
+    assert!(w.remove(&mut img, d, "F5").unwrap());
+    w.directory_beside(&mut img, d, "TARGET.NXT", "TARGET", STAMP).unwrap();
+    w.swap(&mut img, d, "TARGET", "TARGET.NXT").unwrap();
+    // Not in one sector: refused.
+    for n in 13..40 {
+        w.put(&mut img, d, &std::format!("F{n}"), b"x", STAMP).unwrap();
+    }
+    assert_eq!(w.swap(&mut img, d, "TARGET", "F39"), Err(Error::NotOneSector));
+    if let Some(bad) = fsck(&img.0, "full") {
+        assert!(bad.is_empty(), "{bad}");
+    }
+}

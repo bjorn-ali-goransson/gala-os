@@ -53,7 +53,7 @@ use block::{Address, Block, Kind};
 use flow::Flow;
 
 /// The page that opens invitations.
-pub const PAGE: &str = "https://gala-os.com/connect/";
+pub const PAGE: &str = "https://gala-os.com/share/";
 /// Who is asked which address the outside sees, unless `--share-stun` says.
 pub const STUN: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 

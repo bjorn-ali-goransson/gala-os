@@ -532,6 +532,10 @@ impl<'a, M: Memory> Sim<'a, M> {
             16 if l & 0xf0 == 0x10 => {
                 self.r[d] = self.r[a].wrapping_sub(x.wrapping_mul(y));
             }
+            25 if l & 0xf0f0 == 0xf0f0 => {
+                self.r[d] = (x as i32).checked_div(y as i32).unwrap_or(0) as u32;
+                self.cycles += 5;
+            }
             27 if l & 0xf0f0 == 0xf0f0 => {
                 self.r[d] = x.checked_div(y).unwrap_or(0);
                 self.cycles += 5; // 2 to 11
@@ -801,8 +805,8 @@ impl crate::Context {
         all!(regs a b m scratch helpers);
         f(offset_of!(crate::Context, high), &mut self.high);
         for (at, list) in [
-            (offset_of!(crate::Context, reads), &mut self.reads),
-            (offset_of!(crate::Context, writes), &mut self.writes),
+            (offset_of!(crate::Context, reads), &mut self.reads[..]),
+            (offset_of!(crate::Context, writes), &mut self.writes[..]),
         ] {
             for (i, n) in list.iter_mut().enumerate() {
                 f(at + 16 * i, &mut n.low);

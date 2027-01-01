@@ -87,7 +87,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Over-the-air updates",
         status: "building",
-        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine that cannot take a handover keeps the release staged and runs the installed one: the desktop is not carried across a handover yet, and nothing runs the update by itself on a schedule.",
       },
       {
         name: "Secure Boot",
@@ -341,6 +341,12 @@ export const componentGroups: ComponentGroup[] = [
         path: "galavm",
         status: "works",
         what: "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told.",
+      },
+      {
+        name: "Remote sessions from a browser",
+        path: "user/galaremote, user/webrtc, web/connect",
+        status: "works",
+        what: "Someone helps you from any browser, on your own screen: gala remote allow, run by an administrator in a console, shows a QR code; they open it on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, and type the six-digit code gala shows. Once you press Y and they log on with an account of this computer, they see and control your screen as it is, beside your own keyboard and mouse. While they are connected an amber banner at the top of the screen names them, and its End button ends it at once; they cannot answer a UAC prompt. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next, then a start menu tile.",
       },
     ],
   },
@@ -723,6 +729,10 @@ export const planned: Planned[] = [
     what: "mstsc and the Windows App on Windows, macOS, iOS and Android checked against real Windows (FreeRDP connects already, and their SPNEGO logon is answered), faster and resizable desktops, the clipboard, RemoteApp, sound and drives",
   },
   {
+    name: "A relay for remote sessions",
+    what: "remote sessions from a browser on networks that accept no incoming connections (carrier-grade NAT, routers that map no ports), through a TURN relay; and UPnP for the routers that map ports only that way",
+  },
+  {
     name: "Docker and Podman",
     what: "Podman, Docker and Kubernetes in a Linux distribution on gala, used from Windows through Docker's own CLI and Podman for Windows, with no virtual machine",
   },
@@ -1052,7 +1062,7 @@ export const micro: {
     },
     {
       title: "No frame buffer",
-      body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.",
+      body: "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 24 KB.",
     },
   ],
   needs: [
@@ -1064,8 +1074,8 @@ export const micro: {
     "No real board has run it yet.",
     "It runs one program at a time, with one window at most; there is no desktop.",
     "Edit takes about a tenth of a second to show what is typed, in the emulator.",
-    "A move in Mines takes between a tenth and half a second, in the emulator.",
-    "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.",
+    "A move in Mines takes up to a third of a second, in the emulator, and up to two seconds on its largest board.",
+    "Mines takes 4 seconds to start, and 13 with its largest board, 30 by 16, in the emulator.",
     "The board has no mouse yet: a Bluetooth keyboard or the script plays.",
     "The keyboard has to be paired again after the power was off.",
     "There is no image to download yet.",
@@ -1349,6 +1359,55 @@ export const browser = {
     notIsolated:
       "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.",
     missing: "it lacks {what}.",
+  },
+};
+
+// ---------------------------------------------------------------------------
+// The remote session page (/connect/, Connect.tsx and connect.ts): what a
+// QR code from `gala remote allow` opens. Its words, in the page's
+// language; the page's script fills the {placeholders}.
+export const connect = {
+  title: "A remote session to gala",
+  description:
+    "Help someone on their gala computer from this browser: its owner shows a QR code, you type the code it shows, and once they allow it and you log on you see and control their screen. The browser reaches gala directly; no server sees the session.",
+  lede: "This page connects your browser straight to a gala computer whose owner offered a remote session. Nothing of the session passes through gala-os.com: the link's details stay in this browser (the part after # is never sent to any server), and the connection is encrypted end to end.",
+  /** No link: how to get one. */
+  noLink:
+    "Open this page from the QR code or link that gala shows. On the gala computer, its owner runs gala remote allow in a console as an administrator.",
+  needs: "A current Chrome, Edge, Firefox or Safari, on a computer or a phone.",
+  about: "What is gala?",
+  messages: {
+    badLink: "This link is damaged ({why}). Scan the QR code again, or ask for a new link.",
+    loading: "Loading…",
+    connecting: "Connecting to gala at {address}…",
+    noAnswer:
+      "gala did not answer at {address}. The offer may have expired or been withdrawn (ask its owner for a new one), or a network between you blocks it.",
+    wrongComputer:
+      "The computer at {address} is not the one the link names: its certificate is another one. Ask the owner for a new link.",
+    failed: "The connection failed: {why}",
+    hello: "Connected to {name}. Its owner sees a six-digit code on gala's screen: ask them for it and type it here.",
+    left: "{left} attempts left.",
+    wrong: "That is not the code gala shows. {left} attempts left.",
+    checking: "Checking the code…",
+    paired: "The code is right. Waiting for the owner to let you in on gala's screen…",
+    approved: "The owner let you in. Log on with an account of {name}; you will see and control the owner's screen:",
+    denied: "gala ended the session: {why}.",
+    loggingOn: "Logging on…",
+    ended: "The session ended: {why}",
+    closed: "The session ended.",
+  },
+  code: "Code",
+  join: "Connect",
+  user: "User name",
+  password: "Password",
+  logOn: "Log on",
+  disconnect: "Disconnect",
+  /** The reasons gala gives (remote_link::pair::Denied). */
+  denied: {
+    owner: "the owner did not allow the session",
+    attempts: "too many wrong codes",
+    timedOut: "nobody answered in time",
+    withdrawn: "the owner withdrew the offer",
   },
 };
 

@@ -1,0 +1,36 @@
+[package]
+name = "galaremote"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The remote session from a browser (ROADMAP RS; ARCHITECTURE "Remote
+# sessions from a browser"): galaremote.exe, which `gala remote allow`
+# runs. The library is the part without Windows - the router's port
+# mapping (PCP, NAT-PMP), the QR code as console text, and the offer
+# (the endpoint, the pairing, the owner's approval and the bridge to the
+# RDP server as one state machine) - host-tested with `cargo test -p
+# galaremote`; the program is `src/main.rs` and `src/service`.
+[lib]
+bench = false
+
+[[bin]]
+name = "galaremote"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+remote_link = { path = "../remote_link" }
+webrtc_direct = { path = "../webrtc/direct" }
+# The QR code (src/qr.rs): Project Nayuki's QR Code generator, the
+# no_std version that needs no heap.
+qrcodegen-no-heap = "1.8.1"
+
+[target.'cfg(windows)'.dependencies]
+gala_heap = { path = "../gala_heap" }
+rdpsrv = { path = "../rdpsrv" }
+
+[dev-dependencies]
+rdpsrv = { path = "../rdpsrv" }

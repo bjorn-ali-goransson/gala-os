@@ -42,11 +42,13 @@ fn the_c_runtimes_start() {
     let exe = include_bytes!("../dlls/micro_crt_test.exe");
     let mut pool = vec![[0u8; PAGE]; 32];
     let mut term = Term::new();
-    let mut kernel = Kernel::new(&mut pool, &mut term).limit(1_000_000);
+    let mut kernel = Kernel::new(&mut pool, &mut term).limit(20_000_000);
     kernel.dll(KERNEL32).args(r#""a b" c\"d "" e\\ "f""g""#);
     let outcome = kernel.run("micro_crt_test.exe", exe);
     assert!(term.screen().contains("micro_crt_test: ok"), "{}{}", term.log, term.screen());
     assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", term.log);
+    // It used all the RAM there is, but for what the heap leaves.
+    assert!((26..=30).contains(&outcome.pages), "{} pages", outcome.pages);
 }
 
 /// ntdll's startup loads kernel32 into a program that imports nothing, as

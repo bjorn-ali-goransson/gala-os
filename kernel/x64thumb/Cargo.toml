@@ -16,7 +16,7 @@ default = ["doubles", "partners"]
 sim = []
 # As x64emu's: generated code for them.
 doubles = ["x64emu/doubles"]
-# A second place for each page at hand (`context::PARTNER`).
+# A second place for each page at hand (`context::PARTNERS`).
 partners = []
 
 [dependencies]

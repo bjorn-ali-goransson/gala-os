@@ -483,7 +483,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     pub(super) fn current_directory(&mut self) -> Call<u64> {
         const ACCESS: u32 = 0x10_0021;
         let object = self.opened(ROOT, ACCESS, READ | WRITE, 0x20)?;
-        self.handles[MAX_HANDLES - 1] = Some(Handle { object, access: ACCESS });
+        self.handles[MAX_HANDLES - 1] = Some(Handle::new(object, ACCESS));
         Ok(4 * MAX_HANDLES as u64)
     }
 
@@ -491,7 +491,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// console's modes are asked for by handle. The last but one.
     pub(super) fn input_handle(&mut self, console: u8) -> u64 {
         self.objects[usize::from(console)].refs += 1;
-        self.handles[MAX_HANDLES - 2] = Some(Handle { object: console, access: 0x12_019f });
+        self.handles[MAX_HANDLES - 2] = Some(Handle::new(console, 0x12_019f));
         4 * MAX_HANDLES as u64 - 4
     }
 
@@ -556,7 +556,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
         if attributes == 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let a = self.attributes(attributes)?;
+        let mut a = names::Attributes::NONE;
+        self.attributes(attributes, &mut a)?;
         self.find(a.root, a.name.units())
     }
 
@@ -579,6 +580,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// NtCreateFile(out, access, attributes, iosb, allocation size, file
     /// attributes, share, disposition, options, ea, ea length).
+    #[inline(never)]
     pub(super) fn create_file(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let mut n = [0; 4];
         for (i, v) in (5..).zip(&mut n) {
@@ -733,7 +735,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// The files the program made or changed, once it has ended, for a store
     /// that outlives it: `each` gets the path below C:\\, the size and what
     /// reads the contents from an offset on. (A file changed through a view
-    /// alone is not among them.)
+    /// alone is not among them.) Not inlined, for its paths' room.
+    #[inline(never)]
     pub fn written(&self, mut each: impl FnMut(&str, u32, &dyn Fn(u32, &mut [u8]))) {
         for (i, n) in (0..).zip(&self.files.nodes) {
             if n.parent == NONE || n.store == NONE || !n.changed {
@@ -773,15 +776,15 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let length = length as u32;
         let h = self.handle(file)?;
         let need = if write { WRITE_DATA | APPEND_DATA } else { READ_DATA };
-        if h.access & need == 0 {
+        if h.access() & need == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
-        let open = match self.objects[usize::from(h.object)].body {
+        let open = match self.objects[usize::from(h.object())].body {
             Body::File(open) => open,
             Body::Console if write => {
                 return self.write_console(iosb, buffer, length.into()).map(|()| Answer::Status(0));
             }
-            Body::Console => return self.read_console(i, h.object, iosb, buffer, length),
+            Body::Console => return self.read_console(i, h.object(), iosb, buffer, length),
             _ => return Err(STATUS_OBJECT_TYPE_MISMATCH),
         };
         let store = self.files.store_of(open).ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
@@ -793,7 +796,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let given = if offset_at == 0 { -2 } else { self.get_u64(offset_at)? as i64 };
         let size = u64::from(self.space.store_size(store));
         let offset = match given {
-            _ if write && h.access & need == APPEND_DATA => size,
+            _ if write && h.access() & need == APPEND_DATA => size,
             -1 if write => size,         // FILE_WRITE_TO_END_OF_FILE
             -2 if mode != 0 => position, // FILE_USE_FILE_POINTER_POSITION
             0.. => given as u64,
@@ -817,7 +820,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             self.files.opens[usize::from(open)].position = offset + u64::from(moved);
         }
         self.files.opens[usize::from(open)].signaled = true;
-        self.signaled(h.object);
+        self.signaled(h.object());
         if event != 0 {
             self.set_event(event, 0, true)?;
         }
@@ -890,6 +893,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     /// NtQueryAttributesFile(attributes, out).
+    #[inline(never)]
     pub(super) fn query_attributes(&mut self, attributes: u64, out: u64) -> Call<()> {
         let target = self.target(attributes)?;
         let Place::Node(i) = target.place else { return Err(STATUS_OBJECT_NAME_NOT_FOUND) };
@@ -902,6 +906,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     /// NtQueryInformationFile(file, iosb, out, length, class).
+    #[inline(never)]
     pub(super) fn query_file(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let class = self.arg(rsp, 4)? as u32;
         let [file, iosb, out, room] = a;
@@ -983,6 +988,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     /// NtSetInformationFile(file, iosb, in, length, class).
+    #[inline(never)]
     pub(super) fn set_file(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let class = self.arg(rsp, 4)? as u32;
         let [file, iosb, at, len] = a;
@@ -1150,6 +1156,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// NtQueryDirectoryFile(file, event, apc, context, iosb, out, length,
     /// class, single, mask, restart).
+    #[inline(never)]
     pub(super) fn query_directory(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let [file, event, apc, _] = a;
         let mut n = [0; 7];
@@ -1287,6 +1294,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     /// NtQueryVolumeInformationFile(file, iosb, out, length, class).
+    #[inline(never)]
     pub(super) fn query_volume(&mut self, a: [u64; 4], rsp: u64) -> Call<()> {
         let class = self.arg(rsp, 4)? as u32;
         let [file, iosb, out, room] = a;

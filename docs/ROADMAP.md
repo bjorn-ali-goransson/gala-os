@@ -275,7 +275,7 @@ has a section under "Open items".
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
-| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
+| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; B6's first version (remote assistance from any browser: `gala remote allow`, a QR code to gala-os.com/connect, WebRTC Direct with no server between, a pairing code and the owner's yes, then the owner's own screen with a banner and its End) done; a relay (TURN) for networks that take no incoming connections next, mstsc on real Windows as the reference |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
 | AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with the virtio, AHCI, NVMe and xHCI devices in translated domains, aliases behind bridges and IVMD ranges from the IVRS, faults logged on the unit's MSI, and their interrupts remapped); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
@@ -1676,6 +1676,34 @@ already have (mstsc, the Windows App, FreeRDP).
   NegTokenInit preferring Kerberos as Windows' clients send it; FreeRDP's
   `/auth-only` logs on and is refused a wrong password. `rdp_desktop`
   (`cargo xtask serve rdp`): Explorer's desktop over RDP.
+- B6, a remote session from any browser, first version (ARCHITECTURE
+  "Remote sessions from a browser", SECURITY "Remote sessions from a
+  browser"): `gala remote allow` (galaremote.exe) asks the router for a
+  UDP port (PCP, then NAT-PMP; a public address needs none), shows a QR
+  code and link to `https://gala-os.com/connect/#<link>` (the address,
+  port, gala's long-lived certificate fingerprint and a fresh secret,
+  only in the fragment), and answers WebRTC Direct as libp2p specifies
+  it: ICE-lite with credentials derived from the link, DTLS 1.2 with
+  both certificates checked, SCTP and one data channel (user/webrtc,
+  each layer a no_std crate tested against the RFCs' vectors). The
+  browser pairs with SPAKE2 on a six-digit code shown on gala's screen
+  (bound to both fingerprints; three wrong codes end the offer), the
+  owner presses Y, and the page's RDP client (IronRDP in WebAssembly,
+  web/connect-wasm) logs on to rdpsrv through gala's bridge on the
+  channel and sees and controls the owner's own console session (remote
+  assistance: galaremote's one-use ticket, GalaSession's SESSION_ASSIST,
+  the screen mirrored into a frame and the helper's input beside the
+  local one, an amber banner naming the helper with an End button that
+  ends it); the mapping is removed and the port closed at the end, at
+  expiry (10 minutes) or when the owner withdraws or ends it. No address the
+  browser can reach (no answer to PCP or NAT-PMP, carrier-grade NAT):
+  gala says so and why, and stops. `remote_session` (the QR code read
+  off the screen, a wrong code, the right one, Y, the page's desktop the
+  console's screen pixel for pixel, a click from the page reaching
+  rdp_test's window on the console, the owner's End with the local
+  mouse; headless Chromium), `remote_bad_fingerprint`, `remote_expired`,
+  `remote_cgnat`, `remote_no_mapping`; `cargo xtask webrtc-echo` and
+  `cargo xtask remote-page` without a VM.
 
 **Next**:
 1. B3a: `presenter=` in gala-um
@@ -1713,10 +1741,25 @@ already have (mstsc, the Windows App, FreeRDP).
    `Global\` file mappings outside session 0, DACLs on session directories
    and on processes (a standard user's ProcessIdToSessionId of a SYSTEM
    process succeeds).
-4. B5: sessions across a kernel handover (session, desktop and window
+4. B6's rest, in this order: a relay (TURN, RFC 8656) for networks that
+   take no incoming connections (carrier-grade NAT, no port mapping),
+   where the offer today stops with the reason; UPnP-IGD port mapping
+   (routers that offer only it are refused today); a global IPv6
+   address (the link carries one; galaremote does not look for it yet);
+   a helper with no account here, let in by the pairing and the owner's
+   yes alone (the page's RDP logon today needs an account's password);
+   a start menu tile "Allow a remote session" without an administrator:
+   a service (rdpsrv, or galaremote's own as SYSTEM) keeping the DTLS
+   key and writing the ticket, the unprivileged program in the owner's
+   session asking it over a pipe whose client session it checks (today
+   galaremote needs an administrator for both, and the tile would
+   elevate through UAC); a tray icon while an offer is open; the
+   helper's view following their window's size and the screen's
+   (Deactivate-Reactivate) instead of ending on a size change.
+5. B5: sessions across a kernel handover (session, desktop and window
    state carried; the window registry is refused today), remote clients
    reconnecting after it.
-5. Later: several desktops per session, a secure desktop; H.264 in
+6. Later: several desktops per session, a secure desktop; H.264 in
    RDP's graphics pipeline (an encoder and its licence); remote shasha,
    gala's own protocol (the server owning window state, the client the
    chrome), only if a need RDP cannot carry is shown (a GUI kept across
@@ -1728,9 +1771,14 @@ mstsc on real Windows) connects through a forwarded port with network
 level authentication, sees a test program's window, clicks, the program
 reports WM_LBUTTONDOWN at the right client coordinates, and a reconnect
 after a disconnect gets the same session back. B4: two remote clients
-each log on to their own session and shell.
+each log on to their own session and shell. B6: a browser on a network
+of its own reaches a gala behind a home router through the QR code,
+pairs, is let in by the owner and sees and controls the owner's screen
+(done for routers that map ports); and behind carrier-grade NAT, through
+the relay.
 
-**Design**: ARCHITECTURE "Plan: sessions and remote desktops".
+**Design**: ARCHITECTURE "Plan: sessions and remote desktops", "Remote
+sessions from a browser".
 
 ### GPU. Graphics and GPU
 
@@ -8194,9 +8242,12 @@ Next, in this order:
    keyboard, so what is missing is a second connection beside the
    keyboard's, or a keyboard with a pointer in it, and the reading of its
    reports (`micro/src/ble/report.rs`). The arrow is there already.
-4. **Mines' larger boards.** 30x16 with 99 mines needs more than the 104
-   pages: about 95 for the game itself, which makes a board that can be
-   solved without guessing, before the first tile. 16x16 fits.
+4. **Mines' largest board** (30x16) starts in 12.9 s in the emulator.
+   What would shorten it, by the profile: packed and compared doubles
+   without a call to Rust each (`x64emu::vector`, `double::<COMPARE>`,
+   1.6 s of it), code that is not thrown away and made again (673
+   pages of it in a start: more instructions to a page), and SBB with live
+   flags and INC of two bytes in memory as generated code (some 0.3 s).
 5. **Speed**: GALA_MICRO "Speed" has the times. Left are Edit's start and
    the first use of anything new, which is translation, and the
    instructions the interpreter still does (ARCHITECTURE "gala micro's
@@ -9187,25 +9238,52 @@ and an update's floor raised only after the updater's self-check
    it), `update_release_image_handover` and
    `arm_update_release_image_handover` (hands over to that whole release
    tree of its machine and commits it); the `update_*` scenarios' feeds
-   carry both machines' trees too. Next:
+   carry both machines' trees too. Done, the rest of a release on an
+   installed disk (ARCHITECTURE "The updater", "The boot volume"), the
+   same on both machines (their release trees share the layout): each
+   release's boot files in `/gala/<release>/` on the EFI system
+   partition; apply writes the new release's files there beside the old
+   ones, each checked by the kernel against the signed manifest and the
+   signed list of the other files (staging: nothing the loader reads
+   changes); the switch is made only by a live handover (the owner: a
+   machine that cannot take one waits rather than takes the release at
+   its next cold boot), at the commit after the new kernel's self-check:
+   the release's directory read back and checked, each loader directory
+   exchanged for its new copy in one sector write, the floor raised to
+   the installed release, the old loaders and releases removed (the one
+   this boot reads stays until the next cold boot). Where no handover
+   can be taken (no `handover=`, or a live desktop: R9 "Next" 2) apply
+   stages and says the release waits for a live handover, why, and that
+   nothing is switched (`gala system update status`, the hardware
+   report's `release:` line, the log). Scenarios `update_installed`
+   (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
+   `update_waits` (staged, waits, cold boot runs release 3),
+   `update_waits_desktop` (a boot that takes handovers with a live
+   desktop: staged, waits), `update_badfile` (a file not the manifest's:
+   refused, nothing switched), `update_cut_1` to `_8` (a power cut at
+   each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`
      as SYSTEM every 6 hours (and at boot), once R9 carries a running
      desktop across a handover (R9 "Next" 2) and real machines take
      handover requests (today only `handover=` boots do).
-   - The rest of a release: an update swaps the kernel alone today; the
-     system DLLs, programs and the boot files on the disk come with R9's
-     user-mode half (R9 "Next" 7), and until then a cold boot runs the
-     installed release again (which is why a commit keeps the floor at
-     or below the boot files' release).
+   - C:'s files in the running boot: after the commit, programs started
+     before the next cold boot still map the old release's DLLs (C:'s
+     boot files are the boot's); the Windows way (new processes get the
+     new files, running ones keep theirs, the old freed once unused) is
+     R9 "Next" 7, which needs the handover's image digests to follow a
+     swapped file.
+   - A disk installed before release directories (its files at the
+     volume's root) takes the kernel alone: reinstalling moves it to
+     release directories.
    - The x86_64 files listed a second time at their own paths (beside
      `x86_64/`) are for the updaters from before per-architecture
      releases, which take `boot/kernel` and fetch every file listed
      (aarch64's too: about 26 MB the first time, its changed files at
-     each release after). An update swaps the
-     kernel alone, so those machines keep that gala.exe until the
-     user-mode half (R9 "Next" 7) brings them a new one; once it has,
-     a release can stop listing them (a change of `tuf::arch::listing`
-     and `check`).
+     each release after). Those updaters take the kernel alone (they
+     came before whole-release installs, and their disks before release
+     directories), so those machines keep that gala.exe until they are
+     installed again; once none is left, a release can stop listing
+     them (a change of `tuf::arch::listing` and `check`).
    - The running release counted as held: a machine installed from
      the image downloads its own release's files (about 26 MB) into the
      store on its first `check`, because the client fetches every file
@@ -9273,11 +9351,17 @@ handover refuse cleanly with the reason.
    is offered only where the boot takes handover requests, which a
    machine with a desktop cannot until item 2 carries the desktop.
 7. The user-mode half: versioned system images behind an atomic
-   pointer, processes restarted one at a time. On an installed disk the
-   running kernel serves the boot files from the EFI system partition
-   (MEM step 2c): a new release's files go beside the old ones and the
-   config switches to them; a served file is never rewritten in place
-   (ARCHITECTURE "The boot volume", Invariant).
+   pointer, processes restarted one at a time. Done: on an installed
+   disk a release's boot files go into a release directory beside the
+   old ones, and the commit after a handover switches the loader to it
+   in one sector write per loader directory (R8, ARCHITECTURE "The boot
+   volume"), so the next cold boot runs the new release whole. Left: in
+   the running boot, C:'s system DLLs and programs swapped the Windows
+   way (new processes map the new release's files, running ones keep
+   what they mapped, the old freed once unused), which needs the
+   handover's image digests (IMAGE_SECTIONS) to name the file a mapping
+   came from; until then a process started after the commit maps the
+   boot's files.
 
 **Done when**: a running gala serving sshd and Nginx updates its
 system image and its kernel and every connection and session goes on.

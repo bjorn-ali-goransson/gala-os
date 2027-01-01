@@ -33,13 +33,16 @@ impl Near {
     }
 }
 
-/// Slots for reads, and for writes, by the low bits of the page's number.
-pub const SLOTS: usize = 32;
+/// Slots for writes, by the low bits of the page's number.
+pub const WRITES: usize = 32;
+/// And for reads. Twice as many where there are partners: programs with
+/// windows read a hundred pages by turns, and write a third of them.
+pub const READS: usize = if cfg!(feature = "partners") { 64 } else { 32 };
 /// With the feature `partners`, a page that has to leave its slot goes to
-/// the slot whose number differs by this, and a miss looks there before it
-/// asks Rust: two pages a program uses by turns, as far apart as a
-/// multiple of `SLOTS` pages, both stay at hand. No page is in both places.
-pub const PARTNER: Option<usize> = if cfg!(feature = "partners") { Some(SLOTS / 2) } else { None };
+/// the slot whose number differs in the highest bit, and a miss looks there
+/// before it asks Rust: two pages a program uses by turns, whose slot is
+/// the same, both stay at hand. No page is in both places.
+pub const PARTNERS: bool = cfg!(feature = "partners");
 /// Operations that are Rust's (`x64emu::single`, `x64emu::double`).
 pub const HELPERS: usize = SINGLES + DOUBLES + VECTORS;
 const SINGLES: usize = 9;
@@ -68,9 +71,10 @@ pub struct Context {
     pub high: u32,
     /// The functions of `single`'s operations, then `double`'s.
     pub helpers: [u32; HELPERS],
-    pub reads: [Near; SLOTS],
-    /// Pages of the program's own that hold no code.
-    pub writes: [Near; SLOTS],
+    /// Pages of the program's own that hold no code. (Before the reads:
+    /// LDRD reaches 1 KB.)
+    pub writes: [Near; WRITES],
+    pub reads: [Near; READS],
     /// Where indirect jumps went: bits 0-31 of an address, the others
     /// being `jumps_high`, and its code.
     pub jumps: [[u32; 2]; JUMPS],
@@ -196,12 +200,16 @@ pub const TO_INT_D: Thunk = 70;
 /// `x64emu::vector`: XMM registers as for `SINGLE`, the code in the next
 /// halfword.
 pub const VECTOR: Thunk = 72;
+/// The same, the second operand where r2 leads.
+pub const VECTOR_M: Thunk = 73;
+/// CVTSI2SS of 4 and 8 bytes in r0 and r1.
+pub const FROM_INT_M: Thunk = 74;
 /// Memory accesses: `access`.
-pub const ACCESS: Thunk = if cfg!(feature = "doubles") { 73 } else { DOUBLE };
+pub const ACCESS: Thunk = if cfg!(feature = "doubles") { 76 } else { DOUBLE };
 pub const COUNT: usize = ACCESS as usize + FORMS * OPS;
 /// Room for the thunks, in bytes.
 pub const ROOM: usize =
-    if cfg!(feature = "doubles") { 5120 } else { 4608 } + if PARTNER.is_some() { 160 } else { 0 };
+    if cfg!(feature = "doubles") { 5120 } else { 4608 } + if PARTNERS { 160 } else { 0 };
 
 /// How a memory access tells its address: a halfword behind the BL, with
 /// the register of the value in bits 0-3, and maybe more.
@@ -574,6 +582,10 @@ fn singles(a: &mut Asm<'_>, at: &mut [u16; COUNT], back: usize) {
         at[usize::from(FROM_INT) + usize::from(long)] = a.at as u16;
         register(a, 2, 4, 3);
         a.pair(true, 0, 1, 2, 0);
+        #[cfg(feature = "doubles")]
+        {
+            at[usize::from(FROM_INT_M) + usize::from(long)] = a.at as u16;
+        }
         if !long {
             a.shift(Shift::Asr, false, 1, 0, 31);
         }
@@ -629,10 +641,11 @@ fn doubles(a: &mut Asm<'_>, at: &mut [u16; COUNT], back: usize) {
         a.bx(LR);
     };
     at[usize::from(VECTOR)] = a.at as u16;
-    for (to, lsb) in [(1, 0), (2, 4)] {
-        register(a, to, lsb, 4);
-        a.addw(to, to, XMM as i32);
-    }
+    register(a, 2, 4, 4);
+    a.addw(2, 2, XMM as i32);
+    at[usize::from(VECTOR_M)] = a.at as u16;
+    register(a, 1, 0, 4);
+    a.addw(1, 1, XMM as i32);
     a.mem_at_lr(Mem::Ldrh, 0, 2);
     a.mem(Mem::Ldr, 3, CPU, offset_of!(Cpu, mxcsr) as u32);
     a.push(1 << LR);
@@ -707,6 +720,11 @@ const HOT: [(Form, &[Access]); 2] = {
     [(Form::Stack, &[Load8, Store8, Get8]), (Form::Short, &[Load8, Store8, Load4, Store4, Load1])]
 };
 
+/// How many there are in a table.
+const fn slots(table: u32) -> usize {
+    if table == AT_WRITES { WRITES } else { READS }
+}
+
 /// Finds the page of the address in r0 and r1 for 1 << `size` bytes: r2 is
 /// where the processor has them. r3 and r12 are changed; r0 and r1 stay.
 fn find(a: &mut Asm<'_>, table: u32, size: u8, aligned: bool, miss: usize) {
@@ -716,7 +734,7 @@ fn find(a: &mut Asm<'_>, table: u32, size: u8, aligned: bool, miss: usize) {
         a.tst(0, I(15));
         a.b_if_back(Cond::Ne, miss);
     }
-    a.field(false, 2, 0, 12, SLOTS.ilog2() as u8);
+    a.field(false, 2, 0, 12, slots(table).ilog2() as u8);
     a.alu(Add, false, 2, CTX, S(2, Shift::Lsl, 4));
     a.pair(true, 3, 12, 2, table);
     a.alu(Eor, false, 12, 12, R(1));
@@ -741,11 +759,13 @@ fn find(a: &mut Asm<'_>, table: u32, size: u8, aligned: bool, miss: usize) {
 fn partner(a: &mut Asm<'_>, table: u32) {
     use Alu::*;
     use Op2::*;
-    let Some(partner) = PARTNER else { return };
+    if !PARTNERS {
+        return;
+    }
     const MORE: u16 = 0b1111_1100;
     a.push(MORE);
-    a.field(false, 2, 0, 12, SLOTS.ilog2() as u8);
-    a.alu(Eor, false, 3, 2, I(partner as u32));
+    a.field(false, 2, 0, 12, slots(table).ilog2() as u8);
+    a.alu(Eor, false, 3, 2, I(slots(table) as u32 / 2));
     a.alu(Add, false, 2, CTX, S(2, Shift::Lsl, 4));
     a.alu(Add, false, 3, CTX, S(3, Shift::Lsl, 4));
     a.pair(true, 4, 5, 3, table);
@@ -1040,8 +1060,8 @@ impl Context {
             scratch: [0; 2],
             high: 0,
             helpers: [0; HELPERS],
-            reads: [NONE; SLOTS],
-            writes: [NONE; SLOTS],
+            writes: [NONE; WRITES],
+            reads: [NONE; READS],
             jumps: [[0; 2]; JUMPS],
             jumps_high: 0,
         }
@@ -1051,8 +1071,8 @@ impl Context {
     /// that no address finds it. (Not in the next one: an access across the
     /// end of the page before would. Nor in the partner.)
     pub fn forget(&mut self) {
-        let other = if PARTNER.is_some() { SLOTS / 4 } else { SLOTS / 2 };
-        for slots in [&mut self.reads, &mut self.writes] {
+        for slots in [&mut self.reads[..], &mut self.writes[..]] {
+            let other = slots.len() / if PARTNERS { 4 } else { 2 };
             for (i, s) in slots.iter_mut().enumerate() {
                 *s = Near::new((i ^ other) as u32 * 4096, 0, 0);
             }

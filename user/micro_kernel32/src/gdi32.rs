@@ -22,7 +22,6 @@ const BLIT: u32 = 7;
 const BITMAP: u32 = 8;
 const FREE: u32 = 9;
 const PIXEL: u32 = 10;
-pub const POINTER: u32 = 11;
 
 const NONE: i32 = -1;
 const CLR_INVALID: u32 = u32::MAX;

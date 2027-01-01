@@ -213,6 +213,13 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
             };
             if kind == RESET {
                 let fine = base % 4096 == 0 && m.one_allocation(start, end);
+                for p in (start..end).filter(|_| fine) {
+                    // What was in private memory is gone.
+                    let page = m.pages.get_mut(&p).unwrap();
+                    if !page.image && page.alloc != KUSER {
+                        page.bytes = None;
+                    }
+                }
                 return expect(got.is_ok() == fine, "reset", got).map(|()| false);
             }
             let committed = if kind & COMMIT != 0 { protect } else { 0 };

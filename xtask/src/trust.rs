@@ -84,6 +84,18 @@ pub const SCENARIO_SIGNING: &[(&str, Signing)] = &[
     ("update_refused_floor", RELEASE_3),
     ("update_staged", RELEASE_3),
     ("update_handover", RELEASE_3),
+    ("update_installed", RELEASE_3),
+    ("update_waits", RELEASE_3),
+    ("update_waits_desktop", RELEASE_3),
+    ("update_badfile", RELEASE_3),
+    ("update_cut_1", RELEASE_3),
+    ("update_cut_2", RELEASE_3),
+    ("update_cut_3", RELEASE_3),
+    ("update_cut_4", RELEASE_3),
+    ("update_cut_5", RELEASE_3),
+    ("update_cut_6", RELEASE_3),
+    ("update_cut_7", RELEASE_3),
+    ("update_cut_8", RELEASE_3),
 ];
 
 const RELEASE_3: Signing = Signing { release: 3, floor: 3, ..DEFAULT };
@@ -395,6 +407,11 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
         "    module_path: boot():/boot/gala.manifest\n    module_string: manifest\n";
     config += manifest_module;
     disk_config += manifest_module;
+    // An installed disk keeps each release in a directory of its own
+    // (`/gala/<release>/`, the tree as it is): its config names the files
+    // there, so a new release goes beside the old one and the loader is
+    // switched to it in one write (kernel/src/fs/release.rs).
+    let disk_config = in_release_dir(&disk_config, signing.release);
 
     // Steps 2-3: `#<BLAKE2B>` after every path, Limine refusing a mismatch.
     let sealed = hashed(iso_root, &config, signing)?;
@@ -404,6 +421,10 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
         .map_err(|e| format!("writing {disk_conf_path:?}: {e}"))?;
     let conf_hash = hash_files("b2sum", &[conf_path.clone(), disk_conf_path])?;
     enroll(iso_root, &conf_hash[0], &conf_hash[1])?;
+    // The release's other files an installed disk boots with (its loader
+    // and the config enrolled in it), signed as a list of their own: the
+    // updater's kernel checks each before it writes it.
+    others_list(iso_root, signing, &key)?;
 
     // What a scenario changes after sealing, for Limine to find.
     if let Some(name) = signing.tamper {
@@ -472,7 +493,8 @@ fn hashed(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> {
     let mut referenced = Vec::new();
     for line in config.lines() {
         if let Some((_, rest)) = line.split_once("boot():/") {
-            referenced.push(iso_root.join(rest));
+            // A file of the release directory is the tree's.
+            referenced.push(iso_root.join(tree_path(rest)));
         }
     }
     let b2 = hash_files("b2sum", &referenced)?;
@@ -495,6 +517,77 @@ fn hashed(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> {
         }
     }
     Ok(sealed)
+}
+
+/// Where an installed disk keeps each release: `/gala/<release>/`.
+pub const RELEASES_DIR: &str = "gala";
+
+/// `config` (an installed disk's) with every `boot():/` path in release
+/// `release`'s directory.
+pub fn in_release_dir(config: &str, release: u64) -> String {
+    config.replace("boot():/", &format!("boot():/{RELEASES_DIR}/{release}/"))
+}
+
+/// A path on an installed disk's volume (after `boot():/`) as the tree's:
+/// `gala/<n>/` taken off.
+fn tree_path(path: &str) -> &str {
+    let Some(rest) = path.strip_prefix(RELEASES_DIR).and_then(|r| r.strip_prefix('/')) else {
+        return path;
+    };
+    match rest.split_once('/') {
+        Some((n, tree)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => tree,
+        _ => path,
+    }
+}
+
+/// The release that `config` (an installed disk's) names files of: the
+/// `<n>` of its first `boot():/gala/<n>/`.
+pub fn release_named(config: &str) -> Option<u64> {
+    let (_, rest) = config.split_once(&format!("boot():/{RELEASES_DIR}/"))?;
+    let (n, _) = rest.split_once('/')?;
+    n.parse().ok()
+}
+
+/// The list of a release's other files (`manifest::OTHERS_PATH`): the
+/// files an installed disk boots with beyond the manifest's (the UEFI
+/// loader, the installed disk's config and the BIOS stage enrolled with
+/// it), signed with the manifest's key and release.
+pub const OTHERS_NAME: &str = "gala.others";
+
+fn others_list(iso_root: &Path, signing: &Signing, key: &KeyPair) -> Result {
+    let mut names: Vec<String> = [false, true]
+        .into_iter()
+        .map(|a| format!("EFI/BOOT/{}", crate::limine_efi(a)))
+        .filter(|p| iso_root.join(p).exists())
+        .collect();
+    names.push(format!("{DISK_DIR}/limine.conf"));
+    names.push(format!("{DISK_DIR}/limine-bios.sys"));
+    let paths: Vec<PathBuf> = names.iter().map(|n| iso_root.join(n)).collect();
+    let sha = hash_files("sha256sum", &paths)?;
+    let full: Vec<String> = names.iter().map(|n| format!("/{n}")).collect();
+    let mut entries = Vec::new();
+    for ((path, file), hash) in full.iter().zip(&paths).zip(&sha) {
+        let size = fs::metadata(file).map_err(|e| format!("{file:?}: {e}"))?.len();
+        let list = page_list(file, hash, size)?;
+        entries.push(manifest::Entry {
+            path,
+            size,
+            sha256: unhex32(hash)?,
+            pages_sha256: Some(sha256::digest(&list)),
+        });
+    }
+    let header = manifest::Header {
+        release: signing.release,
+        floor: signing.floor,
+        key_id: manifest::key_id(&key.pk),
+    };
+    let mut bytes = vec![0u8; manifest::encoded_len(&entries)];
+    manifest::encode_flagged(&mut bytes, &header, manifest::OTHERS, &entries, |m| {
+        *key.sk.sign(m, None)
+    })
+    .ok_or("the list of other files: a path is too long")?;
+    let to = iso_root.join(DISK_DIR).join(OTHERS_NAME);
+    fs::write(&to, &bytes).map_err(|e| format!("writing {to:?}: {e}"))
 }
 
 /// Where an image keeps an installed disk's own Limine files: its config
@@ -551,10 +644,45 @@ pub fn disk_config(config: &str) -> (String, String) {
     (disk, table)
 }
 
-/// Makes the image tree `tree` an installed disk's: the files in
-/// `DISK_DIR` in place of their namesakes in `boot/limine/` (what
-/// `gala setup` does).
+/// Makes the image tree `tree` an installed disk's, as `gala setup`
+/// installs it (user/setup's `installed`). A release whose disk config
+/// names a release directory: the whole tree in `gala/<release>/`, and
+/// the loader's directories (`EFI/BOOT` with the config beside the UEFI
+/// loader, `boot/limine` with the BIOS stage) holding copies of the
+/// loader and the config sealed with it. Else (an unsigned build): the
+/// files in `DISK_DIR` in place of their namesakes in `boot/limine/`.
 pub fn as_installed(tree: &Path) -> Result {
+    let conf = tree.join(DISK_DIR).join("limine.conf");
+    let text = fs::read_to_string(&conf).unwrap_or_default();
+    if let Some(n) = release_named(&text) {
+        let dir = tree.join(RELEASES_DIR).join(n.to_string());
+        fs::create_dir_all(&dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
+        for e in fs::read_dir(tree).map_err(|e| format!("reading {tree:?}: {e}"))? {
+            let e = e.map_err(|e| e.to_string())?;
+            if e.file_name() == RELEASES_DIR {
+                continue;
+            }
+            let to = dir.join(e.file_name());
+            fs::rename(e.path(), &to).map_err(|err| format!("moving {:?}: {err}", e.path()))?;
+        }
+        let copy = |from: &str, to: &str| -> Result {
+            let (from, to) = (dir.join(from), tree.join(to));
+            if let Some(p) = to.parent() {
+                fs::create_dir_all(p).map_err(|e| format!("creating {p:?}: {e}"))?;
+            }
+            fs::copy(&from, &to).map(|_| ()).map_err(|e| format!("copying {from:?}: {e}"))
+        };
+        for a in [false, true] {
+            let efi = format!("EFI/BOOT/{}", crate::limine_efi(a));
+            if dir.join(&efi).exists() {
+                copy(&efi, &efi)?;
+            }
+        }
+        copy(&format!("{DISK_DIR}/limine.conf"), "EFI/BOOT/limine.conf")?;
+        copy(&format!("{DISK_DIR}/limine-bios.sys"), "boot/limine/limine-bios.sys")?;
+        copy(&format!("{DISK_DIR}/limine.conf"), "boot/limine/limine.conf")?;
+        return Ok(());
+    }
     let dir = tree.join(DISK_DIR);
     let Ok(entries) = fs::read_dir(&dir) else { return Ok(()) };
     for e in entries.filter_map(|e| e.ok()) {

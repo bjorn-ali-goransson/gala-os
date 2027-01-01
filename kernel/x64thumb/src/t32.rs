@@ -431,6 +431,10 @@ impl<'a> Asm<'a> {
         self.w(0xfbb0 | u16::from(rn), 0xf0f0 | u16::from(rd) << 8 | u16::from(rm));
     }
 
+    pub fn sdiv(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.w(0xfb90 | u16::from(rn), 0xf0f0 | u16::from(rd) << 8 | u16::from(rm));
+    }
+
     /// `rd = ra - rn * rm`.
     pub fn mls(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
         let low = u16::from(ra) << 12 | u16::from(rd) << 8 | 0x10 | u16::from(rm);

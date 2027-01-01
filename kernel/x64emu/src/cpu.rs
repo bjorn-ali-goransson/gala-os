@@ -79,6 +79,7 @@ pub struct Cpu {
     /// The last branch targets (a ring), for the report of an
     /// unimplemented instruction: how the program got there.
     pub branch_at: u8,
+    #[cfg(feature = "trail")]
     pub branches: [u64; 16],
     pub xmm: [u128; 16],
 }
@@ -96,6 +97,7 @@ impl Default for Cpu {
             mxcsr: MXCSR_DEFAULT,
             x87: X87::default(),
             stats: Stats::default(),
+            #[cfg(feature = "trail")]
             branches: [0; 16],
             branch_at: 0,
         }
@@ -170,12 +172,17 @@ impl Cpu {
         }
     }
 
+    #[cfg(not(feature = "trail"))]
+    pub(crate) fn note_branch(&mut self, _target: u64) {}
+
+    #[cfg(feature = "trail")]
     pub(crate) fn note_branch(&mut self, target: u64) {
         self.branches[usize::from(self.branch_at & 15)] = target;
         self.branch_at = self.branch_at.wrapping_add(1);
     }
 
     /// The last branch targets, oldest first.
+    #[cfg(feature = "trail")]
     pub fn recent_branches(&self) -> impl Iterator<Item = u64> + '_ {
         (0..16u8).map(move |i| self.branches[usize::from(self.branch_at.wrapping_add(i) & 15)])
     }

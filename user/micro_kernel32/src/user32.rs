@@ -11,7 +11,7 @@
 //! the kernel draws (`gdi32`).
 
 pub use crate::dialog::*;
-use crate::gdi32::{Block, GetSysColor, OPEN, POINTER, Rect, brush, screen, window_dc};
+use crate::gdi32::{Block, GetSysColor, OPEN, Rect, brush, screen, window_dc};
 use crate::input::{Event, event};
 use crate::object::{OBJECTS, Slot, Text};
 use crate::string::bytes;
@@ -170,6 +170,10 @@ pub struct Gui {
     pub answer: i32,
     /// Within `grow`.
     growing: bool,
+    /// Places of `objects` that were ever used.
+    pub places: usize,
+    /// Some window may have a part to be painted.
+    stale: bool,
 }
 
 /// The state; the first call opens the monitor.
@@ -796,6 +800,7 @@ pub fn invalidate(h: Handle, r: Rect, erase: bool) {
     let Some(w) = object::<Window>(h) else { return };
     w.invalid = w.invalid.or(&r);
     w.erase |= erase;
+    g().stale = true;
     for child in children(h) {
         let at = object::<Window>(child).map_or((0, 0), |w| (w.rect.left, w.rect.top));
         invalidate(child, r.moved((-at.0, -at.1)), true);
@@ -980,9 +985,11 @@ fn next() -> Message {
         if type_more(0) {
             continue;
         }
-        let paint = |w: &Window| !w.invalid.is_empty();
-        if let Some(window) = ordered(paint).next() {
-            return Message { window, message: WM_PAINT, w: 0, l: 0, char: 0 };
+        if g.stale {
+            if let Some(window) = ordered(|w| !w.invalid.is_empty()).next() {
+                return Message { window, message: WM_PAINT, w: 0, l: 0, char: 0 };
+            }
+            g.stale = false;
         }
         let now = now();
         if let Some(m) = timer(g, now) {
@@ -1073,13 +1080,10 @@ fn at(p: (i32, i32)) -> (Handle, usize) {
     (h, 0)
 }
 
-/// Moves the pointer that is seen: where it is now.
+/// Where the pointer is now. (The kernel has drawn it there already.)
 pub fn point((x, y): (i32, i32)) -> (i32, i32) {
     let p = (x.clamp(0, SCREEN.right - 1), y.clamp(0, SCREEN.bottom + 15));
     g().pointer = p;
-    let mut block: Block = [0; 18];
-    (block[0], block[1]) = p;
-    gdi32::gui(POINTER, &mut block, null(), 0);
     p
 }
 

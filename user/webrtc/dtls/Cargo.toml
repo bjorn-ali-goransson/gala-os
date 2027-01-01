@@ -1,0 +1,23 @@
+[package]
+name = "webrtc_dtls"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A DTLS 1.2 server for WebRTC (ROADMAP RS, the remote session from a
+# browser; ARCHITECTURE "Remote sessions from a browser"): RFC 6347 over
+# RFC 5246 with one cipher suite, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+# (RFC 8422, RFC 5289), the extended master secret (RFC 7627), the
+# client's certificate required and its fingerprint reported (RFC 8122),
+# use_srtp answered (RFC 5764) without SRTP. Sans-IO, no_std with alloc,
+# host-tested (`cargo test -p webrtc_dtls`: the TLS 1.2 PRF's vector, a
+# handshake against a client written in the tests).
+[lib]
+bench = false
+
+[dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+hmac = { version = "0.12", default-features = false }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh"] }
+sha2 = { version = "0.10", default-features = false }

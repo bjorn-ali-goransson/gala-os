@@ -72,6 +72,7 @@ mod stub_audit;
 mod telemetry;
 mod vmtime;
 mod wasm;
+mod webrtc;
 mod wpt;
 mod wsl_rootfs;
 mod x64emu_check;
@@ -1184,6 +1185,23 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rdp", "user/access_test/access_test.regseed", "registry"),
     ("rdp", "user/rdpsrv/rdp.regseed", "registry"),
     ("rdp_server", "user/rdp_test/rdp_test.regseed", "registry"),
+    // Remote sessions from a browser (remote_*): galaremote's console
+    // window (its QR code, the owner's Y) and what it loads: Winsock,
+    // CNG for its key, the IP helper for the router's address.
+    ("remote", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("remote", "user/bin/conhost.exe", "Windows/System32"),
+    ("remote", "ntdll.dll", "Windows/System32"),
+    ("remote", "kernel32.dll", "Windows/System32"),
+    ("remote", "advapi32.dll", "Windows/System32"),
+    ("remote", "bcryptprimitives.dll", "Windows/System32"),
+    ("remote", "bcrypt.dll", "Windows/System32"),
+    ("remote", "ncrypt.dll", "Windows/System32"),
+    ("remote", "crypt32.dll", "Windows/System32"),
+    ("remote", "ws2_32.dll", "Windows/System32"),
+    ("remote", "mswsock.dll", "Windows/System32"),
+    ("remote", "iphlpapi.dll", "Windows/System32"),
+    ("remote", "user32.dll", "Windows/System32"),
+    ("remote", "gdi32.dll", "Windows/System32"),
     ("rdp_server", "user/rdp_test/logs-placeholder.txt", "Users/Public/rdp_test"),
     ("presenter_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("presenter_test", "ntdll.dll", "Windows/System32"),
@@ -2192,6 +2210,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("update", "bcrypt.dll", "Windows/System32"),
     ("update", "ncrypt.dll", "Windows/System32"),
     ("update", UPDATE_ROOT, "Windows/System32/gala"),
+    // update_waits_desktop's windc_test, whose windows make a desktop live.
+    ("update", "user32.dll", "Windows/System32"),
+    ("update", "gdi32.dll", "Windows/System32"),
     // The image as a feed's release (update_release_image): the release
     // of the scenario's own local feed, which brings the whole system,
     // the updater's root and the feed's URL (ReleaseImage).
@@ -4827,6 +4848,8 @@ const USER_PROGRAMS: &[&str] = &[
     "session_test",
     "presenter_test",
     "rdpsrv",
+    // Remote sessions from a browser (`gala remote allow`, ROADMAP RS).
+    "galaremote",
     "rdp_test",
     "winsta_test",
     "clipboard_test",
@@ -5373,6 +5396,9 @@ fn main() -> ExitCode {
         Some("build") => build(release, "gala-os", "").map(drop),
         Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
         // gala-um first: it fails in seconds, before minutes of boots.
+        Some("webrtc-echo") => webrtc::echo(&root()),
+        Some("remote-page") => webrtc::remote_page(&root()),
+        Some("wasm-bindgen") => webrtc::print_wasm_bindgen(),
         Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full"))
             .and_then(|()| binaries::check(&root(), &exported_files())),
         Some("test") => lint::cli(&root(), false)
@@ -5859,6 +5885,14 @@ fn unit_tests() -> Result {
     // state machine over a loopback socket (xtask/rdp_client, a workspace
     // of its own; ROADMAP RS step B3b).
     run_cmd(cargo().args(["test", "--package", "rdpsrv"]))?;
+    // Remote sessions from a browser (ROADMAP RS): STUN, DTLS 1.2, SCTP
+    // and their endpoint against the RFCs' vectors and each other, the
+    // link and the pairing, and galaremote's PCP, NAT-PMP and QR code.
+    for package in
+        ["webrtc_stun", "webrtc_dtls", "webrtc_sctp", "webrtc_direct", "remote_link", "galaremote"]
+    {
+        run_cmd(cargo().args(["test", "--package", package]))?;
+    }
     run_cmd(
         cargo()
             .args(["test", "--manifest-path", "xtask/rdp_client/Cargo.toml", "--target-dir"])
@@ -8347,6 +8381,19 @@ const UEFI_SCENARIOS: &[&str] = &[
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
+    // Updates on an installed disk (INSTALLED_UPDATE_SCENARIOS).
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
     // A framebuffer to show the installer's windows (XTASK_SHOTS).
     "office_install_gui",
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
@@ -8381,6 +8428,10 @@ const UEFI_SCENARIOS: &[&str] = &[
     "filezilla",
     "console_window",
     "console_attach",
+    // The QR code galaremote draws in its console window, read off the
+    // screen by the host; the owner's keys typed into the window.
+    "remote_session",
+    "remote_bad_fingerprint",
     "wsl_terminal",
     "start_menu",
     "start_menu_args",
@@ -8486,6 +8537,10 @@ enum NetClient {
     /// The same server with the session's shell (`rdp_client_check`,
     /// `desktop`): the desktop arrives (`cargo xtask serve rdp`'s).
     RdpDesktop,
+    /// `gala remote allow` reached by the connect page in headless
+    /// Chromium (webrtc.rs `client`): the forward is UDP 3390's, the
+    /// fake router xtask's (webrtc::REMOTE_ROUTERS).
+    Remote(webrtc::Remote),
 }
 
 /// usb_input's keys and clicks: a key, Shift+key, a click at screen
@@ -8550,6 +8605,31 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("kiosk_watchdog", "Server listening on", NetClient::Kiosk(true)),
     ("rdp_server", "rdpsrv: listening on port 3389", NetClient::Rdp),
     ("rdp_desktop", "rdpsrv: listening on port 3389", NetClient::RdpDesktop),
+    (
+        "remote_session",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Session),
+    ),
+    (
+        "remote_bad_fingerprint",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::BadFingerprint),
+    ),
+    (
+        "remote_expired",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Expired),
+    ),
+    (
+        "remote_cgnat",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Unreachable),
+    ),
+    (
+        "remote_no_mapping",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Unreachable),
+    ),
     ("sshd_shell", "Server listening on", NetClient::SshShell),
     ("sshd_sftp", "Server listening on", NetClient::Sftp),
     ("sshd_scp", "Server listening on", NetClient::Scp),
@@ -8625,6 +8705,9 @@ fn guest_port(name: &str) -> u16 {
         22
     } else if RDP_SCENARIOS.contains(&name) {
         3389
+    } else if webrtc::REMOTE_ROUTERS.iter().any(|(n, ..)| *n == name) {
+        // `gala remote allow`'s UDP port.
+        3390
     } else {
         7
     }
@@ -17208,7 +17291,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "manifest: release 3 verified",
             "boot/kernel: ",
             "update: release 4 staged by pid ",
-            "update: release 4 stays staged: this boot takes no handover requests",
+            "update: release 4 stays staged (its kernel): it waits for a live handover: this boot \
+             takes no handover requests",
             "update_test: staged: release 4 is staged and waits for a handover",
             "update_test: ok",
         ],
@@ -17236,7 +17320,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "has no files for ",
             "update_test: image: a release lacking this machine is refused, nothing staged",
             "update: release 3 staged by pid ",
-            "update: release 3 stays staged: this boot takes no handover requests",
+            "update: release 3 stays staged (its kernel): it waits for a live handover: this boot \
+             takes no handover requests",
             "update_test: image: the next release, 3, is found and staged",
             "update_test: ok",
         ],
@@ -17263,6 +17348,206 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "update: release 3 checked by pid ",
             "highest release seen 3 (was ",
             "update_test: image_after: release 3 runs and is committed over the image's release 2",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: an update on an installed disk (DiskScenario
+        // update_installed: its first boot applies release 4 and commits
+        // it). This boot is cold: the loader boots release 4, whose own
+        // command line runs update_test's `release4`; release 3's
+        // directory goes now that no boot reads it.
+        name: "update_installed",
+        cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
+                  args=system%20update%20apply%20--feed%20http://10.0.2.100/full/,installed",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "releases: removed 1 older release directories and 0 old loader directories; \
+             release 4 is installed",
+            "boot table: ",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8 and R9: on an installed disk a boot that cannot take
+        // a live handover (here no `handover=`) stages the whole release
+        // on the disk and leaves it waiting; nothing is switched.
+        name: "update_waits",
+        cmdline: "qemu_exit persist as=admin run=update_test.exe args=waits",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "update: release 4 is staged on the boot volume (/gala/4, its ",
+            "files written and checked) and waits for a live handover: this boot takes no \
+             handover requests (ROADMAP R9: `handover=`); nothing is switched: a cold boot runs \
+             release 3, the installed one",
+            "update_test: waits: release 4 is on the disk and waits for a live handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8 and R9 "Next" 2: on an installed disk whose boot takes
+        // handover requests, a desktop made live (windc_test's windows)
+        // keeps the release waiting: a handover cannot carry a desktop
+        // yet. The whole release is staged on the disk; nothing switched.
+        name: "update_waits_desktop",
+        cmdline: "qemu_exit persist handover=1 as=admin run=windc_test.exe,update_test.exe \
+                  args=,waits_desktop",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "windc_test: ok",
+            "update: release 4 staged by pid ",
+            "update: release 4 is staged on the boot volume (/gala/4, its ",
+            "files written and checked) and waits for a live handover: a desktop runs, and a \
+             handover cannot carry the desktop across yet (ROADMAP R9 \"Next\" 2); nothing is \
+             switched: a cold boot runs release 3, the installed one",
+            "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: a release one of whose DLLs is not its manifest's
+        // (changed after signing; the feed signed the changed file): the
+        // kernel refuses it as it is written, drops the release and
+        // removes its directory; nothing is switched.
+        name: "update_badfile",
+        cmdline: "qemu_exit persist as=admin run=update_test.exe args=badfile",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "update: release 4's /boot/kernel32.dll is refused: not the size and SHA-256 its \
+             list gives; the release is dropped (no longer staged), its directory on the boot \
+             volume removed; nothing is switched: the loader boots release 3",
+            "update_test: badfile: refused, nothing switched",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 1 (DiskScenario update_cut_1); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_1",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:1 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 2 (DiskScenario update_cut_2); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_2",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:2 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 3 (DiskScenario update_cut_3); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_3",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:3 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 4 (DiskScenario update_cut_4); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_4",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:4 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 5 (DiskScenario update_cut_5); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_5",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:5 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 6 (DiskScenario update_cut_6); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_6",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:6 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "/boot/limine switched to release 4 (a switch a power cut left half done)",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 7 (DiskScenario update_cut_7); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_7",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:7 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 8 (DiskScenario update_cut_8); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_8",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:8 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "update_test: release4: release 4 runs whole from /gala/4",
             "update_test: ok",
         ],
     },
@@ -17703,6 +17988,130 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "desktop: shown window 'This PC' by explorer.exe",
             "first frame sent",
             "xtask: net client: rdp ok",
+        ],
+    },
+    Scenario {
+        // A remote session from a browser (ROADMAP RS, ARCHITECTURE
+        // "Remote sessions from a browser"): remote assistance of the
+        // owner's own screen. rdp_test's window is on the console's
+        // desktop (start_as=system,user), a bystander that does not take
+        // the foreground (its arguments: the owner's Y must reach the
+        // console window, started at about the same time); `gala remote
+        // allow` in a
+        // console window asks the router (xtask's, answering PCP at
+        // 10.0.2.2:53510) for UDP port 3390, draws the link's QR code
+        // and waits. The host reads the code off the screen, gives its
+        // link to the connect page (web/, built as the website builds it)
+        // in headless Chromium through QEMU's forward of the port: ICE,
+        // DTLS, SCTP, the data channel; a wrong pairing code is refused,
+        // the right one asks the owner, who presses Y; galaremote writes
+        // the one-use ticket and the page's RDP client logs on as
+        // galatest to rdpsrv (SYSTEM, session 0) over the channel and is
+        // shown session 1, the console's, with the banner on the screen:
+        // the page's desktop is the screen pixel for pixel, a click from
+        // the page reaches rdp_test's window (beside the console window,
+        // at (860, 100)), and the owner's click on
+        // the banner's End (the PS/2 mouse) ends it; gala removes the
+        // mapping and closes the port.
+        name: "remote_session",
+        cmdline: "qemu_exit wallpaper=night events=net,logon,window logtee=C:/Users/Public/rdp_test start_as=system,user start=rdpsrv.exe,rdp_test.exe start_args=,860%20100 as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53510 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "logtee: rdp_test.log: rdp_test: started in session 1",
+            "logtee: rdp_test.log: rdp_test: window shown, its client area at (860, 100), 400x300, teal",
+            "remote: allowing a remote session to ",
+            "remote: mapping: made with PCP: 203.0.113.7:3390 -> 10.0.2.15:3390 for 120 s",
+            "remote: certificate made: ",
+            "remote: link: https://gala-os.com/connect/#",
+            "xtask: remote: the QR code on the screen reads the link gala logged",
+            "remote: ice: a browser's check from 10.0.2.2:",
+            "remote: dtls: connected with 10.0.2.2:",
+            "remote: channel: 'gala' opened",
+            "remote: pairing: a wrong code (2 attempts left)",
+            "remote: pairing: the code was right; asking the owner",
+            "remote: owner: allowed them to see and control this screen; connecting them to the RDP server",
+            "remote: assistance: a one-use ticket for session 1 (this console's) written for the RDP server",
+            "remote: session: started",
+            "rdp: connection 1: remote assistance of session 1 (galaremote's ticket, written when the owner allowed it; used up)",
+            "rdp: connection 1: galatest will see and control session 1, the console's (1280x800), as its owner allowed",
+            "desktop: session 1: remote assistance: galatest sees and controls this desktop (1280x800, its first frame drawn in ",
+            "xtask: remote: the page's desktop is the console's screen, pixel for pixel (1280x800)",
+            "logtee: rdp_test.log: rdp_test: WM_LBUTTONDOWN at (",
+            "xtask: remote: the page's click at (",
+            "desktop: session 1: remote assistance of galatest ended: the owner ended it (End on the banner)",
+            "rdp: connection 1: the remote assistance of session 1 ended on this machine",
+            "xtask: remote: connect-check: state ended:",
+            "remote: offer over: ",
+            "remote: mapping: removed",
+            "xtask: router: PCP MAP UDP port 3390 from 10.0.2.15: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // The link with another certificate's fingerprint (a forged or
+        // stale link): the browser refuses gala's certificate in DTLS
+        // and the page says the computer is not the link's; gala logs
+        // the refusal, and the owner withdraws the offer (Esc).
+        name: "remote_bad_fingerprint",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53511 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: made with PCP: ",
+            "remote: dtls: ClientHello from 10.0.2.2:",
+            "xtask: remote: connect-check: state failed: The computer at ",
+            "remote: offer over: the owner withdrew the offer",
+            "remote: mapping: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // An offer nobody takes (`--expires 10`): it ends by itself, the
+        // mapping removed and the port closed; the page, opened after,
+        // hears nothing.
+        name: "remote_expired",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53512%20--expires%2010 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: allowing a remote session to ",
+            "remote: mapping: made with PCP: ",
+            "remote: offer over: the offer expired before anyone was let in",
+            "remote: mapping: removed",
+            "xtask: router: PCP MAP UDP port 3390 from 10.0.2.15: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: remote: connect-check: state failed: gala did not answer",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // A router behind carrier-grade NAT: PCP unanswered but for
+        // NAT-PMP's "unsupported version", NAT-PMP maps the port on an
+        // address in 100.64.0.0/10. gala says the network takes no
+        // incoming connections and why, and removes the mapping.
+        name: "remote_cgnat",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53513 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: asking the router 10.0.2.2:53513 for UDP port 3390 (PCP)",
+            "; asking with NAT-PMP",
+            "remote: your network does not accept incoming connections: ",
+            "carrier-grade NAT",
+            "xtask: router: NAT-PMP map UDP port 3390: removed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // No router answers (port mapping off): gala says the network
+        // takes no incoming connections, and why, and stops.
+        name: "remote_no_mapping",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53514 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: asking the router 10.0.2.2:53514 for UDP port 3390 (PCP)",
+            "remote: your network does not accept incoming connections: ",
+            "no answer to PCP, and no answer to NAT-PMP",
+            "xtask: net client: remote ok",
         ],
     },
     Scenario {
@@ -22793,6 +23202,12 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("rdp_server", "rdp_server"),
     ("rdp_desktop", "rdp"),
     ("rdp_desktop", "explorer"),
+    ("remote_session", "rdp"),
+    ("remote_session", "remote"),
+    ("remote_bad_fingerprint", "remote"),
+    ("remote_expired", "remote"),
+    ("remote_cgnat", "remote"),
+    ("remote_no_mapping", "remote"),
     ("update_refused_expired", "update"),
     ("update_refused_keys", "update"),
     ("update_refused_tampered", "update"),
@@ -22803,6 +23218,18 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_handover", "update"),
     ("update_release_image", "update_release_image"),
     ("update_release_image_handover", "update_release_image"),
+    ("update_installed", "update"),
+    ("update_waits", "update"),
+    ("update_waits_desktop", "update"),
+    ("update_badfile", "update"),
+    ("update_cut_1", "update"),
+    ("update_cut_2", "update"),
+    ("update_cut_3", "update"),
+    ("update_cut_4", "update"),
+    ("update_cut_5", "update"),
+    ("update_cut_6", "update"),
+    ("update_cut_7", "update"),
+    ("update_cut_8", "update"),
     ("procsec_lx", "procsec_test"),
     ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
@@ -26072,6 +26499,10 @@ fn run_vm_once(
         None
     };
     let (marker, kind) = net.unwrap_or(("", NetClient::Echo));
+    // A remote_* scenario's router (PCP, NAT-PMP or silence), answering
+    // the guest at 10.0.2.2 for the length of the boot.
+    let _ = fs::remove_file(webrtc::notes_of(&log));
+    let _router = webrtc::router(iso_scenario(iso), &log)?;
     if let Some(port) = port {
         if host_page_scenario(iso_scenario(iso)) {
             // Both: the forwarded port and the host's pages (chromium_wpt).
@@ -26475,8 +26906,21 @@ fn run_vm_once(
             guest_port(iso_scenario(iso))
         );
     }
+    // A remote_* scenario's router and browser, as they went (the
+    // browser's last lines can come after QEMU ended: before the client
+    // is joined, they are read after it).
+    let remote_notes = |serial: &mut String| {
+        if let Ok(notes) = fs::read_to_string(webrtc::notes_of(&log)) {
+            *serial += &notes;
+        }
+    };
+    if client.is_none() {
+        remote_notes(&mut serial);
+    }
     if let Some(client) = client {
-        serial += &net_client_verdict(&kind, client.join());
+        let verdict = client.join();
+        remote_notes(&mut serial);
+        serial += &net_client_verdict(&kind, verdict);
     }
     // The log on disk is where a run's story is read from afterwards
     // (`cargo xtask triage`, CI's artifacts, the next session): write
@@ -32567,6 +33011,18 @@ const HOST_PAGE_SCENARIOS: &[&str] = &[
     "update_handover",
     "update_release_image",
     "update_release_image_handover",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
 ];
 
 /// The scenarios of gala's updater (user/update_test, ROADMAP R8):
@@ -32586,15 +33042,80 @@ const UPDATE_SCENARIOS: &[&str] = &[
     "update_handover",
     "update_release_image",
     "update_release_image_handover",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
 ];
 
 /// The root the update scenarios' images ship (their feeds' first root;
 /// every scenario's feeds have the same keys).
 const UPDATE_ROOT: &str = "target/update/update-root.json";
 
-/// Where scenario `name`'s update feeds are.
+/// Where scenario `name`'s update feeds are (those on an installed disk
+/// share theirs: a whole release is large).
 fn update_feed_dir(name: &str) -> PathBuf {
+    if INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+        return root().join("target/update/installed");
+    }
     root().join("target/update").join(name)
+}
+
+/// Release 4's own file on C: (`C:\gala\release4.txt`), which release 3's
+/// image has not: update_test tells the releases' files apart by it.
+const RELEASE4_FILE: &str = "target/update/release4.txt";
+
+/// The whole release 4 the installed-disk feeds offer, made once a run:
+/// a release's tree (no test programs: a release's size, not an image's)
+/// with the update scenarios' DLLs and programs, signed release 4 (floor 4), its
+/// own command line (`run=update_test.exe args=release4`, what its cold
+/// boot runs) and file (RELEASE4_FILE).
+fn make_installed_feeds() -> Result {
+    static MADE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut made = MADE.lock().map_err(|_| "the installed feeds' lock")?;
+    if *made {
+        return Ok(());
+    }
+    let out = update_feed_dir("update_installed");
+    // A release directory of x86_64's tree alone (the scenarios are
+    // x86_64's): the feed lists its files under `x86_64/` (tuf::arch).
+    let release_dir = root().join("target/update/release4");
+    remove_extracted(&release_dir)?;
+    let tree = release_dir.join("x86_64");
+    fs::create_dir_all(&tree).map_err(|e| format!("creating {tree:?}: {e}"))?;
+    let marker = root().join(RELEASE4_FILE);
+    fs::write(&marker, "release 4\n").map_err(|e| format!("{marker:?}: {e}"))?;
+    let mut extra: Vec<(&str, &str)> =
+        extra_modules("update_installed").into_iter().filter(|(f, _)| *f != UPDATE_ROOT).collect();
+    extra.push((RELEASE4_FILE, "gala"));
+    // A release's tree carries no test programs: those the scenarios run.
+    extra.push(("user/bin/gala.exe", "gala"));
+    extra.push(("user/bin/update_test.exe", "gala"));
+    let signing = trust::Signing { release: 4, floor: 4, ..trust::DEFAULT };
+    let release = RELEASE.load(std::sync::atomic::Ordering::Relaxed);
+    make_iso_unchecked(
+        release,
+        "test-update_release4",
+        "qemu_exit persist as=admin run=update_test.exe args=release4",
+        &extra,
+        &signing,
+        Output::ReleaseTree(&tree),
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    feed::installed_feeds(&out, &release_dir, now)?;
+    *made = true;
+    Ok(())
 }
 
 /// Makes scenario `name`'s update feeds (`feed::update_feeds`) around
@@ -32607,26 +33128,28 @@ fn update_feed_dir(name: &str) -> PathBuf {
 fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) -> Result {
     let scenario = image_scenario(name);
     let out = update_feed_dir(scenario);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs() as i64;
-    let profile = if release { "release" } else { "debug" };
-    let (own, other, other_target) = if aarch64 {
-        ("aarch64", "x86_64", KERNEL_TARGET)
+    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario) {
+        make_installed_feeds()?;
     } else {
-        ("x86_64", "aarch64", KERNEL_TARGET_AARCH64)
-    };
-    // Beside the feeds (`update_feeds` starts by clearing `out`).
-    // `target/update` may not exist yet: on a fresh checkout this is the
-    // first file written there.
-    let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
-    if let Some(dir) = other_kernel.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs() as i64;
+        let profile = if release { "release" } else { "debug" };
+        let (own, other, other_target) = if aarch64 {
+            ("aarch64", "x86_64", KERNEL_TARGET)
+        } else {
+            ("x86_64", "aarch64", KERNEL_TARGET_AARCH64)
+        };
+        // Beside the feeds (`update_feeds` starts by clearing `out`).
+        let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
+        if let Some(dir) = other_kernel.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        }
+        copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
+            .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
+        feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
     }
-    copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
-        .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
-    feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
     let shipped = root().join(UPDATE_ROOT);
     let tmp = shipped.with_extension(format!("{}.{scenario}.tmp", std::process::id()));
     fs::copy(out.join("update-root.json"), &tmp).map_err(|e| format!("{tmp:?}: {e}"))?;
@@ -33367,6 +33890,193 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         check: |_| Ok(()),
         earlier_boots: &[],
         earlier_fail: false,
+    },
+    DiskScenario {
+        // An update on an installed disk (`boot_disk`, release 3): the first
+        // boot, from the disk, takes the whole release 4 beside release 3,
+        // hands over to its kernel, which checks its files, switches the
+        // loader to them and raises the floor; the last boot, cold, boots
+        // release 4 whole.
+        name: "update_installed",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "releases: at boot: the loader boots release 3 from /EFI/BOOT, release 3 from \
+             /boot/limine; release directories: /gala/3; release 3 booted",
+            "update: release 4 staged by pid ",
+            "update: release 4: /boot/limine/disk/gala.others written in /gala/4 (1 of ",
+            "asked for the handover to release 4",
+            "manifest: release 4 verified (handed over to by an update",
+            "update: release 4's directory /gala/4 read back: its ",
+            "update: the loader is switched to release 4 (2 loader directories, one write \
+             each): a cold boot runs release 4 whole (was 3)",
+            "the disk's floor is release 4 (was ",
+            "a cold boot runs release 4, the installed one",
+            "old loader directories; release 4 is installed (release 3's directory is kept \
+             while this boot reads its files: the next cold boot removes it)",
+            "update_test: installed: release 4 runs and the loader boots it",
+            "update_test: ok",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk without `handover=`: the release waits.
+        name: "update_waits",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk whose boot takes handovers, with a desktop
+        // live: the release waits.
+        name: "update_waits_desktop",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk offered a release with a file not its own.
+        name: "update_badfile",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 1
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_1",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 1 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 2
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_2",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 2 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 3
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_3",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 3 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 4
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_4",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 4 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 5
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_5",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 5 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 6
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_6",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 6 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 7
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_7",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 7 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 8
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_8",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 8 (",
+        ]],
+        earlier_fail: true,
     },
     DiskScenario {
         // R8 step 6: the earlier boot is release 2 (trust::EARLIER_SIGNING).
@@ -34340,6 +35050,18 @@ const DISK_BOOT_SCENARIOS: &[&str] = &[
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
 ];
 
 /// {21686148-6449-6E6F-744E-656564454649}, "Hah!IdontNeedEFI": a BIOS
@@ -34732,10 +35454,46 @@ fn copy_tree(from: &Path, to: &Path) -> Result {
 /// start from an empty disk.
 const MADE_BOOT_DISKS: &[&str] =
     &["boot_from_disk", "boot_pages_tampered", "boot_from_disk_handover", "memory_floor"];
-/// An installed disk's size in those scenarios, and its EFI system
-/// partition's (FAT32: at least 32 MiB) from 1 MiB.
+/// An installed disk's size in those scenarios; its EFI system partition
+/// (FAT32: at least 32 MiB) from 1 MiB takes half of it.
 const BOOT_DISK_SIZE: usize = 256 << 20;
-const BOOT_DISK_ESP_SECTORS: u64 = 128 << 11;
+/// The update scenarios' on an installed disk (INSTALLED_UPDATE_SCENARIOS):
+/// room for the image's tree (release 3, about 60 MiB with the test
+/// programs) and a whole release 4 side by side.
+const UPDATE_DISK_SIZE: usize = 512 << 20;
+
+/// The update scenarios on an installed disk (`boot_disk` lays it out from
+/// the image, release 3; the feeds offer a whole release 4,
+/// `feed::installed_feeds`).
+const INSTALLED_UPDATE_SCENARIOS: &[&str] = &[
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+];
+
+/// Of INSTALLED_UPDATE_SCENARIOS, those whose earlier boots are from the
+/// scenario's own disk too (no CD): the update applied on the disk the
+/// last boot boots cold.
+const EARLIER_FROM_DISK: &[&str] = &[
+    "update_installed",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+];
 
 /// Removes `dir` and everything under it, the owner's write permission
 /// given back first on every directory in it. `xorriso -extract` restores
@@ -34783,7 +35541,7 @@ fn make_writable(path: &Path) {
 /// `mcopy`) and gala's C:
 /// partition after it, to the end. Limine's `boot():` is the partition it
 /// was loaded from, so the tree works as it is on the CD.
-fn boot_disk(iso: &Path, disk: &Path) -> Result {
+fn boot_disk(iso: &Path, disk: &Path, size: usize) -> Result {
     let work = iso.with_extension("boot-disk");
     remove_extracted(&work)?;
     let tree = work.join("tree");
@@ -34803,7 +35561,7 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     // `gala setup` installs it.
     trust::as_installed(&tree)?;
     let esp = work.join("esp.img");
-    let esp_sectors = BOOT_DISK_ESP_SECTORS;
+    let esp_sectors = (size / 2 / 512) as u64;
     run_quiet(
         Command::new("mformat")
             .args(["-C", "-F", "-T", &esp_sectors.to_string(), "-h", "64", "-s", "32", "-i"])
@@ -34817,8 +35575,8 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
         .collect();
     run_quiet(Command::new("mcopy").args(["-s", "-i"]).arg(&esp).args(&entries).arg("::/"))
         .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
-    let mut image = vec![0u8; BOOT_DISK_SIZE];
-    let sectors = (BOOT_DISK_SIZE / 512) as u64;
+    let mut image = vec![0u8; size];
+    let sectors = (size / 512) as u64;
     let (first, last) = (2048, 2048 + esp_sectors - 1);
     write_gpt(
         &mut image,
@@ -34830,7 +35588,19 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     );
     let fat = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
     image[first as usize * 512..first as usize * 512 + fat.len()].copy_from_slice(&fat);
-    fs::write(disk, &image).map_err(|e| format!("writing {disk:?}: {e}"))?;
+    // Sparse: only the sectors that hold something take room.
+    let made = fs::File::create(disk).and_then(|mut f| {
+        use std::io::{Seek, SeekFrom, Write};
+        f.set_len(size as u64)?;
+        for (n, chunk) in image.chunks(1 << 16).enumerate() {
+            if chunk.iter().any(|&b| b != 0) {
+                f.seek(SeekFrom::Start((n << 16) as u64))?;
+                f.write_all(chunk)?;
+            }
+        }
+        Ok(())
+    });
+    made.map_err(|e| format!("writing {disk:?}: {e}"))?;
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
@@ -35510,8 +36280,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         });
         made.map_err(|e| format!("cannot write {}: {e}", at.display()))?;
     }
-    if MADE_BOOT_DISKS.contains(&name) {
-        boot_disk(iso, &path)?;
+    if MADE_BOOT_DISKS.contains(&name) || INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+        boot_disk(iso, &path, d.size)?;
     }
     if let Some(((_, lay_out, _), aarch64)) = file_disk(name) {
         lay_out(&path, aarch64)?;
@@ -35673,6 +36443,8 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
     let Some(d) = disk_scenario(name) else { return Ok(()) };
     // R8: earlier boots of another release (its own image, signed so).
     let earlier = match trust::EARLIER_SIGNING.iter().find(|(n, _)| *n == name) {
+        // Those of an update on an installed disk run from the disk too.
+        None if EARLIER_FROM_DISK.contains(&name) => None,
         // A disk-boot scenario's earlier boots run from a CD: an image of
         // their own name (`earlier-<name>`), which gets one.
         None if boots_from_disk(name) => {
@@ -36112,6 +36884,7 @@ fn run_net_client(
         NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
         NetClient::Rdp => rdp_client_check(port, "check"),
         NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
+        NetClient::Remote(r) => webrtc::client(r, port, serial, monitor),
     }
 }
 
@@ -36135,6 +36908,7 @@ fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String
         NetClient::Wpt => "wpt",
         NetClient::Kiosk(_) => "kiosk",
         NetClient::Rdp | NetClient::RdpDesktop => "rdp",
+        NetClient::Remote(_) => "remote",
         _ => "http",
     };
     match ended.unwrap_or_else(|_| Err("client panicked".into())) {

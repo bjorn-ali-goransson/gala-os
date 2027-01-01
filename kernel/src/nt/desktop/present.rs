@@ -137,13 +137,20 @@ impl Frame {
         });
     }
 
+    /// Area (x, y, w, h) is written: one flush more, and the area is
+    /// damage (a Remote frame's, an assistance's: `assist`).
+    pub(super) fn shown(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        self.add_damage(x, y, w, h);
+        self.flushes.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+
     /// The area changed since the last call (None: nothing), which is
     /// then forgotten.
     pub fn take_damage(&mut self) -> Option<Rect> {
         self.damage.take()
     }
 
-    fn write_row(&mut self, x: u32, y: u32, rgb: &[u32]) {
+    pub(super) fn write_row(&mut self, x: u32, y: u32, rgb: &[u32]) {
         if y >= self.h || x >= self.w {
             return;
         }
@@ -242,10 +249,7 @@ impl Presenter {
             Presenter::Test(f) => {
                 f.flushes.fetch_add(1, core::sync::atomic::Ordering::Release);
             }
-            Presenter::Remote(f) => {
-                f.add_damage(x, y, w, h);
-                f.flushes.fetch_add(1, core::sync::atomic::Ordering::Release);
-            }
+            Presenter::Remote(f) => f.shown(x, y, w, h),
         }
     }
 }

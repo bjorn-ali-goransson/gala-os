@@ -734,14 +734,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // `start=a.exe,b.exe` (with `start_args=`) starts programs first and
     // does not wait for them: a server the `run=` programs talk to. They
     // end with the boot. `start_as=system`: they run as SYSTEM (services,
-    // in session 0) while the `run=` programs stay the boot user's.
-    // `start_wait=a.exe,...`: those are waited for before the next one
-    // starts (`ssh-keygen -A` making sshd's host keys).
+    // in session 0) while the `run=` programs stay the boot user's;
+    // `start_as=system,user`: one each, in order (`user`: as the boot
+    // user, on the console's desktop; the last one given goes for the
+    // rest). `start_wait=a.exe,...`: those are waited for before the
+    // next one starts (`ssh-keygen -A` making sshd's host keys).
     if let Some(names) = cmdline.value("start") {
-        let start_system = cmdline.value("start_as") == Some("system");
-        if start_system {
-            nt::token::set_boot_system(true);
-        }
         start_programs(&info, &cmdline, names);
         nt::token::set_boot_system(cmdline.value("as") == Some("system"));
     }
@@ -2144,7 +2142,13 @@ impl core::fmt::Write for Cursor<'_> {
 fn start_programs(info: &BootInfo, cmdline: &Cmdline, names: &str) {
     let mut args = cmdline.value("start_args").unwrap_or("").split(',');
     let waited = cmdline.value("start_wait").unwrap_or("");
+    let mut as_ = cmdline.value("start_as").unwrap_or("").split(',');
+    let mut system = false;
     for name in names.split(',').filter(|n| !n.is_empty()) {
+        if let Some(a) = as_.next() {
+            system = a == "system";
+        }
+        nt::token::set_boot_system(system || cmdline.value("as") == Some("system"));
         let mut decoded = alloc::vec::Vec::new();
         if cmdline::percent_decode(args.next().unwrap_or(""), &mut decoded).is_err() {
             error!("start: out of memory for {name}'s arguments");

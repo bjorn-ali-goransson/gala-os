@@ -111,6 +111,7 @@ const GOLDEN: &[Golden] = &[
     g("smull r9, r2, r3, r12", |a| a.mull(true, 9, 2, 3, 12), &[0xfb83, 0x920c]),
     g("umaal r1, r2, r3, r12", |a| a.umaal(1, 2, 3, 12), &[0xfbe3, 0x126c]),
     g("udiv r1, r2, r9", |a| a.udiv(1, 2, 9), &[0xfbb2, 0xf1f9]),
+    g("sdiv r1, r2, r3", |a| a.sdiv(1, 2, 3), &[0xfb92, 0xf1f3]),
     g("mls r1, r2, r9, r4", |a| a.mls(1, 2, 9, 4), &[0xfb02, 0x4119]),
     g("ldr r1, [r2, #124]", |a| a.mem(Ldr, 1, 2, 124), &[0x6fd1]),
     g("ldr.w r1, [r2, #128]", |a| a.mem(Ldr, 1, 2, 128), &[0xf8d2, 0x1080]),

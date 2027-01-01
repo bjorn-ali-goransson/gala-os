@@ -21,6 +21,8 @@
 
 #[cfg(feature = "bluetooth")]
 pub mod cyw43;
+#[cfg(feature = "graphics")]
+pub mod dcp;
 mod flash;
 #[cfg(feature = "dvi")]
 pub mod screen;
@@ -124,6 +126,8 @@ fn restart(blocks: u32) -> bool {
 }
 
 pub fn init() {
+    #[cfg(feature = "graphics")]
+    dcp::start();
     let clock = clocks();
     // At the crystal's 12 MHz the boot ROM's way is as good.
     let flash = clock.and_then(|()| flash::start());

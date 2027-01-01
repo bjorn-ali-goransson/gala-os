@@ -40,6 +40,7 @@ mod fetch;
 mod gaps;
 mod linux;
 mod pkg;
+mod remote;
 mod setup;
 mod updater;
 mod wlan;
@@ -1602,6 +1603,7 @@ fn run_args(a: &Args) -> u32 {
         Id::Kiosk => kiosk(a, &p),
         Id::KioskOff => kiosk_off(),
         Id::Update => updater::run(a, &p),
+        Id::RemoteAllow => remote::allow(a),
         Id::Mcp => mcp(),
     }
 }

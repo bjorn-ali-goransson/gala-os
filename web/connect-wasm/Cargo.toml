@@ -1,0 +1,51 @@
+[package]
+name = "gala_connect"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Proprietary"
+publish = false
+
+# A workspace of its own, with its own Cargo.lock (as xtask/rdp_client):
+# IronRDP's crates and wasm-bindgen stay out of the system's lock.
+[workspace]
+
+# The gala-os.com/connect page's WebAssembly (ROADMAP RS, the remote
+# session from a browser; ARCHITECTURE "Remote sessions from a browser";
+# WORKFLOW "The website"): the link and the pairing (user/remote_link,
+# shared with gala) and an RDP client (IronRDP's client crates, over
+# rustls with the RustCrypto provider, CredSSP with NTLM through sspi)
+# whose bytes travel on the page's RTCDataChannel. Built for
+# wasm32-unknown-unknown and bound to JavaScript by wasm-bindgen
+# (web/build-connect.mjs); its host tests (`cargo test` here) drive the
+# client against rdpsrv's state machine is not needed: the
+# remote_session scenarios run the page against gala.
+[lib]
+crate-type = ["cdylib", "rlib"]
+bench = false
+
+[dependencies]
+remote_link = { path = "../../user/remote_link" }
+ironrdp-connector = "=0.14.0"
+ironrdp-session = "=0.15.0"
+ironrdp-pdu = "=0.12.0"
+ironrdp-graphics = "=0.12.0"
+ironrdp-core = "=0.3.1"
+sspi = { version = "=0.24.0", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["std", "tls12"] }
+wasm-bindgen = "=0.2.131"
+# rustls's clock in the browser (Date.now through web-time): pki-types'
+# UnixTime::now on wasm32-unknown-unknown.
+rustls-pki-types = { version = "1.16", features = ["web"] }
+# Randomness in the browser (crypto.getRandomValues) for the crates that
+# draw it through getrandom: 0.2's "js" feature, 0.3's "wasm_js" backend
+# (.cargo/config.toml selects it).
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

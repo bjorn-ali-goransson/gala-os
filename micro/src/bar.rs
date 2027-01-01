@@ -387,6 +387,10 @@ impl<P: Platform> Platform for Bar<'_, P> {
         self.board.read(buf)
     }
 
+    fn read_ahead(&mut self, buf: &mut [u8]) -> usize {
+        self.board.read_ahead(buf)
+    }
+
     fn awaited(&mut self) {
         self.board.awaited();
     }

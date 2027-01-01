@@ -53,7 +53,7 @@ pub mod t32;
 pub mod translate;
 
 use context::{
-    CPU, ENTER, FAR, FLAGS, HELPERS, JUMP, LEFT, LINK, MISS_WRITE, ODD, SLOTS, STEP, Thunk, saved,
+    CPU, ENTER, FAR, FLAGS, HELPERS, JUMP, LEFT, LINK, MISS_WRITE, ODD, STEP, Thunk, saved,
 };
 pub use context::{Context, Near};
 use core::mem::offset_of;
@@ -212,7 +212,22 @@ extern "C" fn double<const OP: u32>(a: u64, b: u64, mxcsr: u32) -> u64 {
     }
 }
 
-type Double = extern "C" fn(u64, u64, u32) -> u64;
+/// One of `x64emu::double`'s operations: the operands and MXCSR, to its
+/// result, or `double`'s all ones.
+pub type Double = extern "C" fn(u64, u64, u32) -> u64;
+
+/// `double` with `f`, the processor's own, where that is as good
+/// (`x64emu::double::by`): for a function to give `Jit::set_double`.
+#[cfg(feature = "doubles")]
+#[inline(always)]
+pub fn double_by<const OP: u32>(
+    a: u64,
+    b: u64,
+    mxcsr: u32,
+    f: impl FnOnce(u64, u64) -> u64,
+) -> u64 {
+    x64emu::double::by(OP, a, b, mxcsr, f).unwrap_or_else(|| double::<OP>(a, b, mxcsr))
+}
 #[cfg(not(feature = "doubles"))]
 const DOUBLE: [Double; 0] = [];
 #[cfg(feature = "doubles")]
@@ -368,6 +383,15 @@ impl Jit {
         self.ctx.op = 0;
         let far = base.abs_diff(pool).max(base.abs_diff(pool.wrapping_add(1 << 19)));
         fits && far < 15 << 20
+    }
+
+    /// Has generated code call `f` for `op` of `x64emu::double`, until the
+    /// next `reset`.
+    #[cfg(all(feature = "doubles", not(feature = "sim")))]
+    pub fn set_double(&mut self, op: u32, f: Double) {
+        if let Some(to) = self.ctx.helpers[SINGLE.len()..].get_mut(op as usize) {
+            *to = f as usize as u32;
+        }
     }
 
     /// Where `Host::enter` calls, bit 0 set as for any Thumb code.
@@ -922,8 +946,8 @@ fn generated<H: Host>(cpu: &mut Cpu, bus: &mut H, left: &mut i32) -> Result<Afte
             // it is there and the access is odd.
             let addr = two(&jit.ctx);
             let write = why == MISS_WRITE;
-            let slot = (addr >> 12) as usize % SLOTS;
-            let slots = if write { &jit.ctx.writes } else { &jit.ctx.reads };
+            let slots = if write { &jit.ctx.writes[..] } else { &jit.ctx.reads[..] };
+            let slot = (addr >> 12) as usize % slots.len();
             let old = slots[slot];
             let there = old.low == addr as u32 & !0xfff && old.high == (addr >> 32) as u32;
             if why != ODD
@@ -932,10 +956,10 @@ fn generated<H: Host>(cpu: &mut Cpu, bus: &mut H, left: &mut i32) -> Result<Afte
                 && let Some((jit, _)) = bus.jit()
             {
                 let new = Near::new(addr as u32 & !0xfff, (addr >> 32) as u32, host);
-                let slots = if write { &mut jit.ctx.writes } else { &mut jit.ctx.reads };
+                let slots = if write { &mut jit.ctx.writes[..] } else { &mut jit.ctx.reads[..] };
                 // (As it is now: `reach` may have forgotten them all.)
-                if let Some(partner) = context::PARTNER {
-                    slots[slot ^ partner] = slots[slot];
+                if context::PARTNERS {
+                    slots[slot ^ (slots.len() / 2)] = slots[slot];
                 }
                 slots[slot] = new;
                 if generation == jit.generation {

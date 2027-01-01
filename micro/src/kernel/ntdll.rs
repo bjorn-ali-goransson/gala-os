@@ -4,9 +4,8 @@
 
 use super::exception::frame_below;
 use super::status::*;
-use super::{Answer, Body, Call, Kernel, Platform, context, file};
+use super::{Answer, Body, Call, Kernel, Moment, Platform, context, file};
 use crate::pe::Image;
-use x64emu::Cpu;
 use x64emu::cpu::{RCX, RDX, RSP};
 
 /// Addresses in the ntdll the program has.
@@ -58,14 +57,15 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let t = self.threads[i].as_mut()?;
         let at = frame_below(t.cpu.gpr[RSP], context::SIZE as u64)?;
         t.cpu.gpr[RSP] = at - 0x28;
-        let head = context::full(&t.cpu);
-        let pushed = self.push_context(i, at, &head, 0);
+        let pushed = self.push_floats(i, at, 0) && self.push_head(i, at);
         let t = self.threads[i].as_mut().filter(|_| pushed)?;
         // rsp as if called, with the callee's home area above it.
-        let mut cpu = Cpu { rip: start, gs_base: t.cpu.gs_base, ..Cpu::default() };
+        // The thread is new: the rest of its processor is as it was.
+        let cpu = &mut t.cpu;
+        cpu.gpr = [0; 16];
         (cpu.gpr[RCX], cpu.gpr[RDX], cpu.gpr[RSP]) = (at, base, at - 0x58);
-        cpu.x87 = t.cpu.x87;
-        t.cpu = cpu;
+        (cpu.rip, cpu.cs) = (start, x64emu::cpu::CS64);
+        cpu.set_rflags(0x202);
         Some(())
     }
 
@@ -80,7 +80,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let [a0, a1, a2, a3] = a;
         let mutant = Body::Mutant { owner: None, count: 0, abandoned: false };
         let semaphore = Body::Semaphore { count: 0, maximum: 0 };
-        let timer = Body::Timer { auto: false, signaled: false, due: None, period: 0 };
+        let timer =
+            Body::Timer { auto: false, signaled: false, due: None, period: Moment::default() };
         Ok(match number {
             0x43 => self.continue_from(i, a0, a1 as u8 != 0)?,
             0x18d => self.set_context(i, a0, a1)?,

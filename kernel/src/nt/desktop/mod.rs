@@ -28,6 +28,7 @@
 //! Design: docs/ARCHITECTURE.md, "Windows on the screen", "Server and
 //! desktop workloads" and "Presenters (B3a)".
 
+mod assist;
 mod consent;
 pub mod edid;
 pub mod linux;
@@ -924,6 +925,11 @@ pub struct Desktop {
     /// functions to hand to `nt::elevate` outside the lock.
     consent: Option<consent::Prompt>,
     consent_answer: Option<(u64, bool)>,
+    /// Remote assistance while it lasts (`assist`): the helper's frame
+    /// and the banner; and one that ended under the lock, with why, for
+    /// the free functions to free and log outside it.
+    assist: Option<assist::Assist>,
+    assist_ended: Option<(assist::Assist, &'static str)>,
     /// The session whose desktop this is (Shell::new's), and where typed
     /// text goes as last told to the platform (`note_typing`).
     session: u32,
@@ -1012,6 +1018,8 @@ impl Desktop {
             card_dirty: false,
             consent: None,
             consent_answer: None,
+            assist: None,
+            assist_ended: None,
             session: 0,
             typing: Typing::Nothing,
             wifi: wifi::Wifi::new(),
@@ -1024,6 +1032,9 @@ impl Desktop {
     /// puts the pointer in the middle.
     pub fn set_screen(&mut self, w: u32, h: u32) -> Result<(), NtStatus> {
         let (w, h) = (i64::from(w), i64::from(h));
+        if (w, h) != self.s.screen {
+            self.end_assist("the screen's size changed");
+        }
         let wallpaper = Wallpaper::new(w, h, PICTURE.lock().as_ref());
         self.wallpaper = Some(wallpaper.ok_or(NtStatus::NO_MEMORY)?);
         self.s.screen = (w, h);
@@ -1041,6 +1052,9 @@ impl Desktop {
             && (i64::from(w), i64::from(h)) != self.s.screen
         {
             self.set_screen(w, h)?;
+        }
+        if presenter.kind() != Kind::Console {
+            self.end_assist("the console left this desktop");
         }
         let old = core::mem::replace(&mut self.presenter, presenter);
         self.s.damage.clear();
@@ -1106,6 +1120,13 @@ impl Desktop {
     /// Makes a shown window the foreground one (`State::foreground`).
     pub fn foreground(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
         let r = self.s.foreground(id, owner)?;
+        self.refresh();
+        Ok(r)
+    }
+
+    /// Shows a window without activating it (SW_SHOWNOACTIVATE).
+    pub fn show_inactive(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
+        let r = self.s.show_inactive(id, owner)?;
         self.refresh();
         Ok(r)
     }
@@ -1966,6 +1987,25 @@ impl Desktop {
             }
             self.refresh();
             return core::mem::take(&mut self.s.damage);
+        }
+        // The remote assistance's banner takes the presses on it (End
+        // ends the assistance) and the release of a press on End.
+        if let Some(a) = self.assist.as_mut() {
+            let r = a.rect(self.s.screen.0);
+            let pressed = buttons & !self.buttons;
+            let released = self.buttons & !buttons;
+            if (pressed & 1 != 0 && r.contains(x, y)) || (released & 1 != 0 && a.pressed) {
+                self.buttons = buttons;
+                if pressed != 0 {
+                    self.swallowed |= pressed;
+                }
+                let sw = self.s.screen.0;
+                if a.pointer(sw, x - r.x, y - r.y, pressed & 1 != 0, released & 1 != 0) {
+                    self.end_assist("the owner ended it (End on the banner)");
+                }
+                self.refresh();
+                return core::mem::take(&mut self.s.damage);
+            }
         }
         // A press outside the windows of a popup grab's owner ends the
         // grab (the owner dismisses its popups) and goes nowhere else, as
@@ -2855,6 +2895,15 @@ impl Desktop {
             let r = self.taskbar_rect();
             self.s.add_damage(r);
         }
+        let sw = self.s.screen.0;
+        if let Some(a) = self.assist.as_mut()
+            && a.dirty
+        {
+            a.dirty = false;
+            a.canvas = a.render(sw);
+            let r = a.rect(sw);
+            self.s.add_damage(r);
+        }
         if self.card_dirty {
             self.card_dirty = false;
             if let Some((r, _)) = self.card.take() {
@@ -3073,6 +3122,44 @@ impl Desktop {
     /// The answer the prompt gave since last asked: (request id, yes).
     pub fn take_consent_answer(&mut self) -> Option<(u64, bool)> {
         self.consent_answer.take()
+    }
+
+    /// The remote assistance ends (`why`): the banner goes; the frame is
+    /// kept in `assist_ended` for `take_assist_ended` to free and log
+    /// outside the lock.
+    fn end_assist(&mut self, why: &'static str) {
+        if let Some(a) = self.assist.take() {
+            let r = a.rect(self.s.screen.0);
+            self.s.add_damage(r);
+            self.assist_ended = Some((a, why));
+        }
+    }
+
+    /// Remote assistance `a` begins (`start_assist`): the desktop the
+    /// console shows, at the screen's size (its frame's), drawn whole on
+    /// it, the banner included. Err with the status and, when someone is
+    /// helping already, that helper's name (`a` goes).
+    fn begin_assist(&mut self, a: assist::Assist) -> Result<(), (NtStatus, Option<assist::Name>)> {
+        let (w, h) = a.frame.size();
+        if self.presenter.kind() != Kind::Console || (i64::from(w), i64::from(h)) != self.s.screen {
+            // The console moved, or the screen changed, meanwhile.
+            return Err((NtStatus::INVALID_DEVICE_STATE, None));
+        }
+        if let Some(other) = &self.assist {
+            return Err((NtStatus::DEVICE_BUSY, Some(other.name())));
+        }
+        self.assist = Some(a);
+        self.refresh();
+        // Whole: the helper's first frame is the screen.
+        self.s.damage.clear();
+        let whole = self.screen_rect();
+        redraw(self, whole);
+        Ok(())
+    }
+
+    /// An assistance that ended, and why.
+    fn take_assist_ended(&mut self) -> Option<(assist::Assist, &'static str)> {
+        self.assist_ended.take()
     }
 
     /// The taskbar: translucent light with a line on top; the start
@@ -3663,6 +3750,15 @@ impl Desktop {
             }
             c = over(c, layer);
         }
+        // The remote assistance's banner.
+        if let Some(a) = &self.assist
+            && let Some(canvas) = &a.canvas
+        {
+            let r = a.rect(self.s.screen.0);
+            if r.contains(x, y) {
+                c = over(c, canvas.get(x - r.x, y - r.y));
+            }
+        }
         // The consent prompt over the dimmed screen.
         if let Some(p) = &self.consent {
             c = blend(c, 0, CONSENT_DIM);
@@ -4034,9 +4130,16 @@ fn redraw(d: &mut Desktop, r: Rect) -> usize {
             }
         }
         presenter.write_row(r.x as u32, y as u32, &row);
+        // The helper's twin of the screen (remote assistance).
+        if let Some(a) = d.assist.as_mut() {
+            a.frame.write_row(r.x as u32, y as u32, &row);
+        }
     }
     // A GPU shows the rows now (TRANSFER_TO_HOST_2D + RESOURCE_FLUSH).
     presenter.flush(r.x as u32, r.y as u32, r.w as u32, r.h as u32);
+    if let Some(a) = d.assist.as_mut() {
+        a.frame.shown(r.x as u32, r.y as u32, r.w as u32, r.h as u32);
+    }
     d.presenter = presenter;
     COMPOSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     COMPOSED.fetch_add((r.w * r.h) as u64, core::sync::atomic::Ordering::Relaxed);
@@ -4094,6 +4197,9 @@ impl Uncovered {
         }
         if let Some((r, _)) = &d.card {
             u.push_over(shadow_bounds(*r));
+        }
+        if let Some(a) = &d.assist {
+            u.push_over(a.rect(d.s.screen.0));
         }
         if let Some(r) = d.wifi.drawn
             && d.wifi.flyout.is_some()
@@ -4338,6 +4444,7 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
         let (w, h) = DEFAULT_SIZE;
         d.s.screen = (i64::from(w), i64::from(h));
         d.s.live = true;
+        ANY_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
         d.bare = Some(why);
         crate::info!(
             "desktop: session {} keeps its windows ({w}x{h}), shown by none ({why})",
@@ -4359,6 +4466,7 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
     d.set_screen(w, h)?;
     d.set_minute(platform::system_time() / 600_000_000);
     d.s.live = true;
+    ANY_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
     let kind = presenter.kind();
     note_frame(shell.session, &presenter);
     d.set_presenter(presenter)?;
@@ -4410,6 +4518,16 @@ pub fn screen(shell: &Shell) -> Option<(u32, u32)> {
 pub fn has_shell(shell: &Shell) -> bool {
     let mut d = shell.d.lock();
     ensure_live(shell, &mut d).is_ok() && d.bare.is_none()
+}
+
+/// Whether a desktop session has gone live this boot (a desktop the
+/// kernel handover cannot carry yet: ROADMAP R9 "Next" 2, which is why
+/// the updater's release then waits for a live handover).
+static ANY_LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a desktop session has gone live this boot.
+pub fn any_live() -> bool {
+    ANY_LIVE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The end of a boot that keeps running (no `qemu_exit`: a machine, not
@@ -4512,7 +4630,9 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
     let mut d = shell.d.lock();
     let old = d.set_presenter(presenter)?;
     let (w, h) = d.s.screen;
+    let ended = d.take_assist_ended();
     drop(d);
+    note_assist_ended(shell.session, ended);
     let was = old.kind();
     // The old frame is freed outside the lock.
     drop(old);
@@ -4626,7 +4746,9 @@ fn move_console(shell: &Shell, to: Option<Presenter>) -> Result<Kind, NtStatus> 
         }
     };
     let wakes = d.take_wakes();
+    let ended = d.take_assist_ended();
     drop(d);
+    note_assist_ended(shell.session, ended);
     // A Test frame it replaced is freed outside the lock.
     drop(old);
     signal(wakes);
@@ -4643,14 +4765,110 @@ pub fn query(shell: &Shell) -> (Kind, bool, (u32, u32), usize) {
 
 /// The area of the Remote frame showing `shell`'s desktop that changed
 /// since the last call (GalaSession's SESSION_DAMAGE; None: nothing), the
-/// frame's size and its flush count. STATUS_INVALID_DEVICE_STATE when no
-/// Remote presenter shows it.
+/// frame's size and its flush count; under remote assistance, the
+/// helper's frame's (`start_assist`). STATUS_INVALID_DEVICE_STATE when
+/// neither is there.
 pub fn take_damage(shell: &Shell) -> Result<Damage, NtStatus> {
-    let mut d = shell.d.lock();
-    let Presenter::Remote(f) = &mut d.presenter else {
-        return Err(NtStatus::INVALID_DEVICE_STATE);
+    let (damage, ended) = {
+        let mut guard = shell.d.lock();
+        let d = &mut *guard;
+        let ended = d.take_assist_ended();
+        let f = match (&mut d.presenter, d.assist.as_mut()) {
+            (Presenter::Remote(f), _) => Some(f),
+            (Presenter::Console, Some(a)) => Some(&mut a.frame),
+            _ => None,
+        };
+        (f.map(|f| Damage { area: f.take_damage(), size: f.size(), flushes: f.flushes() }), ended)
     };
-    Ok(Damage { area: f.take_damage(), size: f.size(), flushes: f.flushes() })
+    note_assist_ended(shell.session, ended);
+    damage.ok_or(NtStatus::INVALID_DEVICE_STATE)
+}
+
+/// Remote assistance (`assist`; GalaSession's SESSION_ASSIST) begins on
+/// `shell`'s desktop, which the console shows: `helper` sees it (a frame
+/// of the screen's size that SESSION_DAMAGE and SESSION_FRAME read, drawn
+/// whole first) and controls it (SESSION_INPUT), and a banner on the
+/// screen says so until the owner's End, `end_assist`, or the console
+/// leaving the desktop ends it. The screen's size.
+/// STATUS_INVALID_DEVICE_STATE unless the Console presenter shows the
+/// desktop (a Remote one is a session of the helper's own),
+/// STATUS_DEVICE_BUSY while someone else is helping already,
+/// STATUS_NO_MEMORY for the frame.
+pub fn start_assist(shell: &Shell, helper: &str) -> Result<(u32, u32), NtStatus> {
+    let began = crate::nt::platform::monotonic_ns();
+    let size = {
+        let d = shell.d.lock();
+        if !d.s.live || d.presenter.kind() != Kind::Console {
+            return Err(NtStatus::INVALID_DEVICE_STATE);
+        }
+        (d.s.screen.0 as u32, d.s.screen.1 as u32)
+    };
+    // A frame (megabytes) is made outside the desktop's lock.
+    let frame = Frame::new(size.0, size.1).ok_or(NtStatus::NO_MEMORY)?;
+    let a = assist::Assist::new(frame, helper);
+    let name = a.name();
+    let helper = name.as_str();
+    let mut d = shell.d.lock();
+    let begun = d.begin_assist(a);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+    if let Err((e, a)) = begun {
+        if let Some(other) = a {
+            crate::warn!(
+                "desktop: session {}: remote assistance for {helper} refused: {} is helping already",
+                shell.session,
+                other.as_str()
+            );
+        }
+        return Err(e);
+    }
+    crate::info!(
+        "desktop: session {}: remote assistance: {helper} sees and controls this desktop ({}x{}, its first frame \
+         drawn in {} ms); the banner's End ends it",
+        shell.session,
+        size.0,
+        size.1,
+        crate::nt::platform::monotonic_ns().saturating_sub(began) / 1_000_000
+    );
+    crate::events::emit(
+        crate::events::Category::Window,
+        "assist",
+        format_args!(
+            r#""op":"start","session":{},"helper":"{helper}","w":{},"h":{}"#,
+            shell.session, size.0, size.1
+        ),
+    );
+    Ok(size)
+}
+
+/// The remote assistance on `shell`'s desktop ends (its RDP connection
+/// closed: `why`); whether there was one.
+pub fn end_assist(shell: &Shell, why: &'static str) -> bool {
+    let mut d = shell.d.lock();
+    d.end_assist(why);
+    redraw_damage(&mut d);
+    let ended = d.take_assist_ended();
+    drop(d);
+    let was = ended.is_some();
+    note_assist_ended(shell.session, ended);
+    was
+}
+
+/// Logs (and frees, outside the desktop's lock) an assistance that
+/// ended.
+fn note_assist_ended(session: u32, ended: Option<(assist::Assist, &'static str)>) {
+    let Some((a, why)) = ended else { return };
+    crate::info!(
+        "desktop: session {session}: remote assistance of {} ended: {why} ({} frames shown)",
+        a.helper(),
+        a.frame.flushes()
+    );
+    crate::events::emit(
+        crate::events::Category::Window,
+        "assist",
+        format_args!(r#""op":"end","session":{session},"helper":"{}","why":"{why}""#, a.helper()),
+    );
 }
 
 /// What `take_damage` gives.
@@ -4666,7 +4884,11 @@ pub struct Damage {
 /// STATUS_INVALID_PARAMETER when `r` is not inside the frame.
 pub fn read_frame(shell: &Shell, r: Rect, out: &mut [u32]) -> Result<((u32, u32), u64), NtStatus> {
     let d = shell.d.lock();
-    let Some(f) = d.presenter.frame() else { return Err(NtStatus::INVALID_DEVICE_STATE) };
+    let f = match (d.presenter.frame(), &d.assist) {
+        (Some(f), _) => f,
+        (None, Some(a)) if d.presenter.kind() == Kind::Console => &a.frame,
+        _ => return Err(NtStatus::INVALID_DEVICE_STATE),
+    };
     if !f.read(r, out) {
         return Err(NtStatus::INVALID_PARAMETER);
     }
@@ -4814,7 +5036,9 @@ fn pointer_on(
     let posts = d.take_tray_posts();
     let answer = d.take_consent_answer();
     let wifi_log = d.wifi.take_log();
+    let ended = d.take_assist_ended();
     drop(d);
+    note_assist_ended(shell.session, ended);
     signal(wakes);
     tell_wifi(shell.session, wifi_log);
     tell_tray(shell, posts);
@@ -4882,13 +5106,15 @@ pub enum Injected {
 pub fn inject(shell: &Shell, input: Injected) -> Result<Option<Launch>, NtStatus> {
     {
         let d = shell.d.lock();
-        if !d.s.live || !d.presenter.kind().has_frame() {
+        let assisted = d.assist.is_some() && d.presenter.kind() == Kind::Console;
+        if !d.s.live || !(d.presenter.kind().has_frame() || assisted) {
             return Err(NtStatus::INVALID_DEVICE_STATE);
         }
         // Only the keyboard and mouse answer UAC's prompt: no program
         // may (Windows' secure desktop). STATUS_ACCESS_DENIED, logged.
         // A Remote presenter's input is its client's keyboard and mouse
-        // (the RDP server brings them), which do.
+        // (the RDP server brings them), which do; a helper's (remote
+        // assistance) does not: the owner answers on their own screen.
         if let Some(id) = d.consent_shown().filter(|_| d.presenter.kind() != Kind::Remote) {
             drop(d);
             crate::warn!(

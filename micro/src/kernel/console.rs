@@ -17,6 +17,12 @@ impl Typed {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
+
+    /// `pointer::follow`.
+    #[cfg(feature = "graphics")]
+    pub fn follow(&mut self) -> Option<(u16, u16)> {
+        crate::pointer::follow(&mut self.bytes, &mut self.len)
+    }
 }
 
 impl<P: Platform> Kernel<'_, P> {
@@ -29,15 +35,33 @@ impl<P: Platform> Kernel<'_, P> {
     pub(super) fn poll_console(&mut self) {
         if self.typed.len == 0 {
             let n = self.platform.read(&mut self.typed.bytes);
-            self.typed.len = n.min(self.typed.bytes.len());
-            self.watch_close();
-            if self.typed.len > 0
-                && let Some(console) =
-                    self.objects.iter().position(|o| matches!(o.body, Body::Console))
-            {
-                self.signaled(console as u8);
-            }
+            self.has_typed(n);
         }
+    }
+
+    /// `n` bytes more were read behind those there.
+    pub(super) fn has_typed(&mut self, n: usize) {
+        let from = self.typed.len;
+        self.typed.len = (from + n).min(self.typed.bytes.len());
+        self.watch_close(from);
+        if from == 0
+            && self.typed.len > 0
+            && let Some(console) = self.objects.iter().position(|o| matches!(o.body, Body::Console))
+        {
+            self.signaled(console as u8);
+        }
+    }
+
+    /// Reads what a person did meanwhile, if there is room for `most`
+    /// bytes: whether there was any.
+    #[cfg(feature = "graphics")]
+    pub(super) fn read_ahead(&mut self, most: usize) -> bool {
+        let room = &mut self.typed.bytes[self.typed.len..];
+        let n = if room.len() < most { 0 } else { self.platform.read_ahead(room) };
+        if n > 0 {
+            self.has_typed(n);
+        }
+        n > 0
     }
 
     /// `w` ends when something is typed.

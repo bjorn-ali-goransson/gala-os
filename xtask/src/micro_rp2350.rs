@@ -279,7 +279,7 @@ fn demo_verdict(run: &Run, show: &Show) -> Result {
             return Err(format!("{name} did not end well, once, without gaps"));
         }
     }
-    Ok(())
+    micro::stack_room(&run.log)
 }
 
 /// The picture went on without a gap, and the emulator could decode it.

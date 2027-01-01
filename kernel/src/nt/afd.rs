@@ -2200,6 +2200,14 @@ fn immediate_udp(r: &Request<'_>, ep: &EndpointState) -> Result<Option<Immediate
         | IOCTL_AFD_SUPER_ACCEPT
         | IOCTL_AFD_SUPER_CONNECT => return Err(NtStatus::NOT_SUPPORTED),
         IOCTL_AFD_DISCONNECT => Immediate::Done(0),
+        // A connected socket's name is the route's local address
+        // (`udp::name`).
+        IOCTL_AFD_GETSOCKNAME => {
+            let id = (*ep.socket.lock()).ok_or(NtStatus::INVALID_PARAMETER)?;
+            let local = udp::name(id).map_err(status_of)?;
+            let (b, n) = to_sockaddr(local, ep.transport.is_v6());
+            Immediate::Done(r.output(&b[..n])?)
+        }
         _ => return Ok(None),
     }))
 }

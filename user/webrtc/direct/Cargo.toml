@@ -1,0 +1,24 @@
+[package]
+name = "webrtc_direct"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WebRTC Direct endpoint (ROADMAP RS, the remote session from a
+# browser; ARCHITECTURE "Remote sessions from a browser"): ICE-lite on
+# one UDP port, DTLS 1.2 as the server, SCTP and one data channel, for
+# one browser at a time, its address learnt from its first connectivity
+# check (the libp2p WebRTC Direct technique). Sans-IO, no_std with
+# alloc, host-tested (`cargo test -p webrtc_direct`); xtask's
+# `webrtc-echo` runs it against headless Chromium.
+[lib]
+bench = false
+
+[dependencies]
+webrtc_stun = { path = "../stun" }
+webrtc_dtls = { path = "../dtls" }
+webrtc_sctp = { path = "../sctp" }
+
+[dev-dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }

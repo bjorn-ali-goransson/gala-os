@@ -1104,16 +1104,16 @@ export const ar: Record<string, string> = {
     "نسخة Windows من لعبة Mines لـSimon Tatham، دون أي تعديل، وتستخدم هنا 188 كيلوبايت من الذاكرة، بما فيها صورتها.",
   "No frame buffer":
     "من دون مخزن مؤقت للإطار",
-  "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 60 KB.":
-    "صورة من 640 في 480 بكسلًا بستة عشر لونًا تشغل 150 كيلوبايت. لا يحفظ gala micro إلا الأجزاء التي ليست لونًا واحدًا ولا حرفًا، ويركّب كل سطر بينما تعرضه الشاشة. وصورة Mines كلها تشغل 60 كيلوبايت.",
+  "A picture of 640 by 480 pixels in 16 colours takes 150 KB. gala micro keeps only the parts that are not a plain colour or a letter, and puts each line together while the monitor shows it. Mines' whole picture takes 24 KB.":
+    "صورة من 640 في 480 بكسلًا بستة عشر لونًا تشغل 150 كيلوبايت. لا يحفظ gala micro إلا الأجزاء التي ليست لونًا واحدًا ولا حرفًا، ويركّب كل سطر بينما تعرضه الشاشة. وصورة Mines كلها تشغل 24 كيلوبايت.",
   "Programs with windows":
     "برامج ذات نوافذ",
   "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator":
     "نافذة واحدة، مكبّرة دائمًا، بشريط عنوان وقوائم ومربعات حوار: Mines، في المحاكي",
-  "Mines' largest board, 30 by 16, does not fit in the RAM; 16 by 16 does.":
-    "لوحة Mines الأكبر، 30 في 16، لا تتسع لها الذاكرة؛ أما 16 في 16 فتتسع.",
-  "A move in Mines takes between a tenth and half a second, in the emulator.":
-    "تستغرق النقلة في Mines بين عُشر ثانية ونصف ثانية، في المحاكي.",
+  "Mines takes 4 seconds to start, and 13 with its largest board, 30 by 16, in the emulator.":
+    "يستغرق بدء Mines أربع ثوانٍ، و13 ثانية بلوحتها الأكبر، 30 في 16، في المحاكي.",
+  "A move in Mines takes up to a third of a second, in the emulator, and up to two seconds on its largest board.":
+    "تستغرق النقلة في Mines ما يصل إلى ثلث ثانية في المحاكي، وما يصل إلى ثانيتين على لوحتها الأكبر.",
   "The board has no mouse yet: a Bluetooth keyboard or the script plays.":
     "لا فأرة بعد: تلعب لوحة مفاتيح Bluetooth أو النص البرمجي.",
   "There is no image to download yet.":
@@ -1150,8 +1150,8 @@ export const ar: Record<string, string> = {
     "يعرض gala kiosk برنامجًا واحدًا بملء الشاشة دون شريط مهام، ويحجب تركيبات مفاتيح النظام، ويعيد تشغيل البرنامج عند انتهائه وينهيه عندما يتوقف عن الاستجابة: للأكشاك واللافتات الرقمية والروبوتات.",
   "Over-the-air updates":
     "التحديثات عبر الشبكة",
-  "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.":
-    "يُنشر كل إصدار في قناة تحديثات موقّعة (بيانات TUF الوصفية ومفاتيح Ed25519) على updates.gala-os.com. يجلب الأمر gala system update إصدارًا أحدث ويتحقق منه بتواقيع القناة، ثم تتحقق النواة منه بمفتاح الإصدار وبالحدّ الأدنى للتراجع، وتأخذ نواته الجديدة بتسليم والبرامج تعمل، ولا تُثبّت الحدّ الجديد إلا بعد أن يتحقق الإصدار الجديد من نفسه. ويحمل كل إصدار ملفات x86_64 وaarch64 تحت رقم واحد، وتجلب كل آلة ملفاتها وحدها. والصور المتاحة للتنزيل، على الآلتين، هي أحدث إصدار في القناة، وتحمل جذرها وعنوانها، فيجد gala المثبّت من إحداها نفسه محدّثًا منذ إقلاعه الأول، ويجد كل إصدار جديد. وهو اليوم يبدّل النواة وحدها، ولا يعمل إلا حيث يسمح الإقلاع بالتسليم: فسطح المكتب لا يُنقل عبره بعد، ولا شيء يشغّله من تلقاء نفسه على جدول.",
+  "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Each release carries x86_64's and aarch64's files under one number, and each machine fetches only its own. The images for download, on both machines, are the feed's latest release, carrying its root and address, so gala installed from one finds itself current from its first boot and finds each new release. On an installed disk it writes the whole new release (kernel, system DLLs, programs, boot loader) beside the old one, each file checked against the signed manifest, and after the handover switches the boot loader to it in one write that a power cut leaves either old or new, so the next start runs the new release whole. Programs already running keep the old release's DLLs until then. A machine that cannot take a handover keeps the release staged and runs the installed one: the desktop is not carried across a handover yet, and nothing runs the update by itself on a schedule.":
+    "يُنشر كل إصدار في قناة تحديثات موقّعة (بيانات TUF الوصفية ومفاتيح Ed25519) على updates.gala-os.com. يجلب الأمر gala system update إصدارًا أحدث ويتحقق منه بتواقيع القناة، ثم تتحقق النواة منه بمفتاح الإصدار وبالحدّ الأدنى للتراجع، وتأخذ نواته الجديدة بتسليم والبرامج تعمل، ولا تُثبّت الحدّ الجديد إلا بعد أن يتحقق الإصدار الجديد من نفسه. ويحمل كل إصدار ملفات x86_64 وaarch64 تحت رقم واحد، وتجلب كل آلة ملفاتها وحدها. والصور المتاحة للتنزيل، على الآلتين، هي أحدث إصدار في القناة، وتحمل جذرها وعنوانها، فيجد gala المثبّت من إحداها نفسه محدّثًا منذ إقلاعه الأول، ويجد كل إصدار جديد. وعلى قرص مثبَّت يكتب الإصدار الجديد كاملًا (النواة ومكتبات DLL النظام والبرامج ومحمّل الإقلاع) بجانب القديم، ويتحقق من كل ملف بالبيان الموقّع، وبعد التسليم يحوّل محمّل الإقلاع إليه بكتابة واحدة يتركها انقطاع الكهرباء إما قديمة أو جديدة، فيعمل الإصدار الجديد كاملًا عند الإقلاع التالي. وتبقى البرامج العاملة على مكتبات الإصدار القديم حتى ذلك الحين. والجهاز الذي لا يستطيع أخذ التسليم يُبقي الإصدار مُجهَّزًا ويشغّل الإصدار المثبَّت: فسطح المكتب لا يُنقل عبر التسليم بعد، ولا شيء يشغّل التحديث من تلقاء نفسه على جدول.",
   "The desktop":
     "سطح المكتب",
   "GTK, GIMP and Inkscape, and a distribution's desktop":
@@ -1451,4 +1451,74 @@ export const ar: Record<string, string> = {
     "مثبّت",
   "Tap the screen to click in it, and hold for a right click. Shift, Ctrl and Alt hold for the next key; press twice to lock them.":
     "المس الشاشة للنقر فيها، واضغط مطولًا للنقر بالزر الأيمن. وتبقى Shift وCtrl وAlt للمفتاح التالي؛ اضغطها مرتين لتثبيتها.",
+  "Remote sessions from a browser":
+    "الجلسات البعيدة من المتصفح",
+  "Someone helps you from any browser, on your own screen: gala remote allow, run by an administrator in a console, shows a QR code; they open it on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, and type the six-digit code gala shows. Once you press Y and they log on with an account of this computer, they see and control your screen as it is, beside your own keyboard and mouse. While they are connected an amber banner at the top of the screen names them, and its End button ends it at once; they cannot answer a UAC prompt. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next, then a start menu tile.":
+    "يساعدك شخص ما من أي متصفح، على شاشتك أنت: يعرض الأمر gala remote allow، الذي يشغّله مسؤول في نافذة الأوامر، رمز QR؛ يفتحه الشخص الآخر على gala-os.com/connect، فتصل الصفحة إلى gala مباشرة عبر WebRTC بلا خادم بينهما، ويكتب الرمز المكوّن من ستة أرقام الذي يعرضه gala. وحين تضغط Y ويسجّل الدخول بحساب على هذا الحاسوب، يرى شاشتك كما هي ويتحكّم فيها، إلى جانب لوحة مفاتيحك وفأرتك. وما دام متصلًا يظهر أعلى الشاشة شريط كهرماني باسمه، وزرّ «إنهاء» فيه ينهي الجلسة فورًا؛ ولا يستطيع الردّ على مطالبة UAC. يُفتح منفذ واحد على الموجّه (PCP أو NAT-PMP) ويُغلق في النهاية. وخلف موجّه لا يحوّل المنافذ، أو خلف ترجمة العناوين لدى مزوّد الخدمة (CGNAT)، يقول gala ذلك صراحة: والخطوة التالية مُرحِّل لهذه الشبكات، ثم مربّع في قائمة ابدأ.",
+  "A relay for remote sessions":
+    "مُرحِّل للجلسات البعيدة",
+  "remote sessions from a browser on networks that accept no incoming connections (carrier-grade NAT, routers that map no ports), through a TURN relay; and UPnP for the routers that map ports only that way":
+    "جلسات بعيدة من المتصفح على الشبكات التي لا تقبل اتصالات واردة (ترجمة العناوين لدى المزوّد، والموجّهات التي لا تحوّل المنافذ) عبر مُرحِّل TURN؛ وUPnP للموجّهات التي لا تحوّل المنافذ إلا به",
+  "A remote session to gala":
+    "جلسة بعيدة إلى gala",
+  "Help someone on their gala computer from this browser: its owner shows a QR code, you type the code it shows, and once they allow it and you log on you see and control their screen. The browser reaches gala directly; no server sees the session.":
+    "ساعد شخصًا على حاسوبه الذي يعمل بـgala من هذا المتصفح: يعرض صاحبه رمز QR، وتكتب أنت الرمز الذي يظهر على شاشته، وحين يسمح لك وتسجّل الدخول ترى شاشته وتتحكّم فيها. يصل المتصفح إلى gala مباشرة، ولا يرى الجلسةَ أيُّ خادم.",
+  "This page connects your browser straight to a gala computer whose owner offered a remote session. Nothing of the session passes through gala-os.com: the link's details stay in this browser (the part after # is never sent to any server), and the connection is encrypted end to end.":
+    "تصل هذه الصفحة متصفحك مباشرة بحاسوب يعمل بـgala عرض صاحبه جلسة بعيدة. لا يمرّ شيء من الجلسة عبر gala-os.com: تبقى تفاصيل الرابط في هذا المتصفح (فالجزء الذي بعد # لا يُرسل إلى أي خادم)، والاتصال مشفّر من طرف إلى طرف.",
+  "Open this page from the QR code or link that gala shows. On the gala computer, its owner runs gala remote allow in a console as an administrator.":
+    "افتح هذه الصفحة من رمز QR أو الرابط الذي يعرضه gala. على الحاسوب الذي يعمل بـgala يشغّل صاحبه الأمر gala remote allow في نافذة الأوامر بصلاحيات المسؤول.",
+  "A current Chrome, Edge, Firefox or Safari, on a computer or a phone.":
+    "إصدار حديث من Chrome أو Edge أو Firefox أو Safari، على حاسوب أو هاتف.",
+  "This link is damaged ({why}). Scan the QR code again, or ask for a new link.":
+    "هذا الرابط تالف ({why}). امسح رمز QR مرة أخرى، أو اطلب رابطًا جديدًا.",
+  "Loading…":
+    "جارٍ التحميل…",
+  "Connecting to gala at {address}…":
+    "جارٍ الاتصال بـgala على {address}…",
+  "gala did not answer at {address}. The offer may have expired or been withdrawn (ask its owner for a new one), or a network between you blocks it.":
+    "لم يُجب gala على {address}. ربما انتهت مدة العرض أو سُحب (اطلب من صاحبه عرضًا جديدًا)، أو أن شبكة بينكما تحجبه.",
+  "The computer at {address} is not the one the link names: its certificate is another one. Ask the owner for a new link.":
+    "الحاسوب على {address} ليس الذي يسمّيه الرابط: شهادته مختلفة. اطلب من صاحبه رابطًا جديدًا.",
+  "The connection failed: {why}":
+    "فشل الاتصال: {why}",
+  "Connected to {name}. Its owner sees a six-digit code on gala's screen: ask them for it and type it here.":
+    "تم الاتصال بـ{name}. يرى صاحبه رمزًا من ستة أرقام على شاشة gala: اطلبه منه واكتبه هنا.",
+  "{left} attempts left.":
+    "المحاولات المتبقية: {left}.",
+  "That is not the code gala shows. {left} attempts left.":
+    "ليس هذا الرمز الذي يعرضه gala. المحاولات المتبقية: {left}.",
+  "Checking the code…":
+    "جارٍ التحقق من الرمز…",
+  "The code is right. Waiting for the owner to let you in on gala's screen…":
+    "الرمز صحيح. في انتظار أن يسمح لك صاحبه بالدخول من شاشة gala…",
+  "The owner let you in. Log on with an account of {name}; you will see and control the owner's screen:":
+    "سمح لك صاحبه بالدخول. سجّل الدخول بحساب على {name}؛ سترى شاشة صاحبه وتتحكّم فيها:",
+  "gala ended the session: {why}.":
+    "أنهى gala الجلسة: {why}.",
+  "Logging on…":
+    "جارٍ تسجيل الدخول…",
+  "The session ended: {why}":
+    "انتهت الجلسة: {why}",
+  "The session ended.":
+    "انتهت الجلسة.",
+  "Code":
+    "الرمز",
+  "Connect":
+    "اتصال",
+  "User name":
+    "اسم المستخدم",
+  "Password":
+    "كلمة المرور",
+  "Log on":
+    "تسجيل الدخول",
+  "Disconnect":
+    "قطع الاتصال",
+  "the owner did not allow the session":
+    "لم يسمح صاحب الحاسوب بالجلسة",
+  "too many wrong codes":
+    "رموز خاطئة كثيرة",
+  "nobody answered in time":
+    "لم يُجب أحد في الوقت المحدد",
+  "the owner withdrew the offer":
+    "سحب صاحب الحاسوب العرض",
 };

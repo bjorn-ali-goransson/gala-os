@@ -27,7 +27,7 @@ const send = (method, params = {}) => new Promise(r => { wait[++id] = r; ws.send
 const js = async e => { const r = (await send('Runtime.evaluate', {expression: e, returnByValue: true, awaitPromise: true})).result; if (r?.exceptionDetails) throw Error(JSON.stringify(r.exceptionDetails).slice(0, 300)); return r?.result?.value; };
 const until = async (what, f, s = 20) => { const e = t0() + s * 1000; while (t0() < e) { const v = await f(); if (v) return v; await sleep(20); } end(1, 'FAILED: no ' + what + ': ' + await mon('share?')); await sleep(5000); };
 const link = (await until('link', async () => /link: "([^"]+)"/.exec(await mon('share?'))))[1];
-await send('Page.navigate', {url: 'http://127.0.0.1:8123/connect/'}); await sleep(800);
+await send('Page.navigate', {url: 'http://127.0.0.1:8123/share/'}); await sleep(800);
 if (mbit) await send('Network.enable');
 if (mbit) console.log('slow line', mbit, 'Mbit/s', trip, 'ms', JSON.stringify(await send('Network.emulateNetworkConditions', {offline: false, latency: +trip, downloadThroughput: mbit * 125000, uploadThroughput: 125000, packetQueueLength: 100})).slice(0, 120));
 let a = t0(); await js(`document.getElementById('invitation').value = ${JSON.stringify(link)}; document.querySelector('#open button').click()`);

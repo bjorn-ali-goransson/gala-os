@@ -65,6 +65,14 @@ pub fn code(op: u8, prefix: u8, ext: u8, imm: u8) -> Option<u32> {
     Some(u32::from(code) | u32::from(imm) << 8)
 }
 
+/// `code`, for those that take all 16 bytes of an operand in memory (and
+/// have no immediate).
+pub fn whole(op: u8, prefix: u8) -> Option<u32> {
+    let code = code(op, prefix, 0, 0)?;
+    let part = [SQRTSS, CVTSS2SD, CVTSD2SS, CVTDQ2PD, CVTPS2PD];
+    (code < SHIFT.into() && !part.contains(&(code as u8))).then_some(code)
+}
+
 fn join(l: u32, h: u32) -> u64 {
     u64::from(h) << 32 | u64::from(l)
 }

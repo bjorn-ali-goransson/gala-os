@@ -2,7 +2,7 @@
 //! the visitor's page makes. Each says all a side has to know of the other
 //! (WebRTC's session description without what never varies): where it may
 //! be reached, ICE's name and password, and the fingerprint of the
-//! certificate it will prove to have. `web/public/connect/index.html`
+//! certificate it will prove to have. `web/public/share/index.html`
 //! reads and writes the same.
 //!
 //! Base64url without padding, of: the kind (1 or 2), flags, 32 bytes of
@@ -175,7 +175,7 @@ mod tests {
         assert!(text.len() < 160, "{}", text.len());
         assert_eq!(Block::read(&text, Kind::Invitation).as_ref(), Ok(&b));
         let (first, second) = text.split_at(40);
-        let pasted = format!("  https://gala-os.com/connect/#{first}\r\n {second}\n");
+        let pasted = format!("  https://gala-os.com/share/#{first}\r\n {second}\n");
         assert_eq!(Block::read(&pasted, Kind::Invitation), Ok(b));
     }
 

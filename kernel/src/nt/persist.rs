@@ -366,6 +366,11 @@ static NOTICE_TOLD: AtomicBool = AtomicBool::new(false);
 /// The rollback floor of a volume that was refused (R8 still holds for
 /// it: a newer release's disk keeps an older release off).
 static REFUSED_FLOOR: IrqMutex<Option<Floor>> = IrqMutex::new(None);
+/// The mounted volume's rollback floor, as it was mounted or last raised:
+/// what `floor` answers while a sync has the volume out (VOLUME is None
+/// then, and a floor read as none would be a disk that never committed).
+/// Only `raise_floor` changes a mounted volume's floor.
+static MOUNTED_FLOOR: IrqMutex<Option<Floor>> = IrqMutex::new(None);
 
 /// What the desktop's notice says for each NOT_KEPT reason.
 const NOTICE_TEXT: [&str; 4] = [
@@ -632,6 +637,7 @@ pub fn mount() {
             None => warn!("persist: no memory to reserve the writeback's buffers"),
         }
     }
+    *MOUNTED_FLOOR.lock() = Some(volume.floor());
     *VOLUME.lock() = Some(volume);
     let pagefile = file::with_fs(|fs| {
         // The page file (`nt::pagefile`): on the data area, never recorded.
@@ -662,9 +668,12 @@ pub fn position() -> Option<crate::handover::record::Volume> {
 }
 
 /// The rollback floor kept on the mounted volume (R8), if one is mounted,
-/// or on a volume that was refused (its floor still holds).
+/// or on a volume that was refused (its floor still holds). Not read off
+/// VOLUME, which a sync takes out while it writes: a floor asked for then
+/// (an updater's status, which commits again a release whose disk says it
+/// never was) must still be the volume's.
 pub fn floor() -> Option<crate::fs::volume::Floor> {
-    VOLUME.lock().as_ref().map(|v| v.floor()).or_else(|| *REFUSED_FLOOR.lock())
+    MOUNTED_FLOOR.lock().or_else(|| *REFUSED_FLOOR.lock())
 }
 
 /// Raises the mounted volume's rollback floor (R8): the floor kept, or
@@ -677,6 +686,7 @@ pub fn raise_floor(
     // Out of the lock while the disk writes (as `sync` does).
     let mut volume = VOLUME.lock().take()?;
     let raised = volume.raise_floor(floor);
+    *MOUNTED_FLOOR.lock() = Some(volume.floor());
     *VOLUME.lock() = Some(volume);
     Some(raised)
 }

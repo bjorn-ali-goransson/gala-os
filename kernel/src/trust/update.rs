@@ -96,14 +96,14 @@ pub fn check<'a>(
 
 /// The rollback floor and highest release the disk keeps once a release
 /// that came by a handover has passed its updater's self-check:
-/// `running` (the release that runs now), and `boot` (the release the
-/// boot volume holds, which a cold boot runs). The highest release seen
-/// is the running one; the floor is the running manifest's, but never
-/// above the boot volume's release, or the next cold boot would be
-/// refused (a live update of the kernel alone leaves the boot files as
-/// they were: ROADMAP R9 "Next", the user-mode half).
-pub fn committed_floor(running: &Manifest<'_>, boot_release: u64) -> (u64, u64) {
-    (running.floor.min(boot_release), running.release)
+/// `running` (the release that runs now), and `installed` (the release
+/// the boot volume's loader boots, which a cold boot runs: the new one
+/// once the commit has switched the loader to it, the old one where only
+/// a kernel came). The highest release seen is the running one; the
+/// floor is the running manifest's, but never above the installed
+/// release, or the next cold boot would be refused.
+pub fn committed_floor(running: &Manifest<'_>, installed: u64) -> (u64, u64) {
+    (running.floor.min(installed), running.release)
 }
 
 #[cfg(test)]
@@ -198,14 +198,15 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_kept_never_passes_the_boot_volumes_release() {
+    fn the_floor_follows_the_installed_release() {
         let key = keys(1);
         let bytes = release(&key, 4, 4, KERNEL_PATH);
         let m = manifest::verify(&bytes, &key.pk).unwrap();
-        // The kernel alone came by the handover: the boot files are
-        // release 2's, so a cold boot must still be allowed to run it.
+        // The kernel alone came by the handover (a disk whose boot files
+        // are not in release directories): the loader still boots release
+        // 2, so a cold boot must still be allowed to run it.
         assert_eq!(committed_floor(&m, 2), (2, 4));
-        // Once the boot volume holds release 4, its floor holds.
+        // The commit switched the loader to release 4: its floor holds.
         assert_eq!(committed_floor(&m, 4), (4, 4));
     }
 }

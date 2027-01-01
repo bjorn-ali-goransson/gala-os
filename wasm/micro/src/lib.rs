@@ -312,6 +312,9 @@ impl Platform for Tab {
             n => n.min(buf.len()),
         }
     }
+    fn read_ahead(&mut self, buf: &mut [u8]) -> usize {
+        self.read(buf)
+    }
     /// Asked at each thread's turn: here a program that has not slept for a
     /// frame's time shows it.
     fn stopped(&mut self) -> bool {

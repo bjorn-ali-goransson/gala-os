@@ -37,6 +37,7 @@ unsafe extern "system" {
         template: Handle,
     ) -> Handle;
     pub fn GetFileSize(h: Handle, high: *mut u32) -> u32;
+    pub fn DeleteFileW(name: *const u16) -> Bool;
     pub fn CreateDirectoryW(path: *const u16, sa: *const SecurityAttributes) -> Bool;
     pub fn CloseHandle(h: Handle) -> Bool;
     pub fn ExitProcess(code: u32) -> !;

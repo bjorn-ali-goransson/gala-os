@@ -17,6 +17,13 @@ name: Website
 # rebuilds only when the published bundle's commit differs from the live
 # page's. gala micro's page (/micro/) comes the same way, from micro/ under
 # the same address; the site is built without it while none is published.
+#
+# The remote session page (/connect/) is built here: its WebAssembly
+# (web/connect-wasm: the link and pairing of user/remote_link, IronRDP's
+# client) is compiled with the repository's Rust toolchain and bound by
+# wasm-bindgen's CLI, the release web/connect-wasm pins, fetched and
+# checked against its SHA-256 (web/build-connect.mjs). A change to
+# user/remote_link rebuilds the site as well as the system.
 
 on:
   push:
@@ -25,6 +32,8 @@ on:
       - web/**
       - docs/ROADMAP.md
       - .github/workflows/website.yml
+      # The connect page's WebAssembly is built from it.
+      - user/remote_link/**
       # The page's check (web/check-try.mjs) imports the system's desktop
       # checks; a change to them is the system's too (ci.yml runs it).
       - wasm/js/desktop-check.mjs
@@ -33,6 +42,8 @@ on:
       - web/**
       - docs/ROADMAP.md
       - .github/workflows/website.yml
+      # The connect page's WebAssembly is built from it.
+      - user/remote_link/**
       # The page's check (web/check-try.mjs) imports the system's desktop
       # checks; a change to them is the system's too (ci.yml runs it).
       - wasm/js/desktop-check.mjs
@@ -101,6 +112,22 @@ jobs:
       - name: Install (exactly the locked versions)
         working-directory: web
         run: npm ci
+      # The connect page's WebAssembly: the toolchain rust-toolchain.toml
+      # names (with wasm32-unknown-unknown), and wasm-bindgen's CLI at
+      # the version web/connect-wasm/Cargo.toml pins (build-connect.mjs
+      # refuses another), its release checked against the SHA-256
+      # xtask/src/pins/prebuilt.rs records.
+      - name: Install Rust and wasm-bindgen's CLI (pinned)
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          v=0.2.131
+          sum=98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862
+          name="wasm-bindgen-$v-x86_64-unknown-linux-musl"
+          curl -sSfL -o "$RUNNER_TEMP/wbg.tar.gz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/$name.tar.gz"
+          echo "$sum  $RUNNER_TEMP/wbg.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/wbg.tar.gz" -C "$RUNNER_TEMP" "$name/wasm-bindgen"
+          echo "WASM_BINDGEN=$RUNNER_TEMP/$name/wasm-bindgen" >> "$GITHUB_ENV"
       - name: Typecheck
         working-directory: web
         run: npm run typecheck
@@ -119,8 +146,9 @@ jobs:
           test "$(cat web/dist/CNAME)" = gala-os.com
           test -f web/dist/.nojekyll
           # The page `galavm --share`'s invitations open: alone, and quiet.
-          grep -q 'galavm --share' web/dist/connect/index.html
-          ! grep -q '<script src=' web/dist/connect/index.html
+          grep -q 'galavm --share' web/dist/share/index.html
+          ! grep -q '<script src=' web/dist/share/index.html
+          ! grep -q '/share/' web/dist/sitemap.xml
       - name: The page is real markup, not an empty shell
         run: grep -q "ABI boundary" web/dist/index.html
       # The Arabic page is a second prerender into dist/ar/; a build that
@@ -265,6 +293,25 @@ jobs:
             grep -qi 'musl' web/dist/micro/licence-musl.txt
             git ls-remote --exit-code https://github.com/bjorn-ali-goransson/gala-os refs/heads/busybox-source
           fi
+      # The remote session page (/connect/, /ar/connect/): its markup,
+      # its WebAssembly and bindings, and none of what would leak a
+      # session's link: no analytics tag, no referrer, not indexed, not in
+      # the sitemap (SECURITY "Remote sessions from a browser").
+      - name: The remote session page is published whole, and private
+        run: |
+          set -euo pipefail
+          for page in web/dist/connect/index.html web/dist/ar/connect/index.html; do
+            for id in main status code-form logon-form screen disconnect connect-text; do
+              grep -q "id=\"$id\"" "$page"
+            done
+            grep -q '<meta name="robots" content="noindex"' "$page"
+            grep -q '<meta name="referrer" content="no-referrer"' "$page"
+            ! grep -q 'analytics.ali-web-services.com' "$page"
+          done
+          grep -q '<html lang="ar" dir="rtl">' web/dist/ar/connect/index.html
+          test -s web/dist/connect/pkg/gala_connect.js
+          test "$(wc -c < web/dist/connect/pkg/gala_connect_bg.wasm)" -gt 1000000
+          ! grep -q "/connect/" web/dist/sitemap.xml
       # The page as Pages serves it (no COOP/COEP headers), in Chromium:
       # Start installs the service worker and the page comes back
       # isolated, the desktop goes live and File Explorer starts from its

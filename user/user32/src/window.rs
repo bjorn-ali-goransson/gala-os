@@ -1981,7 +1981,10 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
         }
     }
     if desktop != 0 {
-        // SAFETY: our desktop window (2: shown minimized).
+        // SAFETY: our desktop window (2: shown minimized; 3: shown
+        // without activating it, SW_SHOWNOACTIVATE and SW_SHOWNA, so the
+        // desktop's keyboard stays with the active window as user32's
+        // foreground does below).
         unsafe {
             GalaWindowShow(
                 desktop,
@@ -1989,6 +1992,8 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
                     0
                 } else if iconic {
                     2
+                } else if matches!(cmd, 4 | 8) {
+                    3
                 } else {
                     1
                 },
@@ -4632,7 +4637,7 @@ pub extern "system" fn SetForegroundWindow(hwnd: Hwnd) -> i32 {
     let desktop = window(crate::tree::GetAncestor(hwnd, 2)).map_or(0, |w| w.desktop);
     if desktop != 0 {
         // SAFETY: our desktop window.
-        unsafe { GalaWindowShow(desktop, 3) };
+        unsafe { GalaWindowShow(desktop, 4) };
     }
     BringWindowToTop(hwnd)
 }

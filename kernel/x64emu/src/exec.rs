@@ -131,6 +131,24 @@ impl<B: Bus> Linear<'_, B> {
     }
 }
 
+impl<B: Bus> Linear<'_, B> {
+    /// Stores `n` bytes at `addr` and the rest at 0, or none of them: both
+    /// places are first written with what they hold (at most an FXSAVE
+    /// image, 512 bytes, so that the ends stand for the pages between).
+    #[cold]
+    #[inline(never)]
+    fn store_apart(&mut self, addr: u64, data: &[u8], n: usize) -> Result<(), MemFault> {
+        let (low, high) = data.split_at(n);
+        for at in [addr, addr + low.len() as u64 - 1, 0, high.len() as u64 - 1] {
+            let mut b = [0];
+            self.bus.load(at, &mut b).map_err(|f| MemFault { write: true, ..f })?;
+            self.bus.store(at, &b)?;
+        }
+        self.bus.store(addr, low)?;
+        self.bus.store(0, high)
+    }
+}
+
 impl<B: Bus> Bus for Linear<'_, B> {
     fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
         let Some(n) = self.split(addr, buf.len()) else { return self.bus.load(addr, buf) };
@@ -140,20 +158,10 @@ impl<B: Bus> Bus for Linear<'_, B> {
     }
 
     fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
-        let Some(n) = self.split(addr, data.len()) else { return self.bus.store(addr, data) };
-        // The first part's old bytes (at most an FXSAVE image's, 512),
-        // to put back if the second part faults.
-        let mut old = [0u8; 512];
-        let old = &mut old[..n.min(512)];
-        self.bus.load(addr, old)?;
-        self.bus.store(addr, &data[..n])?;
-        if let Err(f) = self.bus.store(0, &data[n..]) {
-            if old.len() == n {
-                self.bus.store(addr, old)?;
-            }
-            return Err(f);
+        match self.split(addr, data.len()) {
+            None => self.bus.store(addr, data),
+            Some(n) => self.store_apart(addr, data, n),
         }
-        Ok(())
     }
 
     fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {

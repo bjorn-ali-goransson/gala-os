@@ -7,7 +7,10 @@
 //! colour, a glyph, or a tile's 64 bytes, which it only has while something
 //! of its own is drawn there. The bytes come from the program's page pool,
 //! 63 tiles a page. A blit whose tiles line up copies entries: both
-//! surfaces then show one tile, until one of them is drawn on.
+//! surfaces then show one tile, until one of them is drawn on. Where a
+//! program draws the same thing in many places, tile by tile, equal tiles
+//! are found when there is no free one left, before a page more is asked for
+//! (`Painter::join`).
 //!
 //! The 16 colours are the first 16 a program uses (black and white are
 //! always there), as exactly as the monitor's 12 bits have them; after
@@ -38,8 +41,22 @@ const MOST_ENTRIES: usize = ROOTS * 32 * 32;
 pub const FAR: i32 = 0x7fff;
 /// The points of a polygon.
 pub const POINTS: usize = 64;
+/// One of them (`FAR` at most): many are on the kernel's stack.
+pub type Point = (i16, i16);
+
+fn wide(&(x, y): &Point) -> (i32, i32) {
+    (x.into(), y.into())
+}
 /// The widest pen.
 const WIDEST: i32 = 64;
+
+/// So many tiles are asked for between two looks for equal ones, and at most
+/// after looks that found too few.
+const WAIT: u32 = 32;
+const LONGEST_WAIT: u32 = 4096;
+/// The table of a look, on the stack: a picture has a few dozen kinds of
+/// tiles, and with more some equal ones stay two.
+const HASHES: usize = 128;
 
 const TILE_WIDTH: i32 = 8;
 const TILE_HEIGHT: i32 = 16;
@@ -119,6 +136,12 @@ pub struct Gfx<'a> {
     /// The most tiles in use at once, and those there was no RAM for.
     pub most: usize,
     pub refused: u32,
+    /// Tiles asked for since the last look for equal ones, and how many it
+    /// takes for the next.
+    asked: u32,
+    wait: u32,
+    /// Tiles that were equal to another.
+    pub joined: u32,
     bitmaps: [Bitmap; BITMAPS],
     palette: [u16; 16],
     colours: usize,
@@ -141,6 +164,9 @@ impl<'a> Gfx<'a> {
             live: 0,
             most: 0,
             refused: 0,
+            asked: 0,
+            wait: WAIT,
+            joined: 0,
             bitmaps: [Bitmap::NONE; BITMAPS],
             palette: [0; 16],
             colours: 0,
@@ -324,6 +350,20 @@ impl<'a> Gfx<'a> {
         }
     }
 
+    /// The number of a tile's bytes among `HASHES`.
+    fn hash(&self, tile: u16) -> Option<usize> {
+        let mut all = 0u32;
+        for n in 0..16 {
+            let word = self.word(tile, n)?.load(Relaxed);
+            all = (all.rotate_left(5) ^ word).wrapping_mul(0x9e37_79b1);
+        }
+        Some(all as usize >> (32 - HASHES.ilog2()))
+    }
+
+    fn equal(&self, a: u16, b: u16) -> bool {
+        (0..16).all(|n| self.row(a, n) == self.row(b, n))
+    }
+
     // --- Surfaces ------------------------------------------------------------
 
     /// Surface 0 is the monitor; the others are bitmaps.
@@ -499,10 +539,62 @@ pub struct Painter<'g, 'a> {
 }
 
 impl Painter<'_, '_> {
+    /// Entries whose tiles are equal show one of them from here on. (No
+    /// entry the caller holds becomes wrong: a tile it counted a use of
+    /// stays, and one that is free now has its bytes until it is taken.)
+    #[inline(never)]
+    fn join(&mut self) {
+        let before = self.gfx.live;
+        // The tiles seen, each at one of the eight places from its hash on:
+        // different ones of a hash often stand next to each other.
+        let mut seen = [0u16; HASHES];
+        for surface in 0..=BITMAPS {
+            let Some((width, height)) = self.gfx.size(surface) else { continue };
+            let (columns, rows) = Rect::new(0, 0, width, height).tiles();
+            for row in rows {
+                for column in columns.clone() {
+                    let entry = self.gfx.entry(surface, column, row);
+                    if !is_tile(entry) {
+                        continue;
+                    }
+                    let Some(hash) = self.gfx.hash(entry) else { continue };
+                    let places = (0..8).map(|n| (hash + n) % seen.len());
+                    // (Tile 0 is no tile.)
+                    let fits = |&n: &usize| {
+                        seen[n] == 0 || seen[n] == entry || self.gfx.equal(seen[n], entry)
+                    };
+                    let at = places.clone().find(fits).unwrap_or(hash);
+                    let other = core::mem::replace(&mut seen[at], entry);
+                    if other == 0 || other == entry || !self.gfx.equal(other, entry) {
+                        continue;
+                    }
+                    let uses = self.gfx.uses(other);
+                    if (1..255).contains(&uses) {
+                        seen[at] = other;
+                        self.gfx.set_uses(other, uses + 1);
+                        self.set(surface, column, row, other);
+                    }
+                }
+            }
+        }
+        let gone = before - self.gfx.live;
+        self.gfx.joined = self.gfx.joined.saturating_add(gone as u32);
+        self.gfx.asked = 0;
+        self.gfx.wait =
+            if gone >= WAIT as usize { WAIT } else { (2 * self.gfx.wait).min(LONGEST_WAIT) };
+    }
+
     /// A tile of the caller's own, whatever is in it.
     fn new_tile(&mut self) -> Option<u16> {
+        self.gfx.asked = self.gfx.asked.saturating_add(1);
         if let Some(tile) = self.gfx.take() {
             return Some(tile);
+        }
+        if self.gfx.asked >= self.gfx.wait {
+            self.join();
+            if let Some(tile) = self.gfx.take() {
+                return Some(tile);
+            }
         }
         if self.gfx.held < PAGES
             && let Some(page) = (self.more)()
@@ -691,14 +783,14 @@ impl Painter<'_, '_> {
 
     /// Lines from point to point. The last point is not drawn, as GDI's
     /// lines leave it to the next one.
-    pub fn lines(&mut self, a: &Area, points: &[(i32, i32)], closed: bool, colour: u8, width: i32) {
+    pub fn lines(&mut self, a: &Area, points: &[Point], closed: bool, colour: u8, width: i32) {
         let width = width.clamp(1, WIDEST);
         let mut reach = Rect::new(FAR, FAR, -FAR, -FAR);
         let ends = points.iter().skip(1).chain(points.first().filter(|_| closed));
-        for (&from, &to) in points.iter().zip(ends) {
-            self.line(a, from, to, colour, width);
+        for (from, to) in points.iter().zip(ends) {
+            self.line(a, wide(from), wide(to), colour, width);
         }
-        for &(x, y) in points {
+        for (x, y) in points.iter().map(wide) {
             reach.left = reach.left.min(x - width);
             reach.top = reach.top.min(y - width);
             reach.right = reach.right.max(x + width);
@@ -736,15 +828,16 @@ impl Painter<'_, '_> {
 
     /// The inside of a polygon, where it crosses itself every other part
     /// (ALTERNATE).
-    pub fn polygon(&mut self, a: &Area, points: &[(i32, i32)], style: Style) {
+    pub fn polygon(&mut self, a: &Area, points: &[Point], style: Style) {
         let points = &points[..points.len().min(POINTS)];
-        let top = points.iter().map(|p| p.1).min().unwrap_or(0);
-        let bottom = points.iter().map(|p| p.1).max().unwrap_or(0);
+        let top = points.iter().map(|p| i32::from(p.1)).min().unwrap_or(0);
+        let bottom = points.iter().map(|p| i32::from(p.1)).max().unwrap_or(0);
         if let Some(fill) = style.fill {
             for y in top.max(a.clip.top)..bottom.min(a.clip.bottom) {
-                let (mut at, mut count) = ([0i32; POINTS], 0);
+                let (mut at, mut count) = ([0i16; POINTS], 0);
                 let ends = points.iter().skip(1).chain(points.first());
-                for (&p, &q) in points.iter().zip(ends) {
+                for (p, q) in points.iter().zip(ends) {
+                    let (p, q) = (wide(p), wide(q));
                     let (p, q) = if p.1 <= q.1 { (p, q) } else { (q, p) };
                     if y < p.1 || y >= q.1 {
                         continue;
@@ -752,21 +845,21 @@ impl Painter<'_, '_> {
                     // Up to the next whole pixel.
                     let (dx, dy) = (i64::from(q.0 - p.0), i64::from(q.1 - p.1));
                     let x = -(-dx * i64::from(y - p.1)).div_euclid(dy);
-                    at[count] = p.0 + x as i32;
+                    at[count] = (p.0 + x as i32) as i16; // between the two
                     count += 1;
                 }
                 let at = &mut at[..count];
                 at.sort_unstable();
                 for pair in at.chunks_exact(2) {
-                    self.span(a, y, pair[0], pair[1], fill);
+                    self.span(a, y, pair[0].into(), pair[1].into(), fill);
                 }
             }
         }
         if let Some(line) = style.line {
             self.lines(a, points, true, line, style.width);
         }
-        let left = points.iter().map(|p| p.0).min().unwrap_or(0);
-        let right = points.iter().map(|p| p.0).max().unwrap_or(0);
+        let left = points.iter().map(|p| i32::from(p.0)).min().unwrap_or(0);
+        let right = points.iter().map(|p| i32::from(p.0)).max().unwrap_or(0);
         self.tidy(a, Rect::new(left, top, right, bottom));
     }
 
