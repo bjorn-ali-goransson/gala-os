@@ -21,6 +21,7 @@ pub mod memory;
 pub mod serial;
 pub mod sim;
 pub mod threads;
+pub mod wire;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -200,6 +201,14 @@ pub fn configure_as(who: &str) -> Result<(), String> {
     crate::nt::token::set_boot_system(true);
     Ok(())
 }
+
+/// `share=` as on the kernel command line (um's `--share=`): the interface
+/// that shares its address with what is behind the others.
+pub fn configure_share(interface: &str) {
+    let _ = SHARE.set(String::from(interface));
+}
+
+static SHARE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// `wlan=` as on the kernel command line (um's `--wlan=`).
 pub fn configure_wlan(mode: &str) -> Result<(), String> {
@@ -597,9 +606,11 @@ fn start_layer(
     crate::info!("smp: {} CPUs online (host)", threads::cpu_count());
     entry::init();
     crate::nt::init();
-    // The TCP stack on its loopback interface (no network card here).
-    if let Err(e) = crate::net::tcp::start(None, None, None) {
-        crate::warn!("net: not started ({e:?})");
+    // The TCP stack on its loopback interface, and the host's interface as
+    // its card (`--card=`).
+    crate::net::start_with(wire::card());
+    if let Some(interface) = SHARE.get() {
+        crate::lx::sysctl::share(interface);
     }
     for (directory, file, contents) in modules {
         // `--module=registry/<file>`: a scenario's registry keys, as the

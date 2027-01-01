@@ -435,14 +435,25 @@ pub enum DeviceKind {
     Drm(u32),
     /// /dev/net/tun (`lx::tun`): opened as `Object::Tun`.
     Tun,
+    /// No device: a switch under /proc/sys/net (`lx::sysctl`).
+    Sysctl(super::sysctl::Sysctl),
 }
 
 /// An open character device and the access it was opened with.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Device {
     pub kind: DeviceKind,
     pub readable: bool,
     pub writable: bool,
+    /// Where a switch's descriptor is (a device's position means nothing).
+    pub at: core::sync::atomic::AtomicU64,
+}
+
+impl Clone for Device {
+    fn clone(&self) -> Device {
+        let at = self.at.load(Ordering::Relaxed).into();
+        Device { kind: self.kind, readable: self.readable, writable: self.writable, at }
+    }
 }
 
 const DEVICES: [(&[u8], DeviceKind); 5] = [
@@ -459,6 +470,9 @@ fn device_at(path: &[u8]) -> Option<DeviceKind> {
         b"/dev/tty" => return Some(DeviceKind::Tty),
         b"/dev/net/tun" => return Some(DeviceKind::Tun),
         _ => {}
+    }
+    if let Some(s) = super::sysctl::at(path) {
+        return Some(DeviceKind::Sysctl(s));
     }
     if let Some(n) = super::pty::pts_number(path) {
         return Some(DeviceKind::Pts(n));
@@ -490,11 +504,17 @@ impl DeviceKind {
             DeviceKind::Pts(n) => (136, u64::from(n)),
             DeviceKind::Serial(major, minor) => (u64::from(major), u64::from(minor)),
             DeviceKind::Drm(minor) => (u64::from(super::drm::DRM_MAJOR), u64::from(minor)),
+            DeviceKind::Sysctl(_) => (0, 0),
         };
         (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
     }
 
     fn stat(self) -> Stat {
+        if let DeviceKind::Sysctl(_) = self {
+            // A file of /proc's: no size, root's to write.
+            let mode = abi::S_IFREG | 0o644;
+            return Stat { dev: 0, ino: 1, nlink: 1, mode, blksize: BLKSIZE, ..Stat::default() };
+        }
         // A serial port is group dialout's on Linux, 0660; the render
         // node's owner, group and mode are the GPU device descriptor's
         // (nt::gpu::linux_mode: root, users, 0660).
@@ -524,6 +544,9 @@ pub fn device_read(call: &Call<'_>, dev: &Device, buf: u64, count: u64) -> Resul
     if !dev.readable {
         return Err(EBADF);
     }
+    if let DeviceKind::Sysctl(s) = &dev.kind {
+        return super::sysctl::read(call, dev, s, buf, count);
+    }
     if dev.kind == DeviceKind::Null || count == 0 {
         return Ok(0);
     }
@@ -542,9 +565,20 @@ pub fn device_read(call: &Call<'_>, dev: &Device, buf: u64, count: u64) -> Resul
 }
 
 /// write(2) on a device: taken whole (and dropped), but full is ENOSPC.
-pub fn device_write(dev: &Device, count: u64) -> Result {
+/// `data` copies the first bytes that are written.
+pub fn device_write(
+    dev: &Device,
+    count: u64,
+    data: impl FnOnce(&mut [u8]) -> core::result::Result<(), u16>,
+) -> Result {
     if !dev.writable {
         return Err(EBADF);
+    }
+    if let DeviceKind::Sysctl(s) = &dev.kind {
+        let mut text = [0; super::sysctl::TEXT];
+        let n = (count as usize).min(text.len());
+        data(&mut text[..n])?;
+        return super::sysctl::write(dev, s, &text[..n]).map(|_| count);
     }
     if dev.kind == DeviceKind::Full {
         return Err(super::errno::ENOSPC);
@@ -1367,7 +1401,10 @@ pub fn openat(call: &Call<'_>, dirfd: u64, path: u64, flags: u64, mode: u64) -> 
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
             return Err(EEXIST);
         }
-        let dev = Device { kind, readable, writable };
+        if matches!(kind, DeviceKind::Sysctl(_)) && writable && owner(call).0 != 0 {
+            return Err(EACCES);
+        }
+        let dev = Device { kind, readable, writable, at: Default::default() };
         let fd = KArc::try_new(Fd::new(Object::Device(dev), flags & O_NONBLOCK != 0))
             .map_err(|_| ENOMEM)?;
         return call.lx.install_from(fd, flags & O_CLOEXEC != 0, 0);
@@ -2013,8 +2050,12 @@ pub fn faccessat(call: &Call<'_>, dirfd: u64, path: u64, mode: u64, flags: u64) 
         return Err(EINVAL);
     }
     let bytes = read_path(&call.process, path)?;
-    if device_at(&bytes).is_some() {
-        return Ok(0);
+    if let Some(kind) = device_at(&bytes) {
+        // Root's file: others read it, nobody runs it.
+        let root = owner(call).0 == 0;
+        let refused = mode & 1 != 0 || mode & 2 != 0 && !root;
+        let switch = matches!(kind, DeviceKind::Sysctl(_));
+        return if switch && refused { Err(EACCES) } else { Ok(0) };
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let n = resolve(call, dirfd, &bytes, follow)?.existing()?;
@@ -2194,6 +2235,7 @@ fn fd_link(call: &Call<'_>, pid: u64, n: u64) -> core::result::Result<Vec<u8>, u
             DeviceKind::Ptmx => b"/dev/ptmx",
             DeviceKind::Tty => b"/dev/tty",
             DeviceKind::Tun => b"/dev/net/tun",
+            DeviceKind::Sysctl(s) => return super::sysctl::path(&s),
             kind => DEVICES.iter().find(|(_, k)| *k == kind).map_or(b"/dev/null", |(p, _)| *p),
         },
         Object::Serial(t) => {

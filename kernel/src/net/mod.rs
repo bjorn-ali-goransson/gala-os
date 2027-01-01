@@ -4,14 +4,18 @@
 //! static address QEMU's user-mode network expects (10.0.2.15/24,
 //! gateway 10.0.2.2) or, with `net=dhcp`, the one a DHCP server leases
 //! (`dhcp`), and programs' own interfaces beside them (`tun`); a packet
-//! leaves by the card `route` picks. `tcp` and `udp` are the kernel's socket API; `nt::afd` builds Windows sockets on it.
+//! leaves by the card `route` picks, and `forward` sends on what is for
+//! others (`router`, `neighbour`). `tcp` and `udp` are the kernel's socket API; `nt::afd` builds Windows sockets on it.
 //! Design: docs/ARCHITECTURE.md, "Networking".
 
 pub mod card;
 pub mod dhcp;
+pub mod forward;
 pub mod http1;
 pub mod loopback;
+pub mod neighbour;
 pub mod route;
+pub mod router;
 pub mod tcp;
 pub mod tun;
 pub mod udp;
@@ -310,5 +314,15 @@ pub fn log_stats() {
     }
     if CARD.load(Ordering::Relaxed) {
         crate::usb::log_net_stats();
+    }
+}
+
+/// Starts the stack with the card the platform has, its address the static
+/// one (gala-um).
+#[cfg(feature = "hosted")]
+pub fn start_with(card: Option<Card>) {
+    CARD.store(card.is_some(), core::sync::atomic::Ordering::Relaxed);
+    if let Err(e) = tcp::start(card, None, None) {
+        warn!("net: not started ({e:?})");
     }
 }

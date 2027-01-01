@@ -35,6 +35,17 @@ pub enum Card {
     Usb(UsbNet),
     /// A program's (no Ethernet: whole IP packets).
     Tun(Tun),
+    /// What the platform has in a card's place (gala-um: a network
+    /// interface of its host's), and its MAC address.
+    Wire(alloc::boxed::Box<dyn Wire>, [u8; 6]),
+}
+
+/// An Ethernet that the platform carries: frames without FCS.
+pub trait Wire: Send {
+    /// The next frame that came, into `frame`; None: none now.
+    fn receive(&mut self, frame: &mut [u8; MTU]) -> Option<usize>;
+    /// Sends a frame; whether it went.
+    fn send(&mut self, frame: &[u8]) -> bool;
 }
 
 impl Card {
@@ -44,6 +55,7 @@ impl Card {
             Card::Virtio(v) => v.mac,
             Card::Usb(u) => u.mac,
             Card::Tun(_) => [0; 6],
+            Card::Wire(_, mac) => *mac,
         }
     }
 
@@ -55,6 +67,7 @@ impl Card {
         match self {
             Card::Virtio(v) => Some(v.link_up()),
             Card::Usb(_) | Card::Tun(_) => None,
+            Card::Wire(..) => Some(true),
         }
     }
 
@@ -62,7 +75,7 @@ impl Card {
     /// from (`route`: nominal, not read from the device).
     pub fn speed(&self) -> u64 {
         match self {
-            Card::Virtio(_) => super::route::VIRTIO_SPEED,
+            Card::Virtio(_) | Card::Wire(..) => super::route::VIRTIO_SPEED,
             Card::Usb(_) => super::route::USB_SPEED,
             Card::Tun(_) => super::route::TUN_SPEED,
         }
@@ -74,6 +87,27 @@ impl Card {
             Card::Virtio(_) => "virtio-net",
             Card::Usb(_) => "usb adapter",
             Card::Tun(_) => "tun",
+            Card::Wire(..) => "host's interface",
+        }
+    }
+
+    /// The next frame (a TUN interface: packet) that came, without room
+    /// for an answer (`phy::Device::receive` is both).
+    pub(super) fn take(&mut self, now: Instant) -> Option<RxToken> {
+        match self {
+            Card::Tun(t) => t.take().map(RxToken::Tun),
+            _ => phy::Device::receive(self, now).map(|(rx, _)| rx),
+        }
+    }
+
+    /// Sends the `len` bytes `fill` writes, or drops them with no room on
+    /// the card.
+    pub(super) fn send(&mut self, now: Instant, len: usize, fill: impl FnOnce(&mut [u8])) {
+        match phy::Device::transmit(self, now) {
+            Some(tx) => phy::TxToken::consume(tx, len, fill),
+            None => {
+                TX_FULL.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -88,8 +122,51 @@ pub struct UsbNet {
 
 pub enum RxToken {
     Virtio(virtio_net::RxToken),
+    /// A USB adapter's frame, or a `Wire`'s.
     Usb(UsbRx),
     Tun(Vec<u8>),
+}
+
+impl RxToken {
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            RxToken::Virtio(t) => t.bytes_mut(),
+            RxToken::Usb(t) => &mut t.frame[..t.len],
+            RxToken::Tun(packet) => packet,
+        }
+    }
+}
+
+/// A frame already taken off a card (`Card::take`), as the device the
+/// stack receives it from; what it answers goes out by the card.
+pub(super) struct Taken<'a> {
+    pub(super) rx: Option<RxToken>,
+    pub(super) card: &'a mut Card,
+}
+
+impl phy::Device for Taken<'_> {
+    type RxToken<'a>
+        = RxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = TxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, now: Instant) -> Option<(RxToken, TxToken<'_>)> {
+        // Without room for an answer the frame is lost, as on a full card.
+        let rx = self.rx.take()?;
+        Some((rx, self.card.transmit(now)?))
+    }
+
+    fn transmit(&mut self, now: Instant) -> Option<TxToken<'_>> {
+        self.card.transmit(now)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.card.capabilities()
+    }
 }
 
 pub enum TxToken<'a> {
@@ -98,6 +175,7 @@ pub enum TxToken<'a> {
     Usb(u32),
     /// The interface, and room for the packet.
     Tun(&'a mut Tun, Vec<u8>),
+    Wire(&'a mut dyn Wire),
 }
 
 pub struct UsbRx {
@@ -120,6 +198,21 @@ impl phy::TxToken for TxToken<'_> {
         match self {
             TxToken::Virtio(t) => t.consume(len, f),
             TxToken::Tun(tun, room) => tun.send(room, len, f),
+            TxToken::Wire(wire) => {
+                let mut frame = [0u8; MTU];
+                let len = len.min(MTU);
+                let result = f(&mut frame[..len]);
+                // Fault injection: the frame is lost (TCP retransmits).
+                if !crate::failpoint::hit(crate::failpoint::Point::NetTx)
+                    && wire.send(&frame[..len])
+                {
+                    TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                    TX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                } else {
+                    TX_FULL.fetch_add(1, Ordering::Relaxed);
+                }
+                result
+            }
             TxToken::Usb(id) => {
                 let mut frame = [0u8; MTU];
                 let len = len.min(MTU);
@@ -159,6 +252,13 @@ impl phy::Device for Card {
                 let (packet, room) = t.receive()?;
                 Some((RxToken::Tun(packet), TxToken::Tun(t, room)))
             }
+            Card::Wire(wire, _) => {
+                let mut t = UsbRx { frame: [0; MTU], len: 0 };
+                t.len = wire.receive(&mut t.frame)?.min(MTU);
+                RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+                RX_BYTES.fetch_add(t.len as u64, Ordering::Relaxed);
+                Some((RxToken::Usb(t), TxToken::Wire(&mut **wire)))
+            }
         }
     }
 
@@ -172,6 +272,7 @@ impl phy::Device for Card {
                 let room = t.room()?;
                 Some(TxToken::Tun(t, room))
             }
+            Card::Wire(wire, _) => Some(TxToken::Wire(&mut **wire)),
         }
     }
 

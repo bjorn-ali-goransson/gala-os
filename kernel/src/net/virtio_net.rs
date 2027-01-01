@@ -141,6 +141,12 @@ pub struct RxToken {
     len: usize,
 }
 
+impl RxToken {
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.frame[..self.len]
+    }
+}
+
 impl phy::RxToken for RxToken {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(&self.frame[..self.len])

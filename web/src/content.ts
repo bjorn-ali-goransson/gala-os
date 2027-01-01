@@ -249,7 +249,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Linux system calls",
         path: "kernel/src/lx",
         status: "works",
-        what: "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP, UDP and Unix sockets, network interfaces of a program's own (TUN), shared memory and memfd, file locks, real-time priorities. Each test's output must match real Linux.",
+        what: "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP, UDP and Unix sockets, network interfaces of a program's own (TUN), forwarding between interfaces and a shared address (NAT), shared memory and memfd, file locks, real-time priorities. Each test's output must match real Linux.",
       },
       {
         name: "The rest of Linux",

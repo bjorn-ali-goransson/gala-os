@@ -833,8 +833,14 @@ fn lseek(call: &Call<'_>, fd: u64, offset: u64, whence: u64) -> Result {
         | Object::Drm(_)
         | Object::Nt(_) => Err(ESPIPE),
         Object::File(file) => file::lseek(file, offset, whence),
-        // A device's position means nothing: always 0.
-        Object::Device(_) => Ok(0),
+        // A device's position means nothing: always 0. A switch's
+        // (`lx::sysctl`) says whether it was read.
+        Object::Device(d) => {
+            if whence == 0 {
+                d.at.store(offset, core::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -975,7 +981,9 @@ fn write(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
         Object::Serial(t) => super::serial::write(call, &f, t, buf, count),
         Object::Tun(t) => super::tun::write(call, t, buf, count),
         Object::File(file) => file::write(call, file, buf, count),
-        Object::Device(dev) => file::device_write(dev, count),
+        Object::Device(dev) => {
+            file::device_write(dev, count, |out| call.process.read(buf, out).map_err(|_| EFAULT))
+        }
         Object::Socket(sock) => socket::send(call, &f, sock, count as usize, 0, |at, out| {
             call.process.read(buf + at as u64, out).map_err(|_| EFAULT)
         }),
@@ -1292,7 +1300,10 @@ fn write_bytes(call: &Call<'_>, fd: u64, data: &[u8]) -> Result {
         Object::Serial(t) => super::serial::write_bytes(t, data),
         Object::Tun(t) => super::tun::write_bytes(t, data),
         Object::File(file) => file::write_bytes(file, data),
-        Object::Device(dev) => file::device_write(dev, data.len() as u64),
+        Object::Device(dev) => file::device_write(dev, data.len() as u64, |out| {
+            out.copy_from_slice(&data[..out.len()]);
+            Ok(())
+        }),
         Object::Socket(sock) => socket::send(call, &f, sock, data.len(), 0, |at, out| {
             out.copy_from_slice(&data[at..at + out.len()]);
             Ok(())

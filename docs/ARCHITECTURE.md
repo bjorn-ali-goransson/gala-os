@@ -3604,6 +3604,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
 | `iommu=off`, `iommu=pt`, `iommu=nointremap` | x86-64, a comma list: the AMD-Vi IOMMUs found and left off (`off`), or brought up with every device in passthrough and none given a domain (`pt`); by default they are up, the virtio, AHCI, NVMe and xHCI devices translated and their interrupts remapped, which `nointremap` leaves off (every entry's IV clear) ("DMA remapping (AMD-Vi)") |
 | `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X), `iommu_fault` (each virtio-rng in turn in an IOMMU domain: a request through its tables, then a write to buffers unmapped from it faulting, read on the unit's interrupt, "DMA remapping (AMD-Vi)"), `iommu_shared` (two virtio-rngs behind one bridge sharing a domain), `intremap_fault` (a virtio-rng's MSI-X through an IRTE of its domain's table, then rewritten to messages it was not given, each refused); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
+| `share=<interface>` | what is behind the other interfaces reaches the network of this one (`eth0`, the first card) under its address: every interface forwards, this one shares its address ("Forwarding") |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -13443,6 +13444,8 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   transmitted packets come back as received ones, from a fixed ring of
   buffers. 127.0.0.1/8 lives on its own interface: smoltcp has no
   internal loopback, and a system without a card still needs it.
+- gala-um's `--card=` (`card::Wire`, `hosted::wire`): a TAP interface of
+  the host's.
 - `net::tun`: an interface whose packets a program reads and writes
   ("TUN interfaces" below).
 
@@ -13509,13 +13512,79 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   1 ms poll: the net thread wakes for its sockets' timers only
   (`poll_delay_ms`). It is not among Windows' interface records
   (`tcp::ethernets`), and a kernel handover does not carry it. Limits:
-  IPv4 only; nothing is forwarded between interfaces; no fragmentation,
+  IPv4 only; no fragmentation of what gala's own sockets send,
   so a packet longer than the MTU is not sent. Logged `net: tun0 made by
   pid P (a TUN interface, interface N): down, no address`, `net: tun0:
   address A/P`, `: MTU M`, `: up`, `: down`, `net: tun0 is gone
   (interface N): <packets each way, dropped>`, with `tun made`, `tun
   address`, `link up`, `link down`, `tun gone` events (`name`, `index`);
   the state dump has a `statedump: net: interface N: tun ...` line.
+- **Forwarding** (`net::forward` decides and rewrites, without a stack in
+  it; `net::router` is the stack's side, `net::neighbour` the ARP table;
+  host tests in the first and the last, 300 000 broken and random packets
+  among them; `lx_forward`): what comes in by one interface goes on by
+  another, and an interface shares its address with what stands behind the
+  others (source NAT): a TUN interface's peers, a virtual machine's or a
+  container's network, other computers on a second card. Two switches per
+  interface, both off at first: *forwards* (packets that come in by it
+  for an address that is not gala's go on by the route, `route::choose`)
+  and *shares its address* (what is forwarded out by it leaves under its
+  address; back in come only answers, everything else that is not for gala
+  itself is dropped). A Linux program of uid 0 turns them
+  (`lx::sysctl`), or the boot option `share=<interface>` does: every
+  interface forwards, and that one shares its address. With every switch
+  off there is no `Router` and packets go to the sockets as if this were
+  not there. With one on, `Stack::poll_side` shows each packet to
+  `Forwarder::take` first; what is for gala itself goes on to the sockets
+  unchanged.
+  - A packet is dropped and counted (`Counts`) when it is broken (length,
+    header checksum, options that choose a way), from an address that is
+    gala's or not behind the interface it came by, or has nowhere to go.
+    Its time to live goes down by one; at the end of it, without a route,
+    or longer than the next interface's MTU and marked whole-only, its
+    sender gets ICMP's answer (time exceeded; network unreachable;
+    fragmentation needed with the MTU), at most 1000 a second and 50 at
+    once, none about an ICMP error or a later piece. Too long and not
+    whole-only: it is cut. Multicasts, broadcasts and link-local addresses
+    stay where they are.
+  - A shared address carries TCP, UDP and pings (an ICMP question's number
+    as its port), and ICMP errors about their packets, rewritten in the
+    quoted packet too; another protocol is dropped. A connection keeps
+    its port outside if that is from 1024 to 49151 and free for its far
+    end, else gets another of those; gala's own sockets' ports are left
+    out. An answer comes only from the address and port that was asked.
+    Checksums are changed by what changed (RFC 1624), so one that was
+    wrong stays wrong; a UDP datagram without one stays without. A TCP
+    SYN's segment size is lowered to what fits both MTUs, since many far
+    ends never hear "fragmentation needed". The pieces of a packet go by
+    its first (64 such packets, 30 s); one that comes before the first is
+    dropped (Linux puts pieces together first).
+  - A connection is kept without a packet for 2 h 4 min (TCP that
+    stands), 4 min (TCP that opens, closes or was reset), 2 min (UDP),
+    60 s (ping): RFC 5382, 4787 and 5508. At most 16384 (`forward::MOST`;
+    about 1 MiB, taken as they come). Full, a new one takes the place of
+    the one that was quiet longest of those nobody has answered, among
+    256 looked at; with none there its packet is dropped and the program
+    inside tries again: a connection that was answered never ends for a
+    new one. The table is searched by chains keyed with a random number.
+    One inside can fill it for the others: there is no share per address.
+  - Out by an Ethernet the next hop's address is asked for by ARP
+    (`net::neighbour`: 64 addresses, kept 60 s; up to 64 packets wait;
+    after three questions a second apart they are dropped, without an
+    ICMP answer).
+  - Limits: IPv4 only; the stack's own ICMP answers (not the
+    forwarder's) quote the header as smoltcp rebuilds it; no connection from outside to an inside address
+    or port (port forwarding); what is behind an interface reaches gala
+    itself at that interface's address only; no filter rules (iptables,
+    nftables); no switch for Windows programs (netsh, New-NetNat); a
+    kernel handover carries neither switches set by a program nor
+    connections.
+  - Logged `net: every interface forwards`, `net: tun0 forwards`,
+    `net: eth0 shares its address: ...`, `net: forwarding is off: <what
+    passed and was dropped>`, and once per stretch `net: 16384 connections
+    through shared addresses, the most there can be ...` (events
+    `forwarding`, `forwarding full`); the state dump has `statedump: net:
+    forwarding: ...` with every count.
 - **DHCP** (`net::dhcp`, `net=dhcp`; ROADMAP WF layer 1): the card
   starts with no address and smoltcp's DHCP client in its socket set
   (the stack's own socket: no entry, no bill, not counted). After each
@@ -25678,6 +25747,17 @@ The running parts (milestone 1; `lxrun=`):
   header, offloads, TUNSETPERSIST and -OWNER are EINVAL, ledgered. The
   state dump has each descriptor (`lx: pid P fd N: /dev/net/tun as
   tun0, ...`).
+- **Forwarding's switches** (`lx::sysctl` on `net::router`, "Forwarding"
+  above; forward_test, `lx_forward`): `/proc/sys/net/ipv4/ip_forward`
+  and `conf/all/forwarding` (the same: a change sets every interface and
+  the default), `conf/default/forwarding` (interfaces to come),
+  `conf/<interface>/forwarding`, as Linux has them (0644, root's; a
+  number, else EINVAL; they read 0 or 1), and gala's own
+  `conf/<interface>/share_address`, in the place of Linux's
+  `iptables -t nat -A POSTROUTING -o <interface> -j MASQUERADE` with the
+  FORWARD rules that let only answers in: gala has no netfilter. They are
+  found by their whole path, as devices are; `conf` does not list an
+  interface's.
 - **AF_UNIX sockets** (`lx::unix` on the core's `unix`, "AF_UNIX
   sockets" above; unix_test, `lx_unix`): socket (SOCK_STREAM,
   SOCK_SEQPACKET, SOCK_DGRAM, SOCK_RAW as datagram as Linux takes it,

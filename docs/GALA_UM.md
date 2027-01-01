@@ -49,6 +49,8 @@ instead, the kernel's `lxrun=` ("Linux programs"). Options:
 | `--lxargs=<words>`, `--lxenv=<words>` | a Linux program's whole argv (argv[0] first) and its environment, as the kernel's `lxargs=` and `lxenv=` (percent-encoded shell words); without `--lxargs=` its argv is its path and um's arguments |
 | `--as=system` | the Linux program runs as uid 0 (the kernel's `as=system`; not for Windows programs) |
 | `--serial=<host serial line>` | once per line: a terminal device of the host's (`/dev/ttyUSB0`, a pseudo-terminal) as a USB serial adapter plugged in from the start: COM3 and `/dev/ttyACM0` for the first, and so on (`hosted/serial.rs`). Raw mode; the host's ordinary rates; no breaks or line errors. A line whose far end closes is an adapter unplugged. Not with `--record`, `--replay` |
+| `--card=<host TAP interface>` | a network card, `eth0` with gala's static address 10.0.2.15/24 and gateway 10.0.2.2; its cable ends at the host's interface of that name (`hosted/wire.rs`), which is made if it is not there. For a way on, the host gives it 10.0.2.2/24 and sets it up. um needs the right to use it: root, or `ip tuntap add <name> mode tap user <user>` before. Not with `--record`, `--replay` |
+| `--share=<interface>` | the kernel's `share=`: with `--card=`, `--share=eth0` lets what is behind a program's own interface (`/dev/net/tun`) reach the card's network under gala's address (ARCHITECTURE "Forwarding") |
 | `--cpus=<n>` | cap the processor count |
 | `--trace` | every system call on stderr (the kernel's `trace`): NT's `trace: pid P tid T NtName(...) -> 0xSTATUS`, Linux's `trace: pid P tid T linux <name>(<six argument registers>) -> <result or -errno (ENAME)>` |
 | `--failpoint=<rules>`, `--failseed=<n>`, `--failtrace` | fault injection |
@@ -93,7 +95,7 @@ and also wants the `x64emu:` line (`... (at a state dump):` for those). Debuggin
 | Memory, sections | frames of one memfd (below); sections share frames as in the kernel |
 | Files | gala's ramfs unchanged; boot modules come from host files (`--module=`) |
 | Time | ticks = milliseconds of the host's monotonic clock; the tick callback (KUSER times) on a host thread |
-| Networking | `net::tcp` on its loopback interface (no card), started by `hosted::run`: Winsock over loopback (winsock_async_test) |
+| Networking | `net::tcp` on its loopback interface and, with `--card=`, a TAP interface of the host's as its card, started by `hosted::run`: Winsock over loopback (winsock_async_test) |
 | Disk | none (`Storage` reports 0 sectors) |
 
 Host and program code are told apart by address: host code (this
@@ -397,7 +399,7 @@ running at its deadline, and SIGKILL `UM_DUMP_SECS` later.
   Running them needs a host process per NT process sharing one NT layer
   (objects, the loopback TCP stack), or several address spaces in one;
   until then those scenarios run in QEMU only (ROADMAP U4).
-- **No network card, no disk, no screen**: see "What runs in gala-um";
+- **No network card in um-test (`--card=` is one), no disk, no screen**: see "What runs in gala-um";
   a window on the host is planned (ROADMAP U5), host directories as
   drives and host networking with U6. Without a screen or `presenter=`
   (um takes none) its sessions' desktops are bare, as in a BIOS boot:

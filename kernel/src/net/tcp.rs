@@ -24,7 +24,7 @@
 //! The `net` thread polls; after each poll every entry whose readiness
 //! changed is reported to the notify hook with the entry's token.
 
-use super::card::Card;
+use super::card::{Card, Taken};
 use super::loopback::Loopback;
 use crate::mm::heap::{KArc, TryVec};
 use crate::quota::{Block, Held, Pool};
@@ -424,7 +424,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn is_udp(&self) -> bool {
+    pub(super) fn is_udp(&self) -> bool {
         matches!(self, Kind::Udp(_))
     }
 }
@@ -505,6 +505,18 @@ impl<D: Device> Iface<D> {
     }
 }
 
+impl Iface<Card> {
+    /// Gives the sockets a frame already taken off the card.
+    pub(super) fn ingress_taken(&mut self, rx: super::card::RxToken) {
+        let mut dev = Taken { rx: Some(rx), card: &mut self.dev };
+        self.iface.poll_ingress_single(now(), &mut dev, &mut self.sockets);
+    }
+
+    pub(super) fn ip_mtu(&self) -> usize {
+        self.dev.capabilities().ip_mtu()
+    }
+}
+
 /// The most bytes the stack's sockets' buffers take, every interface's
 /// together: a quarter of the machine's memory, at least MIN_SOCKETS
 /// default sockets' worth. Every listener holds a socket per interface
@@ -556,6 +568,10 @@ pub(super) struct Nic {
     usb: Option<u32>,
     /// Its interface metric (`route::interface_metric` of its speed).
     pub(super) metric: u32,
+    /// Its switches (`net::router`): packets that come in by it are
+    /// forwarded; it shares its address with what is forwarded out by it.
+    pub(super) forwards: bool,
+    pub(super) shares: bool,
 }
 
 impl Nic {
@@ -576,6 +592,8 @@ impl Nic {
             held: None,
             usb: None,
             metric,
+            forwards: false,
+            shares: false,
         })
         .ok()
     }
@@ -589,7 +607,7 @@ impl Nic {
     /// it is plugged in, a TUN interface until its last close.
     pub(super) fn present(&self) -> bool {
         match &self.iface.dev {
-            Card::Virtio(_) => true,
+            Card::Virtio(_) | Card::Wire(..) => true,
             Card::Usb(_) => self.usb.is_some(),
             Card::Tun(t) => t.present(),
         }
@@ -600,7 +618,7 @@ impl Nic {
     }
 
     /// What the route choice sees of it (`route::choose`).
-    fn candidate(&self, n: usize) -> super::route::Candidate {
+    pub(super) fn candidate(&self, n: usize) -> super::route::Candidate {
         super::route::Candidate {
             index: 2 + n as u32,
             up: self.present() && self.link,
@@ -717,6 +735,10 @@ pub(super) struct Stack {
     /// The USB adapter last left without a card (no slot, no memory),
     /// so that one adapter's refusal is told once, not every poll.
     adapter_refused: Option<u32>,
+    /// What forwarding keeps while an interface forwards or shares its
+    /// address, and the switches (`net::router`).
+    pub(super) router: Option<alloc::boxed::Box<super::router::Router>>,
+    pub(super) switches: super::router::Switches,
 }
 
 /// `side`'s socket set, from the stack's parts (for a caller that holds
@@ -757,7 +779,7 @@ pub fn address_changes() -> u64 {
     ADDRESS_CHANGES.load(Ordering::Acquire)
 }
 
-fn now() -> smoltcp::time::Instant {
+pub(super) fn now() -> smoltcp::time::Instant {
     smoltcp::time::Instant::from_micros((time::monotonic_ns() / 1000) as i64)
 }
 
@@ -1168,7 +1190,7 @@ impl Stack {
     }
 
     /// Puts every listener's sockets in order (`tend`).
-    fn tend_all(&mut self) {
+    pub(super) fn tend_all(&mut self) {
         for i in 0..self.entries.len() {
             if matches!(self.entries[i], Some(Entry { kind: Kind::Listener(_), .. })) {
                 self.tend(i);
@@ -1484,6 +1506,11 @@ impl Stack {
         let now = now();
         let mut busy = false;
         loop {
+            if let (Side::Card(n), Some(_)) = (side, &self.router) {
+                // Each packet is forwarded or the sockets'.
+                busy |= self.ingress_routed(usize::from(n));
+                break;
+            }
             let took = match side {
                 Side::Lo => self.lo.ingress_one(now),
                 Side::Card(n) => {
@@ -1534,6 +1561,7 @@ impl Stack {
             self.tend_link(n, usb, changed);
             self.tend_dhcp(n, changed);
         }
+        self.tend_router();
         // What timers did (a handshake given up, a socket closed).
         self.tend_all();
         self.reap();
@@ -1742,6 +1770,13 @@ impl Stack {
                     return;
                 }
             },
+        }
+        // A new interface gets the switches new ones get; an adapter that
+        // was here keeps its own.
+        if slots[n].0 != Some(m)
+            && let Some(name) = super::tun::Name::numbered(b"eth", n, b"")
+        {
+            self.switch_new(n, &name);
         }
         // Another card there with the static address, on it or held
         // while its link is down: this one does without (two cards
@@ -2217,6 +2252,7 @@ pub fn dump() {
             How(s.dhcp_wanted.is_some(), lease, c.usb, c.held.is_some())
         );
     }
+    s.dump_router();
     info!("statedump: net: {changes} address changes");
 }
 
@@ -2295,6 +2331,8 @@ pub fn start(
         bills: Vec::new(),
         refused_logged: false,
         adapter_refused: None,
+        router: None,
+        switches: Default::default(),
     });
     let id = sched::spawn("net", net_thread, 0).map_err(|_| NetError::NoMemory)?;
     NET_THREAD.store(id.as_usize() as u64, Ordering::Release);
@@ -3404,6 +3442,8 @@ pub(super) mod testing {
             bills: Vec::new(),
             refused_logged: false,
             adapter_refused: None,
+            router: None,
+            switches: Default::default(),
         });
     }
 

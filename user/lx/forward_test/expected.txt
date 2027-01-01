@@ -1,0 +1,112 @@
+-- the switches
+ip_forward = 2 "0\n"
+conf/all/forwarding = 2 "0\n"
+conf/default/forwarding = 2 "0\n"
+conf/lo/forwarding = 2 "0\n"
+conf/in0/forwarding = 2 "0\n"
+ip_forward on = 2
+ip_forward = 2 "1\n"
+conf/all/forwarding = 2 "1\n"
+conf/default/forwarding = 2 "1\n"
+conf/lo/forwarding = 2 "1\n"
+conf/in0/forwarding = 2 "1\n"
+in0 off = 1
+ip_forward = 2 "1\n"
+conf/in0/forwarding = 2 "0\n"
+ip_forward on again = 1
+conf/in0/forwarding = 2 "0\n"
+all off = 2
+ip_forward = 2 "0\n"
+conf/all/forwarding = 2 "0\n"
+conf/default/forwarding = 2 "0\n"
+conf/lo/forwarding = 2 "0\n"
+conf/in0/forwarding = 2 "0\n"
+default on = 2
+ip_forward = 2 "0\n"
+conf/new0/forwarding = 2 "1\n"
+conf/in0/forwarding = 2 "0\n"
+conf/new0/forwarding = -2 (ENOENT)
+default off = 2
+not a number = -22 (EINVAL)
+a number and more = -22 (EINVAL)
+blanks = 4
+ip_forward = 2 "0\n"
+read one byte = 1 "0"
+  the rest = 0
+  back to the start = 0
+  and again = 2 "0\n"
+  write nothing = 0
+write one open for reading = -9 (EBADF)
+access to read and write = 0
+  to run = -13 (EACCES)
+-- forwarding off
+nothing comes = 0
+-- forwarding on
+there = 33 10.1.0.2 > 10.2.0.2, ttl 63, UDP 4000 > 53 "there"
+back = 32 10.2.0.2 > 10.1.0.2, ttl 63, UDP 53 > 4000 "back"
+a ping = 32 10.1.0.2 > 10.2.0.2, ttl 63, ICMP 8 0 number 7
+a SYN, as it is = 44 10.1.0.2 > 10.2.0.2, ttl 63, TCP 4000 > 80 SYN mss 1460
+-- the time to live
+1 = 63 10.1.0.1 > 10.1.0.2, ttl 64, tos 0xc0, ICMP 11 0, about 35 bytes [10.1.0.2 > 10.2.0.2, ttl 1, UDP 4000 > 53]
+2 = 36 10.1.0.2 > 10.2.0.2, ttl 1, UDP 4000 > 53 "two hops"
+-- to nowhere
+no route = 61 10.1.0.1 > 10.1.0.2, ttl 64, tos 0xc0, ICMP 3 0, about 33 bytes [10.1.0.2 > 203.0.113.9, ttl 64, UDP 4000 > 53]
+an ICMP error gets none = 0
+-- too long
+whole only = 576 10.1.0.1 > 10.1.0.2, ttl 64, tos 0xc0, ICMP 3 4 mtu 1000, about 548 bytes [10.1.0.2 > 10.2.0.2, ttl 64, whole only, UDP 4000 > 53]
+in pieces = 996 10.1.0.2 > 10.2.0.2, ttl 63, piece at 0 of more, UDP 4000 > 53 ...
+  the next = 352 10.1.0.2 > 10.2.0.2, ttl 63, piece at 976
+  the data is the same = 1
+-- not sent on
+a bad header sum = 0
+shorter than it says = 0
+from an address of another side = 0
+from the system's own address = 0
+to everybody behind aux0 = 0
+to a group = 0
+to the system itself = 61 10.1.0.1 > 10.1.0.2, ttl 64, ICMP 3 3, about 33 bytes [10.1.0.2 > 10.1.0.1, ttl 64, UDP 4000 > 4999]
+-- a shared address
+UDP out = 31 192.0.2.2 > 192.0.2.1, ttl 63, UDP 40000 > 53 "ask"
+  back = 34 192.0.2.1 > 10.1.0.2, ttl 63, UDP 53 > 40000 "answer"
+  without a sum = 34 192.0.2.2 > 192.0.2.1, ttl 63, UDP 40000 > 53 "no sum", no sum
+  to another = 32 192.0.2.2 > 192.0.2.3, ttl 63, UDP 40000 > 53 "also"
+ping out = 32 192.0.2.2 > 192.0.2.1, ttl 63, ICMP 8 0 number 20000
+  back = 32 192.0.2.1 > 10.1.0.2, ttl 63, ICMP 0 0 number 20000
+SYN out = 44 192.0.2.2 > 192.0.2.1, ttl 63, TCP 40001 > 80 SYN mss 1360
+  back = 44 192.0.2.1 > 10.1.0.2, ttl 63, TCP 80 > 40001 SYN ACK mss 1360
+  acknowledged = 40 192.0.2.2 > 192.0.2.1, ttl 63, TCP 40001 > 80 ACK
+  asked = 45 192.0.2.2 > 192.0.2.1, ttl 63, TCP 40001 > 80 PSH ACK "GET /"
+  answered = 44 192.0.2.1 > 10.1.0.2, ttl 63, TCP 80 > 40001 PSH ACK "page"
+-- two with the same port
+the other's = 34 192.0.2.2 > 192.0.2.1, ttl 63, UDP ? > 53 "me too"
+  under another port = 1
+  back = 41 192.0.2.1 > 10.1.0.3, ttl 63, UDP 53 > 40000 "for the other"
+  the first's = 41 192.0.2.1 > 10.1.0.2, ttl 63, UDP 53 > 40000 "for the first"
+-- ICMP errors
+out = 35 192.0.2.2 > 192.0.2.1, ttl 63, UDP 40000 > 53 "refused"
+  no such port = 56 192.0.2.1 > 10.1.0.2, ttl 63, ICMP 3 3, about 28 bytes [10.1.0.2 > 192.0.2.1, ttl 63, UDP 40000 > 53]
+out = 31 192.0.2.2 > 192.0.2.1, ttl 63, UDP 40000 > 53 "far"
+  a router's, time exceeded = 56 192.0.2.3 > 10.1.0.2, ttl 63, ICMP 11 0, about 28 bytes [10.1.0.2 > 192.0.2.1, ttl 63, UDP 40000 > 53]
+out = 44 192.0.2.2 > 192.0.2.1, ttl 63, TCP 40001 > 80 ACK "long"
+  too long = 56 192.0.2.3 > 10.1.0.2, ttl 63, ICMP 3 4 mtu 1280, about 28 bytes [10.1.0.2 > 192.0.2.1, ttl 63, TCP 40001 > 80]
+out = 32 192.0.2.2 > 192.0.2.1, ttl 63, ICMP 8 0 number 20000
+  no such host = 56 192.0.2.1 > 10.1.0.2, ttl 63, ICMP 3 1, about 28 bytes [10.1.0.2 > 192.0.2.1, ttl 63, ICMP 8 0 number 20000]
+in = 41 192.0.2.1 > 10.1.0.2, ttl 63, UDP 53 > 40000 "closed by now"
+  no such port = 56 192.0.2.2 > 192.0.2.1, ttl 63, ICMP 3 3, about 28 bytes [192.0.2.1 > 192.0.2.2, ttl 63, UDP 53 > 40000]
+-- in pieces
+out = 820 192.0.2.2 > 192.0.2.1, ttl 63, piece at 0 of more, UDP 40000 > 53 ...
+  the rest = 428 192.0.2.2 > 192.0.2.1, ttl 63, piece at 800
+  its sum is right = 1
+back = 820 192.0.2.1 > 10.1.0.2, ttl 63, piece at 0 of more, UDP 53 > 40000 ...
+  the rest = 428 192.0.2.1 > 10.1.0.2, ttl 63, piece at 800
+  its sum is right = 1
+-- from outside, unasked
+to the address inside = 0
+a SYN = 0
+to the shared address = 70 192.0.2.2 > 192.0.2.3, ttl 64, ICMP 3 3, about 42 bytes [192.0.2.3 > 192.0.2.2, ttl 64, UDP 54 > 40000]
+a ping to it = 32 192.0.2.2 > 192.0.2.1, ttl 64, ICMP 0 0 number 5
+an error about nothing = 0
+-- off again
+nothing comes = 0
+forward_test: ok
+-- exit status 0

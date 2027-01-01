@@ -1955,6 +1955,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_netif_pie", "user/lx/bin/netif_test-pie", "lx"),
     ("lx_tun", "user/lx/bin/tun_test", "lx"),
     ("lx_tun_pie", "user/lx/bin/tun_test-pie", "lx"),
+    ("lx_forward", "user/lx/bin/forward_test", "lx"),
+    ("lx_forward_pie", "user/lx/bin/forward_test-pie", "lx"),
     ("lx_timerfd", "user/lx/bin/timerfd_test", "lx"),
     ("lx_timerfd_pie", "user/lx/bin/timerfd_test-pie", "lx"),
     ("lx_caps", "user/lx/bin/caps_test", "lx"),
@@ -8562,6 +8564,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_udp",
     "lx_netif",
     "lx_tun",
+    "lx_forward",
     "lx_timerfd",
     "lx_caps",
     "lx_fdioctl",
@@ -20422,6 +20425,24 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system lxrun=/lx/tun_test-pie lxargs=./tun_test",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["personality linux", "run: end /lx/tun_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/forward_test as uid 0: packets that come in by one of its
+        // interfaces and leave by another, and one that shares its address
+        // (source NAT): UDP, TCP, pings, ICMP errors, pieces, and what is
+        // not sent on; its transcript must be its expected.txt (real
+        // Linux's).
+        name: "lx_forward",
+        cmdline: "qemu_exit as=system lxrun=/lx/forward_test lxargs=./forward_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/forward_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/forward_test as a static-pie.
+        name: "lx_forward_pie",
+        cmdline: "qemu_exit as=system lxrun=/lx/forward_test-pie lxargs=./forward_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/forward_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
         // user/lx/timerfd_test (LD: Ubuntu 26.04's glycin waits with one in

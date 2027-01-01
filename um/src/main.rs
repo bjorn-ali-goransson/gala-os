@@ -2,7 +2,7 @@
 //! gala's NT layer (the kernel library built with `--features hosted`) as
 //! its "kernel". The platform is `kernel::hosted` (docs/GALA_UM.md).
 //!
-//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--as=system] [--serial=<host serial line>]... [--module=<directory on C:>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]
+//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--as=system] [--serial=<host serial line>]... [--card=<host TAP interface>] [--share=<interface>] [--module=<directory on C:>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]
 //!
 //! `--failpoint`, `--failseed`: fault injection while the program runs,
 //! as the kernel's `failpoint=` and `failseed=` (kernel/src/failpoint.rs).
@@ -28,6 +28,11 @@
 //! kernel's `quota=` (kernel/src/nt/quota.rs).
 //! `--wlan=<mode>`: the wireless interfaces, as the kernel's `wlan=`
 //! (`sim`: the simulated adapter; kernel/src/nt/wlan.rs).
+//!
+//! `--card=<interface>`: a network card whose cable ends at the host's TAP
+//! interface (kernel/src/hosted/wire.rs); `--share=<interface>`: that
+//! interface shares its address with what is behind the others, as the
+//! kernel's `share=`.
 //!
 //! `--interp`: program code runs in the x86-64 interpreter
 //! (kernel/x64emu, `arch::x64_interp`) instead of on the processor
@@ -62,7 +67,7 @@ use std::process::ExitCode;
 static ALLOCATOR: kernel::hosted::memory::Allocator = kernel::hosted::memory::Allocator;
 
 const USAGE: &str = "usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
-    [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--as=system] [--serial=<host serial line>]... \
+    [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--as=system] [--serial=<host serial line>]... [--card=<host TAP interface>] [--share=<interface>] \
     [--module=<dir>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]";
 
 /// The settings a recording keeps (`--record`) and a replay restores.
@@ -95,6 +100,7 @@ fn main() -> ExitCode {
     let mut settings = Settings::default();
     let (mut record, mut replay) = (None, None);
     let mut serial = Vec::new();
+    let mut card = None;
     while let Some(option) = args.next_if(|a| a.starts_with("--")) {
         let value = |prefix: &str| option.strip_prefix(prefix).map(str::to_string);
         if let Some(spec) = value("--failpoint=") {
@@ -119,6 +125,13 @@ fn main() -> ExitCode {
         } else if let Some(path) = value("--serial=") {
             // A serial line of the host's, as a USB serial adapter.
             serial.push(path);
+        } else if let Some(name) = value("--card=") {
+            // A network card, whose cable ends at the host's interface.
+            card = Some(name);
+        } else if let Some(name) = value("--share=") {
+            // An interface that shares its address, as the kernel's
+            // `share=`.
+            kernel::hosted::configure_share(&name);
         } else if let Some(spec) = value("--clock=") {
             // Clock control, as the kernel's `clock=`.
             settings.clock = Some(spec);
@@ -289,6 +302,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         if let Err(e) = kernel::hosted::serial::configure(&serial) {
+            eprintln!("um: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    if let Some(name) = &card {
+        // Nor is what comes in by a card.
+        if record.is_some() || replay.is_some() {
+            eprintln!("um: --card runs without --record and --replay");
+            return ExitCode::from(2);
+        }
+        if let Err(e) = kernel::hosted::wire::configure(name) {
             eprintln!("um: {e}");
             return ExitCode::from(2);
         }

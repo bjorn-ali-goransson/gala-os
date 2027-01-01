@@ -7319,11 +7319,14 @@ the next breakthroughs).
    (glibc carries on without it).
 11. **Networks of Linux programs**. Done: UDP sockets, the interfaces'
    ioctls, a program's own interface through `/dev/net/tun`
-   (ARCHITECTURE "TUN interfaces"; `lx_udp`, `lx_netif`, `lx_tun`). Next,
-   each test first: forwarding between interfaces
-   (`net.ipv4.ip_forward`) and source NAT, so that what comes over a
-   program's interface (a VPN's peers, a mobile mast's telephones)
-   reaches the card's network; SCTP sockets (IPPROTO_SCTP: a mobile
+   (ARCHITECTURE "TUN interfaces"; `lx_udp`, `lx_netif`, `lx_tun`);
+   forwarding between interfaces and a shared address (source NAT), so
+   that what comes over a program's interface (a VPN's peers, a mobile
+   mast's telephones) reaches the card's network (ARCHITECTURE
+   "Forwarding"; `lx_forward`). Next, each test first: the rules programs
+   set for it themselves (iptables and nftables over netlink; on the
+   Windows side New-NetNat), ports forwarded inward, a share of the
+   connections' table per address; SCTP sockets (IPPROTO_SCTP: a mobile
    mast's line to a core network is one); IP fragmentation both ways
    (Linux takes datagrams of 65507 bytes) and ECONNREFUSED from ICMP;
    interfaces that outlive their program (TUNSETPERSIST, -OWNER), TAP

@@ -100,6 +100,7 @@ pub mod syscalls;
 #[cfg(target_arch = "aarch64")]
 #[path = "syscalls_aarch64.rs"]
 pub mod syscalls;
+pub mod sysctl;
 pub mod sysinfo;
 pub mod threads;
 pub mod time;

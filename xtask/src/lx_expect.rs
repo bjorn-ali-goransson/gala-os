@@ -95,6 +95,10 @@ const NOT_RECORDED: &[(&str, &str)] = &[
         "tun_test",
         "needs the real uid 0 (CAP_NET_ADMIN); its expected.txt was recorded as root in a network namespace of its own (lx_tun)",
     ),
+    (
+        "forward_test",
+        "needs the real uid 0 and netfilter's rules; its expected.txt was recorded as root in a network namespace of its own with them (main.c has the commands; lx_forward)",
+    ),
 ];
 
 /// The programs that run against Linux roots of pinned Ubuntu packages

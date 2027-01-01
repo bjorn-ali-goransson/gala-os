@@ -68,7 +68,7 @@ impl Name {
     }
 
     /// `prefix`, `number` and `rest` together.
-    fn numbered(prefix: &[u8], number: usize, rest: &[u8]) -> Option<Name> {
+    pub(super) fn numbered(prefix: &[u8], number: usize, rest: &[u8]) -> Option<Name> {
         let mut digits = [0u8; 20];
         let mut at = digits.len();
         let mut left = number;
@@ -230,6 +230,11 @@ impl Tun {
         Some((self.arrived.pop_front()?, answer))
     }
 
+    /// The next packet for the stack.
+    pub(super) fn take(&mut self) -> Option<Vec<u8>> {
+        self.arrived.pop_front()
+    }
+
     /// Room for a packet to send; None without memory (the stack tries
     /// again at its next poll).
     pub(super) fn room(&self) -> Option<Vec<u8>> {
@@ -368,6 +373,11 @@ fn sides() -> impl Iterator<Item = Side> {
     core::iter::once(Side::Lo).chain((0..MAX_CARDS).map(|n| Side::Card(n as u8)))
 }
 
+/// The interface called `name`.
+pub(super) fn name_in(s: &Stack, name: &Name) -> Option<Side> {
+    sides().find(|&side| describe(s, side).is_some_and(|i| i.name == *name))
+}
+
 /// The interfaces there now, in the order of their numbers, into `out`;
 /// how many.
 pub fn interfaces(out: &mut [Option<Interface>; MOST]) -> usize {
@@ -486,6 +496,7 @@ fn place(s: &mut Stack, wanted: &[u8], flags: u16, link: &KArc<Link>) -> Result<
         }
         None => s.cards[n] = Some(Nic::tun(tun).ok_or(Fail::NoMemory)?),
     }
+    s.switch_new(n, &name);
     // The sockets bound to every address take its packets too.
     super::udp::extend(s, Side::Card(n as u8));
     Ok((name, Side::Card(n as u8).number()))
@@ -510,6 +521,7 @@ pub fn gone(link: &KArc<Link>) {
         let Some(c) = s.card_mut(n) else { return Ok(()) };
         c.configure(None, 0, None);
         c.link = false;
+        (c.forwards, c.shares) = (false, false);
         let Card::Tun(t) = &mut c.iface.dev else { return Ok(()) };
         log!(info, "net: {} is gone (interface {index}): {t}", t.name);
         let (_, read, dropped) = link.counts();

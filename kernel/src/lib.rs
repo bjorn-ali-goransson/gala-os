@@ -341,6 +341,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     input::discover();
     nt::init();
     net::init(net::dhcp::settings(&cmdline), handover::carried_lease(&info));
+    // `share=<interface>`: every interface forwards, and that one shares its
+    // address with what is behind the others.
+    if let Some(interface) = cmdline.value("share") {
+        lx::sysctl::share(interface);
+    }
     phase(&cmdline, "drivers");
     // R8: the signed manifest, checked before anything else is loaded.
     trust::boot(&info);

@@ -288,8 +288,8 @@ export const ar: Record<string, string> = {
     "شخصية Linux",
   "A second system call layer on the same core. Linux programs run beside Windows ones and share the same files, scheduler and screen.":
     "طبقة استدعاءات نظام ثانية على اللبّ نفسه. تعمل برامج Linux بجانب برامج Windows وتتشارك معها الملفات والمُجدول والشاشة.",
-  "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP, UDP and Unix sockets, network interfaces of a program's own (TUN), shared memory and memfd, file locks, real-time priorities. Each test's output must match real Linux.":
-    "البرامج المربوطة ساكنًا وديناميكيًا (glibc): fork وexec، والإشارات، والخيوط وfutex، وepoll، ومقابس TCP وUDP وUnix، وواجهات شبكة خاصة بالبرنامج (TUN)، والذاكرة المشتركة وmemfd، وأقفال الملفات، وأولويات الزمن الحقيقي. يجب أن يطابق ناتج كل اختبار نظام Linux الحقيقي.",
+  "Static and dynamically linked (glibc) programs: fork and exec, signals, threads and futexes, epoll, TCP, UDP and Unix sockets, network interfaces of a program's own (TUN), forwarding between interfaces and a shared address (NAT), shared memory and memfd, file locks, real-time priorities. Each test's output must match real Linux.":
+    "البرامج المربوطة ساكنًا وديناميكيًا (glibc): fork وexec، والإشارات، والخيوط وfutex، وepoll، ومقابس TCP وUDP وUnix، وواجهات شبكة خاصة بالبرنامج (TUN)، والتمرير بين الواجهات ومشاركة العنوان (NAT)، والذاكرة المشتركة وmemfd، وأقفال الملفات، وأولويات الزمن الحقيقي. يجب أن يطابق ناتج كل اختبار نظام Linux الحقيقي.",
   "Job control (stopping and continuing, process groups), vfork, ptys, /proc, and Linux's hard and symbolic links seen from Windows programs.":
     "التحكم في المهام (الإيقاف والاستئناف، ومجموعات العمليات)، وvfork، والطرفيات الزائفة، و/proc، وروابط Linux الصلبة والرمزية كما تراها برامج Windows.",
   "Built into the kernel. GTK programs such as GIMP and Inkscape open their windows on the same desktop as Windows programs.":

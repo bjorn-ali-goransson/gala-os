@@ -10,7 +10,8 @@
 //! - `sys/kernel/overflowuid` and `overflowgid` (65534, nobody), and
 //!   `sys/user/max_user_namespaces`: 0, as gala makes none (a clone or
 //!   unshare asking for one is ENOSPC, Linux's answer at that limit;
-//!   `namespace_refusal`);
+//!   `namespace_refusal`); `sys/net/ipv4`, the switches of forwarding
+//!   (`lx::sysctl`);
 //! - a directory per Linux process, `<pid>`, made when its first image is
 //!   started and removed when it ends: `ns/<kind>` links as Linux's initial
 //!   namespaces name them (`user:[4026531837]`: gala's processes all share
@@ -145,6 +146,15 @@ pub fn volume(fs: &mut ramfs::RamFs) -> Result<NodeId, FsError> {
     let kernel = dir_in(fs, sys, b"kernel", now)?;
     file_in(fs, kernel, b"overflowuid", b"65534\n", 0o644, now)?;
     file_in(fs, kernel, b"overflowgid", b"65534\n", 0o644, now)?;
+    // The switches of forwarding, for a listing: a path of them is
+    // `lx::sysctl`'s, and never comes here.
+    let ipv4 = dir_in(fs, sys, b"net", now).and_then(|net| dir_in(fs, net, b"ipv4", now))?;
+    file_in(fs, ipv4, b"ip_forward", b"0\n", 0o644, now)?;
+    let conf = dir_in(fs, ipv4, b"conf", now)?;
+    for name in [&b"all"[..], b"default"] {
+        let dir = dir_in(fs, conf, name, now)?;
+        file_in(fs, dir, b"forwarding", b"0\n", 0o644, now)?;
+    }
     let user = dir_in(fs, sys, b"user", now)?;
     file_in(fs, user, b"max_user_namespaces", b"0\n", 0o644, now)?;
     link_in(fs, v, b"mounts", b"self/mounts", now)?;
