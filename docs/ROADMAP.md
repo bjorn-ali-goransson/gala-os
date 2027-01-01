@@ -303,7 +303,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold, the clipboard and program-made desktops too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (composition layers, a Linux program's windows) |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold, the clipboard, program-made desktops, remote assistance and the virtio-gpu's picture too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (composition layers, a Linux program's windows) |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -1761,12 +1761,13 @@ already have (mstsc, the Windows App, FreeRDP).
    and the processes' connections (`handover_desk`, ARCHITECTURE
    "Desktops across a handover"); a non-console session's Test or Remote
    frame is attached again; console windows (`handover_desk_console`,
-   "Console windows across a handover"). A handover refuses while
-   remote assistance is under way (`handover_desk_assist`), so the
-   updater waits. Next: carrying remote assistance (the helper's frame
-   and banner remade by the next kernel), registry keys (R9
-   "Next" 2), remote clients reconnecting after it (rdpsrv reads the new
-   frame; its TCP connection is carried as any program's).
+   "Console windows across a handover"); remote assistance under way
+   (`handover_desk_assist`: the next kernel makes the helper's frame and
+   banner again, rdpsrv reads the new frame over the same connection,
+   and xtask's RDP client gets frames and input after it; rdpsrv's
+   open registry keys and its log on the volume come along). Next: a
+   remote session's client reconnecting after a handover that ended its
+   connection.
 6. Later: several desktops per session, a secure desktop; H.264 in
    RDP's graphics pipeline (an encoder and its licence); remote shasha,
    gala's own protocol (the server owning window state, the client the
@@ -9282,7 +9283,7 @@ and an update's floor raised only after the updater's self-check
    each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`
      as SYSTEM every 6 hours (and at boot), once R9 carries the rest a
-     running desktop's programs hold (registry keys, R9 "Next" 2).
+     running desktop's programs hold (the clipboard, R9 "Next" 2).
    - C:'s files in the running boot: after the commit, programs started
      before the next cold boot still map the old release's DLLs (C:'s
      boot files are the boot's); the Windows way (new processes get the
@@ -9347,7 +9348,7 @@ flight, timers, hooks, input queued and keys held (released once), the
 pointer, the start menu's recent programs and the tray, window stations
 and processes' connections to them, the screen kept through the pause
 on a framebuffer (`handover_desk`, `handover_desk_upgrade`,
-`handover_desk_downgrade_refused`, `handover_desk_screen`), and console
+`handover_desk_downgrade_refused`, `handover_desk_screen`), console
 windows with what they show, the keys typed and a half-typed line
 (`handover_desk_console`); the registry and the keys programs hold
 (Task Manager's and Explorer's): the registry's volatile keys and,
@@ -9358,7 +9359,9 @@ clipboard with its formats and bytes, owner, listeners and sequence
 numbers (`handover_desk_clipboard`); window stations and desktops a
 program made, as Chromium's sandbox makes them, with their descriptors,
 the windows on them and the processes and threads set there
-(`handover_desk_altdesk`). What cannot be carried
+(`handover_desk_altdesk`); remote assistance under way: the helper's
+frame and banner made again, the RDP server's connection going on
+(`handover_desk_assist`). What cannot be carried
 makes the handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
@@ -9373,12 +9376,12 @@ makes the handover refuse cleanly with the reason.
 2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
    "Refused"), in this order: a Linux program's windows (the
    Wayland server's connections); the Wi-Fi agent's state; a
-   window's composition layers (DirectComposition); remote
-   assistance under way (`handover_desk_assist`: the helper's frame and
-   banner; galaremote's UDP socket and rdpsrv's TCP connection already
-   cross a handover, their DTLS and SCTP state is the programs'
-   memory); no blank
-   screen on virtio-gpu (the next kernel resets the device). Real
+   window's composition layers (DirectComposition: the windows' painted
+   pixels and each layer's picture and placement, re-attached by
+   `State::adopt`; kernel state is only pictures, GalaWindowCompose's).
+   On virtio-gpu the screen is dark only from the next kernel's reset of
+   the device to its picture shown again (SCANOUT,
+   `handover_desk_virtio`). Real
    machines take the updater's handover request (only the updater's:
    `syscalls::take_handover_requests`, `update_desktop`). Also neither
    carried nor refused today: byte-range

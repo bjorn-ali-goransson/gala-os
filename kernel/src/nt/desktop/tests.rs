@@ -1609,23 +1609,28 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     assert!(d.assist.is_none());
 }
 
-/// A kernel handover refuses while remote assistance is under way on a
-/// desktop (`carry_refusal`, which the updater's wait reason asks too):
-/// the helper's frame and banner are not in the record. Once it ends
-/// and its end is logged (`take_assist_ended`), the desktop is carried.
+/// Remote assistance under way on a desktop is carried (`carry_assist`:
+/// the next kernel makes the helper's frame and banner again); one that
+/// has just ended refuses (`carry_refusal`, which the updater's wait
+/// reason asks too) until its end is logged (`take_assist_ended`).
 #[test]
-fn a_handover_refuses_while_remote_assistance_is_active() {
+fn a_handover_carries_remote_assistance_under_way() {
     let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
     one.d.lock().set_presenter(Presenter::Console).unwrap();
     assert!(one.carry().unwrap().is_some());
     let a = assist::Assist::new(Frame::new(640, 480).unwrap(), "galatest");
     assert!(one.d.lock().begin_assist(a).is_ok());
-    let why = Some("a remote assistance session is active (not carried yet)");
+    // Under way: carried (the helper, the frame's size and count).
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert!(one.carry().unwrap().is_some());
+    let (name, size, _) = carry_assist(&one).unwrap();
+    assert_eq!((name.as_str(), size), ("galatest", (640, 480)));
+    // Ended, its line not yet written: refused until it is.
+    one.d.lock().end_assist("its RDP connection closed");
+    let why = Some("a remote assistance that just ended (its end not logged yet)");
     assert_eq!(carry_refusal(&one.d.lock()), why);
     assert_eq!(one.carry().err(), why);
-    // Ended, its line not yet written: still refused.
-    one.d.lock().end_assist("its RDP connection closed");
-    assert_eq!(one.carry().err(), why);
+    assert!(carry_assist(&one).is_none());
     assert!(one.d.lock().take_assist_ended().is_some());
     assert_eq!(carry_refusal(&one.d.lock()), None);
     assert!(one.carry().unwrap().is_some());

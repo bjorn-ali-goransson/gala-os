@@ -562,3 +562,37 @@ fn the_screen_memory_outlives_the_device() {
     drop(gpu);
     assert_eq!(fake.allocated(), 0);
 }
+
+/// A kernel handover: the next kernel takes the device over, freshly
+/// reset, with the previous kernel's screen memory. The screen shows that
+/// memory's picture at once, with no redraw, and the driver goes on
+/// drawing into it.
+#[test]
+fn adopted_screen_memory_is_shown_at_once() {
+    let fake = Fake::new(&[(64, 48, true)]);
+    let mut t = fake.clone();
+    let mut memory = t.alloc(64 * 48 * 4).unwrap();
+    memory.write(0, &vec![0x00_12_34_56; 64 * 48]);
+    let mut gpu = Gpu::adopt(t, false, 0, (64, 48), memory).unwrap();
+    assert_eq!(
+        fake.commands()[..5],
+        [
+            "RESOURCE_CREATE_2D",
+            "RESOURCE_ATTACH_BACKING",
+            "SET_SCANOUT",
+            "TRANSFER_TO_HOST_2D",
+            "RESOURCE_FLUSH"
+        ]
+    );
+    assert!(fake.shown(0).iter().all(|&p| p == 0x00_12_34_56), "the last picture, shown");
+    assert_eq!(gpu.size(), Some((64, 48)));
+    assert_eq!(gpu.screen().map(|s| (s.0, s.1)), Some((0, (64, 48))));
+    gpu.write_row(0, 0, &[0x00_ff_00_00]);
+    gpu.flush(Rect::new(0, 0, 1, 1)).unwrap();
+    assert_eq!(fake.shown(0)[0], 0x00_ff_00_00);
+    assert_eq!(fake.shown(0)[1], 0x00_12_34_56);
+    // Memory too small for the size: refused.
+    let mut t = fake.clone();
+    let small = t.alloc(16).unwrap();
+    assert!(Gpu::adopt(t, false, 0, (64, 48), small).is_err());
+}

@@ -46,11 +46,15 @@
 //! handover, the rest after it, then `cls` (seen in the window) and
 //! `exit`; its output is in the log (`handover_desk_console`). No keys or clicks for the window then.
 //!
-//! With `assist` (on the machine's screen, as `screen`) remote
-//! assistance of the console's desktop begins first (GalaSession's
-//! SESSION_ASSIST, as the RDP server begins it) and a handover asked for
-//! while it lasts is refused (generation still 0); once it ends the next
-//! one goes ahead (`handover_desk_assist`).
+//! With `assist` (on the machine's screen, as `screen`) it plays
+//! galaremote's part (`relay`): a one-use ticket for the RDP server and
+//! xtask's RDP client bridged to rdpsrv, which shows the client the
+//! console's own desktop (remote assistance, the banner on the screen).
+//! The client asks for the handover on its control line once it sees the
+//! window; after it the helper's view goes on: the client's click at
+//! client (200, 100) reaches the window, whose mark the client sees in
+//! the frames rdpsrv sends it (`handover_desk_assist`). The ticket is
+//! used up (gone) by then.
 //!
 //! With `altdesk` the parent holds window stations and desktops of its
 //! own across the handover, as Chromium's sandbox makes them
@@ -102,10 +106,12 @@
 #![no_std]
 #![no_main]
 
+mod relay;
+
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use ntrt::{NtStatus, gala_session, session_frame, session_input, session_query};
+use ntrt::{NtStatus, session_frame, session_input, session_query};
 
 type Bool = i32;
 type Handle = *mut c_void;
@@ -392,9 +398,10 @@ const KEY_UP: u32 = 2;
 
 /// The console's session, where the children run.
 const SESSION: u32 = 1;
-/// GalaSession's SESSION_ASSIST: remote assistance of the console's
-/// desktop begins (Argument 1, the helper's name) or ends (0).
-const SESSION_ASSIST: u64 = 6;
+/// What the waits that span a remote helper's logon allow (`assist`: the
+/// RDP client's network level authentication takes minutes under TCG;
+/// the scenario's own timeout bounds the run).
+const HELPER_MS: u32 = 900_000;
 /// The window: 400 x 300 at (100, 100); its client area starts at
 /// (101, 133) (a 1-pixel outline, a 32-pixel caption).
 const CLIENT: (u32, u32) = (101, 133);
@@ -740,17 +747,32 @@ fn child_window([ready, go, pumped, clicked, quit, screen]: [usize; 6]) -> u32 {
             c.ok(SetEvent(ready as Handle) != 0, last_error())?;
             // Nothing is read until the parent says so (after the
             // handover): what comes meanwhile waits in the kernel.
-            c.eq(WaitForSingleObject(go as Handle, 120_000).into(), 0)?;
+            let span = if screen == 2 { HELPER_MS } else { 120_000 };
+            c.eq(WaitForSingleObject(go as Handle, span).into(), 0)?;
             let before = TICKS.load(Ordering::Relaxed);
             let arrived = || {
                 SENT.load(Ordering::Relaxed) == 1
                     && POSTED.load(Ordering::Relaxed) == 1
-                    && (screen == 1 || KEY_COUNT.load(Ordering::Relaxed) >= 2)
+                    && (screen != 0 || KEY_COUNT.load(Ordering::Relaxed) >= 2)
                     && TICKS.load(Ordering::Relaxed) >= before + 3
             };
             c.ok(pump_until(10_000, arrived), u64::from(SENT.load(Ordering::Relaxed)))?;
             c.eq(POSTED.load(Ordering::Relaxed).into(), 1)?;
             c.eq(POSTED_BAD.load(Ordering::Relaxed).into(), 0)?;
+            if screen == 2 {
+                // The helper's click, from the RDP client after the
+                // handover; no keys.
+                c.eq(KEY_COUNT.load(Ordering::Relaxed) as u64, 0)?;
+                c.ok(SetEvent(pumped as Handle) != 0, last_error())?;
+                c.ok(pump_until(180_000, || RELEASED.load(Ordering::Relaxed) == 1), 0)?;
+                c.eq(CLICKED_AT.load(Ordering::Relaxed).into(), (CLICK.1 << 16 | CLICK.0).into())?;
+                UpdateWindow(hwnd);
+                pump();
+                c.ok(SetEvent(clicked as Handle) != 0, last_error())?;
+                c.eq(WaitForSingleObject(quit as Handle, 180_000).into(), 0)?;
+                c.ok(DestroyWindow(hwnd) != 0, last_error())?;
+                return Ok(());
+            }
             if screen == 1 {
                 c.eq(KEY_COUNT.load(Ordering::Relaxed) as u64, 0)?;
                 c.ok(SetEvent(pumped as Handle) != 0, last_error())?;
@@ -807,7 +829,7 @@ extern "system" fn sender(_: *mut c_void) -> u32 {
 }
 
 /// The poster (`post posted _ _ _ _ _`): see the module comment.
-fn child_poster([posted, ..]: [usize; 6]) -> u32 {
+fn child_poster([posted, helper, ..]: [usize; 6]) -> u32 {
     let c = Checks::new(0x180, true);
     let run = || -> Result<(), u32> {
         let class = w::<32>(CLASS);
@@ -824,7 +846,8 @@ fn child_poster([posted, ..]: [usize; 6]) -> u32 {
             // The send is under way (it waits for the window's thread).
             Sleep(200);
             c.ok(SetEvent(posted as Handle) != 0, last_error())?;
-            c.eq(WaitForSingleObject(thread, 180_000).into(), 0)?;
+            let span = if helper == 1 { HELPER_MS } else { 180_000 };
+            c.eq(WaitForSingleObject(thread, span).into(), 0)?;
             c.eq(REPLY.load(Ordering::Relaxed) as u64, 10)?;
         }
         Ok(())
@@ -1124,7 +1147,8 @@ fn run() -> Result<bool, u32> {
     let assist = asked("assist");
     let screen = asked("screen") || console || assist;
     let mut numbers = handles;
-    numbers[5] = usize::from(screen);
+    // The window child's mode: 1 on the screen, 2 with a helper's click.
+    numbers[5] = if assist { 2 } else { usize::from(screen) };
     let window = spawn(&c, "win", numbers)?;
     wait_for(&c, ready, window, 30_000)?;
     out(b"handover_desk_test: window shown\r\n");
@@ -1149,7 +1173,7 @@ fn run() -> Result<bool, u32> {
     if console {
         open_prompt(&c)?;
     }
-    let poster = spawn(&c, "post", [handles[5], 0, 0, 0, 0, 0])?;
+    let poster = spawn(&c, "post", [handles[5], usize::from(assist), 0, 0, 0, 0])?;
     wait_for(&c, posted, poster, 30_000)?;
     out(b"handover_desk_test: message posted and sent\r\n");
     // B goes down on the desktop and stays down.
@@ -1159,9 +1183,16 @@ fn run() -> Result<bool, u32> {
     // SAFETY: a plain call: the desktop routes the key.
     unsafe { Sleep(200) };
 
-    if assist {
-        assisted_handover_refused(&c)?;
-    }
+    // `assist`: the helper connected and looking; the handover when
+    // the client asks for it.
+    let relay = if assist {
+        let r = relay::start(&c)?;
+        r.expect(&c, b"handover")?;
+        out(b"handover_desk_test: the helper sees the desktop; handing over\r\n");
+        Some(r)
+    } else {
+        None
+    };
     let alt = if asked("altdesk") { Some(altdesk_made(&c)?) } else { None };
     let keys = if asked("registry") { Some(open_keys(&c)?) } else { None };
     let clip = if asked("clipboard") { Some(clipboard_set(&c)?) } else { None };
@@ -1221,6 +1252,9 @@ fn run() -> Result<bool, u32> {
     wait_for(&c, pumped, window, 30_000)?;
     out(b"handover_desk_test: messages, timer and held key came across\r\n");
     ends_well(&c, poster)?;
+    if let Some(r) = relay {
+        assisted_after(&c, r, clicked, window)?;
+    }
     if screen {
         // SAFETY: our event.
         c.ok(unsafe { SetEvent(quit) } != 0, last_error())?;
@@ -1258,28 +1292,22 @@ fn run() -> Result<bool, u32> {
     Ok(true)
 }
 
-/// `assist`: remote assistance of the console's desktop begins (as the
-/// RDP server begins it for a helper the owner let in), and a handover
-/// asked for then is refused: after it the generation is still 0. The
-/// assistance ends (its connection closed) and the handover asked for
-/// next goes ahead.
-fn assisted_handover_refused(c: &Checks) -> Result<(), u32> {
-    let name = w::<9>("galatest");
-    let st = gala_session(SESSION_ASSIST, SESSION, 1, name.as_ptr() as u64, 16);
-    c.eq(st.into(), STATUS_SUCCESS.into())?;
-    out(b"handover_desk_test: remote assistance begun\r\n");
-    c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
-    // The attempt (the programs stopped, the desktop found not carried,
-    // the programs let go on) is over within this sleep.
-    // SAFETY: a plain call.
-    unsafe { Sleep(5000) };
-    let (st, generation, _) = handover_pause();
-    c.eq(st.into(), STATUS_SUCCESS.into())?;
-    c.eq(generation, 0)?;
-    out(b"handover_desk_test: not handed over (remote assistance)\r\n");
-    let st = gala_session(SESSION_ASSIST, SESSION, 0, 0, 0);
-    c.eq(st.into(), STATUS_SUCCESS.into())?;
-    out(b"handover_desk_test: remote assistance ended\r\n");
+/// `assist`, after the handover: the helper's view goes on. The client
+/// is told; its click reaches the window (which marks it, then says so),
+/// the client sees the mark in the frames it gets and says `bye`, and
+/// disconnects, which ends the bridge (and, in rdpsrv, the assistance).
+/// The ticket was used up by rdpsrv.
+fn assisted_after(c: &Checks, r: relay::Relay, clicked: Handle, window: Handle) -> Result<(), u32> {
+    r.say(c, b"handed over")?;
+    wait_for(c, clicked, window, 180_000)?;
+    out(b"handover_desk_test: the helper's click after the handover reached the window\r\n");
+    r.say(c, b"clicked")?;
+    r.expect(c, b"bye")?;
+    r.finish(c)?;
+    say_number("bytes relayed to the RDP server", relay::UP.load(Ordering::Relaxed) as u64);
+    say_number("bytes relayed to the helper", relay::DOWN.load(Ordering::Relaxed) as u64);
+    c.ok(!relay::ticket_left(), 0)?;
+    out(b"handover_desk_test: the helper disconnected\r\n");
     Ok(())
 }
 

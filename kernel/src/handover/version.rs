@@ -158,7 +158,12 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   there is such state.
 /// - CLIPBOARDS 1 (R9 "Next" 2): the window stations' clipboards anyone
 ///   used, written only when there is one.
-pub const KINDS: [Kind; 48] = [
+/// - ASSIST 1 (RS B5): remote assistance under way (the helper, the
+///   frame's size and its count of frames shown); written only when one
+///   is.
+/// - SCANOUT 1 (R9 "Next" 2): a virtio-gpu left running and the memory
+///   it was given; written only when the device is left running.
+pub const KINDS: [Kind; 50] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -214,6 +219,8 @@ pub const KINDS: [Kind; 48] = [
     present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 2, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),
     present(tag::CONSOLE_SESSIONS, "CONSOLE_SESSIONS", 1, 0),
+    present(tag::ASSIST, "ASSIST", 1, 0),
+    present(tag::SCANOUT, "SCANOUT", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

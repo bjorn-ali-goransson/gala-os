@@ -170,6 +170,54 @@ impl<T: Transport> Gpu<T> {
         Ok(gpu)
     }
 
+    /// Takes over a device a previous kernel drove (a kernel handover:
+    /// `handover::scanout`), freshly reset by the new transport: the
+    /// screen's resource is made again from `memory`, the previous
+    /// kernel's screen memory with its last picture in it, on `scanout`
+    /// at `size`, and shown at once, so the screen is blank only between
+    /// the reset and this (no redraw needed; the desktop draws into it
+    /// as before). The display configuration is read as `start` reads it
+    /// (a size changed meanwhile comes as a DISPLAY event, `poll`).
+    pub fn adopt(
+        t: T,
+        trace: bool,
+        scanout: u32,
+        size: (u32, u32),
+        memory: T::Memory,
+    ) -> Result<Self, Error> {
+        let (w, h) = size;
+        if u64::from(w) * u64::from(h) * 4 > memory.len() as u64 || w == 0 || h == 0 {
+            return Err(Error::NoScanout);
+        }
+        let mut gpu = Self {
+            t,
+            screen: Some(Screen { scanout, resource: 0, width: w, height: h, memory }),
+            cursor: None,
+            cursor_at: (0, 0),
+            next_resource: 1,
+            edid: None,
+            stats: Stats::default(),
+            trace,
+        };
+        gpu.recreate()?;
+        if gpu.t.features() & proto::F_EDID != 0 {
+            gpu.edid = gpu.read_edid(scanout).ok().flatten();
+        }
+        Ok(gpu)
+    }
+
+    /// What a kernel handover keeps of the screen (`handover::scanout`):
+    /// the scanout, its size and the memory behind it.
+    pub fn screen(&self) -> Option<(u32, (u32, u32), &T::Memory)> {
+        self.screen.as_ref().map(|s| (s.scanout, (s.width, s.height), &s.memory))
+    }
+
+    /// The cursor's memory, if it has any (the device read it: kept until
+    /// the next kernel resets the device).
+    pub fn cursor_memory(&self) -> Option<&T::Memory> {
+        self.cursor.as_ref().map(|c| &c.memory)
+    }
+
     /// The screen's size.
     pub fn size(&self) -> Option<(u32, u32)> {
         self.screen.as_ref().map(|s| (s.width, s.height))
@@ -180,6 +228,10 @@ impl<T: Transport> Gpu<T> {
     }
 
     /// The transport (the kernel's recovery test resets the device).
+    pub fn transport(&self) -> &T {
+        &self.t
+    }
+
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.t
     }
@@ -354,6 +406,12 @@ impl<T: Transport> Gpu<T> {
 
     fn restore(&mut self) -> Result<(), Error> {
         self.t.reinit()?;
+        self.recreate()
+    }
+
+    /// The screen's and the cursor's resources made again from the memory
+    /// the driver has, on a device that forgot them (reset), and shown.
+    fn recreate(&mut self) -> Result<(), Error> {
         // The device forgot every resource; ids start again.
         self.next_resource = 1;
         if let Some(s) = self.screen.take() {

@@ -160,6 +160,8 @@ pub struct Programs {
     keys: Vec<registry::Key>,
     /// The window stations' clipboards anyone used (`handover::clipboard`).
     clipboards: Vec<clipboard::Board>,
+    /// Remote assistance under way (ASSIST, `handover::assist`).
+    assists: Vec<super::assist::Assist>,
 }
 
 impl Programs {
@@ -469,6 +471,7 @@ fn collect_stopped(
         registry: registry::Changes { whole: false, ops: Vec::new() },
         keys: Vec::new(),
         clipboards: Vec::new(),
+        assists: Vec::new(),
     };
     // The network stops before anything is written down: from here no
     // frame is taken and nothing acknowledged that the record would not
@@ -499,6 +502,7 @@ fn collect_stopped(
     collect_desktops(&mut p)?;
     collect_consoles(&mut p)?;
     collect_clipboards(&mut p)?;
+    p.assists = super::assist::collect()?;
     // Every object reached: what it needs (objects it names get ids too,
     // so the list grows while it is walked), and its frames.
     let mut i = 0;
@@ -1145,6 +1149,19 @@ fn collect_consoles(p: &mut Programs) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// A UTF-16 path in a log line.
+struct ShownPath<'a>(&'a [u16]);
+
+impl fmt::Display for ShownPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use core::fmt::Write;
+        for c in char::decode_utf16(self.0.iter().copied()) {
+            f.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER))?;
+        }
+        Ok(())
+    }
+}
+
 /// The process whose handle reaches `object` (for a refusal's message).
 fn owner_of(p: &Programs, object: &ObjectRef) -> u64 {
     let id = p.id(object);
@@ -1218,6 +1235,15 @@ fn check_object(
                 return Err(refuse("a file to delete on close"));
             }
             if !file::survives_handover(f.node) {
+                // Which one: the refusal's line names the process alone.
+                if let Ok(path) = file::volume_path(f.node) {
+                    crate::warn!(
+                        "handover: process {} holds {}, made or written since boot: without a \
+                         volume (`persist`) the next kernel's files are the boot's",
+                        owner_of(p, object),
+                        ShownPath(&path)
+                    );
+                }
                 return Err(refuse("a file the next kernel would not find (written since boot)"));
             }
         }
@@ -1472,6 +1498,10 @@ impl Programs {
             for b in &self.clipboards {
                 clipboard::write(w, b)?;
             }
+        }
+        if !self.assists.is_empty() {
+            programs::section(w, tag::ASSIST)?;
+            super::assist::write(w, &self.assists)?;
         }
         if let Some((sessions, next_id)) = &self.consoles {
             let mut mapped = Vec::new();
@@ -1902,10 +1932,17 @@ fn handovers_of(pid: u64) -> u32 {
 }
 
 /// Takes the carried process named `name` (an executable's file name), if
-/// any (the list then forgets it, so its memory goes when it ends).
+/// any (the list then forgets it, so its memory goes when it ends): of
+/// several, the first started (the lowest id: `run=`'s own, not the
+/// children it made of itself), whatever was taken before.
 pub fn resumed(name: &str) -> Option<KArc<Process>> {
     let mut list = RESUMED.lock();
-    let i = list.iter().position(|p| p.name.eq_ignore_ascii_case(name))?;
+    let i = list
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.name.eq_ignore_ascii_case(name))
+        .min_by_key(|(_, p)| p.id)?
+        .0;
     Some(list.swap_remove(i))
 }
 
@@ -2524,6 +2561,15 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         restore_clipboards(r, &find).map_err(|(index, status)| Failed {
             section: tag::CLIPBOARDS,
             index,
+            status,
+        })?;
+    }
+
+    // Remote assistance under way, on the desktops made live above.
+    if let Some(r) = rec.section(tag::ASSIST) {
+        super::assist::restore(r).map_err(|status| Failed {
+            section: tag::ASSIST,
+            index: 0,
             status,
         })?;
     }

@@ -1216,6 +1216,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("handover_desk", "bcrypt.dll", "Windows/System32"),
     ("handover_desk", "user32.dll", "Windows/System32"),
     ("handover_desk", "gdi32.dll", "Windows/System32"),
+    // The assistance relay's sockets (`assist`): imported by every mode.
+    ("handover_desk", "ws2_32.dll", "Windows/System32"),
+    ("handover_desk", "mswsock.dll", "Windows/System32"),
     ("presenter_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("presenter_test", "ntdll.dll", "Windows/System32"),
     ("presenter_test", "kernel32.dll", "Windows/System32"),
@@ -7787,6 +7790,26 @@ mod event_devices_tests {
 }
 
 #[cfg(test)]
+mod screen_dark_tests {
+    use super::*;
+
+    #[test]
+    fn the_dark_screen_is_bounded_by_the_pause() {
+        let log = "display: virtio-gpu at 00:03.0, 1280x800, taken over from the previous \
+                   kernel: the screen was dark 850 us (from ...)\n\
+                   handover_desk_test: the programs stopped for (ms) 2400\n";
+        assert!(screen_dark_within_pause(log).is_ok());
+        let long = log.replace("850 us", "2400000 us");
+        assert!(screen_dark_within_pause(&long).is_err());
+        // Not taken over (the device reset at the jump): no line, a failure.
+        assert!(
+            screen_dark_within_pause("handover_desk_test: the programs stopped for (ms) 9\n")
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
 mod profile_cli_tests {
     use super::*;
 
@@ -8424,6 +8447,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "handover_k32_uefi",
     "handover_net_uefi",
     "handover_desk_screen",
+    "handover_desk_virtio",
     "handover_desk_assist",
     "update_desktop",
     "server_profile",
@@ -8471,7 +8495,8 @@ const UEFI_SCENARIOS: &[&str] = &[
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
-const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu"];
+const GPU_SCENARIOS: &[&str] =
+    &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu", "handover_desk_virtio"];
 
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
@@ -8556,6 +8581,10 @@ enum NetClient {
     /// The same server with the session's shell (`rdp_client_check`,
     /// `desktop`): the desktop arrives (`cargo xtask serve rdp`'s).
     RdpDesktop,
+    /// xtask/rdp_client `assist`: a remote helper across a kernel
+    /// handover, bridged to rdpsrv by handover_desk_test
+    /// (`handover_desk_assist`).
+    RdpAssist,
     /// `gala remote allow` reached by the connect page in headless
     /// Chromium (webrtc.rs `client`): the forward is UDP 3390's, the
     /// fake router xtask's (webrtc::REMOTE_ROUTERS).
@@ -8624,6 +8653,11 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("kiosk_watchdog", "Server listening on", NetClient::Kiosk(true)),
     ("rdp_server", "rdpsrv: listening on port 3389", NetClient::Rdp),
     ("rdp_desktop", "rdpsrv: listening on port 3389", NetClient::RdpDesktop),
+    (
+        "handover_desk_assist",
+        "handover_desk_test: assistance relay listening on port 7",
+        NetClient::RdpAssist,
+    ),
     (
         "remote_session",
         "remote: allowing a remote session",
@@ -17218,6 +17252,33 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The screen through a handover on virtio-gpu (ROADMAP R9 "Next"
+        // 2): the kernel leaves the device running, showing the desktop's
+        // last picture, with its memory kept (SCANOUT); the next kernel
+        // resets it and shows the same memory again at once, no redraw.
+        // SCREEN_SCENARIOS reads the red window before, at the next
+        // kernel's first line and once it took the device over; the dark
+        // time it measures (the reset to the picture shown again) is
+        // checked against the pause (`screen_dark_within_pause`).
+        name: "handover_desk_virtio",
+        cmdline: "qemu_exit display=virtio as=system wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=screen",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "display: virtio-gpu at",
+            "handover_desk_test: message posted and sent",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: leaving the virtio-gpu at ",
+            "handover: generation 1 (from generation 0)",
+            "taken over from the previous kernel: the screen was dark ",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: messages, timer and held key came across",
+            "xtask: screen ok",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // ROADMAP R9 "Next" 2, ARCHITECTURE "Desktops across a handover":
         // a handover while the program holds window stations and desktops
         // of its own (CreateWindowStation, CreateDesktop, as Chromium's
@@ -17245,30 +17306,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // A handover while remote assistance is under way (ROADMAP RS
-        // B5): the helper's frame and the banner are not carried, so the
-        // handover refuses and says why (as the updater's wait reason
-        // does: `desktop::handover_refusal`), the programs go on in the
-        // same kernel; once the assistance ends, the next request hands
-        // over the desktop. handover_desk_test begins the assistance as
-        // the RDP server does (GalaSession's SESSION_ASSIST) on the
-        // console's desktop (the machine's screen, the Console presenter).
+        // Remote assistance across a kernel handover (ROADMAP RS B5, R9
+        // "Next" 2). rdpsrv serves (SYSTEM, session 0); handover_desk_test
+        // plays galaremote's part without the browser: it writes the
+        // one-use ticket and bridges xtask's RDP client (xtask/rdp_client
+        // `assist`, through the forward of port 7) to rdpsrv over
+        // loopback behind the assistance line, so galatest sees and
+        // controls the console's own desktop (the machine's screen, the
+        // Console presenter) with the banner on it. Asked on the client's
+        // control line, the handover carries the assistance (ASSIST: the
+        // helper, the frame's size): the next kernel makes the helper's
+        // frame and the banner again, rdpsrv reads the new frame over the
+        // same connections (its TCP connection and the relay's are
+        // carried as any program's), and the helper's click after it
+        // reaches the window and comes back in the frames. On a volume
+        // (`persist`), as a server is: rdpsrv keeps its log open, a file
+        // written since boot, which only a volume carries; its registry
+        // keys (advapi32's HKEY_LOCAL_MACHINE) come as any program's
+        // (REGISTRY_KEYS).
         name: "handover_desk_assist",
-        cmdline: "qemu_exit as=system wallpaper=night handover=1 run=handover_desk_test.exe \
-                  args=assist",
+        cmdline: "qemu_exit persist as=system wallpaper=night handover=1 events=window \
+                  start_as=system start=rdpsrv.exe run=handover_desk_test.exe args=assist",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "handover_desk_test: message posted and sent",
+            "handover_desk_test: assistance relay listening on port 7",
+            "handover_desk_test: the client bridged to the RDP server",
+            "remote assistance of session 1 (galaremote's ticket, written when the owner allowed it; used up)",
             "desktop: session 1: remote assistance: galatest sees and controls this desktop",
-            "handover_desk_test: remote assistance begun",
-            "handover: refused: a remote assistance session is active (not carried yet)",
-            "handover_desk_test: not handed over (remote assistance)",
-            "desktop: session 1: remote assistance of galatest ended: its RDP connection closed",
-            "handover_desk_test: remote assistance ended",
-            "handover: carrying session 1's desktop: 1 window(s)",
-            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: the helper sees the desktop; handing over",
+            "handover: carrying session 1's remote assistance: galatest sees and controls it (1280x800, ",
+            "open registry key(s) (0 deleted)",
+            "handover: generation 1 (from generation 0)",
+            "open registry key(s) resumed",
+            "handover: session 1's remote assistance resumed: galatest sees and controls it (1280x800, ",
             "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: the helper's click after the handover reached the window",
+            "desktop: session 1: remote assistance of galatest ended: its RDP connection closed",
+            "handover_desk_test: the helper disconnected",
             "handover_desk_test: ok",
+            "xtask: net client: rdp ok",
             "exited with status 0x00000000",
         ],
     },
@@ -17292,7 +17369,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 48 section kinds; with programs)",
+             extended state 0xe7, 50 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17343,14 +17420,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 47 section kinds; with programs)",
+             extended state 0xe7, 49 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 47 section kinds)",
+             extended state 0xe7, 49 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -23673,7 +23750,9 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_upgrade", "handover_desk"),
     ("handover_desk_downgrade_refused", "handover_desk"),
     ("handover_desk_screen", "handover_desk"),
+    ("handover_desk_virtio", "handover_desk"),
     ("handover_desk_assist", "handover_desk"),
+    ("handover_desk_assist", "rdp"),
     ("handover_desk_altdesk", "handover_desk"),
     ("handover_desk_console", "handover_desk"),
     ("handover_desk_registry", "handover_desk"),
@@ -30928,6 +31007,29 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    (
+        // The same red window on virtio-gpu: shown before the handover,
+        // still shown at the next kernel's first line (the device left
+        // running, not reset) and once it took the device over (the same
+        // memory shown again, before the desktop draws).
+        "handover_desk_virtio",
+        ScreenCheck {
+            marker: "handover_desk_test: window shown",
+            steps: &[
+                ScreenStep { after: "", input: &[], pixels: &[PixelCheck::At(121, 153, 0xff0000)] },
+                ScreenStep {
+                    after: "handover: generation 1 (from generation 0)",
+                    input: &[],
+                    pixels: &[PixelCheck::At(121, 153, 0xff0000)],
+                },
+                ScreenStep {
+                    after: "taken over from the previous kernel: the screen was dark",
+                    input: &[],
+                    pixels: &[PixelCheck::At(121, 153, 0xff0000)],
+                },
+            ],
+        },
+    ),
     ("paint_thread_test", PAINT_THREAD_SCREEN),
     // The same program on an installed disk at the memory floor.
     ("memory_floor", PAINT_THREAD_SCREEN),
@@ -34214,6 +34316,17 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // rdpsrv's log, open across the handover (a file written since
+        // boot is carried on a volume).
+        name: "handover_desk_assist",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // The updater's handover and commit (user/update_test).
         name: "update_handover",
         size: 32 << 20,
@@ -37240,6 +37353,7 @@ fn run_net_client(
         NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
         NetClient::Rdp => rdp_client_check(port, "check"),
         NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
+        NetClient::RdpAssist => rdp_client_check(port, "assist"),
         NetClient::Remote(r) => webrtc::client(r, port, serial, monitor),
     }
 }
@@ -37263,7 +37377,7 @@ fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String
         NetClient::WebDriver => "webdriver",
         NetClient::Wpt => "wpt",
         NetClient::Kiosk(_) => "kiosk",
-        NetClient::Rdp | NetClient::RdpDesktop => "rdp",
+        NetClient::Rdp | NetClient::RdpDesktop | NetClient::RdpAssist => "rdp",
         NetClient::Remote(_) => "remote",
         _ => "http",
     };
@@ -38118,7 +38232,7 @@ fn ssh_server_client(port: u16) -> Result {
 /// xtask's own (xtask/rdp_client, IronRDP's client), before QEMU starts
 /// (run_vm_once).
 fn build_client_program(kind: &NetClient) -> Result {
-    if !matches!(kind, NetClient::Rdp | NetClient::RdpDesktop) {
+    if !matches!(kind, NetClient::Rdp | NetClient::RdpDesktop | NetClient::RdpAssist) {
         return Ok(());
     }
     // A workspace of its own (its Cargo.toml), built into the main
@@ -39250,9 +39364,37 @@ fn judge_log_inner(
                 scenario.cmdline,
                 serial,
             )?;
-            lx_expect::check_windows_twin(scenario.name, serial)
+            lx_expect::check_windows_twin(scenario.name, serial)?;
+            if scenario.name == "handover_desk_virtio" {
+                screen_dark_within_pause(serial)?;
+            }
+            Ok(())
         }
     }
+}
+
+/// `handover_desk_virtio`: the next kernel took the running virtio-gpu
+/// over, and the time its screen was dark (the device's reset to the
+/// last picture shown again, `display: ... the screen was dark N us`) is
+/// shorter than the pause the program measured (`the programs stopped
+/// for (ms) M`), which the old way, the device reset at the jump and the
+/// screen dark until the desktop drew, lasted about as long as.
+fn screen_dark_within_pause(serial: &str) -> Result {
+    let number_after = |key: &str| -> Option<u64> {
+        let at = serial.find(key)? + key.len();
+        serial[at..].trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    };
+    let dark_us = number_after("the screen was dark ")
+        .ok_or("no `the screen was dark N us` line: the virtio-gpu was not taken over")?;
+    let pause_ms = number_after("handover_desk_test: the programs stopped for (ms) ")
+        .ok_or("no `the programs stopped for (ms)` line")?;
+    if dark_us >= pause_ms * 1000 {
+        return Err(format!(
+            "the screen was dark {dark_us} us, not shorter than the pause ({pause_ms} ms)"
+        ));
+    }
+    eprintln!("xtask: the screen was dark {dark_us} us of the {pause_ms} ms pause");
+    Ok(())
 }
 
 /// The part of a shared VM's log that belongs to the `nth` (from 0) run of

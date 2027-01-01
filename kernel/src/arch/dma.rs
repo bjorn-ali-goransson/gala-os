@@ -62,6 +62,34 @@ impl DmaRegion {
         Some(region)
     }
 
+    /// Memory a previous kernel gave a device (a kernel handover), taken
+    /// over with its contents: `bytes` at `phys`, page-aligned, frames
+    /// that `mm::init` claimed for this and that nothing else owns
+    /// (dropping the region frees them). Mapped into `domain` as
+    /// `for_device` maps. None: not page-aligned, empty, or not mapped.
+    pub fn adopt(phys: u64, bytes: u64, domain: Option<DomainRef>) -> Option<Self> {
+        let page = PAGE as u64;
+        if bytes == 0 || !phys.is_multiple_of(page) || !bytes.is_multiple_of(page) {
+            return None;
+        }
+        let mut region =
+            Self { start: Frame::from_number(phys / page), pages: bytes / page, domain: None };
+        if let Some(d) = domain {
+            if let Err(e) = crate::iommu::map(d, region.phys(), region.len()) {
+                crate::warn!(
+                    "dma: {} bytes at {:#x} (taken over) not mapped into domain {}: {e:?}",
+                    region.len(),
+                    region.phys(),
+                    d.id()
+                );
+                region.domain = Some(d);
+                return None;
+            }
+            region.domain = Some(d);
+        }
+        Some(region)
+    }
+
     /// The domain it is mapped into.
     pub fn domain(&self) -> Option<DomainRef> {
         self.domain

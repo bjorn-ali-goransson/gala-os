@@ -58,6 +58,7 @@ use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
+pub use assist::Name as AssistName;
 use core::sync::atomic::{AtomicBool, Ordering};
 use paint::{Canvas, Font, Picture, Wallpaper, blend, over, round_coverage2, shadow_alpha};
 pub use present::{DEFAULT_SIZE, Frame, Kind, MAX_SIDE as MAX_FRAME_SIDE, Presenter};
@@ -4737,7 +4738,7 @@ impl<O> CarriedShell<O> {
 /// What a kernel handover would refuse now on the desktops, asked before
 /// one is (the updater's status, `update_calls::wait_reason`): a busy
 /// console window (`conhost::carry_refusal`), a desktop's state
-/// (`carry_refusal`: remote assistance under way among them). None when
+/// (`carry_refusal`: a button held, an install under way). None when
 /// nothing is; the handover checks again with everything stopped (what
 /// programs hold, such as a job or a desktop a program made, only it can
 /// tell).
@@ -4784,14 +4785,84 @@ pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.s.has_layers() {
         return Some(LAYERS);
     }
-    // The helper's frame, banner and the RDP server's use of them are not
-    // in the record: carried, the next kernel would end the assistance
-    // without a word (the RDP server finds the frame gone). Ended but not
-    // yet logged counts too: its line would be lost.
-    if d.assist.is_some() || d.assist_ended.is_some() {
-        return Some("a remote assistance session is active (not carried yet)");
+    // An assistance under way is carried (`carry_assist`, ASSIST); one
+    // that ended and whose end is not logged yet is not: its line would
+    // be lost (the next poll logs it).
+    if d.assist_ended.is_some() {
+        return Some("a remote assistance that just ended (its end not logged yet)");
     }
     None
+}
+
+/// The remote assistance under way on `shell`'s desktop, as a handover
+/// carries it (`handover::assist`): who helps, the frame's size and the
+/// frames shown so far. Its pixels are the screen's, drawn again.
+pub fn carry_assist(shell: &Shell) -> Option<(AssistName, (u32, u32), u64)> {
+    let d = shell.d.lock();
+    d.assist.as_ref().map(|a| (a.name(), a.frame.size(), a.frame.flushes()))
+}
+
+/// A carried remote assistance goes on (the next kernel, after the
+/// desktop is made live): the helper's frame made again at the same size,
+/// drawn whole with the banner, its count going on from `flushes`, so
+/// the RDP server's next SESSION_DAMAGE is the whole screen. Err says why
+/// it cannot (the assistance then ends, logged: the RDP server finds it
+/// gone and closes the connection, as after the owner's End).
+pub fn resume_assist(
+    shell: &Shell,
+    helper: &str,
+    size: (u32, u32),
+    flushes: u64,
+) -> Result<(), &'static str> {
+    {
+        let d = shell.d.lock();
+        if !d.s.live {
+            return Err("the desktop is not live in this kernel");
+        }
+        if d.presenter.kind() != Kind::Console {
+            return Err("the console's screen does not show the desktop in this kernel");
+        }
+        if (i64::from(size.0), i64::from(size.1)) != d.s.screen {
+            return Err("the screen's size changed across the handover");
+        }
+    }
+    let frame = Frame::new(size.0, size.1).ok_or("no memory for the helper's frame")?;
+    frame.continue_flushes(flushes);
+    let a = assist::Assist::new(frame, helper);
+    let mut d = shell.d.lock();
+    let begun = d.begin_assist(a);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+    match begun {
+        Ok(()) => {
+            crate::events::emit(
+                crate::events::Category::Window,
+                "assist",
+                format_args!(
+                    r#""op":"resume","session":{},"helper":"{helper}","w":{},"h":{}"#,
+                    shell.session, size.0, size.1
+                ),
+            );
+            Ok(())
+        }
+        Err((NtStatus::DEVICE_BUSY, _)) => Err("someone else is helping already"),
+        Err(_) => Err("the console moved or the screen changed meanwhile"),
+    }
+}
+
+/// Logs a carried assistance that could not go on (`resume_assist`'s
+/// reason), as an ended one is.
+pub fn note_assist_lost(session: u32, helper: &str, why: &str) {
+    crate::warn!(
+        "desktop: session {session}: remote assistance of {helper} ended: {why} (at the kernel \
+         handover); the RDP server closes its connection"
+    );
+    crate::events::emit(
+        crate::events::Category::Window,
+        "assist",
+        format_args!(r#""op":"end","session":{session},"helper":"{helper}","why":"{why}""#),
+    );
 }
 
 impl Shell {

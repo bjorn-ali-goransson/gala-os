@@ -294,7 +294,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(n) = cmdline.value("gpureset").and_then(|v| v.parse().ok()) {
         display::RESET_AT.store(n, Ordering::Relaxed);
     }
-    display::init(display::Choice::parse(cmdline.value("display")), cmdline.flag("gputrace"));
+    // After a handover from a virtio-gpu left running: taken over with its
+    // last picture (SCANOUT), or reset and its memory freed.
+    display::init(
+        display::Choice::parse(cmdline.value("display")),
+        cmdline.flag("gputrace"),
+        handover::kept_scanout(&info),
+    );
     // A GPU for amdgpu's interface (ROADMAP AMD): `amdgpu=sim` is the
     // simulated gfx1201; nothing without it.
     gpu::init(cmdline.value("amdgpu"));

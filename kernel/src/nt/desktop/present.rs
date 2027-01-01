@@ -109,6 +109,12 @@ impl Frame {
         self.flushes.load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Goes on counting from `n` (a frame made again for the same reader
+    /// after a kernel handover: remote assistance's).
+    pub fn continue_flushes(&self, n: u64) {
+        self.flushes.store(n, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The flush count itself (`platform::frame_placed`).
     pub fn flush_counter(&self) -> &core::sync::atomic::AtomicU64 {
         &self.flushes

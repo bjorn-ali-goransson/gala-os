@@ -35,6 +35,7 @@
 //! through the vendored smoltcp's `restore`) and AFD endpoints with their
 //! pending requests are carried (`sockets` has the formats).
 
+pub mod assist;
 pub mod carry;
 pub mod clipboard;
 pub mod consoles;
@@ -43,6 +44,7 @@ pub mod elf;
 pub mod programs;
 pub mod record;
 pub mod registry;
+pub mod scanout;
 pub mod sockets;
 pub mod version;
 
@@ -378,6 +380,7 @@ pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
     if programs.is_some() {
         carry::release();
     }
+    crate::display::thaw_after_handover();
     e
 }
 
@@ -386,6 +389,22 @@ pub fn go(info: &BootInfo, cmdline: &Cmdline) -> HandoverError {
 pub fn carried_lease(info: &BootInfo) -> Option<crate::net::dhcp::Carried> {
     let r = info.handover.as_ref()?;
     r.record.section(tag::LEASE).map(|mut s| sockets::read_lease(&mut s))
+}
+
+/// The virtio-gpu the previous kernel left running (its SCANOUT section),
+/// for `display::init`: taken over with its picture, or reset.
+pub fn kept_scanout(info: &BootInfo) -> Option<scanout::Kept> {
+    let r = info.handover.as_ref()?;
+    let section = r.record.section(tag::SCANOUT)?;
+    match scanout::read(section) {
+        Ok(k) => k,
+        Err(_) => {
+            // The ranges stay claimed (lost memory, never a device's
+            // memory given to others); the device is left as it is.
+            crate::warn!("handover: no memory to read SCANOUT: the kept virtio-gpu stays as it is");
+            None
+        }
+    }
 }
 
 /// After the files are there (`nt::init`, boot modules, `persist`): the
@@ -521,6 +540,11 @@ fn prepare_and_go(
     // scaffold aside), checked against what the next kernel reads before
     // anything is allocated for it; its size sizes the record's frames.
     let file_phys = (file.as_ptr() as u64).wrapping_sub(hhdm);
+    // A virtio-gpu showing the desktop is left running for the next
+    // kernel to take over (no dark screen through the pause), its memory
+    // kept: from here nothing draws (`display::thaw_after_handover` if
+    // this handover is given up).
+    let scanout = crate::display::keep_for_handover(to.target.section(tag::SCANOUT).is_some());
     let mut state = State {
         info,
         cmdline,
@@ -534,6 +558,7 @@ fn prepare_and_go(
         bitmap: (bitmap.phys(), bitmap.len()),
         programs,
         lease: crate::net::tcp::carry_lease(),
+        scanout,
     };
     if let Some(c) = &state.lease {
         let now_ns = crate::time::monotonic_ns();
@@ -622,6 +647,8 @@ struct State<'a> {
     /// The card's DHCP lease, taken once (the draft and the record hold
     /// the same).
     lease: Option<crate::net::dhcp::Carried>,
+    /// The virtio-gpu left running and its memory.
+    scanout: Option<scanout::Kept>,
 }
 
 impl State<'_> {
@@ -694,6 +721,10 @@ impl State<'_> {
         // on with it).
         if let Some(c) = &self.lease {
             sockets::write_lease(&mut w, c)?;
+        }
+        if let Some(k) = &self.scanout {
+            w.section(tag::SCANOUT, version::writes(tag::SCANOUT), record::REQUIRED)?;
+            scanout::write(&mut w, k)?;
         }
         // Where the boot files came from: the next kernel serves an
         // installed disk's boot table from there too.

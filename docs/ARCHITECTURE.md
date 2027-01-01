@@ -25929,9 +25929,10 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    handles, pixel memory per desktop); a session's processes and windows
    isolated as in B2; logons audited in the event stream.
 9. **Sessions across a handover** (B5): session, desktop and window
-   state carried ("Desktops across a handover"); a handover refuses
-   while remote assistance is under way (`handover_desk_assist`); next,
-   remote clients reconnect and the assistance is carried.
+   state carried ("Desktops across a handover"), remote assistance
+   under way too (`handover_desk_assist`: the helper's frame and banner
+   made again, rdpsrv's connection going on); next, a remote session's
+   client reconnecting after it.
 
 Later: several window stations and desktops per session (CreateDesktop,
 OpenDesktop, SetThreadDesktop, SwitchDesktop, a secure desktop for
@@ -29104,6 +29105,11 @@ The first GPU driver (G1). Code: `kernel/src/arch/virtio.rs`
     driver kept, so the picture (and the cursor) comes back without a
     redraw; field order drops the transport (which resets the device)
     before the memory;
+  - `adopt` (a kernel handover): the same re-creation on a freshly reset
+    device from memory a previous kernel left it, the screen's last
+    picture shown with no redraw ("Desktops across a handover", The
+    screen during the pause); `screen` and `cursor_memory` say what the
+    running kernel must keep for it;
   - every command is counted; failures go to `stats.last_error` and
     `events=display`.
   Host tests (`virtio_gpu/tests.rs`) against a fake device that decodes
@@ -29117,7 +29123,10 @@ The first GPU driver (G1). Code: `kernel/src/arch/virtio.rs`
   chunks), the cursor queue one 64-byte slot; requests are waited for by
   spinning (the desktop flushes under its lock), bounded by 2 s.
   Options: `gputrace`, `gpureset=<n>` (reset after the n-th flush: the
-  recovery test).
+  recovery test). Across a kernel handover the device is left running
+  and taken over (`keep_for_handover`, `take_over`; SCANOUT), its
+  memory by `DmaBuffer::adopt`/`DmaRegion::adopt`, with nothing drawn
+  between the record and the jump.
 - **Seam** (`nt::platform::Display`): `screen_flush(x, y, w, h)` after
   the desktop writes a damaged rectangle's rows (nothing for a
   framebuffer); `screen_changed()`, polled by `desktop::tick` every
@@ -32379,6 +32388,8 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 42 | REGISTRY | REQUIRED, written only when there is any: what the next kernel's boot would not make again of the registry, as the change log's records ("Registry keys across a handover") |
 | 43 | REGISTRY_KEYS | REQUIRED, written only when a program holds a key: the key objects by their keys' full names, with their change notifications |
 | 44 | CLIPBOARDS | REQUIRED, written only when a clipboard was used: each window station's clipboard by the station's name, formats and bytes, owner, opener, listeners and sequence numbers ("The clipboard across a handover") |
+| 45 | ASSIST | remote assistance under way: the helper, the frame's size, the frames shown (REQUIRED, written only when one is; "Desktops across a handover") |
+| 47 | SCANOUT | a virtio-gpu left running through the jump: its PCI location, scanout, size, and the memory it was given (the screen's backing, adopted; the rest, freed once the next kernel resets it), which the next kernel's `mm::init` claims (REQUIRED, written only when the device is left running; "Desktops across a handover") |
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
@@ -32657,7 +32668,9 @@ older entries).
   at once), then starts the threads. Ids go on from the record's
   counter, never reused. `run=`/`start=` find the carried process by
   name (`carry::resumed`) and wait for it instead of starting the
-  program.
+  program; of several with the name (a program that started copies of
+  itself), the lowest id, the one the command line started, whatever
+  an earlier `start=` took.
 - **A carried thread's first run** (`thread_entry` with a
   `thread::Resume`): SYSCALL loads its x87/SSE state, keeps the deadline
   for the call (`thread::take_restart_deadline`, taken by
@@ -32703,9 +32716,9 @@ older entries).
 - on a desktop ("Desktops across a handover"): a mouse button held, a
   finger on a touch screen, UAC's consent prompt up, an install or a
   launch from the start menu under way, the Wi-Fi agent's state, a Linux
-  program's windows (the Wayland server's), a window station whose
-  clipboard holds anything, a window station or desktop a program made,
-  a window's composition layers, remote assistance under way;
+  program's windows (the Wayland server's), a window's composition
+  layers, a remote assistance that has just ended whose end is not
+  logged yet;
 - a synchronous registry change notification waiting (its thread is in
   NtNotifyChangeKey, which is not made again; asynchronous ones are
   carried: "Registry keys across a handover");
@@ -32855,10 +32868,13 @@ key released once) and `handover::carry` (`collect_desktops`,
 build), `handover_desk_upgrade` (to `handover_next`, DESKTOPS 1 read as
 2), `handover_desk_downgrade_refused` (back: refused, the desktop goes
 on), `handover_desk_screen` (on UEFI's framebuffer: the screen read
-before and during the pause), `handover_desk_assist` (refused while
-remote assistance is under way, handed over once it ends),
-`handover_desk_altdesk` (a program's window station and desktops, a
-window on one, carried), on `user/handover_desk_test`.
+before and during the pause), `handover_desk_virtio` (on virtio-gpu:
+the device left running, the screen's picture shown again at once),
+`handover_desk_assist` (remote assistance carried: xtask's RDP client,
+bridged to rdpsrv as galaremote bridges a browser, still gets frames and
+its click reaches the window after it), `handover_desk_altdesk` (a
+program's window station and desktops, a window on one, carried), on
+`user/handover_desk_test`.
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
   each, after a header: the next HWND's index, so HWNDs are never handed
@@ -32884,6 +32900,24 @@ window on one, carried), on `user/handover_desk_test`.
     what showed a session other than the console's (Test or Remote: a
     frame of the same size is attached again; the console's is the next
     kernel's local presenter, `presenter=` or the screen).
+  - remote assistance under way (ASSIST, `handover::assist`, beside
+    DESKTOPS: an entry per session with who helps, the helper's frame's
+    size and the frames shown so far). The frame's pixels are the
+    screen's, so the next kernel makes the frame again at that size
+    (`desktop::resume_assist`, after the desktop is live), draws the
+    screen whole into it with the banner, and counts on from there: the
+    RDP server's next SESSION_DAMAGE is the whole screen, read over the
+    same TCP connection (rdpsrv's and galaremote's sockets, its DTLS and
+    SCTP state in their memory, are any program's). galaremote's ticket
+    is a file, used up before the assistance began. When the next
+    kernel cannot go on with it (the console's screen not showing the
+    desktop, another size) the assistance ends there with the reason
+    logged (`desktop: session 1: remote assistance of galatest ended:
+    ... (at the kernel handover)`), and rdpsrv closes the connection as
+    after the owner's End. Logged: `handover: carrying session 1's
+    remote assistance: galatest sees and controls it (1280x800, 57
+    frame(s) shown; ...)`, `handover: session 1's remote assistance
+    resumed: ...`; event `assist` `op` `resume`.
   Window classes, a process's own message queue and timers, atoms and
   RegisterWindowMessage's table live in user32 and kernel32's memory
   and come across with it. Window station and desktop objects go by
@@ -32926,11 +32960,30 @@ window on one, carried), on `user/handover_desk_test`.
   the stop until the desktop is drawn again: no splash between, the
   pointer frozen where it was (`handover_desk_screen` reads the window
   on the screen at that line). A panic still shows the text console. On
-  virtio-gpu the device is reset by the next kernel: the screen is
-  blank from that reset until the desktop is drawn (not yet avoided).
+  virtio-gpu the kernel leaves the device running through the jump
+  (SCANOUT, `handover::scanout`, `display::keep_for_handover`): when
+  the next kernel reads SCANOUT and the device reaches memory by its
+  physical address (no IOMMU domain of its own), `arch::virtio::reset_all`
+  skips it, nothing draws from the record to the jump (drawing, flushes
+  and mode changes wait; a handover given up thaws them), and the record
+  lists the screen resource's backing and the rest of the memory the
+  device was given (its queues' rings and slots, the cursor's backing).
+  The next kernel's `mm::init` claims those ranges before anything is
+  allocated; `display::init` resets the device, makes the screen's
+  resource again on the same memory (`Gpu::adopt`: create, attach,
+  scanout, transfer, flush; the last picture shown again, no redraw)
+  and only then frees the rest. The screen is dark only between that
+  reset and that flush, measured and logged (`display: virtio-gpu at
+  00:03.0, 1280x800, taken over from the previous kernel: the screen
+  was dark N us ...`); `handover_desk_virtio` reads the red window at
+  the next kernel's first line and once the device is taken over, and
+  checks the dark time against the pause. Otherwise (a next kernel that
+  does not read SCANOUT, an IOMMU domain) the device is reset with the
+  others, logged with the reason, and the screen is dark until the
+  desktop draws.
   A Test frame is the next kernel's own (a new address, logged as at
-  boot); a Remote frame's client sees the pause and reads the new frame
-  through GalaSession as before.
+  boot); a Remote frame's client, and a remote helper, see the pause
+  and read the new frame through GalaSession as before.
 - **Refused** (the handover refuses with the reason and nothing
   changes; each is short-lived, so an updater tries again): a mouse
   button held or a window being dragged or resized, a finger on the
@@ -32939,10 +32992,9 @@ window on one, carried), on `user/handover_desk_test`.
   carried yet), a Linux program's windows (served by the Wayland server,
   whose connections are kernel state), a window's composition
   layers (DirectComposition's pictures, Chromium's GPU process: not
-  carried yet), remote assistance under way (the
-  helper's frame, the banner and the RDP server's use of them are not in
-  the record: carried, the next kernel would end it without a word;
-  its end not yet logged counts too), and what programs hold that the
+  carried yet), a remote assistance that has just ended and whose end
+  is not logged yet (its line would be lost; the next poll logs it), and
+  what programs hold that the
   programs' rules refuse (a console window still being made: "Console
   windows across a handover"). The registry keys programs hold and the
   window stations' clipboards are carried ("Registry keys across a
@@ -32967,8 +33019,9 @@ window on one, carried), on `user/handover_desk_test`.
   carries the marks; a record with a program's needs a version-2 reader
   (`desktop::stations_must_read`), so a kernel that reads only version 1
   refuses it before the point of no return.
-- **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
-  REQUIRED and written only when there is such state (`version::present`),
+- **Versions**: DESKTOPS, WINDOW_STATIONS, WINSTA_CONNECTIONS, ASSIST
+  and SCANOUT are REQUIRED and written only when there is such state
+  (`version::present`),
   so programs without a desktop still go to a kernel that predates them,
   and one with a desktop is refused there before the point of no return
   (`check_record`: `does not know section DESKTOPS`). The `handover_next`
@@ -33177,7 +33230,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 48 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 50 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -33743,8 +33796,8 @@ x86_64's).
   carried ("Desktops across a handover", `update_desktop`). A boot that
   cannot take one (`wait_reason`: `handover=0`, or the desktops hold
   what a handover cannot carry yet, `nt::desktop::handover_refusal`: a
-  clipboard holding anything, a mouse button held, UAC's prompt up, a
-  console window being opened, remote assistance under way, ... R9
+  mouse button held, UAC's prompt up, a console window being opened, a
+  window's composition layers, ... R9
   "Next" 2; `update_waits_desktop`,
   the clipboard) leaves the
   release staged and its files on the disk, and nothing is switched: a
@@ -33755,7 +33808,7 @@ x86_64's).
   a live handover: <why>; nothing is switched: a cold boot runs release
   3, the installed one`, exit 3), and in `status` (code 2, "the desktop
   holds what a handover cannot carry yet": the log names what). What
-  only the stopped programs tell (an open registry key) is found by the
+  only the stopped programs tell (a registry key open without a volume) is found by the
   handover itself, which refuses with the reason; the release stays
   staged and the updater, seeing no new generation, says it waits.
 - **Self-check and commit**: the updater checks that the kernel that
@@ -33858,9 +33911,9 @@ x86_64's).
   removes the older releases.
 - **Limits**: nothing runs it periodically yet (the plan: a service
   running `gala system update apply` as SYSTEM every 6 hours, once the
-  handover carries what a running desktop's programs hold, registry
-  keys); a machine whose desktop holds what is not carried yet (the
-  clipboard's contents, an open registry key) waits (R9 "Next" 2); C:'s boot files
+  handover carries what a running desktop's programs hold, the
+  clipboard); a machine whose desktop holds what is not carried yet (the
+  clipboard's contents) waits (R9 "Next" 2); C:'s boot files
   of the running boot are not swapped live (the next cold boot takes
   the new release's); one release staged per boot; the staged kernel
   and manifest stay in memory until the handover; a disk installed
