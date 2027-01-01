@@ -624,12 +624,13 @@ impl NtThread {
         tid.is_some_and(|tid| platform::set_user_debug_regs(tid, debug))
     }
 
-    /// Waits for the thread, which was asked to stop, to park, until
-    /// `deadline` (ns) at the latest: it may block in a system call or end
-    /// instead, which the caller looks for again. The thread wakes one
-    /// waiter (`stand`); a second one sleeps its time out.
-    fn await_parked(&self, deadline: u64) {
+    /// Waits for the thread, which was asked to stop, to park, until the
+    /// next tick at the latest: it may block in a system call or end
+    /// instead, which wakes nobody and the caller looks for again. The
+    /// thread wakes one waiter (`stand`); a second one sleeps its time out.
+    fn await_parked(&self) {
         let me = platform::current();
+        let deadline = platform::ticks() + 1;
         {
             let mut suspend = self.suspend_count.lock();
             suspend.watcher.get_or_insert(me);
@@ -2135,11 +2136,10 @@ pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
             let state = Parked::new(regs, default_fx(t.process.guest), false);
             return Ok(Parked { early: true, ..state });
         }
-        let now = platform::monotonic_ns();
-        if now >= give_up {
+        if platform::monotonic_ns() >= give_up {
             break;
         }
-        t.await_parked(now + 1_000_000);
+        t.await_parked();
     }
     Err(NtStatus::UNSUCCESSFUL)
 }

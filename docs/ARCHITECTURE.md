@@ -5641,7 +5641,10 @@ current process, -2 = current thread.
   one). Invariant: a thread takes its parked state back under the lock
   that decides that it goes on, so whoever has stopped it never reads a
   state it has left; for the same reason a thread found on a processor is
-  waited for until it parks, never taken as being in a system call. The
+  waited for until it parks, never taken as being in a system call. It
+  may block there instead of parking, which wakes nobody, so the wait for
+  it looks again each tick (`NtThread::await_parked`; `context_test`
+  asks for the context of a thread on its way into a wait). The
   caller's own context comes from its system call frame. Every raise and every
   drop of the count, and every one gala refuses, leaves a mark on the
   thread -- who asked, the return address above that thread's
