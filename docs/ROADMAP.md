@@ -122,7 +122,8 @@ In order, after it:
    done) as filler.
 3. **RS**: B3b's next part, mstsc on real Windows as the reference
    check (WORKFLOW "Remote desktop into a running gala"; SPNEGO in
-   secur32's Negotiate is done), then compressed bitmaps and resizing;
+   secur32's Negotiate is done; compressed bitmaps and the damage
+   wake-up are done), then resizing;
    step B3a's rest
    (`presenter=` in gala-um, xtask's headless screen checks through
    SESSION_INPUT).
@@ -1663,7 +1664,11 @@ already have (mstsc, the Windows App, FreeRDP).
   GalaLogonNetwork), blank passwords refused
   (LimitBlankPasswordUse); the user's session made (InitialProgram) or
   found again, shown by a Remote presenter (GalaSession's SESSION_DAMAGE
-  and SESSION_FRAME) as uncompressed bitmap updates, fast-path and
+  and SESSION_FRAME) as bitmap updates, compressed where the client
+  takes it and that is smaller (RDP 6.0 planar at 32 bits, interleaved
+  RLE at 24 and 16; IronRDP decodes each pixel for pixel in
+  rdp_client's loopback test), read when the kernel sets SESSION_DAMAGE's
+  event (no polling; at most one frame a period), fast-path and
   slow-path input to it (keys by scan code, the pointer, the wheel);
   a disconnect keeps the session and its programs, a reconnect shows
   it again. `rdp_server`: xtask's client (IronRDP's crates,
@@ -1721,8 +1726,7 @@ already have (mstsc, the Windows App, FreeRDP).
    (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
    side, `sspi_test` and `rdp_server`; not yet seen from a real mstsc,
    whose mechanism list, NEGOEX among it, and legs are checked there:
-   WORKFLOW "Remote desktop into a running gala"); compressed bitmaps (planar, interleaved RLE) and a damage wake-up
-   from the compositor instead of polling; resizing (Deactivate-
+   WORKFLOW "Remote desktop into a running gala"); resizing (Deactivate-
    Reactivate, [MS-RDPEDISP]); the pointer's shape (Pointer Update
    PDUs) with the compositor's cursor left out of remote frames; the
    middle and X buttons, the horizontal wheel, Unicode keys and the

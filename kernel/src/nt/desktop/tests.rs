@@ -1523,7 +1523,7 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
             .map_err(|(e, other)| (e, other.map(|o| alloc::string::String::from(o.as_str()))))
     };
     assert_eq!(begin("galatest"), Err((NtStatus::INVALID_DEVICE_STATE, None)));
-    assert_eq!(take_damage(&one).err(), Some(NtStatus::INVALID_DEVICE_STATE));
+    assert_eq!(take_damage(&one, None).err(), Some(NtStatus::INVALID_DEVICE_STATE));
     one.d.lock().set_presenter(Presenter::Console).unwrap();
     // A frame of another size than the screen's is not the screen.
     let small = assist::Assist::new(Frame::new(320, 200).unwrap(), "galatest");
@@ -1536,7 +1536,7 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     assert_eq!(begin("someone"), Err((NtStatus::DEVICE_BUSY, Some("galatest".into()))));
     // The first damage is the whole screen; the frame is what the
     // desktop composes, the banner included.
-    let first = take_damage(&one).unwrap();
+    let first = take_damage(&one, None).unwrap();
     assert_eq!(first.area, Some(Rect { x: 0, y: 0, w: 640, h: 480 }));
     assert_eq!(first.size, (640, 480));
     let mut px = [0u32; 1];
@@ -1550,7 +1550,14 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     read_frame(&one, Rect { x: banner.x + 3, y: 3, w: 1, h: 1 }, &mut px).unwrap();
     assert_eq!(px[0], assist::BAND);
     assert_eq!(one.d.lock().pixel(banner.x + 3, 3), assist::BAND, "on the screen too");
-    assert_eq!(take_damage(&one).unwrap().area, None);
+    // The reader's event (rdpsrv's): it hears of the end too.
+    use crate::nt::object::{Event, EventType, KObject, ObjectBody};
+    let event = KObject::new(ObjectBody::Event(Event {
+        kind: EventType::Synchronization,
+        dispatcher: crate::nt::wait::Dispatcher::new(0),
+    }))
+    .unwrap();
+    assert_eq!(take_damage(&one, Some(event.clone())).unwrap().area, None);
     // The helper's input: the right button (see the Test frame's test).
     let at = |buttons| Injected::Pointer { x: 41 + 30, y: 63 + 20, buttons };
     for buttons in [0, 2, 0] {
@@ -1566,17 +1573,25 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
         assert_eq!(d.s.active, Some(a));
     }
     // The pointer moved: damage, mirrored.
-    assert!(take_damage(&one).unwrap().area.is_some());
+    assert!(take_damage(&one, None).unwrap().area.is_some());
     // The owner's End: a click released on it.
     {
         let mut d = one.d.lock();
         let (x, y) = (banner.x + end.x + 4, end.y + 4);
         for buttons in [0, 1, 0] {
+            // What the release's redraw could not set (the console's
+            // own, once the assistance ended): the end sets it.
+            crate::nt::wait::set_signal(&event, 0);
             for r in go(&mut d, x, y, buttons) {
                 redraw(&mut d, r);
             }
         }
         assert!(d.assist.is_none());
+        assert_eq!(
+            event.dispatcher().unwrap().signal_state(),
+            1,
+            "the reader hears that the assistance ended"
+        );
         assert_eq!(
             d.take_assist_ended().map(|e| e.1),
             Some("the owner ended it (End on the banner)")
@@ -1587,7 +1602,7 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
         );
         assert_ne!(d.pixel(banner.x + 3, 3), assist::BAND, "the banner went");
     }
-    assert_eq!(take_damage(&one).err(), Some(NtStatus::INVALID_DEVICE_STATE));
+    assert_eq!(take_damage(&one, None).err(), Some(NtStatus::INVALID_DEVICE_STATE));
     assert_eq!(inject(&one, at(0)).err(), Some(NtStatus::INVALID_DEVICE_STATE));
     assert_eq!(
         read_frame(&one, Rect { x: 0, y: 0, w: 1, h: 1 }, &mut px).err(),
@@ -2460,4 +2475,43 @@ fn a_stretched_windows_moves_are_its_programs_numbers() {
     assert_eq!(n, 2);
     assert_eq!((out[0].wparam, out[0].lparam), (100 | 50 << 16, 320 | 200 << 16));
     assert_eq!(out[1].lparam, 51 | 83 << 16);
+}
+
+/// SESSION_DAMAGE's event: set when a Remote frame gets damage, not
+/// before; attaching another presenter forgets it.
+#[test]
+fn a_remote_frames_reader_hears_of_its_damage() {
+    use crate::nt::object::{Event, EventType, KObject, ObjectBody};
+    let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    let event = KObject::new(ObjectBody::Event(Event {
+        kind: EventType::Synchronization,
+        dispatcher: crate::nt::wait::Dispatcher::new(0),
+    }))
+    .unwrap();
+    let state = |e: &ObjectRef| e.dispatcher().unwrap().signal_state();
+    one.d.lock().set_presenter(Presenter::Remote(Frame::new(640, 480).unwrap())).unwrap();
+    // Drawn whole at attaching: the first call takes it all.
+    assert!(take_damage(&one, Some(event.clone())).unwrap().area.is_some());
+    assert_eq!(state(&event), 0, "nothing new yet");
+    redraw(&mut one.d.lock(), Rect { x: 10, y: 10, w: 20, h: 20 });
+    assert_eq!(state(&event), 1, "damage sets it");
+    assert_eq!(
+        take_damage(&one, None).unwrap().area,
+        Some(Rect { x: 10, y: 10, w: 20, h: 20 }),
+        "a call without an event keeps the one given"
+    );
+    crate::nt::wait::set_signal(&event, 0);
+    redraw(&mut one.d.lock(), Rect { x: 0, y: 0, w: 5, h: 5 });
+    assert_eq!(state(&event), 1);
+    // A presenter attached (`attach` forgets the reader's event): no
+    // more.
+    let listener = {
+        let mut d = one.d.lock();
+        d.set_presenter(Presenter::Remote(Frame::new(640, 480).unwrap())).unwrap();
+        d.damage_listener.take()
+    };
+    assert!(listener.is_some());
+    crate::nt::wait::set_signal(&event, 0);
+    redraw(&mut one.d.lock(), Rect { x: 0, y: 0, w: 5, h: 5 });
+    assert_eq!(state(&event), 0);
 }

@@ -404,14 +404,22 @@ Lines that tools and agents rely on:
   static channels, `capabilities: ...`, `session S made for <user>:
   <program> started` or `reconnected to <user>'s session S`, `session S
   shown by a remote presenter at WxH (+ms)`, `first frame sent: (x, y)
-  WxH, B bytes of bitmap updates (+ms)` and `the first frame was on the
+  WxH, B bytes of bitmap updates (S of bitmap data, R uncompressed:
+  P%) (+ms)` and `the first frame was on the
   wire T ms after it was queued`, `first input to session S: <what>`,
   once each the input the desktop does not take (`the Middle button is
   not taken yet (ignored)`, Unicode keys, the horizontal wheel), `the
   client suspends|wants updates`, `the client disconnected (reason R)`,
   `session S disconnected (kept: its programs run on)`, and last
   `connection N closed: <why> (seconds; frames, bytes of updates, input
-  events)`. Refusals say why and what the client was told:
+  events; bitmap data S bytes for R uncompressed: P%, s bytes a frame
+  for r)` with `the server woke N times meanwhile: D for a session's
+  damage, S for the network, T on time` (a session that changes little
+  shows few wakes, none of them a timer's beyond the housekeeping
+  second). `capabilities: WxH at B bpp, <form>` names the bitmaps'
+  form: `RDP 6.0 planar bitmaps` (32 bits) or `interleaved RLE
+  bitmaps` (24, 16) with or without TS_CD_HEADER, or `uncompressed
+  bitmaps (the client takes no compressed ones)`. Refusals say why and what the client was told:
   `refused: the client offers SSL without network level authentication;
   answered HYBRID_REQUIRED_BY_SERVER`, `refused: no negotiation request
   (Standard RDP Security only); dropped`, `refused: NLA: <why> (0x<status>);

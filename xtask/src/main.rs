@@ -18284,7 +18284,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "(CredSSP version 6, Negotiate (SPNEGO), NTLM chosen); logged on interactively",
             "session 2 made for galatest: C:\\gala\\rdp_test.exe started",
             "session 2 shown by a remote presenter at 800x600",
+            // IronRDP takes compressed bitmaps without TS_CD_HEADER: the
+            // desktop goes planar where that is smaller.
+            "capabilities: 800x600 at 32 bpp, RDP 6.0 planar bitmaps (where smaller than uncompressed; no TS_CD_HEADER)",
             "first frame sent: (0, 0) 800x600",
+            " uncompressed: ",
+            // Woken by the desktop's damage, not a timer.
+            " for a session's damage, ",
             "logtee: rdp_test.log: rdp_test: started in session 2",
             "logtee: rdp_test.log: rdp_test: window shown, its client area at (100, 100), 400x300, teal",
             "logtee: rdp_test.log: rdp_test: WM_LBUTTONDOWN at (200, 100)",
@@ -18308,6 +18314,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "rdpsrv: listening on port 3389 (network level authentication required; sessions start C:\\Windows\\explorer.exe)",
             "session 2 made for galatest: C:\\Windows\\explorer.exe started",
             "desktop: shown window 'This PC' by explorer.exe",
+            "RDP 6.0 planar bitmaps",
             "first frame sent",
             "xtask: net client: rdp ok",
         ],

@@ -25555,7 +25555,10 @@ alone in `winstate/tests.rs`.
     frame changed since the last call (x, y, w, h; w 0: nothing), the
     frame's width and height, its flushes (u64); the area is then
     forgotten. Attaching draws the desktop whole, so the first call
-    gives the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
+    gives the whole frame. `arg`, when not 0, is an event handle
+    (EVENT_MODIFY_STATE) set whenever the frame gets damage from then
+    on, in place of an earlier call's (attaching a presenter forgets
+    it). STATUS_INVALID_DEVICE_STATE unless a Remote
     presenter shows the desktop or remote assistance is under way on it;
   - SESSION_ASSIST (6): remote assistance ("Remote sessions from a
     browser"): `arg` 1 begins it on the desktop the Console presenter
@@ -25629,8 +25632,9 @@ client to the state machine over a socket.
   2.2.1), so they are written out with tests from the specification's
   layouts and FreeRDP's captured bytes; IronRDP's client is the
   interoperability check on the host (and xtask's client).
-- **A service in session 0**, one thread with non-blocking sockets
-  under WSAPoll (`MAX_CONNECTIONS` 16): started as SYSTEM (scenarios:
+- **A service in session 0**, one thread with non-blocking sockets,
+  asleep in WSAWaitForMultipleEvents until a socket's event or a
+  session's damage (`MAX_CONNECTIONS` 16; "Updates" below): started as SYSTEM (scenarios:
   `run=rdpsrv.exe restart=rdpsrv.exe`; registering it with the SCM
   is ROADMAP RS's next step). Its settings are Windows' own:
   `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server`
@@ -25722,14 +25726,35 @@ client to the state machine over a socket.
   Windows does). The connection's end detaches it (None): the session
   is kept, disconnected, its programs running, until its program ends
   and the session is gone.
-- **Updates**: every frame period (33 ms) SESSION_DAMAGE gives the
-  area composed since the last call (the union, so a slow client gets
-  fewer, newer frames; none read while more than 2 MiB wait to be sent)
-  and SESSION_FRAME its pixels, sent as uncompressed bitmap updates
-  (`bitmap.rs`: 64 x 64 tiles, rows bottom-up and padded to four
-  pixels, 32-bit BGRX / 24-bit BGR / 16-bit RGB 5-6-5) as fast-path
-  updates, or slow-path Update PDUs for a client without fast-path
-  output. Refresh Rect sends the areas asked; Suppress Output stops
+- **Updates**: rdpsrv sleeps until something wakes it: a socket's
+  network event (one auto-reset event for all, WSAEventSelect: FD_ACCEPT
+  on the listener, FD_READ and FD_CLOSE on each connection, FD_WRITE
+  while its output waits) or a shown session's damage: SESSION_DAMAGE's
+  Argument is an event the kernel sets whenever the Remote frame (or an
+  assistance's frame) gets damage (`redraw`, under the desktop's lock;
+  the dispatcher's lock comes after a desktop's, never before;
+  attaching a presenter forgets it). Damage is read at most once a
+  frame period (33 ms): SESSION_DAMAGE gives the area composed since
+  the last call (the union, so a slow client gets fewer, newer frames;
+  none read while more than 2 MiB wait to be sent, the client's
+  FD_WRITE then waking the loop again) and SESSION_FRAME its pixels,
+  sent in 64 x 64 tiles (`bitmap.rs`; rows bottom-up and padded to
+  four pixels) as fast-path updates, or slow-path Update PDUs for a
+  client without fast-path output. A tile is **compressed** when the
+  client's Bitmap capability set takes compressed bitmaps
+  (bitmapCompressionFlag, which every client sets) and the result is
+  smaller than the tile uncompressed: RDP 6.0 planar at 32 bits
+  ([MS-RDPEGDI] 2.2.2.5.1: the red, green and blue planes without
+  alpha, each scanline after the first as its difference from the one
+  before, in RDP6_RLE_SEGMENTs), interleaved RLE at 24 and 16 bits
+  ([MS-RDPBCGR] 2.2.9.1.1.3.1.2.4: background runs, colour runs and
+  colour images; never two background runs in a row, whose second the
+  decoder would start with the foreground colour); TS_CD_HEADER first
+  unless the client's General set has NO_BITMAP_COMPRESSION_HDR.
+  Uncompressed tiles are 32-bit BGRX / 24-bit BGR / 16-bit RGB 5-6-5.
+  xtask/rdp_client's loopback test has IronRDP decode every form at
+  32, 24 and 16 bits pixel for pixel (the web client is the same
+  IronRDP). Refresh Rect sends the areas asked; Suppress Output stops
   updates until the client wants them again (the whole desktop then).
 - **Input** (`input.rs`, fast-path and slow-path): keys by scan code
   (SESSION_INPUT with virtual key 0: the kernel maps set 1 scan codes
@@ -25745,18 +25770,25 @@ client to the state machine over a socket.
   NTLM identity, CredSSP's version) or its refusal (the reason and
   status), the client's name, build, size, depth, keyboard layout and
   static channels, the capabilities agreed, the session made or
-  reconnected, the presenter attached, the first frame (its area and
-  bytes), the first input, inputs the desktop does not take, the
-  disconnect and the connection's totals (seconds, frames, bytes,
-  input events); keys are counted, never logged. Standard output and
+  reconnected, the presenter attached, the first frame (its area, its
+  bytes, its bitmap data as sent and uncompressed), the first input,
+  inputs the desktop does not take, the disconnect, the connection's
+  totals (seconds, frames, bytes, input events; the bitmap data as
+  sent and uncompressed, in all and a frame) and what woke the server
+  meanwhile (a session's damage, the network, the time); keys are
+  counted, never logged. The capabilities line names the bitmaps'
+  form (planar or interleaved RLE, with or without TS_CD_HEADER, or
+  uncompressed and why). Standard output and
   `%ProgramData%\gala\rdp\rdpsrv.log`. The kernel's side: the
   `presenter` events (`attach` with presenter `remote`), `logon`
   events (the NTLM check, `"how":"ntlm"`, and LogonUserW's), `net`'s
   tcp accept and close.
-- **Limits**: uncompressed bitmaps only (no planar, interleaved,
-  RemoteFX or the graphics pipeline: a full 800 x 600 frame is about
-  1.9 MB); damage is polled each frame period (no wake-up from the
-  compositor); no desktop resize during a connection
+- **Limits**: bitmap updates only (no RemoteFX, the graphics pipeline
+  or drawing orders; no bulk compression of the PDUs): a photograph's
+  tiles go uncompressed when RLE does not make them smaller; a session
+  being attached (its desktop made by a program just started) is
+  retried each frame period for 10 s, the one wait with no event;
+  no desktop resize during a connection
   (Deactivate-Reactivate, [MS-RDPEDISP]); no virtual channels
   (clipboard, audio, drives, RemoteApp); the pointer's shape is the
   client's default (no Pointer Update PDUs; gala's compositor draws no

@@ -936,6 +936,11 @@ pub struct Desktop {
     /// the free functions to free and log outside it.
     assist: Option<assist::Assist>,
     assist_ended: Option<(assist::Assist, &'static str)>,
+    /// The event SESSION_DAMAGE's caller waits on (`take_damage`): set
+    /// when a Remote frame or an assistance's frame gets damage
+    /// (`redraw`, under this lock: the dispatcher's lock comes after a
+    /// desktop's, never before).
+    damage_listener: Option<ObjectRef>,
     /// The session whose desktop this is (Shell::new's), and where typed
     /// text goes as last told to the platform (`note_typing`).
     session: u32,
@@ -1025,6 +1030,7 @@ impl Desktop {
             consent: None,
             consent_answer: None,
             assist: None,
+            damage_listener: None,
             assist_ended: None,
             session: 0,
             typing: Typing::Nothing,
@@ -3140,6 +3146,12 @@ impl Desktop {
             let r = a.rect(self.s.screen.0);
             self.s.add_damage(r);
             self.assist_ended = Some((a, why));
+            // The frame's reader hears of it: its next read is refused
+            // (the assistance ended), which is how it learns to end the
+            // connection.
+            if let Some(e) = &self.damage_listener {
+                super::wait::set_signal(e, 1);
+            }
         }
     }
 
@@ -4172,6 +4184,12 @@ fn redraw(d: &mut Desktop, r: Rect) -> usize {
     if let Some(a) = d.assist.as_mut() {
         a.frame.shown(r.x as u32, r.y as u32, r.w as u32, r.h as u32);
     }
+    // The frame's reader (rdpsrv) hears of the damage.
+    if (presenter.kind() == Kind::Remote || d.assist.is_some())
+        && let Some(e) = &d.damage_listener
+    {
+        super::wait::set_signal(e, 1);
+    }
     d.presenter = presenter;
     COMPOSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     COMPOSED.fetch_add((r.w * r.h) as u64, core::sync::atomic::Ordering::Relaxed);
@@ -4691,6 +4709,8 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
     note_frame(shell.session, &presenter);
     let mut d = shell.d.lock();
     let old = d.set_presenter(presenter)?;
+    // The last frame's reader's, not the new one's (it registers again).
+    let listener = d.damage_listener.take();
     let (w, h) = d.s.screen;
     let ended = d.take_assist_ended();
     drop(d);
@@ -4698,6 +4718,7 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
     let was = old.kind();
     // The old frame is freed outside the lock.
     drop(old);
+    drop(listener);
     crate::info!(
         "desktop: session {} is now shown by {} ({w}x{h}; was {})",
         shell.session,
@@ -5071,11 +5092,16 @@ pub fn query(shell: &Shell) -> (Kind, bool, (u32, u32), usize) {
 /// since the last call (GalaSession's SESSION_DAMAGE; None: nothing), the
 /// frame's size and its flush count; under remote assistance, the
 /// helper's frame's (`start_assist`). STATUS_INVALID_DEVICE_STATE when
-/// neither is there.
-pub fn take_damage(shell: &Shell) -> Result<Damage, NtStatus> {
+/// neither is there. `listener`, if given, is set from then on whenever
+/// the frame gets damage (`redraw`), in place of any before; a desktop
+/// keeps it until another comes or a presenter is attached.
+pub fn take_damage(shell: &Shell, listener: Option<ObjectRef>) -> Result<Damage, NtStatus> {
     let (damage, ended) = {
         let mut guard = shell.d.lock();
         let d = &mut *guard;
+        if listener.is_some() {
+            d.damage_listener = listener;
+        }
         let ended = d.take_assist_ended();
         let f = match (&mut d.presenter, d.assist.as_mut()) {
             (Presenter::Remote(f), _) => Some(f),
