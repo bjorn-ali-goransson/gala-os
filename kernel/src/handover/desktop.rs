@@ -348,6 +348,10 @@ fn write_shell<O>(
         w.blob(&u32s_as_bytes(&win.icon)?)?;
         w.blob(&u32s_as_bytes(&win.small_icon)?)?;
         w.blob(&u32s_as_bytes(&win.client)?)?;
+        // After the rest: a kernel from before ignores them.
+        w.u32(win.dpi)?;
+        w.u32(win.lw)?;
+        w.u32(win.lh)?;
         w.end_entry(e)?;
     }
     w.table(st.input.len() as u32, INPUT_STRIDE)?;
@@ -392,7 +396,10 @@ fn write_shell<O>(
     w.u32(fu)?;
     w.u32(s.presenter.0)?;
     w.u32(s.presenter.1)?;
-    w.u32(s.presenter.2)
+    w.u32(s.presenter.2)?;
+    // After the rest: a kernel from before ignores it (its reader then
+    // sleeps until its own timer, as with no event given).
+    w.u32(s.damage_listener.as_ref().map_or(0, id))
 }
 
 /// Reads DESKTOPS (object ids as they are): STATUS_INVALID_PARAMETER for
@@ -568,13 +575,16 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
         let icon = bytes_as_u32s(w.blob()).map_err(nomem)?;
         let small_icon = bytes_as_u32s(w.blob()).map_err(nomem)?;
         let client = bytes_as_u32s(w.blob()).map_err(nomem)?;
+        // Written after the rest (0: a kernel from before, unstretched).
+        let (dpi, lw, lh) = (w.u32(), w.u32(), w.u32());
+        let (lw, lh) = if lw == 0 && lh == 0 { (ww, wh) } else { (lw, lh) };
         let (cw, ch) = {
             let (b, top) = if bits & 0x30 != 0 {
                 (0, 0)
             } else {
                 (winstate::BORDER, winstate::BORDER + winstate::CAPTION)
             };
-            winstate::client_dims(ww, wh, b, top)
+            winstate::client_dims(lw, lh, b, top)
         };
         // A client area of another size than its pixels is damage (the
         // compositor reads it by its size).
@@ -603,6 +613,9 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
                 unsnapped: (bits & 0x80 != 0).then_some(unsnapped),
                 look,
                 text_focus: bits & 0x40 != 0,
+                dpi,
+                lw,
+                lh,
             })
             .map_err(nomem)?;
     }
@@ -658,6 +671,8 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
     let focused = e.u32() != 0;
     let focus = (e.u64(), e.u32());
     let presenter = (e.u32(), e.u32(), e.u32());
+    // Written after the rest (0: none, or a kernel from before).
+    let listener = e.u32();
     Ok(CarriedShell {
         state: winstate::Carried {
             windows,
@@ -682,6 +697,7 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
         tray,
         tray_focus: focused.then_some(focus),
         presenter,
+        damage_listener: (listener != 0).then_some(listener),
     })
 }
 

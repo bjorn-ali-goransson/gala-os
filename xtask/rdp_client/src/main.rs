@@ -46,6 +46,7 @@ fn options(port: u16, password: &str, spnego: bool) -> Options {
         credssp: true,
         spnego,
         insecure_test: false,
+        bpp: None,
     }
 }
 

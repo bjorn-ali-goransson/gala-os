@@ -1095,6 +1095,9 @@ fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
             for (_, o) in &s.state.listeners {
                 id_of(&mut p.objects, o)?;
             }
+            if let Some(o) = &s.damage_listener {
+                id_of(&mut p.objects, o)?;
+            }
         }
         let on_screen = shell.as_ref().map_or(0, |s| s.state.windows.len());
         let released = shell.as_ref().map_or(0, |s| s.state.swallowed.len());
@@ -2251,7 +2254,12 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
     }
     // The registry as the programs left it, then their keys in it.
     if let Some(r) = rec.section(tag::REGISTRY) {
-        restore_registry(r)?;
+        let restored = restore_registry(r);
+        // The screen's DPI from the registry as the programs left it (a
+        // user's choice is there), before the desktops are adopted at it;
+        // whatever the replay did, the DPI is chosen from what is there.
+        crate::nt::desktop::dpi::choose_with_carried_registry();
+        restored?;
     }
     let mut watches = Vec::new();
     each(rec, tag::REGISTRY_KEYS, |mut e| {

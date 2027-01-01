@@ -9,6 +9,7 @@
 //! trait, tested on the host against a fake device); `pci` is the kernel's
 //! transport.
 
+pub mod dpi;
 pub mod edid;
 pub mod pci;
 pub mod pixel;
@@ -114,6 +115,18 @@ mod kernel_side {
             }
             Err(e) => warn!("display: virtio-gpu did not start ({e:?}); using the framebuffer"),
         }
+    }
+
+    /// The screen's EDID: virtio-gpu's when it is the screen, else the
+    /// bootloader's framebuffer's (none on a UEFI boot under QEMU, whose
+    /// firmware passes none), with the screen's size.
+    pub fn panel() -> Option<(super::edid::EdidInfo, (u32, u32))> {
+        if let Some(gpu) = GPU.lock().as_ref() {
+            return gpu.edid.map(|e| (e, gpu.size().unwrap_or((0, 0))));
+        }
+        let screen = super::BOOT_SCREEN.lock();
+        let s = screen.as_ref()?;
+        s.edid.map(|e| (e, (s.current.width as u32, s.current.height as u32)))
     }
 
     fn address((bus, device, function): (u8, u8, u8)) -> crate::arch::pci::Address {

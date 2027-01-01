@@ -47,6 +47,12 @@ unsafe extern "system" {
     pub fn GetSystemTime(time: *mut [u16; 8]) -> ();
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    pub fn CreateEventW(
+        sa: *const SecurityAttributes,
+        manual: Bool,
+        initial: Bool,
+        name: *const u16,
+    ) -> Handle;
 }
 
 #[cfg_attr(
@@ -265,7 +271,21 @@ unsafe extern "system" {
     pub fn closesocket(s: Socket) -> i32;
     pub fn setsockopt(s: Socket, level: i32, name: i32, value: *const u8, len: i32) -> i32;
     pub fn ioctlsocket(s: Socket, cmd: i32, arg: *mut u32) -> i32;
+    pub fn WSAEventSelect(s: Socket, event: Handle, events: i32) -> i32;
+    pub fn WSAWaitForMultipleEvents(
+        count: u32,
+        events: *const Handle,
+        all: Bool,
+        ms: u32,
+        alertable: Bool,
+    ) -> u32;
 }
+
+/// WSAEventSelect's network events.
+pub const FD_READ: i32 = 1;
+pub const FD_WRITE: i32 = 2;
+pub const FD_ACCEPT: i32 = 8;
+pub const FD_CLOSE: i32 = 32;
 
 #[repr(C)]
 pub struct SecurityAttributes {

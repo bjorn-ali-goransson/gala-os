@@ -252,23 +252,47 @@ impl Connection {
         })
     }
 
+    /// How bitmaps go to this client: compressed if its Bitmap
+    /// capability set takes them, with TS_CD_HEADER unless its General
+    /// one says NO_BITMAP_COMPRESSION_HDR.
+    pub fn compression(&self) -> bitmap::Compression {
+        if self.caps.compression {
+            bitmap::Compression::Compressed { header: !self.caps.no_compression_header }
+        } else {
+            bitmap::Compression::None
+        }
+    }
+
     /// Queues area (x, y, w, h) of the desktop, `pixels` (0x00RRGGBB, `w`
-    /// a row), as bitmap updates: fast-path if the client takes it.
-    pub fn send_area(&mut self, x: u32, y: u32, w: u32, h: u32, pixels: &[u32]) {
+    /// a row), as bitmap updates: fast-path if the client takes it,
+    /// compressed where the client takes that and it is smaller. The
+    /// area's bitmap data, uncompressed and as sent (`raw`, `sent`; with
+    /// `compressed` true if any tile was).
+    pub fn send_area(&mut self, x: u32, y: u32, w: u32, h: u32, pixels: &[u32]) -> bitmap::Sent {
+        let compression = self.compression();
+        let mut total = bitmap::Sent::default();
         for (tx, ty, tw, th) in bitmap::tiles(x, y, w, h) {
             let mut tile = Vec::with_capacity((tw * th) as usize);
             for row in 0..th {
                 let at = ((ty - y + row) * w + (tx - x)) as usize;
                 tile.extend_from_slice(&pixels[at..at + tw as usize]);
             }
-            if self.caps.fastpath_output {
-                let pdu = bitmap::fastpath_tile(tx, ty, tw, th, &tile, self.bpp);
+            let sent = if self.caps.fastpath_output {
+                let (pdu, sent) =
+                    bitmap::fastpath_tile((tx, ty, tw, th), &tile, self.bpp, compression);
                 self.out.extend_from_slice(&pdu);
+                sent
             } else {
-                let pdu = bitmap::slowpath_tile(tx, ty, tw, th, &tile, self.bpp);
+                let (pdu, sent) =
+                    bitmap::slowpath_tile((tx, ty, tw, th), &tile, self.bpp, compression);
                 self.send_slow(&pdu);
-            }
+                sent
+            };
+            total.raw += sent.raw;
+            total.sent += sent.sent;
+            total.compressed |= sent.compressed;
         }
+        total
     }
 
     /// The server ends the connection: the reason (ERRINFO_*), then the

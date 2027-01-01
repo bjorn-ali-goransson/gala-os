@@ -121,6 +121,55 @@ fn self_path() -> Vec<u16> {
     buf
 }
 
+/// `len` bytes of `path` from `offset` (fewer at its end).
+pub(crate) fn read_range(path: &str, offset: u64, len: usize) -> Result<Vec<u8>, HostError> {
+    let p = wide(path);
+    // SAFETY: plain calls with our buffers; the handle is closed.
+    unsafe {
+        let h = CreateFileW(
+            p.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            core::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE {
+            return Err(last_error());
+        }
+        let mut data = Vec::new();
+        if data.try_reserve_exact(len).is_err() {
+            CloseHandle(h);
+            return Err(HostError { code: 8 }); // ERROR_NOT_ENOUGH_MEMORY
+        }
+        data.resize(len, 0);
+        let mut new = 0i64;
+        if SetFilePointerEx(h, offset as i64, &mut new, 0) == 0 {
+            let e = last_error();
+            CloseHandle(h);
+            return Err(e);
+        }
+        let mut at = 0usize;
+        while at < data.len() {
+            let mut got = 0u32;
+            let chunk = (data.len() - at).min(1 << 20) as u32;
+            if ReadFile(h, data.as_mut_ptr().add(at), chunk, &mut got, core::ptr::null_mut()) == 0 {
+                let e = last_error();
+                CloseHandle(h);
+                return Err(e);
+            }
+            if got == 0 {
+                break;
+            }
+            at += got as usize;
+        }
+        CloseHandle(h);
+        data.truncate(at);
+        Ok(data)
+    }
+}
+
 fn read_whole(path: &str) -> Result<Vec<u8>, HostError> {
     let p = wide(path);
     // SAFETY: plain calls with our buffers; the handle is closed.

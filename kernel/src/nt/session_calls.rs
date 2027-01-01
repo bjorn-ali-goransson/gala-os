@@ -68,7 +68,11 @@ const MAX_PIXELS: u64 = 4096 * 4096;
 ///   (u32; width 0: nothing changed), then the frame's width and height
 ///   (u32) and its flushes (u64); the area is then forgotten. Attaching a
 ///   Remote presenter draws the desktop whole, so the first call gives
-///   the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
+///   the whole frame. Argument, when not 0, is an event handle
+///   (EVENT_MODIFY_STATE) the kernel sets whenever the frame gets damage
+///   from then on (in place of the one an earlier call gave; attaching a
+///   presenter forgets it): the caller sleeps until the desktop changes
+///   rather than asking on a timer. STATUS_INVALID_DEVICE_STATE unless a Remote
 ///   presenter shows the desktop, or remote assistance is under way on
 ///   it (SESSION_ASSIST).
 /// - SESSION_ASSIST: remote assistance (`desktop::start_assist`):
@@ -246,7 +250,16 @@ pub(super) fn gala_session(call: &mut Call<'_>) -> NtStatus {
             if length < 32 {
                 return NtStatus::BUFFER_TOO_SMALL;
             }
-            let desktop::Damage { area, size: (w, h), flushes } = tri!(desktop::take_damage(shell));
+            let listener = match arg {
+                0 => None,
+                h => Some(tri!(super::event_object(
+                    call,
+                    super::Handle(h),
+                    super::EVENT_MODIFY_STATE
+                ))),
+            };
+            let desktop::Damage { area, size: (w, h), flushes } =
+                tri!(desktop::take_damage(shell, listener));
             let r = area.unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 });
             let mut out = [0u8; 32];
             for (i, v) in [r.x as u32, r.y as u32, r.w as u32, r.h as u32, w, h].iter().enumerate()

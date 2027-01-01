@@ -272,11 +272,11 @@ impl<X: Default> State<X> {
         } else if let Some(painted) = w.base.take() {
             w.client = painted;
         }
-        let origin = w.client_origin();
         if w.shown() {
             let (cw, ch) = w.client_size();
             if let Some(area) = area.clip(cw.into(), ch.into()) {
-                self.add_damage(area.offset(origin.0, origin.1));
+                let area = w.client_to_screen(area);
+                self.add_damage(area);
             }
         }
     }

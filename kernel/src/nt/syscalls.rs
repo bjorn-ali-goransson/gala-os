@@ -267,6 +267,8 @@ pub const GALA_WINDOW_WAIT_IDLE: u32 = 0x7f6c;
 /// UAC's elevation: a program started with the caller's full token once
 /// the user has said yes (shell32's "runas"; nt::elevate).
 pub const GALA_ELEVATE: u32 = 0x7f6d;
+/// GalaDisplayDpi: the screen's DPI, and the user's change of it.
+pub const GALA_DISPLAY_DPI: u32 = 0x7f6e;
 /// WinEvents across processes (SetWinEventHook, UnhookWinEvent,
 /// NotifyWinEvent, the hooking thread's records; nt::winevent).
 pub const GALA_WIN_EVENT_HOOK: u32 = 0x7f70;
@@ -530,6 +532,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WINDOW_LISTEN, "GalaWindowListen", 1, gala_window_listen),
     (GALA_WINDOW_INPUT, "GalaWindowInput", 3, gala_window_input),
     (GALA_SCREEN_INFO, "GalaScreenInfo", 1, gala_screen_info),
+    (GALA_DISPLAY_DPI, "GalaDisplayDpi", 2, gala_display_dpi),
     (GALA_WINDOW_PLACE, "GalaWindowPlace", 5, gala_window_place),
     (GALA_WINDOW_SET_TITLE, "GalaWindowSetTitle", 3, gala_window_set_title),
     (GALA_WINDOW_CAPTURE, "GalaWindowCapture", 1, gala_window_capture),
@@ -3720,6 +3723,53 @@ fn gala_screen_info(call: &mut Call<'_>) -> NtStatus {
         out[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
     if call.process.write(arg!(call, 0), &out).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    NtStatus::SUCCESS
+}
+
+/// GalaDisplayDpi(*Info, Set): the caller's desktop's DPI
+/// (ARCHITECTURE "Display scaling (DPI)"), as eight u32: the DPI it shows
+/// at, the session's system DPI, the DPI recommended for the panel, the
+/// panel's density in tenths of a pixel an inch (0: not known), where
+/// the DPI came from (0 nothing to measure, 1 the recommendation, 2 the
+/// user's), then zeros. `Set` not 0: the console's desktop shows at that
+/// DPI from now on (96-192; its caller, `gala display scale`, keeps the
+/// choice in the registry), and `*Info` is what it is then.
+/// STATUS_INVALID_PARAMETER for a DPI out of range, STATUS_NOT_SUPPORTED
+/// for a desktop the screen does not show.
+fn gala_display_dpi(call: &mut Call<'_>) -> NtStatus {
+    let (out, set) = (arg!(call, 0), arg!(call, 1) as u32);
+    let shell = &call.process.desk.shell;
+    if set != 0 {
+        if set != super::desktop::dpi::SET_RECOMMENDED
+            && crate::display::dpi::accepted(set).is_none()
+        {
+            return NtStatus::INVALID_PARAMETER;
+        }
+        let (dpi, source) = super::desktop::dpi::target(set);
+        let was = super::desktop::dpi::screen();
+        let (stretched, told) = tri!(super::desktop::set_dpi(shell, dpi, source));
+        let whose = if source == super::desktop::dpi::SOURCE_USER {
+            "the user's"
+        } else {
+            "the recommended"
+        };
+        crate::info!(
+            "display: DPI {dpi} ({}%, was {was}), {whose}, set by pid {}: {stretched} window(s) stretched anew, {told} per-monitor-aware window(s) told",
+            crate::display::dpi::percent_of(dpi),
+            call.process.id
+        );
+    }
+    let Some((dpi, system)) = super::desktop::dpi_of(shell) else {
+        return NtStatus::NOT_SUPPORTED;
+    };
+    let [_, recommended, ppi, source] = super::desktop::dpi::info();
+    let mut bytes = [0u8; 32];
+    for (i, v) in [dpi, system, recommended, ppi, source].iter().enumerate() {
+        bytes[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    if call.process.write(out, &bytes).is_err() {
         return NtStatus::ACCESS_VIOLATION;
     }
     NtStatus::SUCCESS

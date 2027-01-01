@@ -58,6 +58,17 @@
 //!   release; STATUS_INVALID_IMAGE_HASH for a release directory that is
 //!   not whole (nothing switched, the floor kept); SUCCESS without a disk
 //!   (nothing kept). An elevated caller only.
+//! - UPDATE_RUNNING: A, B a path in the running release's tree (UTF-8,
+//!   `boot/kernel32.dll`), C, D a buffer of the length the caller
+//!   expects: the file as the running release's directory on the boot
+//!   volume holds it (an installed disk's `/gala/<release>/`), so the
+//!   updater takes its own release's files from the disk rather than
+//!   fetch them; it checks them against the feed's signed targets.
+//!   STATUS_INFO_LENGTH_MISMATCH for a file of another length (not read),
+//!   STATUS_OBJECT_NAME_NOT_FOUND for none there, STATUS_NOT_SUPPORTED
+//!   where the boot files are not in a release directory (a CD, the
+//!   image: the updater reads the image's release tree instead). Any
+//!   caller (the boot files are C:'s, which anyone reads).
 //! - UPDATE_REPORT: A, B a line of the updater's (UTF-8, at most
 //!   MAX_REPORT bytes, cut there), C what it is (REPORT_STEP, a step
 //!   done; REPORT_REFUSED, the feed or a release refused, so nothing is
@@ -78,6 +89,7 @@ pub const UPDATE_APPLY: u64 = 2;
 pub const UPDATE_COMMIT: u64 = 3;
 pub const UPDATE_REPORT: u64 = 4;
 pub const UPDATE_INSTALL: u64 = 5;
+pub const UPDATE_RUNNING: u64 = 6;
 /// UPDATE_REPORT's kinds.
 const REPORT_STEP: u64 = 0;
 const REPORT_REFUSED: u64 = 1;
@@ -114,6 +126,7 @@ pub(super) fn gala_update(call: &mut Call<'_>) -> NtStatus {
     match op {
         UPDATE_STATUS => status(call),
         UPDATE_REPORT => report(call),
+        UPDATE_RUNNING => running(call),
         UPDATE_STAGE | UPDATE_APPLY | UPDATE_COMMIT | UPDATE_INSTALL
             if !call.process.elevated() =>
         {
@@ -240,6 +253,48 @@ fn status(call: &mut Call<'_>) -> NtStatus {
 }
 
 /// Reads `len` bytes of the caller's at `ptr` (at most `max`).
+/// UPDATE_RUNNING: the running release's file at a tree path, from its
+/// directory on the boot volume.
+fn running(call: &mut Call<'_>) -> NtStatus {
+    let (p_ptr, p_len, d_ptr, d_len) = (arg!(call, 1), arg!(call, 2), arg!(call, 3), arg!(call, 4));
+    if crate::fs::bootvol::served_release().is_none() {
+        return NtStatus::NOT_SUPPORTED;
+    }
+    let mut path_buf = [0u8; MAX_PATH as usize];
+    if p_len == 0 || p_len > MAX_PATH || d_len > MAX_KERNEL {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    if call.process.read(p_ptr, &mut path_buf[..p_len as usize]).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let Ok(tree) = core::str::from_utf8(&path_buf[..p_len as usize]) else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    let tree = tree.trim_start_matches('/');
+    if tree.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    use crate::fs::bootvol::Served;
+    match crate::fs::bootvol::read_served(tree, d_len) {
+        Ok(Served::Bytes(data)) => {
+            if call.process.write(d_ptr, &data).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            NtStatus::SUCCESS
+        }
+        Ok(Served::OtherSize(_)) => NtStatus::INFO_LENGTH_MISMATCH,
+        Ok(Served::Missing) => NtStatus::OBJECT_NAME_NOT_FOUND,
+        Err(e) => {
+            crate::warn!(
+                "update: pid {}: the running release's /{tree} could not be read from the boot \
+                 volume: {e}",
+                call.process.id
+            );
+            NtStatus::IO_DEVICE_ERROR
+        }
+    }
+}
+
 fn read_user(call: &Call<'_>, ptr: u64, len: u64, max: u64) -> Result<Vec<u8>, NtStatus> {
     if len == 0 || len > max {
         return Err(NtStatus::INVALID_PARAMETER);

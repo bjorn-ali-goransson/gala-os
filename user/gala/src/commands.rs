@@ -175,6 +175,8 @@ pub enum Id {
     Snap,
     Move,
     Wallpaper,
+    Display,
+    DisplayScale,
     Tray,
     TrayClick,
     WifiStatus,
@@ -346,6 +348,22 @@ pub static COMMANDS: &[Command] = &[
         args: &[arg("name", Kind::Text, "the wallpaper: dunes, ribbons, najdi, night or drawn")],
         hint: "which wallpaper?",
         ..cmd(Id::Wallpaper, &["wallpaper"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "the screen's scale: its DPI, the one recommended for the panel, and who chose it",
+        more: "The recommendation is Windows' rule over the panel's size from its EDID: 100, 125, 150, 175 or 200% by pixels an inch, lowered while fewer than 720 lines would be left.",
+        ..cmd(Id::Display, &["display"], C::Desktop, E::Reads)
+    },
+    Command {
+        summary: "set the screen's scale (100, 125, 150, 175, 200, or recommended)",
+        more: "Kept where Windows keeps it (HKCU\\Control Panel\\Desktop LogPixels, with Win8DpiScaling 1) and applied at once: DPI-unaware windows are stretched anew, per-monitor-aware programs get WM_DPICHANGED. `recommended` goes back to the panel's.",
+        args: &[arg(
+            "scale",
+            Kind::Choice(&["100", "125", "150", "175", "200", "recommended"]),
+            "the scale in percent, or recommended",
+        )],
+        hint: "which scale?",
+        ..cmd(Id::DisplayScale, &["display", "scale"], C::Desktop, E::Changes)
     },
     Command {
         summary: "list the notification area's icons",

@@ -1,7 +1,9 @@
 //! rdpsrv.exe, gala's RDP server (ROADMAP RS step B3b; ARCHITECTURE
 //! "The RDP server"): a session-0 service on TCP 3389 that shows a
 //! user's session to an unchanged RDP client (mstsc, Windows App,
-//! FreeRDP). One thread, its sockets non-blocking under WSAPoll:
+//! FreeRDP). One thread, asleep until a socket's network event
+//! (WSAEventSelect) or a shown session's damage (the event GalaSession's
+//! SESSION_DAMAGE sets) wakes it, its sockets non-blocking:
 //!
 //! 1. X.224: the client's protocols; network level authentication
 //!    (CredSSP) is required, as Windows requires it by default: a client
@@ -17,9 +19,10 @@
 //!    library's `Connection`. When it is active the user's session is
 //!    found (a reconnect) or made (`session::start` of the RDP-Tcp
 //!    WinStation's InitialProgram) and shown by a Remote presenter at
-//!    the client's size; every frame period (33 ms) the presenter's
-//!    damage is read and sent as bitmaps, and the client's input goes to
-//!    the session's desktop.
+//!    the client's size; when the desktop changes, the presenter's
+//!    damage is read and sent as bitmaps (compressed where the client
+//!    takes them: `rdpsrv::bitmap`), at most once a frame period
+//!    (33 ms), and the client's input goes to the session's desktop.
 //!
 //! A connection galaremote bridges for remote assistance (`gala remote
 //! allow`, the owner's Y: `rdpsrv::assist`'s ticket and line before the
@@ -48,8 +51,12 @@ use rdpsrv::{assist, credssp, share, x224};
 
 use ffi::*;
 
-/// A frame period: how often the session's damage is read.
+/// A frame period: the damage is read at most this often (a desktop
+/// that changes all the time is sent at about 30 frames a second).
 const FRAME_MS: i32 = 33;
+/// The longest the loop sleeps with nothing to wake it: the sessions
+/// whose program ended are looked for this often (`kept`).
+const HOUSEKEEPING_MS: u64 = 1000;
 /// A connection that has not shown a desktop by then is ended.
 const CONNECT_LIMIT_MS: u64 = 60_000;
 /// Output waiting to be sent above which no new frame is read (a slow
@@ -102,6 +109,21 @@ pub(crate) use log;
 fn now() -> u64 {
     // SAFETY: no arguments.
     unsafe { GetTickCount64() }
+}
+
+/// `part` of `whole` in percent (100 for nothing).
+fn percent(part: u64, whole: u64) -> u64 {
+    (part * 100).checked_div(whole).unwrap_or(100)
+}
+
+/// Has `s` set `event` on `events` (WSAEventSelect), logging a refusal.
+fn select(s: Socket, event: Handle, events: i32, what: &str) {
+    // SAFETY: our socket and event.
+    if unsafe { WSAEventSelect(s, event, events) } != 0 {
+        // SAFETY: no arguments.
+        let e = unsafe { WSAGetLastError() };
+        log!("rdpsrv: WSAEventSelect on {what} failed: {e} (its events will not wake the server)");
+    }
 }
 
 fn open_key(path: &str) -> Option<usize> {
@@ -226,6 +248,13 @@ struct Conn {
     inputs: u64,
     frames: u64,
     bytes: u64,
+    /// The bitmap data of the frames: uncompressed, and as sent.
+    bitmap_raw: u64,
+    bitmap_sent: u64,
+    /// FD_WRITE is selected (while output waits).
+    write_selected: bool,
+    /// The server's wakes when the connection began (`Server::wakes`).
+    wakes: Wakes,
     noted: u32,
     why: String,
     /// When the first frame was queued, until it is on the wire.
@@ -283,6 +312,26 @@ struct Server {
     kept: Vec<Kept>,
     next_id: u32,
     pixels: Vec<u32>,
+    /// The sockets' event (WSAEventSelect) and the sessions' damage
+    /// event (SESSION_DAMAGE), both auto-reset.
+    net: Handle,
+    damage: Handle,
+    /// A shown session may have damage not read yet: the next frame
+    /// period reads it (a session just shown, one whose client's output
+    /// was backed up).
+    dirty: bool,
+    /// Why the loop woke, so far.
+    wakes: Wakes,
+}
+
+/// What woke the server's loop: a session's damage, a socket, the time
+/// (a frame period, a session being attached, a time limit, the
+/// housekeeping second).
+#[derive(Clone, Copy, Default)]
+struct Wakes {
+    damage: u64,
+    net: u64,
+    time: u64,
 }
 
 impl Server {
@@ -656,8 +705,18 @@ impl Server {
             ),
             Event::Capabilities(caps) => {
                 let (w, h, bpp) = c.rdp.as_ref().map_or((0, 0, 0), |r| r.desktop());
+                let compression = c.rdp.as_ref().map(|r| r.compression());
+                let bitmaps = match compression.and_then(|k| k.name(bpp).map(|n| (k, n))) {
+                    Some((rdpsrv::bitmap::Compression::Compressed { header }, name)) => {
+                        alloc::format!(
+                            "{name} bitmaps (where smaller than uncompressed; {})",
+                            if header { "with TS_CD_HEADER" } else { "no TS_CD_HEADER" }
+                        )
+                    }
+                    _ => String::from("uncompressed bitmaps (the client takes no compressed ones)"),
+                };
                 log!(
-                    "rdp: connection {}: capabilities: {}x{} at {bpp} bpp, uncompressed bitmaps, {} output, \
+                    "rdp: connection {}: capabilities: {}x{} at {bpp} bpp, {bitmaps}, {} output, \
                      input flags 0x{:x}, {} sets confirmed",
                     c.id,
                     w,
@@ -720,6 +779,7 @@ impl Server {
         }
         c.session = Some(s);
         c.shown = true;
+        self.dirty = true;
         log!(
             "rdp: connection {}: remote assistance: {} sees and controls session {s}, the console's; its banner on the \
              screen says so (+{} ms)",
@@ -813,6 +873,7 @@ impl Server {
         if st == 0 {
             c.attaching = None;
             c.shown = true;
+            self.dirty = true;
             log!(
                 "rdp: connection {}: session {s} shown by a remote presenter at {w}x{h} (+{} ms)",
                 c.id,
@@ -851,27 +912,35 @@ impl Server {
             log!("rdp: connection {}: reading session {s}'s frame failed: 0x{st:08x}", c.id);
             return;
         }
-        rdp.send_area(area.0, area.1, area.2, area.3, &self.pixels);
+        let sent = rdp.send_area(area.0, area.1, area.2, area.3, &self.pixels);
         let before = c.bytes;
         c.flush_rdp();
         c.frames += 1;
+        c.bitmap_raw += sent.raw as u64;
+        c.bitmap_sent += sent.sent as u64;
         if c.frames == 1 {
             log!(
-                "rdp: connection {}: first frame sent: ({}, {}) {}x{}, {} bytes of bitmap updates (+{} ms)",
+                "rdp: connection {}: first frame sent: ({}, {}) {}x{}, {} bytes of bitmap updates ({} of bitmap data, \
+                 {} uncompressed: {}%) (+{} ms)",
                 c.id,
                 area.0,
                 area.1,
                 area.2,
                 area.3,
                 c.bytes - before,
+                sent.sent,
+                sent.raw,
+                percent(sent.sent as u64, sent.raw as u64),
                 now() - c.started
             );
             c.first_frame = Some(now());
         }
     }
 
-    /// The frame period's work: the damage of each shown session sent.
+    /// The frame period's work: the damage of each shown session sent
+    /// (`dirty` again when a client's output held one back).
     fn frames(&mut self) {
+        self.dirty = false;
         for i in 0..self.conns.len() {
             let c = &mut self.conns[i];
             if c.phase != Phase::Rdp {
@@ -883,10 +952,16 @@ impl Server {
             }
             let c = &mut self.conns[i];
             let Some(s) = c.session else { continue };
-            if !c.shown || c.suppressed || c.out.len() > OUTPUT_HIGH {
+            if !c.shown || c.suppressed {
                 continue;
             }
-            match session::damage(s) {
+            if c.out.len() > OUTPUT_HIGH {
+                // Read when the output drains (its FD_WRITE wakes the
+                // loop).
+                self.dirty = true;
+                continue;
+            }
+            match session::damage(s, self.damage) {
                 Ok(d) => {
                     let (w, h, _) = c.rdp.as_ref().map_or((0, 0, 0), |r| r.desktop());
                     if d.size != (u32::from(w), u32::from(h)) && c.noted & NOTED_SIZE == 0 {
@@ -1031,14 +1106,31 @@ impl Server {
             // SAFETY: our token.
             unsafe { CloseHandle(c.token) };
         }
+        let frames = c.frames.max(1);
         log!(
-            "rdp: connection {} closed: {} ({} s; {} frames, {} bytes of updates, {} input events)",
+            "rdp: connection {} closed: {} ({} s; {} frames, {} bytes of updates, {} input events; bitmap data \
+             {} bytes for {} uncompressed: {}%, {} bytes a frame for {})",
             c.id,
             if c.why.is_empty() { "ended" } else { &c.why },
             (now() - c.started) / 1000,
             c.frames,
             c.bytes,
-            c.inputs
+            c.inputs,
+            c.bitmap_sent,
+            c.bitmap_raw,
+            percent(c.bitmap_sent, c.bitmap_raw),
+            c.bitmap_sent / frames,
+            c.bitmap_raw / frames
+        );
+        let w = self.wakes;
+        log!(
+            "rdp: connection {}: the server woke {} times meanwhile: {} for a session's damage, {} for the network, \
+             {} on time",
+            c.id,
+            (w.damage + w.net + w.time) - (c.wakes.damage + c.wakes.net + c.wakes.time),
+            w.damage - c.wakes.damage,
+            w.net - c.wakes.net,
+            w.time - c.wakes.time
         );
         // SAFETY: our socket.
         unsafe { closesocket(c.sock) };
@@ -1148,9 +1240,47 @@ pub fn run() -> u32 {
         kept: Vec::new(),
         next_id: 1,
         pixels: Vec::new(),
+        // SAFETY: two unnamed auto-reset events.
+        net: unsafe { CreateEventW(core::ptr::null(), 0, 0, core::ptr::null()) },
+        // SAFETY: as above.
+        damage: unsafe { CreateEventW(core::ptr::null(), 0, 0, core::ptr::null()) },
+        dirty: false,
+        wakes: Wakes::default(),
     };
+    if server.net.is_null() || server.damage.is_null() {
+        // SAFETY: no arguments.
+        log!("rdpsrv: CreateEventW failed: {}", unsafe { GetLastError() });
+        return 1;
+    }
+    select(listener, server.net, FD_ACCEPT, "the listener");
     let mut next_frame = now();
     loop {
+        // Asleep until a socket's event, a session's damage, the next
+        // frame period when damage waits or a session is being attached
+        // (it may not be there yet: tried each period), a connection's
+        // time limit, or the housekeeping's second.
+        let attaching = server.conns.iter().any(|c| c.attaching.is_some());
+        let mut until = now() + HOUSEKEEPING_MS;
+        if server.dirty || attaching {
+            until = until.min(next_frame);
+        }
+        for c in server.conns.iter().filter(|c| c.phase != Phase::Rdp && c.phase != Phase::Closing)
+        {
+            until = until.min(c.started + CONNECT_LIMIT_MS + 1);
+        }
+        let events = [server.net, server.damage];
+        let wait = until.saturating_sub(now()) as u32;
+        // SAFETY: our two events.
+        let woke = unsafe { WSAWaitForMultipleEvents(2, events.as_ptr(), 0, wait, 0) };
+        match woke {
+            0 => server.wakes.net += 1,
+            1 => server.wakes.damage += 1,
+            _ => server.wakes.time += 1,
+        }
+        // SAFETY: our event, not waited on (auto-reset: this takes it).
+        if woke == 1 || unsafe { WaitForSingleObject(server.damage, 0) } == 0 {
+            server.dirty = true;
+        }
         let mut fds = Vec::with_capacity(server.conns.len() + 1);
         fds.push(PollFd { fd: listener, events: POLLRDNORM, revents: 0 });
         for c in &server.conns {
@@ -1160,14 +1290,9 @@ pub fn run() -> u32 {
             }
             fds.push(PollFd { fd: c.sock, events, revents: 0 });
         }
-        let streaming = server.conns.iter().any(|c| c.phase == Phase::Rdp);
-        let wait = if streaming {
-            (next_frame.saturating_sub(now())).min(FRAME_MS as u64) as i32
-        } else {
-            1000
-        };
+        // Which sockets the wake was for (no wait: the events waited).
         // SAFETY: our poll array.
-        unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, wait) };
+        unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 0) };
         if fds[0].revents & POLLRDNORM != 0 {
             let mut addr = SockaddrIn { family: 0, port: 0, addr: [0; 4], zero: [0; 8] };
             let mut len = 16;
@@ -1197,6 +1322,7 @@ pub fn run() -> u32 {
                         ioctlsocket(s, FIONBIO, &mut nb);
                         setsockopt(s, 6, 1, (&raw const one).cast(), 4);
                     }
+                    select(s, server.net, FD_READ | FD_CLOSE, "a connection");
                     let id = server.next_id;
                     server.next_id += 1;
                     server.conns.push(Conn {
@@ -1225,6 +1351,10 @@ pub fn run() -> u32 {
                         inputs: 0,
                         frames: 0,
                         bytes: 0,
+                        bitmap_raw: 0,
+                        bitmap_sent: 0,
+                        write_selected: false,
+                        wakes: server.wakes,
                         noted: 0,
                         why: String::new(),
                         first_frame: None,
@@ -1288,11 +1418,20 @@ pub fn run() -> u32 {
             }
             i += 1;
         }
-        if now() >= next_frame {
+        if (server.dirty || attaching) && now() >= next_frame {
             next_frame = now() + FRAME_MS as u64;
             server.frames();
             for c in server.conns.iter_mut() {
                 send_out(c);
+            }
+        }
+        // Output that waits wakes the loop when the socket takes more.
+        for c in server.conns.iter_mut() {
+            let waiting = !c.out.is_empty();
+            if waiting != c.write_selected {
+                c.write_selected = waiting;
+                let events = FD_READ | FD_CLOSE | if waiting { FD_WRITE } else { 0 };
+                select(c.sock, server.net, events, "a connection");
             }
         }
         // Sessions whose program ended are forgotten when they are gone.
