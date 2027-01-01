@@ -70,8 +70,11 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
   repository is public) runs on every pull request and on main after a
   merge (a branch without a pull request gets no run; a newer push to a
   pull request cancels the older run). Work reaches main through a pull
-  request once its checks are green, or by a direct push after the local
-  gate (`cargo xtask test`) passed; main's ruleset allows both for now.
+  request once its checks are green: main's ruleset (`main-run-ci`, no
+  one exempt) requires `windows`, `linux` and `ci-ok`, the last of which
+  passes only when every job did, the boot groups included. Auto-merge
+  waits for the required checks and no others, so a job is binding on it
+  only through `ci-ok`.
   The workflow's token can read the repository and nothing more
   (`permissions: contents: read`), every checkout is made with
   `persist-credentials: false` (no token is left in `.git/config` for a
