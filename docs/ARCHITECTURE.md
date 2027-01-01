@@ -19401,7 +19401,9 @@ draws nothing; user32 loads gdi32 lazily).
   mode). The screen has gala's fort in characters under the header, for
   good, and the log below it (`console::Show::Fort`; scenario
   `server_profile_screen`): the splash waits for a desktop to take the
-  screen, and none comes. `bootlog` gives the log every row, without the
+  screen, and none comes. Asking for the screen's size (the monitor's
+  EDID, `platform::screen_size`) leaves the screen to the console there,
+  and takes it for the desktop elsewhere. `bootlog` gives the log every row, without the
   fort; so does a screen with fewer than 26 rows of text.
 
 #### CLI parity: named actions

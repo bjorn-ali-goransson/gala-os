@@ -273,6 +273,12 @@ pub fn take_framebuffer() -> Option<Framebuffer> {
     SCREEN.lock().take().map(|s| s.fb)
 }
 
+/// The size of the framebuffer the console draws on, if it has one.
+#[cfg(metal)]
+pub fn framebuffer_size() -> Option<(u32, u32)> {
+    SCREEN.lock().as_ref().map(|s| (s.fb.width() as u32, s.fb.height() as u32))
+}
+
 pub fn init() {
     #[cfg(metal)]
     serial::COM1.lock().init();

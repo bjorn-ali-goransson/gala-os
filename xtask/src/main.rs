@@ -16720,9 +16720,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // ROADMAP SD: what the server profile's screen shows, as no
         // desktop comes to take it: the fort, and the log below it
-        // (SERVER_SCREEN). busybox sleeps while the picture is taken.
+        // (SERVER_SCREEN), to the last line of a program's, which the
+        // console shows in red for its first word. busybox sleeps while
+        // the picture is taken.
         name: "server_profile_screen",
-        cmdline: "qemu_exit profile=server run=busybox.exe args=sleep%2012",
+        cmdline: "qemu_exit profile=server run=busybox.exe \
+                  args=sh%20-c%20%22echo%20KERNEL%20text%20goes%20on;%20sleep%2012%22",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "console: the screen shows the fort, and the log below it (no desktop comes)",
@@ -28244,7 +28247,7 @@ const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
 /// 8 free) the fort of kernel/assets/fort.txt, 42 x 12 characters of 7 x 16
 /// in white, in the middle (from x 493), then an empty row and the log.
 const SERVER_SCREEN: ScreenCheck = ScreenCheck {
-    marker: "profile: server",
+    marker: "KERNEL text goes on",
     steps: &[ScreenStep {
         after: "",
         input: &[],
@@ -28255,7 +28258,8 @@ const SERVER_SCREEN: ScreenCheck = ScreenCheck {
             PixelCheck::AnyIn(780, 48, 7, 176, 0xffffff),
             PixelCheck::AnyIn(514, 80, 150, 80, 0xffffff), // the name
             PixelCheck::Most(0, 32, 480, 192, 0x102040, 100), // no log there
-            PixelCheck::AnyIn(8, 240, 400, 400, 0xd8dee9), // but here
+            PixelCheck::AnyIn(8, 240, 400, 552, 0xd8dee9), // but here
+            PixelCheck::AnyIn(8, 240, 130, 552, 0xff6060), // "KERNEL text"
         ],
     }],
 };

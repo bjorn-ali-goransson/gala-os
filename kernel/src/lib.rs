@@ -338,6 +338,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // services"): their identity map built once the kernel's tables are.
     #[cfg(metal)]
     init_efi(&info);
+    // `profile=server` (ROADMAP SD): no graphical interface, ever. Before
+    // `nt::init`, which asks for the screen: it stays the console's.
+    if cmdline.value("profile") == Some("server") {
+        nt::desktop::set_server_profile();
+        info!("profile: server (no desktop, no console windows)");
+    }
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
@@ -459,11 +465,6 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     if let Some(size) = cmdline.value("presenter_size") {
         nt::desktop::set_local_presenter_size(size);
-    }
-    // `profile=server` (ROADMAP SD): no graphical interface, ever.
-    if cmdline.value("profile") == Some("server") {
-        nt::desktop::set_server_profile();
-        info!("profile: server (no desktop, no console windows)");
     }
     // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
     handover::resume_programs(&info);
