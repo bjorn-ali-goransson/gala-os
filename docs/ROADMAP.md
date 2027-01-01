@@ -11149,8 +11149,10 @@ owner's laptop):
    `_BIF` and `_BST` under GetSystemPowerStatus and
    CallNtPowerInformation(SystemBatteryState) (`power_test` and its
    aarch64 twin, `acpi_battery` and `acpi_power_button` on gala's own
-   SSDT). Next, in this order: (e) the taskbar's battery (the desktop's
-   tray reads `nt::platform::power_status`); (f) the Generic Event
+   SSDT); (e) done: the taskbar's battery icon and its tip, following
+   the power status each second and a Notify at once (ARCHITECTURE
+   "The taskbar's battery icon"; `battery_ui`). Next, in this order:
+   (f) the Generic Event
    Device (ACPI0013) on hardware-reduced machines, its `_CRS`
    interrupts taken from the GIC and `_EVT` run (aarch64 virt's power
    button, `system_powerdown` on `arm_` scenarios); (g) the embedded

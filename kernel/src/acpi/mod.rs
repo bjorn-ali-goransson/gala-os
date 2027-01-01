@@ -331,6 +331,12 @@ pub fn power_status() -> crate::nt::platform::PowerStatus {
     events::power().unwrap_or_default()
 }
 
+/// The power status the acpi thread last read (at boot, on a battery's
+/// or AC adapter's Notify, or for `power_status`), without asking it.
+pub fn power_status_known() -> crate::nt::platform::PowerStatus {
+    events::power().unwrap_or_default()
+}
+
 /// Turns the machine off by ACPI (S5, on the acpi thread: `\_TTS`,
 /// `\_PTS`, the sleep registers); returns only when it did not, with
 /// why (no AML, no `\_S5`, the registers did not do it).

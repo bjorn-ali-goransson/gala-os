@@ -370,6 +370,14 @@ impl Firmware for Kernel {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         crate::nt::platform::PowerStatus::default()
     }
+    fn power_status_known() -> crate::nt::platform::PowerStatus {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::power_status_known()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        crate::nt::platform::PowerStatus::default()
+    }
     fn firmware_variables() -> bool {
         crate::arch::efi::available()
     }

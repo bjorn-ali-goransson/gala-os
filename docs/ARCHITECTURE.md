@@ -3855,7 +3855,9 @@ routing (`acpi` boot phase).
   (the percent of the last full charge; BatteryFlag high above 66, low
   below 33, low and critical below 5, charging; 128 with no battery; the
   life times while discharging on battery, the full one scaled from the
-  remaining, -1 otherwise). The desktop's taskbar shows no battery yet.
+  remaining, -1 otherwise). The desktop's taskbar shows it ("The
+  taskbar's battery icon"), from `power_status_known` (the status last
+  read, without running AML) each second.
 - **Limits**: one interpreter, loaded once (no Load/LoadTable, no
   tables added later); devices behind PCI-to-PCI bridges are not routed
   (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
@@ -19133,6 +19135,42 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   again if it ends; the US layout for passwords; the flyout lists at
   most ten networks; no wired adapter's icon; no hidden networks (an
   SSID typed by hand), 802.1X or WEP profiles from the flyout.
+
+#### The taskbar's battery icon
+
+Code: `desktop/battery.rs` (what the icon shows, its pixels, its tip;
+host tests in `desktop/tests.rs`), its wiring in `desktop/mod.rs` (the
+slot, the hit, the tip's card, `tick`). Test: `battery_ui` (gala's
+battery SSDT, BATTERY_UI_SCREEN); ROADMAP HW step 5 (e).
+
+- **What it shows** is the machine's power status
+  (`nt::platform::PowerStatus`, "ACPI in the kernel"), the same the
+  programs read through GetSystemPowerStatus: the desktop's clock takes
+  it each second, the status the acpi thread last read
+  (`power_status_known`: at boot, and again on every battery's or AC
+  adapter's Notify) and every `POLL_TICKS` (60) a fresh read
+  (`power_status`, the batteries' `_BST` run again), for batteries
+  whose charge changes without a Notify. A change is on the taskbar
+  within a second of its Notify.
+- **The icon**: in the slot next to the clock (the network icon and
+  the programs' icons left of it), only while a battery is present: a
+  battery on its side, its inside filled from the left as far as the
+  charge goes (the percent rounded down, as GetSystemPowerStatus'),
+  red at 10 percent and below while not charging (Windows' default
+  low-battery level), a green bolt over it while charging, a small plug
+  below it on AC power and not charging; the inside dim when the
+  batteries give no capacity.
+- **Its tip** under the pointer, in Windows' words: `Battery status: 3
+  hr 00 min (75%) remaining` (discharging with a time), `... 75%
+  remaining` (without one), `... 75% available (plugged in, charging)`
+  or `(plugged in, not charging)`, `... fully charged (100%)`.
+- **Observability**: `desktop: battery icon: 75%, on battery, 3 hr 00
+  min left` (`charging`, `plugged in`, `low`; `none (no battery)`) each
+  time what it shows changes, and a `window` event `battery icon` with
+  the words and the tip.
+- **Limits**: no flyout (a click does nothing); no battery saver; one
+  icon for all batteries (the status sums them, as SYSTEM_BATTERY_STATE
+  does).
 
 #### Window behaviour
 

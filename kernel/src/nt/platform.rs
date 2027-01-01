@@ -469,6 +469,11 @@ pub trait Firmware {
     fn power_status() -> PowerStatus {
         PowerStatus::default()
     }
+    /// The power status last read, without reading the batteries again
+    /// (the taskbar's icon each second; `power_status` reads them).
+    fn power_status_known() -> PowerStatus {
+        Self::power_status()
+    }
     /// Whether the firmware's variables (UEFI's runtime services) can be
     /// read and written. None by default: a BIOS machine, gala-um and the
     /// browser have none, which the NT layer answers as Windows does on a
@@ -988,6 +993,10 @@ pub fn power_off() -> &'static str {
 #[inline]
 pub fn power_status() -> PowerStatus {
     <P as Firmware>::power_status()
+}
+#[inline]
+pub fn power_status_known() -> PowerStatus {
+    <P as Firmware>::power_status_known()
 }
 #[inline]
 pub fn firmware_variables() -> bool {

@@ -1073,6 +1073,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wifi_cli", "kernel32.dll", "Windows/System32"),
     ("wifi_cli", "wlanapi.dll", "Windows/System32"),
     ("wifi_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("battery_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("wifi_ui", "user32.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
@@ -8466,6 +8467,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "tray_test",
     "d2d1_window",
     "wifi_ui",
+    "battery_ui",
 ];
 
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
@@ -11765,6 +11767,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
             "power_test: ok",
             "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (e): the taskbar's battery icon on the same
+        // SSDT (ACPI_TABLE_SCENARIOS), the desktop the boot ends on
+        // (BATTERY_UI_SCREEN checks the icon and its tip); power_test
+        // checks the battery as programs read it first. xtask stops the
+        // machine after the screen check.
+        name: "battery_ui",
+        cmdline: "wallpaper=night run=power_test.exe args=battery",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "power_test: ok",
+            "desktop: session 1 is live",
+            "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+            "xtask: screen ok",
         ],
     },
     Scenario {
@@ -23579,6 +23597,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("shutdown_reboot", "shutdown_test"),
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
+    ("battery_ui", "power_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
     ("kernel32_misc_admin", "kernel32_misc_test"),
@@ -25046,6 +25065,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wifi_cli", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_none", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
+    ("battery_ui", "needs a screen (the battery icon is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
@@ -30255,6 +30275,41 @@ const TRAY_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The taskbar's battery icon (kernel/src/nt/desktop/battery.rs) on
+/// acpi_battery's SSDT: 75 percent, discharging, 3 hours left. On a 1280
+/// x 800 screen its slot is the one left of the clock (1152 - 1184), the
+/// icon's 16 x 16 square from (1160, 768): the body's outline from x 1160
+/// (y 772 - 779), the fill from x 1162 over 7 of the inside's 9 pixels
+/// (to 1168), the empty rest white, the nub at x 1173 - 1174. The pointer
+/// over it: the tip above the taskbar ("Battery status: 3 hr 00 min
+/// (75%) remaining", dark text on the card, which ends 12 above the
+/// taskbar at y 740).
+const BATTERY_UI_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1160, 776, 0x1b1b1b), // the outline
+                PixelCheck::At(1163, 776, 0x1b1b1b), // the fill
+                PixelCheck::At(1168, 776, 0x1b1b1b), // its end, 75 percent
+                PixelCheck::At(1170, 776, 0xffffff), // the empty part
+                PixelCheck::At(1174, 776, 0x1b1b1b), // the nub
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the icon (1168, 776).
+            input: &["mouse_move 255 255", "mouse_move 255 121", "mouse_move 18 0"],
+            pixels: &[
+                PixelCheck::AnyIn(1000, 712, 180, 24, 0x1b1b1b), // the tip's text
+                PixelCheck::AnyIn(1000, 712, 180, 24, 0xf2f4f8), // its card
+            ],
+        },
+    ],
+};
+
 /// The taskbar's network icon and flyout (user/wifi_test `ui`, `wlan=sim`:
 /// kernel/src/nt/desktop/wifi.rs). On a 1280 x 800 screen the icon is
 /// the slot left of the clock (1152 - 1184, its 16 x 16 bars from (1160,
@@ -31081,6 +31136,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
     ("wifi_ui", WIFI_UI_SCREEN),
+    ("battery_ui", BATTERY_UI_SCREEN),
     ("d2d1_window", D2D1_WINDOW_SCREEN),
     ("lx_wl_input", WL_INPUT_SCREEN),
     ("lx_simple_shm", SIMPLE_SHM_SCREEN),
@@ -32953,7 +33009,7 @@ const POWER_BUTTON_STEPS: &[(&str, &str)] =
 
 /// Scenarios whose machine has gala's own SSDT besides QEMU's tables
 /// (`POWER_SSDT`, `-acpitable`): an AC adapter, a battery and a lid.
-const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button"];
+const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button", "battery_ui"];
 
 /// gala's SSDT for ACPI_TABLE_SCENARIOS, compiled from its ASL beside it
 /// (WORKFLOW "ACPI test tables").
