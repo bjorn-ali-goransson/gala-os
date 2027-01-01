@@ -3919,8 +3919,24 @@ routing (`acpi` boot phase).
   the value means for it (`acpi: Notify(\_SB_.LID0, 0x80): the lid's
   status changed`). A battery's or AC adapter's re-reads the power
   status; a lid's reads `_LID` (closed: Windows' default is to sleep,
-  which gala cannot yet, S3: logged, nothing done); a control-method
-  power button's 0x80 is a press.
+  below); a control-method power button's 0x80 is a press, a sleep
+  button's asks to sleep.
+- **Sleep (S3)** (chapter 16; `acpi::sleep`; ROADMAP HW step 5 (i)):
+  the FACS the FADT names is read at boot (`boot::acpi::read_facs`:
+  its version, hardware signature and waking vectors; `acpi: FACS at
+  0x1ffe0000: version 0, 64 bytes, ...`). The lid's close and the
+  sleep button ask to sleep (Windows' default action); sleeping is
+  only sound when everything that loses its state in S3 comes back on
+  `_WAK`, and nothing does yet, so the request is refused before
+  anything is committed (no `\_TTS(3)`, `\_PTS(3)` or SLP_EN): `\_S3`'s
+  sleep types and the FACS are read and logged with times, then each
+  part that could not come back is named (`acpi: S3: the processor (no
+  real-mode entry for the FACS waking vector back to the 64-bit kernel
+  yet): cannot come back from sleep`, then the other processors, the
+  interrupt controllers and timers, and each PCI function with a
+  driver, `acpi: S3: AHCI (SATA) at 00:1f.2 (8086:2922: ...)`), and
+  `acpi: S3 refused after N us: ...; the machine stays on` with a
+  `sleep refused` event (`acpi_sleep`).
 - **The power button**: the fixed event's PWRBTN_STS or the device's
   Notify takes Windows' default action, shutting down
   (`nt::power::power_button`): on a `shutdown` kernel thread (the acpi
@@ -3957,7 +3973,8 @@ routing (`acpi` boot phase).
   I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
   its burst mode not used, and its region's accesses answered from the
   acpi thread only (by polling IBF/OBF); a GPE
-  block 1 is not read; no sleep (S3) for the lid or the sleep button;
+  block 1 is not read; sleep (S3) is refused (above), and neither
+  hibernation (S4) nor modern standby exists;
   a Generic Event Device's interrupts are taken on aarch64 only, at
   most 64 of them; one panel (the first display output device with
   `_BCL`), `_DOS` not called (so firmware that changes the brightness

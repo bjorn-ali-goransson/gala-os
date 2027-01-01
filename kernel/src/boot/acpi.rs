@@ -520,6 +520,9 @@ pub struct Fadt {
     pub sleep_control: Option<Register>,
     /// The fixed feature flags (offset 112).
     pub flags: u32,
+    /// The FACS's physical address (X_FIRMWARE_CTRL when set, else
+    /// FIRMWARE_CTRL; 0: none).
+    pub facs: u64,
 }
 
 impl Fadt {
@@ -591,7 +594,63 @@ pub fn parse_fadt_power(t: &[u8]) -> Option<Fadt> {
         reset,
         sleep_control: gas(t, 244),
         flags,
+        facs: u64_at(t, 132)
+            .filter(|&a| a != 0)
+            .or_else(|| u32_at(t, 36).map(u64::from))
+            .unwrap_or(0),
     })
+}
+
+/// The Firmware ACPI Control Structure (ACPI 6.5 5.2.10): where the
+/// firmware jumps on waking from a sleep state (its waking vectors), and
+/// the hardware signature that tells a wake from a new boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facs {
+    pub length: u32,
+    pub hardware_signature: u32,
+    /// The real-mode waking vector (a physical address below 1 MiB).
+    pub waking_vector: u32,
+    pub flags: u32,
+    /// The 64-bit waking vector (version 1 and later; 0: not used).
+    pub x_waking_vector: u64,
+    pub version: u8,
+}
+
+impl Facs {
+    /// Flags: S4BIOS_F (bit 0), 64BIT_WAKE_SUPPORTED_F (bit 1).
+    pub const S4BIOS: u32 = 1 << 0;
+    pub const WAKE_64BIT: u32 = 1 << 1;
+}
+
+/// A FACS's fields; None when it is not one (no checksum: 5.2.10 has
+/// none).
+pub fn parse_facs(t: &[u8]) -> Option<Facs> {
+    if t.get(..4) != Some(b"FACS") {
+        return None;
+    }
+    let length = u32_at(t, 4)?;
+    if length < 64 {
+        return None;
+    }
+    Some(Facs {
+        length,
+        hardware_signature: u32_at(t, 8)?,
+        waking_vector: u32_at(t, 12)?,
+        flags: u32_at(t, 20)?,
+        x_waking_vector: u64_at(t, 24)?,
+        version: *t.get(32)?,
+    })
+}
+
+/// The FACS at physical `at` (the FADT's), read through the HHDM.
+pub fn read_facs(hhdm_offset: u64, at: u64) -> Option<Facs> {
+    if at == 0 {
+        return None;
+    }
+    // SAFETY: the FACS is in the firmware's ACPI NVS memory, which
+    // Limine maps in the HHDM as it does the tables; 64 bytes is its
+    // length (5.2.10), and it is read once at boot.
+    parse_facs(unsafe { phys(hhdm_offset, at, 64) })
 }
 
 /// The FADT's bytes, from the RSDP at virtual `rsdp` (HHDM).
@@ -1167,6 +1226,30 @@ fn read_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A FACS as 5.2.10 lays it out: the signature, its length (64), the
+    /// hardware signature, the real-mode waking vector, the global lock,
+    /// the flags, the 64-bit waking vector, the version.
+    #[test]
+    fn the_facs_gives_its_waking_vectors() {
+        let mut t = [0u8; 64];
+        t[..4].copy_from_slice(b"FACS");
+        t[4..8].copy_from_slice(&64u32.to_le_bytes());
+        t[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        t[12..16].copy_from_slice(&0x9a000u32.to_le_bytes());
+        t[20..24].copy_from_slice(&Facs::WAKE_64BIT.to_le_bytes());
+        t[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        t[32] = 2;
+        let f = parse_facs(&t).unwrap();
+        assert_eq!(f.hardware_signature, 0x1234_5678);
+        assert_eq!(f.waking_vector, 0x9a000);
+        assert_eq!(f.x_waking_vector, 0x1_0000_0000);
+        assert_eq!((f.flags, f.version, f.length), (Facs::WAKE_64BIT, 2, 64));
+        t[4] = 32;
+        assert_eq!(parse_facs(&t), None);
+        t[0] = b'X';
+        assert_eq!(parse_facs(&t), None);
+    }
 
     /// gala's own ECDT (kernel/aml/fixtures/ecdt.asl, compiled by iasl).
     #[test]

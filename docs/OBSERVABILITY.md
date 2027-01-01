@@ -807,8 +807,14 @@ Lines that tools and agents rely on:
   `power: PSCI SYSTEM_OFF returned ...`). Events: at boot `acpi: power
   devices: 1 batteries (\_SB_.BAT0), 1 AC adapters (\_SB_.ADP1), 1
   lids (\_SB_.LID0), 0 power button devices, 0 sleep button devices`,
-  each lid's state (`acpi: lid \_SB_.LID0: closed (Windows' default is
-  to sleep; gala does not sleep yet ...): nothing done`), each
+  each lid's state (`acpi: lid \_SB_.LID0: closed`), the FACS (`acpi:
+  FACS at 0x...: version V, 64 bytes, hardware signature 0x...`), each
+  sleep asked, by whom, its steps with their times and the refusal
+  naming every part that could not come back (`acpi: sleep (S3) asked
+  by the lid's close ...`, `acpi: S3: \_S3 SLP_TYPa 1, SLP_TYPb 1 (N
+  us)`, `acpi: S3: AHCI (SATA) at 00:1f.2 (...): cannot come back from
+  sleep`, `acpi: S3 refused after N us: ...`; a `sleep refused` event,
+  and the dump's count), each
   adapter's and battery's (`acpi: AC adapter \_SB_.ADP1: off line`,
   `acpi: battery \_SB_.BAT0: 40000 of 50000 mWh designed at its last
   full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)`;

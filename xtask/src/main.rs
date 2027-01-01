@@ -10056,6 +10056,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
     }
+    if S3_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-global", "ICH9-LPC.disable_s3=0"]);
+    }
     if EC_SCENARIOS.contains(&iso_scenario(iso)) {
         for table in [EC_SSDT, EC_ECDT] {
             cmd.arg("-acpitable").arg(format!("file={}", root().join(table).display()));
@@ -11785,14 +11788,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // a battery at 75 percent discharging, a closed lid whose _INI
         // says so with Notify 0x80. GetSystemPowerStatus and
         // SystemBatteryState give the battery's numbers; the lid is
-        // logged with what Windows would do (sleep) and gala does not.
+        // logged closed at boot (a sleep is asked on its close, not for
+        // the state it boots in: acpi_sleep).
         name: "acpi_battery",
         cmdline: "qemu_exit run=power_test.exe args=battery",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "acpi: SSDT \"POWER\" (revision 2, ",
             "acpi: power devices: 1 batteries (\\_SB_.BAT0), 1 AC adapters (\\_SB_.ADP1), 1 lids (\\_SB_.LID0)",
-            "acpi: lid \\_SB_.LID0: closed (Windows' default is to sleep; ",
+            "acpi: lid \\_SB_.LID0: closed",
             "acpi: AC adapter \\_SB_.ADP1: off line",
             "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
             "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
@@ -11845,6 +11849,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "acpi: Notify(\\_SB_.ADP1, 0x80): the AC adapter's status changed",
             "acpi: AC adapter \\_SB_.ADP1: on line",
             "power_test: on AC power",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (i): the lid closed (the host's event
+        // through ec=sim's EC, EC_LID_STEPS) asks to sleep, Windows'
+        // default; q35 offers S3 (S3_SCENARIOS). gala reads \_S3 and the
+        // FACS, then refuses before committing anything, naming each
+        // part of the machine that could not come back, and the machine
+        // stays on: power_test, waiting through it, sees it awake.
+        name: "acpi_sleep",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=lid",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: FACS at 0x",
+            "power_test: close the lid",
+            "acpi: EC: ec=sim: the lid closed: query 0x52 raised",
+            "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
+            "acpi: lid \\_SB_.LID0: closed",
+            "acpi: sleep (S3) asked by the lid's close (Windows' default action: sleep)",
+            "acpi: S3: \\_S3 SLP_TYPa ",
+            "acpi: S3: the FACS at 0x",
+            "acpi: S3: the processor (no real-mode entry for the FACS waking vector back to the 64-bit kernel yet): cannot come back from sleep",
+            "acpi: S3: the interrupt controllers and timers",
+            "acpi: S3: AHCI (SATA) at ",
+            "acpi: S3 refused after ",
+            "the machine stays on",
+            "power_test: the machine is still awake",
             "power_test: ok",
             "exited with status 0x00000000",
         ],
@@ -23710,6 +23743,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("battery_ui", "power_test"),
     ("acpi_ec", "power_test"),
     ("acpi_backlight", "power_test"),
+    ("acpi_sleep", "power_test"),
     ("battery_ui_ec", "power_test"),
     ("arm_power_button", "power_test"),
     ("uac_system", "uac_test"),
@@ -25184,6 +25218,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("battery_ui_ec", "needs a screen (the battery icon is on the taskbar)"),
     ("acpi_ec", "needs the firmware's ACPI tables and an embedded controller"),
     ("acpi_backlight", "needs the firmware's ACPI tables and an embedded controller"),
+    ("acpi_sleep", "needs the firmware's ACPI tables and an embedded controller"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
@@ -33157,6 +33192,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("arm_power_button", POWER_BUTTON_STEPS),
     ("acpi_ec", EC_AC_STEPS),
     ("acpi_backlight", EC_BRIGHTNESS_UP_STEPS),
+    ("acpi_sleep", EC_LID_STEPS),
 ];
 
 /// acpi_power_button's step: the power button pressed (QEMU's ACPI power
@@ -33175,7 +33211,11 @@ const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button", "ba
 /// ports (QEMU has no EC), and QEMU's pc-testdev carries the host's
 /// events to it (`o /b 0xe0 <n>` in the monitor: `EC_AC_IN` and the
 /// other bytes of kernel/src/acpi/ec.rs' `event`).
-const EC_SCENARIOS: &[&str] = &["acpi_ec", "battery_ui_ec", "acpi_backlight"];
+const EC_SCENARIOS: &[&str] = &["acpi_ec", "battery_ui_ec", "acpi_backlight", "acpi_sleep"];
+
+/// Scenarios whose q35 offers S3 (`\_S3` in QEMU's DSDT:
+/// `-global ICH9-LPC.disable_s3=0`).
+const S3_SCENARIOS: &[&str] = &["acpi_sleep"];
 const EC_SSDT: &str = "kernel/aml/fixtures/ec.aml";
 const EC_ECDT: &str = "kernel/aml/fixtures/ecdt.aml";
 
@@ -33184,6 +33224,10 @@ const EC_AC_IN: &str = "o /b 0xe0 0x01";
 
 /// acpi_ec's step: the AC adapter plugged in once power_test waits.
 const EC_AC_STEPS: &[(&str, &str)] = &[("power_test: plug in the AC adapter", EC_AC_IN)];
+
+/// acpi_sleep's step: the lid closed (ec=sim's event 3) once power_test
+/// waits.
+const EC_LID_STEPS: &[(&str, &str)] = &[("power_test: close the lid", "o /b 0xe0 0x03")];
 
 /// acpi_backlight's step: the brightness-up key (ec=sim's event 5) once
 /// power_test waits.

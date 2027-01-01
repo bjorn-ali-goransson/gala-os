@@ -119,23 +119,27 @@ pub fn enable_acpi_mode(fadt: &Fadt) {
     }
 }
 
-/// `\_S5`'s SLP_TYPa and SLP_TYPb.
-fn sleep_types(it: &mut Aml) -> Result<(u64, u64), &'static str> {
+/// `state`'s (`\_S5` or `\_S3`) SLP_TYPa and SLP_TYPb.
+pub(super) fn sleep_types(it: &mut Aml, state: &str) -> Result<(u64, u64), &'static str> {
+    let s3 = state == "\\_S3";
     let before = it.error_count;
-    let r = it.evaluate("\\_S5", &mut []);
+    let r = it.evaluate(state, &mut []);
     log_errors(it, before);
     let package = match r {
         Ok(Some(Value::Package(p))) => p,
+        Ok(Some(_)) if s3 => return Err("\\_S3 is not a package"),
         Ok(Some(_)) => return Err("\\_S5 is not a package"),
+        Ok(None) if s3 => return Err("the firmware has no \\_S3 (sleep)"),
         Ok(None) => return Err("the firmware has no \\_S5 (soft off)"),
         Err(e) => {
-            warn!("acpi: \\_S5 cannot be read: {}", ErrorLine(it, &e));
-            return Err("\\_S5 cannot be read");
+            warn!("acpi: {state} cannot be read: {}", ErrorLine(it, &e));
+            return Err(if s3 { "\\_S3 cannot be read" } else { "\\_S5 cannot be read" });
         }
     };
     let typ = |i: usize| package.get(i).and_then(Value::as_integer);
     match (typ(0), typ(1)) {
         (Some(a), Some(b)) => Ok((a & 7, b & 7)),
+        _ if s3 => Err("\\_S3's package lacks SLP_TYPa and SLP_TYPb"),
         _ => Err("\\_S5's package lacks SLP_TYPa and SLP_TYPb"),
     }
 }
@@ -166,7 +170,7 @@ pub fn enter_s5(it: &mut Aml, fadt: Option<Fadt>) -> &'static str {
         return "the FADT has no PM1a_CNT";
     }
     let (a, b) = if registers {
-        match sleep_types(it) {
+        match sleep_types(it, "\\_S5") {
             Ok(t) => t,
             Err(why) => return why,
         }

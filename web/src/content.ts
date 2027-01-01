@@ -166,7 +166,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Power (ACPI)",
         path: "kernel/aml, kernel/src/acpi",
         status: "building",
-        what: "gala's own interpreter of the firmware's ACPI tables (AML), written from the specification: it routes PCI interrupts, turns the machine off and restarts it as Windows' ExitWindowsEx asks, and shuts down when the power button is pressed, as Windows does by default. Programs read the AC adapter and the battery through GetSystemPowerStatus, as on Windows. A laptop's embedded controller, which its battery and lid sit behind, the screen's brightness and sleep come next.",
+        what: "gala's own interpreter of the firmware's ACPI tables (AML), written from the specification: it routes PCI interrupts, turns the machine off and restarts it as Windows' ExitWindowsEx asks, and shuts down when the power button is pressed, as Windows does by default, on PCs and on ARM machines alike. It drives a laptop's embedded controller, which its battery, charger, lid and brightness keys sit behind; programs read the battery through GetSystemPowerStatus and set the screen's brightness through the LCD device, as on Windows, and the taskbar shows the battery's charge and time left. Sleep comes next: until every driver can come back from it, gala refuses it and says which cannot.",
       },
       {
         name: "Kiosk mode",

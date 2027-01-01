@@ -234,7 +234,7 @@ pub(super) fn arm(it: &mut Aml, fadt: Option<Fadt>, ec: Option<super::ec::Found>
     let ged_count = d.ged.len();
     info!("acpi: power devices: {}", line.as_str());
     for &l in &d.lids {
-        log_lid(it, l);
+        let _ = log_lid(it, l);
     }
     *DEVICES.lock() = Some(d);
     refresh_power(it, true);
@@ -549,17 +549,18 @@ pub(super) fn notifications(it: &mut Aml) {
     };
     let mut power = false;
     let mut button = false;
+    let mut sleep = None;
     for n in list {
         let k = kind(n.node);
         info!("acpi: Notify({}, {:#04x}){}", it.ns.path(n.node), n.value, k.what(n.value));
         match k {
             Kind::Battery | Kind::Adapter => power = true,
-            Kind::Lid if n.value == 0x80 => log_lid(it, n.node),
+            Kind::Lid if n.value == 0x80 && log_lid(it, n.node) == Some(false) => {
+                sleep = Some("the lid's close (Windows' default action: sleep)");
+            }
             Kind::PowerButton if n.value == 0x80 => button = true,
             Kind::SleepButton if n.value == 0x80 => {
-                info!(
-                    "acpi: the sleep button: gala does not sleep yet (S3, ROADMAP HW step 5): nothing done"
-                )
+                sleep = Some("the sleep button (Windows' default action: sleep)");
             }
             Kind::Panel if n.value >= 0x85 => super::backlight::key(it, n.value, on_ac()),
             _ => {}
@@ -571,6 +572,9 @@ pub(super) fn notifications(it: &mut Aml) {
     }
     if button {
         crate::nt::power::power_button();
+    }
+    if let Some(cause) = sleep {
+        let _ = super::sleep::sleep(it, super::fadt(), super::facs(), cause);
     }
 }
 
@@ -611,15 +615,21 @@ impl Kind {
     }
 }
 
-fn log_lid(it: &mut Aml, lid: NodeId) {
+/// A lid's state, logged: open (Some(true)), closed, or not known.
+fn log_lid(it: &mut Aml, lid: NodeId) -> Option<bool> {
     match it.lid_open(lid) {
-        Ok(Some(true)) => info!("acpi: lid {}: open", it.ns.path(lid)),
-        Ok(Some(false)) => info!(
-            "acpi: lid {}: closed (Windows' default is to sleep; gala does not sleep yet: S3, ROADMAP HW step 5): nothing done",
-            it.ns.path(lid)
-        ),
-        Ok(None) => warn!("acpi: lid {} has no _LID", it.ns.path(lid)),
-        Err(e) => warn!("acpi: lid {}'s _LID failed: {}", it.ns.path(lid), ErrorLine(it, &e)),
+        Ok(Some(open)) => {
+            info!("acpi: lid {}: {}", it.ns.path(lid), if open { "open" } else { "closed" });
+            Some(open)
+        }
+        Ok(None) => {
+            warn!("acpi: lid {} has no _LID", it.ns.path(lid));
+            None
+        }
+        Err(e) => {
+            warn!("acpi: lid {}'s _LID failed: {}", it.ns.path(lid), ErrorLine(it, &e));
+            None
+        }
     }
 }
 

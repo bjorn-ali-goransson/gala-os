@@ -11165,14 +11165,21 @@ owner's laptop):
    with a level for AC power and one for battery and the brightness
    keys' Notify 0x86/0x87 (`acpi_backlight`; the answer's policy byte and
    the levels' order are gala's reading of the documentation, to be
-   checked on Windows). Next: (i) S3, which the lid's default needs:
-   `\_S3`'s sleep types, `_PTS(3)`, the waking vector in the FACS
-   (a real-mode entry that comes back to a 64-bit kernel through
-   the boot path's trampoline), every driver's state saved and its
-   device brought back on `_WAK` (AHCI, xHCI, virtio, the I/O APIC
-   and the local APICs, the HPET), tested on QEMU's S3 (`-global
-   ICH9-LPC.disable_s3=0`, woken through the monitor's
-   `system_wakeup`).
+   checked on Windows); (i) S3, which the lid's default needs, begun:
+   the FACS read, the lid's close and the sleep button asking to
+   sleep, `\_S3`'s sleep types read, and the sleep refused before
+   anything is committed with each part that could not come back
+   named (`acpi_sleep`, on QEMU's S3, `-global
+   ICH9-LPC.disable_s3=0`). Next, in this order: the waking path (a
+   real-mode entry at the FACS waking vector that comes back to the
+   64-bit kernel through the boot path's trampoline, the BSP's
+   registers, GDT, IDT, TSS, MSRs and CR3 restored), the application
+   processors parked before and started again after, the local APICs,
+   the I/O APIC and the HPET saved and restored, then each driver's
+   save and restore (AHCI, xHCI, virtio, NVMe, the display), each one
+   taken off `acpi::sleep`'s refusals as it lands; then `\_TTS(3)`,
+   `\_PTS(3)`, the waking vector written, SLP_EN, and `\_WAK(3)` on
+   the way back, tested with the monitor's `system_wakeup`.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
 
@@ -11631,6 +11638,10 @@ Each entry: what, why it matters, the structural fix, the owning item.
   when all are inherited; a detached one gets NULL, one with a new hidden
   console that console's where its own would be NULL. Fix: the rule in
   `gala_create_process`, with the flags kernel32 already has.
+- **A laptop does not sleep** (open, HW step 5 (i)): closing the lid
+  or pressing the sleep button is refused, logged with every part that
+  could not come back from S3; the machine stays on. Fix: step 5 (i)'s
+  waking path and drivers.
 - **The embedded controller is tested on a model, not a machine's**
   (open, HW step 5): QEMU has no EC, so gala's EC driver has only met
   gala's own model of one (`ec=sim`); a laptop's EC, with its own

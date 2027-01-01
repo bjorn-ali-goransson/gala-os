@@ -18,6 +18,7 @@ mod ec;
 mod events;
 mod platform;
 mod power;
+mod sleep;
 
 use crate::boot::acpi::Fadt;
 use crate::mm::heap::TryVec;
@@ -79,6 +80,9 @@ static ROUTES: IrqMutex<Vec<PciInterrupt>> = IrqMutex::named("acpi.routes", Vec:
 /// The FADT's power fields (None without a FADT).
 static FADT: IrqMutex<Option<Fadt>> = IrqMutex::named("acpi.fadt", None);
 
+/// The FACS the FADT names (None without one): the waking vectors.
+static FACS: IrqMutex<Option<crate::boot::acpi::Facs>> = IrqMutex::named("acpi.facs", None);
+
 /// The ECDT (None without one): the embedded controller before the
 /// namespace is loaded.
 static ECDT: IrqMutex<Option<crate::boot::acpi::Ecdt>> = IrqMutex::named("acpi.ecdt", None);
@@ -95,6 +99,10 @@ pub fn pci_interrupt(bus: u8, device: u8, pin: u8) -> Option<PciInterrupt> {
 }
 
 /// The FADT's power fields.
+fn facs() -> Option<crate::boot::acpi::Facs> {
+    *FACS.lock()
+}
+
 pub fn fadt() -> Option<Fadt> {
     *FADT.lock()
 }
@@ -195,6 +203,16 @@ pub fn init(info: &crate::boot::BootInfo, off: bool, ec_sim: bool) {
         None => warn!("acpi: no FADT (or one whose checksum fails): no DSDT, no ACPI power"),
     }
     *FADT.lock() = fadt;
+    let facs = fadt.and_then(|f| crate::boot::acpi::read_facs(hhdm, f.facs));
+    match (&facs, fadt.map_or(0, |f| f.facs)) {
+        (Some(f), at) => info!(
+            "acpi: FACS at {at:#x}: version {}, {} bytes, hardware signature {:#x}",
+            f.version, f.length, f.hardware_signature
+        ),
+        (None, 0) => info!("acpi: the FADT names no FACS (no sleep states to wake from)"),
+        (None, at) => warn!("acpi: the FADT's FACS at {at:#x} is not one (no waking vector)"),
+    }
+    *FACS.lock() = facs;
     let ecdt = crate::boot::acpi::read_ecdt(hhdm, info.rsdp);
     *ECDT.lock() = ecdt;
     ec::set_simulated(ec_sim);
@@ -677,6 +695,7 @@ pub fn dump() {
         }
     }
     backlight::dump();
+    sleep::dump();
     for l in &s.last[..s.last_count] {
         info!("statedump: acpi: error {}", l.as_str());
     }

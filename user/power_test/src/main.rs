@@ -52,6 +52,10 @@
 //! The structure's policy in the answer is the power source's (battery:
 //! DISPLAYPOLICY_DC) and the levels ascending: gala's reading of the
 //! documentation, not checked against Windows yet.
+//! `lid` is `ec`'s machine whose lid the host closes (the EC's query
+//! 0x52, the lid's Notify): Windows' default action is to sleep, after
+//! which the program goes on; it waits 3 seconds and reads the battery
+//! again.
 //!
 //! Prints `power_test: ok` and exits with 0, or prints `power_test: check
 //! N got X (line L)` and exits with N.
@@ -253,6 +257,7 @@ enum Ask {
     Button,
     Ec,
     Backlight,
+    Lid,
 }
 
 fn asked() -> Ask {
@@ -282,6 +287,8 @@ fn asked() -> Ask {
         Ask::Ec
     } else if ends(" backlight") {
         Ask::Backlight
+    } else if ends(" lid") {
+        Ask::Lid
     } else {
         Ask::Either
     }
@@ -297,7 +304,7 @@ fn run() -> Result<(), u32> {
             c.eq(u64::from(s.ac_line_status), 1)?;
             c.eq(u64::from(s.battery_flag), u64::from(NO_BATTERY))?;
         }
-        Ask::Battery | Ask::Ec | Ask::Backlight => {
+        Ask::Battery | Ask::Ec | Ask::Backlight | Ask::Lid => {
             c.eq(u64::from(s.ac_line_status), 0)?;
             c.eq(u64::from(s.battery_flag), u64::from(HIGH))?;
             c.eq(u64::from(s.battery_life_percent), 75)?;
@@ -318,6 +325,16 @@ fn run() -> Result<(), u32> {
     }
     if ask == Ask::Backlight {
         backlight(&mut c)?;
+    }
+    if ask == Ask::Lid {
+        // Windows sleeps (the program goes on after the wake); gala, which
+        // cannot come back from S3 yet, refuses and stays on (logged).
+        Line::new().s(NAME.as_bytes()).s(b": close the lid\r\n").print();
+        // SAFETY: plain call.
+        unsafe { Sleep(3000) };
+        let (s, _) = read_and_check(&mut c)?;
+        c.eq(u64::from(s.ac_line_status), 0)?;
+        Line::new().s(NAME.as_bytes()).s(b": the machine is still awake\r\n").print();
     }
     if ask == Ask::Ec {
         Line::new().s(NAME.as_bytes()).s(b": plug in the AC adapter\r\n").print();
