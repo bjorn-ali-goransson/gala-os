@@ -6,6 +6,8 @@
 // without BusyBox there is no vi, nor the notice that goes with it.
 import { Logo } from "./App";
 import { browser, busyboxSource, microPage } from "./content";
+// The kernel's own (console.rs): what gala micro opens with, too.
+import fort from "../../kernel/assets/fort.txt?raw";
 import { downloads, megabytes, programs, type MicroManifest } from "./micro-bundle";
 import { LangProvider, microPath, pagePath, translate, useLang, useT, type Lang } from "./i18n";
 
@@ -91,6 +93,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
               hidden
             ></canvas>
             <div className="micro-start" id="start-panel">
+              <pre className="micro-fort" aria-hidden="true">{fort}</pre>
               <button className="btn try-go" id="start" type="button">
                 {t(microPage.start)}
               </button>

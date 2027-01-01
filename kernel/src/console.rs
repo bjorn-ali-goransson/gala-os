@@ -5,7 +5,8 @@
 //! By default the screen shows a splash instead of the text: the Masmak
 //! fortress over the wordmark قلعة on a dark background, with a progress
 //! bar the log's lines advance (the boot option `bootlog` shows the text;
-//! a panic switches to it).
+//! a panic switches to it). Without a desktop to come (`profile=server`)
+//! it shows the text below the fort of [`banner`], which stays.
 //!
 //! The screen console wraps around instead of scrolling (scrolling copies
 //! the whole framebuffer for every line, which is slow under emulation):
@@ -29,6 +30,7 @@ const ERROR: u32 = 0x00_ff_60_60;
 /// Header bar: Saudi green.
 const HEADER: u32 = 0x00_00_6c_35;
 const HEADER_TEXT: u32 = 0x00_ff_ff_ff;
+const FORT_INK: u32 = 0x00_ff_ff_ff;
 const HEADER_HEIGHT: u64 = 24;
 const MARGIN: u64 = 8;
 
@@ -65,6 +67,9 @@ struct Screen {
     // gala-um (`hosted`) has no screen: the panic path never reads it.
     #[cfg_attr(host_std, allow(dead_code))]
     title: &'static str,
+    /// The y of the text's first row: below the header, and the fort if
+    /// it is there.
+    top: u64,
     cell_w: u64,
     cell_h: u64,
     cols: u64,
@@ -79,7 +84,7 @@ struct Screen {
 
 impl Screen {
     fn origin(&self, col: u64, row: u64) -> (u64, u64) {
-        (MARGIN + col * self.cell_w, HEADER_HEIGHT + MARGIN + row * self.cell_h)
+        (MARGIN + col * self.cell_w, self.top + row * self.cell_h)
     }
 
     fn clear_row(&mut self, row: u64) {
@@ -223,12 +228,32 @@ impl Screen {
 
     fn header(&mut self, text: &str) {
         self.fb.fill_rect(0, 0, self.fb.width(), HEADER_HEIGHT, HEADER);
-        for (i, c) in text.chars().enumerate() {
+        self.label(MARGIN, 4, text, HEADER_TEXT, HEADER);
+    }
+
+    /// One line of text at (x, y), apart from the log's.
+    fn label(&mut self, x: u64, y: u64, text: &str, ink: u32, paper: u32) {
+        for (c, x) in text.chars().zip((x..).step_by(self.cell_w as usize)) {
             if let Some(glyph) = get_raster(c, FONT, SIZE) {
-                let x = MARGIN + i as u64 * self.cell_w;
-                self.fb.draw_glyph(x, 4, glyph.raster(), HEADER_TEXT, HEADER);
+                self.fb.draw_glyph(x, y, glyph.raster(), ink, paper);
             }
         }
+    }
+
+    /// The fort under the header, in the middle, for good: the log goes
+    /// round below it. Not where it would take half of the screen's rows.
+    fn fort(&mut self) {
+        let (lines, width) = FORT.lines().fold((0, 0), |(n, w), l| (n + 1, w.max(l.len() as u64)));
+        let taken = lines + 1;
+        if self.rows < 2 * taken || self.cols < width {
+            return;
+        }
+        let x = (self.fb.width() - width * self.cell_w) / 2;
+        for (line, y) in FORT.lines().zip((self.top..).step_by(self.cell_h as usize)) {
+            self.label(x, y, line, FORT_INK, BACKGROUND);
+        }
+        self.top += taken * self.cell_h;
+        self.rows -= taken;
     }
 }
 
@@ -259,11 +284,23 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
-/// Shows the console on `fb` from now on: the splash, or (`text`) the
-/// log under a header bar with `title`; with `hold`, nothing (the screen
-/// keeps the previous kernel's desktop until this one shows it again; a
-/// panic still shows the text).
-pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool, hold: bool) {
+/// What the screen shows from `attach_framebuffer` on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// The splash, until the desktop takes the screen.
+    Splash,
+    /// The log, in as many rows as there are (`bootlog`).
+    Log,
+    /// The fort, and the log below it: no desktop comes (`profile=server`).
+    Fort,
+    /// Nothing: the screen keeps the previous kernel's desktop until this
+    /// one shows it again (a panic still shows the text).
+    Hold,
+}
+
+/// Shows the console on `fb` from now on; the log is under a header bar
+/// with `title`.
+pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, show: Show) {
     let cell_w = get_raster_width(FONT, SIZE) as u64;
     let cell_h = SIZE.val() as u64;
     let cols = (fb.width().saturating_sub(2 * MARGIN) / cell_w).max(1);
@@ -272,6 +309,7 @@ pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool, hold
         fb,
         splash: None,
         title,
+        top: HEADER_HEIGHT + MARGIN,
         cell_w,
         cell_h,
         cols,
@@ -282,13 +320,18 @@ pub fn attach_framebuffer(fb: Framebuffer, title: &'static str, text: bool, hold
         line_start: [0; 7],
         line_len: 0,
     };
-    if text {
-        screen.fb.fill(BACKGROUND);
-        screen.header(title);
-    } else if hold {
-        screen.splash = Some(Splash { x: 0, y: 0, lines: 0, filled: 0, held: true });
-    } else {
-        screen.draw_splash();
+    match show {
+        Show::Splash => screen.draw_splash(),
+        Show::Hold => {
+            screen.splash = Some(Splash { x: 0, y: 0, lines: 0, filled: 0, held: true });
+        }
+        Show::Log | Show::Fort => {
+            screen.fb.fill(BACKGROUND);
+            screen.header(title);
+            if show == Show::Fort {
+                screen.fort();
+            }
+        }
     }
     *SCREEN.lock() = Some(screen);
 }
@@ -610,19 +653,9 @@ fn emergency_screen(args: fmt::Arguments) {
 
 /// gala's fort, in the characters a serial line is sure to carry: the
 /// qal'a of `docs/images/gala-banner.png`, its parapet cut into
-/// triangles, the name in its wall and the gate below.
-const FORT: &str = r"/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\
-|                                        |
-|   ____       _                         |
-|  / ___| __ _| | __ _                   |
-| | |  _ / _` | |/ _` |                  |
-| | |_| | (_| | | (_| |                  |
-|  \____|\__,_|_|\__,_|                  |
-|                                        |
-|   qal'a - the Saudi operating system   |
-|                                        |
-|                 ______                 |
-|_________________|    |_________________|";
+/// triangles, the name in its wall and the gate below. gala micro opens
+/// with the same file.
+const FORT: &str = include_str!("../assets/fort.txt");
 
 /// Draw the fort, before the kernel's first word. A log that begins
 /// with it is one of gala's, whole from its first line: logs are read

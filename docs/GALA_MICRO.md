@@ -18,7 +18,10 @@ all below is as QEMU and an emulator of the chip show it.
 - **The demonstration** (`cargo xtask micro-demo`): Microsoft's own
   `edit.exe` 2.1.0 and BusyBox's `vi`, one after the other on the same
   file, then Mines, a game with a window ("Windows and pictures"), typed
-  into by a script, round after round. A person may type, on
+  into by a script, round after round. gala's fort in characters opens it
+  (`show::opening`, `kernel/assets/fort.txt`, the PC kernel's own) when the
+  board is switched on, when a terminal opens the USB port and, in the
+  browser, while the page loads and when it starts. A person may type, on
   USB or on a Bluetooth Low Energy keyboard, and then has the program.
 - **The screen** is a monitor on GP12 to GP19 (Adafruit's DVI Sock), or a
   terminal on the board's USB serial port. Its last row always shows the free RAM.

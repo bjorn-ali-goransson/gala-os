@@ -186,17 +186,25 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     log_screen(crate::display::BOOT_SCREEN.lock().as_ref(), cmdline.flag("noscreen"));
     if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
         let text = cmdline.flag("bootlog");
+        // No desktop comes to take the splash away (ROADMAP SD).
+        let server = cmdline.value("profile") == Some("server");
         // A handover from a desktop on the screen: the screen keeps its
         // last frame until the desktop is shown again (no splash between).
-        let hold = !text && handover::desktop_on_screen(&info);
+        let hold = !text && !server && handover::desktop_on_screen(&info);
         console::attach_framebuffer(
             fb,
             concat!("gala-os ", env!("CARGO_PKG_VERSION"), "  |  qal'a  |  Built in Saudi"),
-            // `bootlog`: the log's text instead of the splash.
-            text,
-            hold,
+            match (text, server, hold) {
+                (true, ..) => console::Show::Log,
+                (_, true, _) => console::Show::Fort,
+                (.., true) => console::Show::Hold,
+                _ => console::Show::Splash,
+            },
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
+        if server && !text {
+            info!("console: the screen shows the fort, and the log below it (no desktop comes)");
+        }
         if hold {
             info!(
                 "console: the screen keeps the desktop's last frame from the previous kernel \

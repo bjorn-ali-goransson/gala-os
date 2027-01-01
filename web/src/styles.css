@@ -1930,6 +1930,18 @@ button.btn:disabled {
 .micro-start p {
   margin: 0;
 }
+/* The fort, as wide as the screen has room for: 42 characters. */
+.micro-screen {
+  container-type: inline-size;
+}
+.micro-fort {
+  margin: 0;
+  color: #fff;
+  font-family: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+  font-size: clamp(0.4rem, 2.1cqw, 1rem);
+  line-height: 1.25;
+  text-align: start;
+}
 .micro-start progress {
   width: min(20rem, 80%);
   accent-color: var(--accent);

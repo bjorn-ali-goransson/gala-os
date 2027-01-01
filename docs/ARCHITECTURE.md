@@ -18663,7 +18663,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   (160 px) over the wordmark (220 px) on a dark gradient, with a
   progress bar each log line advances (toward 90%, by an estimate of 60
   lines); the log goes to the serial port only. The boot option
-  `bootlog` shows the text console instead, and a panic switches to it
+  `bootlog` shows the text console instead, `profile=server` the fort in
+  characters over the text console, and a panic switches to the text
   (`emergency_println`). Limine runs with `quiet: yes`, so the
   firmware's screen goes straight to the splash.
 
@@ -19397,7 +19398,11 @@ draws nothing; user32 loads gdi32 lazily).
   windows (1280x800), shown by none (server profile)`), the PS/2
   keyboard and mouse reach none, `console=` starts no conhost.exe, and
   `gala`'s window commands are not supported (gala_cli_test's `server`
-  mode). The screen keeps the text console.
+  mode). The screen has gala's fort in characters under the header, for
+  good, and the log below it (`console::Show::Fort`; scenario
+  `server_profile_screen`): the splash waits for a desktop to take the
+  screen, and none comes. `bootlog` gives the log every row, without the
+  fort; so does a screen with fewer than 26 rows of text.
 
 #### CLI parity: named actions
 

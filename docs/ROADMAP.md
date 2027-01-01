@@ -1381,7 +1381,8 @@ desktop can do is reachable from the command line.
 
 **Done so far**:
 - `profile=server` (scenarios `server_profile`,
-  `server_profile_windows`): nothing draws a desktop even with a screen,
+  `server_profile_windows`, `server_profile_screen`): nothing draws a
+  desktop even with a screen (it has the fort and the log below it),
   each session's keeps its windows shown by none, `console=` starts no
   conhost.exe, `gala`'s window commands are not supported.
 - **CLI parity** (scenario `gala_cli`): one kernel entry point,

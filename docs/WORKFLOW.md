@@ -6409,7 +6409,8 @@ nothing on the screen: its frame is what screen checks read). `--scenario S` add
 repository (scripts, archives). The kernel's screen console shows the
 same log as the serial port (green header bar; warnings yellow, errors
 and panics red). The boot splash replaces the text console: add
-`bootlog` to see the log.
+`bootlog` to see the log (`profile=server` shows it anyway, below the
+fort).
 
     cargo xtask screenshot --name demo --at 6 run=hello.exe,smp_test.exe args=,cpus=2
     cargo xtask screenshot --name tcc --scenario tcc --at 16 run=busybox.exe "args=sh%20C:/gala/tcc.sh%20C:/gala/tcc.tar"
