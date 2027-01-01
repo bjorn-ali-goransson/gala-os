@@ -61,41 +61,48 @@ pub fn items(buf: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 
 /// The template's first interrupt descriptor.
 pub fn first_interrupts(buf: &[u8]) -> Option<Interrupts> {
-    for (kind, data) in items(buf) {
-        let mut out = Interrupts::default();
-        match kind {
-            SMALL_IRQ if data.len() >= 2 => {
-                let mask = u16::from_le_bytes([data[0], data[1]]);
-                for i in 0..16 {
-                    if mask & (1 << i) != 0 {
-                        out.push(i);
-                    }
+    all_interrupts(buf).next()
+}
+
+/// Every interrupt descriptor of the template, in its order (a Generic
+/// Event Device's `_CRS` has one per event interrupt, or one with many).
+pub fn all_interrupts(buf: &[u8]) -> impl Iterator<Item = Interrupts> + '_ {
+    items(buf).filter_map(|(kind, data)| interrupts(kind, data))
+}
+
+fn interrupts(kind: u8, data: &[u8]) -> Option<Interrupts> {
+    let mut out = Interrupts::default();
+    match kind {
+        SMALL_IRQ if data.len() >= 2 => {
+            let mask = u16::from_le_bytes([data[0], data[1]]);
+            for i in 0..16 {
+                if mask & (1 << i) != 0 {
+                    out.push(i);
                 }
-                // Without the information byte: edge, active high.
-                let info = data.get(2).copied().unwrap_or(0x01);
-                out.edge = info & 0x01 != 0;
-                out.active_low = info & 0x08 != 0;
-                out.shared = info & 0x10 != 0;
-                return Some(out);
             }
-            k if k == 0x80 | LARGE_EXTENDED_IRQ && data.len() >= 2 => {
-                let flags = data[0];
-                let n = usize::from(data[1]);
-                for i in 0..n {
-                    let at = 2 + 4 * i;
-                    let Some(b) = data.get(at..at + 4) else { break };
-                    out.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                }
-                out.edge = flags & 0x02 != 0;
-                out.active_low = flags & 0x04 != 0;
-                out.shared = flags & 0x08 != 0;
-                out.extended = true;
-                return Some(out);
-            }
-            _ => {}
+            // Without the information byte: edge, active high.
+            let info = data.get(2).copied().unwrap_or(0x01);
+            out.edge = info & 0x01 != 0;
+            out.active_low = info & 0x08 != 0;
+            out.shared = info & 0x10 != 0;
+            Some(out)
         }
+        k if k == 0x80 | LARGE_EXTENDED_IRQ && data.len() >= 2 => {
+            let flags = data[0];
+            let n = usize::from(data[1]);
+            for i in 0..n {
+                let at = 2 + 4 * i;
+                let Some(b) = data.get(at..at + 4) else { break };
+                out.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            }
+            out.edge = flags & 0x02 != 0;
+            out.active_low = flags & 0x04 != 0;
+            out.shared = flags & 0x08 != 0;
+            out.extended = true;
+            Some(out)
+        }
+        _ => None,
     }
-    None
 }
 
 /// The template _SRS is given to choose `irq` of the possible ones `like`
@@ -152,5 +159,11 @@ mod tests {
         assert_eq!(first_interrupts(&srs).unwrap().list(), &[10]);
         assert_eq!(first_interrupts(&[0x79, 0]), None);
         assert_eq!(first_interrupts(&[0x89, 0xff]), None);
+        // Two descriptors, an IRQ and an Extended Interrupt, both read.
+        let two = [0x23, 0x20, 0x00, 0x01, 0x89, 6, 0, 0x03, 1, 41, 0, 0, 0, 0x79, 0];
+        let all: Vec<Interrupts> = all_interrupts(&two).collect();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].list(), all[0].edge), (&[5][..], true));
+        assert_eq!((all[1].list(), all[1].edge, all[1].extended), (&[41][..], true, true));
     }
 }

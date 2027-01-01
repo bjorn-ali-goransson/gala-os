@@ -1,15 +1,19 @@
 //! What the kernel asks of power devices (ACPI 6.5 chapter 10, "Power
 //! Source and Power Meter Devices", and chapter 9's Control Method Lid
-//! Device): a battery's static information (`_BIX`, else `_BIF`) and its
-//! status (`_BST`), an AC adapter's `_PSR`, a lid's `_LID`. Each reads
+//! Device; 5.6.9's Generic Event Device): a battery's static information (`_BIX`, else `_BIF`) and its
+//! status (`_BST`), an AC adapter's `_PSR`, a lid's `_LID`, a Generic
+//! Event Device's interrupts (`_CRS`) and its `_EVT`. Each reads
 //! one object and checks its shape; what it means for a program
 //! (SYSTEM_BATTERY_STATE) is the kernel's.
 
 use crate::error::{Error, ErrorKind};
 use crate::interp::Interpreter;
+use crate::mem::TryPush;
 use crate::namespace::NodeId;
 use crate::platform::Platform;
+use crate::resource::Interrupts;
 use crate::value::Value;
+use alloc::vec::Vec;
 
 /// A value the battery does not know (0xFFFFFFFF in `_BIF`/`_BIX`/`_BST`).
 pub const UNKNOWN: u32 = u32::MAX;
@@ -117,6 +121,27 @@ impl<P: Platform> Interpreter<P> {
     /// An AC adapter's `_PSR` (on line: nonzero); None without one.
     pub fn power_source(&mut self, adapter: NodeId) -> Result<Option<bool>, Error> {
         self.flag(adapter, *b"_PSR")
+    }
+
+    /// A Generic Event Device's interrupts (ACPI 6.5 5.6.9,
+    /// "Interrupt-signaled Events"): every Interrupt descriptor of its
+    /// `_CRS`, in order; empty without one.
+    pub fn event_interrupts(&mut self, ged: NodeId) -> Result<Vec<Interrupts>, Error> {
+        let mut out = Vec::new();
+        let Some(v) = self.child(ged, *b"_CRS")? else { return Ok(out) };
+        let Value::Buffer(b) = &v else { return Err(self.fail(ErrorKind::WrongType)) };
+        for i in crate::resource::all_interrupts(b) {
+            out.try_push(i).map_err(Error::from)?;
+        }
+        Ok(out)
+    }
+
+    /// One of a Generic Event Device's interrupts came: its `_EVT` with
+    /// the interrupt's GSIV (5.6.9.1); false without an `_EVT`. The
+    /// Notify operations it makes are queued as any method's.
+    pub fn generic_event(&mut self, ged: NodeId, gsiv: u32) -> Result<bool, Error> {
+        let r = self.call(ged, *b"_EVT", &mut [Value::Integer(u64::from(gsiv))])?;
+        Ok(r.is_some())
     }
 
     /// A lid's `_LID` (open: nonzero); None without one.

@@ -8844,6 +8844,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
     "arm_sched",
     "arm_fault_ud",
     "arm_fault_pagefault",
+    "arm_power_button",
 ];
 
 /// x64 scenarios that also run on the aarch64 kernel, as `arm_<name>`
@@ -10183,6 +10184,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "; 0 errors; ",
             "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
             "boot: stopping after boot phase acpi (stop_after)",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (f): aarch64 virt's power button, a
+        // hardware-reduced machine's: QEMU's system_powerdown (sent when
+        // power_test waits, LINK_STEPS) raises the Generic Event Device's
+        // interrupt (ACPI0013, its _CRS's GIC SPI), the acpi thread runs
+        // its _EVT, which reads the event selector and notifies the power
+        // button device (PNP0C0C) 0x80, and the machine shuts down as
+        // Windows' default has it: \_TTS and \_PTS where virt has them,
+        // then PSCI SYSTEM_OFF.
+        name: "arm_power_button",
+        cmdline: "run=power_test.exe args=button",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "acpi: Generic Event Device \\_SB_.GED_: interrupt 41 routed (GIC SPI, edge)",
+            "power_test: waiting for the power button",
+            "acpi: Generic Event Device \\_SB_.GED_: interrupt 41: _EVT(41) evaluated",
+            "acpi: Notify(\\_SB_.PWRB, 0x80): the power button pressed",
+            "power: the power button: shutting down (Windows' default action)",
+            "power: the power button asks to turn off the machine (C: written back)",
+            "acpi: entering S5 (soft off) by the architecture's way",
         ],
     },
     Scenario {
@@ -23598,6 +23621,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
     ("battery_ui", "power_test"),
+    ("arm_power_button", "power_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
     ("kernel32_misc_admin", "kernel32_misc_test"),
@@ -33000,6 +33024,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_serial_slow_gone", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
     ("acpi_power_button", POWER_BUTTON_STEPS),
+    ("arm_power_button", POWER_BUTTON_STEPS),
 ];
 
 /// acpi_power_button's step: the power button pressed (QEMU's ACPI power

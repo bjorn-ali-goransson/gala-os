@@ -58,7 +58,22 @@ struct Devices {
     sleep_buttons: Vec<NodeId>,
     /// GPE n's method and whether it is level-triggered (`_Lxx`).
     gpes: Vec<(u16, NodeId, bool)>,
+    /// The Generic Event Devices' interrupts (ACPI0013, 5.6.9): the GSIV
+    /// and its device, in `GED_PENDING`'s bit order.
+    ged: Vec<(u32, NodeId)>,
 }
+
+/// The most Generic Event Device interrupts taken (a bit each in
+/// `GED_PENDING`).
+const MAX_GED: usize = 64;
+
+/// The GED interrupts that came and whose `_EVT` has not run, a bit per
+/// entry of `Devices::ged`.
+static GED_PENDING: AtomicU64 = AtomicU64::new(0);
+/// Each entry's GSIV, for the interrupt's handler (which must not take
+/// `DEVICES`' lock for long): 0 for none.
+static GED_GSIV: [core::sync::atomic::AtomicU32; MAX_GED] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_GED];
 
 static DEVICES: IrqMutex<Option<Devices>> = IrqMutex::named("acpi.devices", None);
 
@@ -79,6 +94,22 @@ static SCI_LINE: IrqMutex<Option<crate::arch::ioapic::Line>> = IrqMutex::named("
 /// the queue's lock, which the thread holds while it decides to sleep).
 #[cfg(target_arch = "x86_64")]
 fn on_sci() {
+    wake_for_event();
+}
+
+/// A Generic Event Device's interrupt (`gsiv`): its entry marked pending,
+/// the acpi thread woken as for the SCI.
+#[cfg(target_arch = "aarch64")]
+fn on_ged(gsiv: u32) {
+    for (i, g) in GED_GSIV.iter().enumerate() {
+        if g.load(Ordering::Relaxed) == gsiv {
+            GED_PENDING.fetch_or(1 << i, Ordering::AcqRel);
+        }
+    }
+    wake_for_event();
+}
+
+fn wake_for_event() {
     let q = super::QUEUE.lock();
     SCI_PENDING.store(true, Ordering::Release);
     let thread = q.thread;
@@ -114,6 +145,35 @@ pub(super) fn arm(it: &mut Aml, fadt: Option<Fadt>) {
     find(it, b"PNP0C0D", &mut d.lids);
     find(it, b"PNP0C0C", &mut d.power_buttons);
     find(it, b"PNP0C0E", &mut d.sleep_buttons);
+    let mut geds = Vec::new();
+    find(it, b"ACPI0013", &mut geds);
+    for g in geds {
+        match it.event_interrupts(g) {
+            Ok(list) => {
+                for i in list {
+                    for &gsiv in i.list() {
+                        if d.ged.len() < MAX_GED {
+                            GED_GSIV[d.ged.len()].store(gsiv, Ordering::Relaxed);
+                            let _ = TryVec::try_push(&mut d.ged, (gsiv, g));
+                        }
+                    }
+                    info!(
+                        "acpi: Generic Event Device {}: interrupt{} {:?} ({}, active {})",
+                        it.ns.path(g),
+                        if i.count == 1 { "" } else { "s" },
+                        i.list(),
+                        if i.edge { "edge" } else { "level" },
+                        if i.active_low { "low" } else { "high" }
+                    );
+                }
+            }
+            Err(e) => warn!(
+                "acpi: Generic Event Device {}'s _CRS cannot be read: {}: its events are not taken",
+                it.ns.path(g),
+                ErrorLine(it, &e)
+            ),
+        }
+    }
     if let Some(gpe) = it.ns.child(ROOT, *b"_GPE") {
         let mut children: Vec<NodeId> = Vec::new();
         for &c in it.ns.node(gpe).map_or(&[][..], |n| &n.children[..]) {
@@ -153,6 +213,7 @@ pub(super) fn arm(it: &mut Aml, fadt: Option<Fadt>) {
     list("lids", &d.lids, &mut line);
     list("power button devices", &d.power_buttons, &mut line);
     list("sleep button devices", &d.sleep_buttons, &mut line);
+    let ged_count = d.ged.len();
     info!("acpi: power devices: {}", line.as_str());
     for &l in &d.lids {
         log_lid(it, l);
@@ -165,6 +226,95 @@ pub(super) fn arm(it: &mut Aml, fadt: Option<Fadt>) {
     {
         enable_events(it, &f);
         route_sci(&f);
+    }
+    if ged_count > 0 {
+        route_ged(it);
+    }
+}
+
+/// Routes every Generic Event Device interrupt (ACPI's GSIV is the GIC's
+/// INTID), edge or level as its descriptor says.
+#[cfg(target_arch = "aarch64")]
+fn route_ged(it: &mut Aml) {
+    let list: Vec<(u32, NodeId)> = {
+        let guard = DEVICES.lock();
+        let mut v = Vec::new();
+        for &x in guard.as_ref().map_or(&[][..], |d| &d.ged[..]) {
+            let _ = TryVec::try_push(&mut v, x);
+        }
+        v
+    };
+    for (gsiv, node) in list {
+        // The trigger as its descriptor says (read again: the list keeps
+        // only the numbers).
+        let edge = it
+            .event_interrupts(node)
+            .ok()
+            .and_then(|l| l.into_iter().find(|i| i.list().contains(&gsiv)))
+            .is_none_or(|i| i.edge);
+        match crate::arch::gic::route_spi(gsiv, edge, on_ged) {
+            Ok(()) => info!(
+                "acpi: Generic Event Device {}: interrupt {gsiv} routed (GIC SPI, {}): its _EVT runs on the acpi thread",
+                it.ns.path(node),
+                if edge { "edge" } else { "level" }
+            ),
+            Err(e) => warn!(
+                "acpi: Generic Event Device {}: interrupt {gsiv} not routed ({e}): its events are lost",
+                it.ns.path(node)
+            ),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn route_ged(it: &mut Aml) {
+    let _ = it;
+    warn!(
+        "acpi: a Generic Event Device's interrupts are not routed on this architecture (only aarch64's GIC): its events are lost"
+    );
+}
+
+/// The Generic Event Device interrupts that came: each one's `_EVT` with
+/// its GSIV, logged; a level one's SPI enabled again after it.
+fn service_ged(it: &mut Aml) {
+    let pending = GED_PENDING.swap(0, Ordering::AcqRel);
+    if pending == 0 {
+        return;
+    }
+    let list: Vec<(u32, NodeId)> = {
+        let guard = DEVICES.lock();
+        let mut v = Vec::new();
+        for &x in guard.as_ref().map_or(&[][..], |d| &d.ged[..]) {
+            let _ = TryVec::try_push(&mut v, x);
+        }
+        v
+    };
+    for (i, &(gsiv, node)) in list.iter().enumerate() {
+        if pending & (1 << i) == 0 {
+            continue;
+        }
+        EVENTS.fetch_add(1, Ordering::Relaxed);
+        let before = it.error_count;
+        let start = crate::time::raw_monotonic_ns();
+        match it.generic_event(node, gsiv) {
+            Ok(true) => info!(
+                "acpi: Generic Event Device {}: interrupt {gsiv}: _EVT({gsiv}) evaluated in {} us",
+                it.ns.path(node),
+                (crate::time::raw_monotonic_ns() - start) / 1000
+            ),
+            Ok(false) => warn!(
+                "acpi: Generic Event Device {}: interrupt {gsiv} came and it has no _EVT",
+                it.ns.path(node)
+            ),
+            Err(e) => warn!(
+                "acpi: Generic Event Device {}: _EVT({gsiv}) failed: {}",
+                it.ns.path(node),
+                ErrorLine(it, &e)
+            ),
+        }
+        log_errors(it, before);
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::gic::spi_serviced(gsiv);
     }
 }
 
@@ -242,7 +392,24 @@ fn route_sci(f: &Fadt) {
 /// The acpi thread's answer to an SCI: the fixed events and GPEs that
 /// raised it read, logged, cleared and handled, then the line unmasked.
 pub(super) fn service(it: &mut Aml, fadt: Option<Fadt>) {
-    let Some(f) = fadt else { return };
+    let button = match fadt {
+        Some(f) if !f.hardware_reduced() => fixed_and_gpes(it, &f),
+        _ => false,
+    };
+    service_ged(it);
+    notifications(it);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(line) = SCI_LINE.lock().as_ref() {
+        crate::arch::ioapic::line_serviced(line);
+    }
+    if button {
+        crate::nt::power::power_button();
+    }
+}
+
+/// PM1's fixed events and GPE0's events that raised the SCI, cleared and
+/// handled; whether the fixed power button was among them.
+fn fixed_and_gpes(it: &mut Aml, f: &Fadt) -> bool {
     let mut button = false;
     for (name, evt) in [("PM1a", f.pm1a_evt), ("PM1b", f.pm1b_evt)] {
         let Some(evt) = evt else { continue };
@@ -305,14 +472,7 @@ pub(super) fn service(it: &mut Aml, fadt: Option<Fadt>) {
             }
         }
     }
-    notifications(it);
-    #[cfg(target_arch = "x86_64")]
-    if let Some(line) = SCI_LINE.lock().as_ref() {
-        crate::arch::ioapic::line_serviced(line);
-    }
-    if button {
-        crate::nt::power::power_button();
-    }
+    button
 }
 
 /// Every Notify made since the last look: logged, and acted on.

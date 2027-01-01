@@ -613,7 +613,7 @@ pub fn dump() {
         ROUTES.try_lock().map_or(0, |r| r.len())
     );
     info!(
-        "statedump: acpi: {} SCIs ({} pending), {} fixed events and GPEs serviced, {} Notify operations",
+        "statedump: acpi: {} SCIs and GED interrupts ({} pending), {} fixed events, GPEs and GED events serviced, {} Notify operations",
         events::SCIS.load(Ordering::Relaxed),
         if events::SCI_PENDING.load(Ordering::Relaxed) { 1 } else { 0 },
         events::EVENTS.load(Ordering::Relaxed),

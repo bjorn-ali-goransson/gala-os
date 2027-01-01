@@ -45,6 +45,10 @@ const GICD_CTLR: u64 = 0x0000;
 /// bits: the target's affinity, IRM clear).
 const GICD_IGROUPR: u64 = 0x0080;
 const GICD_ISENABLER: u64 = 0x0100;
+const GICD_ICENABLER: u64 = 0x0180;
+const GICD_ICPENDR: u64 = 0x0280;
+/// Two bits per interrupt, the upper one set for edge-triggered.
+const GICD_ICFGR: u64 = 0x0c00;
 const GICD_IPRIORITYR: u64 = 0x0400;
 const GICD_IROUTER: u64 = 0x6000;
 /// The SPIs' INTIDs.
@@ -94,6 +98,124 @@ fn my_rd() -> u64 {
     RD_BASE.get(cpu).map_or(0, |r| r.load(Ordering::Acquire))
 }
 static HANDLERS: IrqMutex<[Option<Handler>; PRIVATE]> = IrqMutex::new([None; PRIVATE]);
+
+/// A driver's SPI (`route_spi`): its INTID, whether it is level
+/// triggered (then masked from its interrupt until `spi_serviced`), its
+/// callback and how many times it came.
+#[derive(Clone, Copy)]
+struct Spi {
+    intid: u32,
+    level: bool,
+    callback: fn(u32),
+    taken: u64,
+}
+
+/// The most SPIs drivers route (the console's is its own).
+const MAX_SPIS: usize = 16;
+
+static SPI_ROUTES: IrqMutex<[Option<Spi>; MAX_SPIS]> =
+    IrqMutex::named("gic.spis", [None; MAX_SPIS]);
+
+/// Why an SPI was not routed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpiError {
+    /// The GIC is not up.
+    NotUp,
+    /// Not an SPI's INTID (32-1019), or the console's.
+    NotAnSpi,
+    /// Routed already, or no room.
+    Taken,
+    Full,
+}
+
+impl core::fmt::Display for SpiError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            SpiError::NotUp => "the GIC is not up",
+            SpiError::NotAnSpi => {
+                "not a shared peripheral interrupt (INTID 32-1019), or the console's"
+            }
+            SpiError::Taken => "routed already",
+            SpiError::Full => "no room for another routed SPI",
+        })
+    }
+}
+
+/// Routes SPI `intid` (a GSI, as ACPI's resource templates give it) to
+/// the boot CPU at `IRQ_PRIORITY`, group 1, edge or level triggered as
+/// its descriptor says, with `callback` (given the INTID) from its
+/// interrupt; enabled. A level one is masked from its interrupt until
+/// `spi_serviced` (its device's cause cleared).
+pub fn route_spi(intid: u32, edge: bool, callback: fn(u32)) -> Result<(), SpiError> {
+    let gicd = GICD.load(Ordering::Acquire);
+    if gicd == 0 {
+        return Err(SpiError::NotUp);
+    }
+    if !SPIS.contains(&intid) || intid == CONSOLE.load(Ordering::Relaxed) {
+        return Err(SpiError::NotAnSpi);
+    }
+    {
+        let mut routes = SPI_ROUTES.lock();
+        if routes.iter().flatten().any(|r| r.intid == intid) {
+            return Err(SpiError::Taken);
+        }
+        let Some(slot) = routes.iter_mut().find(|r| r.is_none()) else {
+            return Err(SpiError::Full);
+        };
+        *slot = Some(Spi { intid, level: !edge, callback, taken: 0 });
+    }
+    let (word, bit) = (u64::from(intid / 32) * 4, 1u32 << (intid % 32));
+    write32(gicd + GICD_ICENABLER + word, bit);
+    let cfg = gicd + GICD_ICFGR + u64::from(intid / 16) * 4;
+    let edge_bit = 2u32 << ((intid % 16) * 2);
+    let c = read32(cfg);
+    write32(cfg, if edge { c | edge_bit } else { c & !edge_bit });
+    write32(gicd + GICD_IGROUPR + word, read32(gicd + GICD_IGROUPR + word) | bit);
+    // SAFETY: one byte of GICD_IPRIORITYR per interrupt; GICD_IROUTER is
+    // 64 bits per SPI (in the mapped distributor).
+    unsafe {
+        ((gicd + GICD_IPRIORITYR + u64::from(intid)) as *mut u8).write_volatile(IRQ_PRIORITY);
+        ((gicd + GICD_IROUTER + 8 * u64::from(intid)) as *mut u64).write_volatile(affinity());
+    }
+    write32(gicd + GICD_ICPENDR + word, bit);
+    write32(gicd + GICD_ISENABLER + word, bit);
+    Ok(())
+}
+
+/// A level-triggered SPI's cause was cleared: it is enabled again.
+pub fn spi_serviced(intid: u32) {
+    let gicd = GICD.load(Ordering::Acquire);
+    if gicd == 0 || !SPIS.contains(&intid) {
+        return;
+    }
+    let level = SPI_ROUTES.lock().iter().flatten().any(|r| r.intid == intid && r.level);
+    if level {
+        write32(gicd + GICD_ISENABLER + u64::from(intid / 32) * 4, 1 << (intid % 32));
+    }
+}
+
+/// How many times the routed SPI `intid` came (the state dump).
+pub fn spi_taken(intid: u32) -> u64 {
+    SPI_ROUTES.lock().iter().flatten().find(|r| r.intid == intid).map_or(0, |r| r.taken)
+}
+
+/// A routed SPI's interrupt: a level one masked, the callback run.
+fn on_spi(intid: u32) -> bool {
+    let callback = {
+        let mut routes = SPI_ROUTES.lock();
+        let Some(r) = routes.iter_mut().flatten().find(|r| r.intid == intid) else {
+            return false;
+        };
+        r.taken += 1;
+        if r.level {
+            let gicd = GICD.load(Ordering::Acquire);
+            write32(gicd + GICD_ICENABLER + u64::from(intid / 32) * 4, 1 << (intid % 32));
+        }
+        r.callback
+    };
+    callback(intid);
+    true
+}
 
 /// GIC bring-up failed: the boot cannot have interrupts.
 #[derive(Debug)]
@@ -377,6 +499,7 @@ pub fn dispatch(frame: &mut TrapFrame) -> Taken {
     let handler = HANDLERS.lock().get(intid as usize).copied().flatten();
     match handler {
         Some(h) => h(frame),
+        None if intid >= PRIVATE as u64 && on_spi(intid as u32) => {}
         None => {
             static UNHANDLED: AtomicU64 = AtomicU64::new(0);
             if intid < 64 && UNHANDLED.fetch_or(1 << intid, Ordering::Relaxed) & (1 << intid) == 0 {

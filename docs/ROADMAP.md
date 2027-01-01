@@ -11151,11 +11151,11 @@ owner's laptop):
    aarch64 twin, `acpi_battery` and `acpi_power_button` on gala's own
    SSDT); (e) done: the taskbar's battery icon and its tip, following
    the power status each second and a Notify at once (ARCHITECTURE
-   "The taskbar's battery icon"; `battery_ui`). Next, in this order:
-   (f) the Generic Event
-   Device (ACPI0013) on hardware-reduced machines, its `_CRS`
-   interrupts taken from the GIC and `_EVT` run (aarch64 virt's power
-   button, `system_powerdown` on `arm_` scenarios); (g) the embedded
+   "The taskbar's battery icon"; `battery_ui`); (f) done: the Generic
+   Event Device (ACPI0013) on hardware-reduced machines, its `_CRS`'s
+   interrupts taken as GIC SPIs and `_EVT` run, so aarch64 virt's power
+   button shuts the machine down (`arm_power_button`). Next, in this
+   order: (g) the embedded
    controller (ACPI 6.5 chapter 12: its region, `_GPE` and query
    methods), which a laptop's battery and lid are behind; (h) the
    backlight (`_BCL`/`_BCM`/`_BQC`, the display output devices under
@@ -11631,9 +11631,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   machine the battery is skipped with a logged AML error and
   GetSystemPowerStatus says AC, no battery. QEMU's machines have no EC,
   so the scenarios do not meet it. Fix: the EC (step 5 (g)).
-- **aarch64 virt's power button does nothing** (open, HW step 5): its
-  press is a Generic Event Device interrupt (ACPI0013) that gala does
-  not take. Fix: step 5 (f).
 - **A zero NtDelayExecution never says it did not yield** (open): on
   Windows a zero delay (or NtYieldExecution) with no other thread ready
   returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the

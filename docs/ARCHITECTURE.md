@@ -3725,7 +3725,8 @@ does and chapter 20 for the encoding.
   operators, conversions and references), `regions` (fields of every
   kind against the model), `devices` (the `_STA`/`_INI` order), `prt` (a
   `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
-  machine has). QEMU's own generated tables are not stored (see
+  machine has), `power` (the battery, AC adapter and lid of the power
+  scenarios), `ged` (a Generic Event Device's `_CRS` and `_EVT`). QEMU's own generated tables are not stored (see
   THIRD_PARTY.md): the boot scenarios run the interpreter on them.
 
 ### ACPI in the kernel
@@ -3822,8 +3823,26 @@ routing (`acpi` boot phase).
   its enable, cleared what fired (an edge GPE before its `_Exx`, a level
   one after its `_Lxx`), logged each (`acpi: SCI: ...`), and handled the
   Notify operations they made. A hardware-reduced machine (aarch64
-  virt) has no PM1 or GPE0 blocks: the devices are found and read, no
-  SCI is routed.
+  virt) has no PM1 or GPE0 blocks and no SCI: its events come through
+  its Generic Event Devices (below).
+- **The Generic Event Device** (ACPI0013, 5.6.9 "Interrupt-signaled
+  Events"; ROADMAP HW step 5 (f)): each one's `_CRS` read at boot
+  (`aml::power::event_interrupts`: every Interrupt descriptor, in
+  order; one `acpi: Generic Event Device <path>: interrupt [n] (edge,
+  active high)` line each), and on aarch64 each interrupt routed as a
+  GIC SPI (ACPI's GSIV is the GIC's INTID; `arch::gic::route_spi`,
+  group 1 at the ordinary priority, to the boot CPU, edge or level as
+  the descriptor says; `... interrupt 41 routed (GIC SPI, edge)`). Its
+  interrupt only marks the entry pending and wakes the acpi thread, as
+  the SCI does (a level one is masked until serviced,
+  `gic::spi_serviced`); the thread runs `_EVT(<GSIV>)`
+  (`aml::power::generic_event`; `acpi: Generic Event Device <path>:
+  interrupt 41: _EVT(41) evaluated in N us`), then the Notify
+  operations it made. QEMU virt's GED reads its event selector in
+  `_EVT` and notifies its power button device (PNP0C0C) 0x80 for
+  `system_powerdown`, which shuts the machine down below
+  (`arm_power_button`). On x86-64 a GED's interrupts are not routed
+  (logged): no machine gala runs on has one there.
 - **Notify** (`events::notifications`, after the boot's `_INI`s, each
   SCI and each power request): each one logged with its device and what
   the value means for it (`acpi: Notify(\_SB_.LID0, 0x80): the lid's
@@ -3866,9 +3885,8 @@ routing (`acpi` boot phase).
   embedded controller (an EC's region is refused, so a laptop's
   battery, whose `_BST` reads the EC, answers with an error); a GPE
   block 1 is not read; no sleep (S3) for the lid or the sleep button;
-  a hardware-reduced machine's events come through its Generic Event
-  Device (ACPI0013: `_CRS`'s interrupts, `_EVT`), which is not wired, so
-  aarch64 virt's power button (PNP0C0C, found) does nothing.
+  a Generic Event Device's interrupts are taken on aarch64 only, at
+  most 64 of them.
 
 ## UEFI runtime services
 

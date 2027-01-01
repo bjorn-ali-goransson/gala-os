@@ -367,6 +367,37 @@ fn power_devices() {
     assert_eq!(said[2], "gala SSDT: _PTS");
 }
 
+/// A Generic Event Device (fixtures/ged.asl): its interrupts from `_CRS`,
+/// and `_EVT` with the one that came, which reads the event selector and
+/// notifies the power button only when its bit says so.
+#[test]
+fn generic_event_device() {
+    let mut it = loaded("ged");
+    let ged = it.find_devices(b"ACPI0013").unwrap()[0];
+    let pwrb = it.find_devices(b"PNP0C0C").unwrap()[0];
+    let slpb = it.find_devices(b"PNP0C0E").unwrap()[0];
+    let irqs = it.event_interrupts(ged).unwrap();
+    assert_eq!(irqs.len(), 2);
+    assert_eq!((irqs[0].list(), irqs[0].edge, irqs[0].extended), (&[41][..], true, true));
+    assert_eq!((irqs[1].list(), irqs[1].edge), (&[42][..], false));
+    // The selector says nothing: no Notify.
+    assert!(it.generic_event(ged, 41).unwrap());
+    assert!(it.take_notifications().is_empty());
+    // A power button press.
+    it.platform.bytes.insert((space::SYSTEM_MEMORY, 0x0908_0000), 2);
+    assert!(it.generic_event(ged, 41).unwrap());
+    let n = it.take_notifications();
+    assert_eq!(n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(), [(pwrb, 0x80)]);
+    let read = it.platform.log.iter().filter(|l| !l.0 && l.2 == 0x0908_0000).count();
+    assert_eq!(read, 2, "_EVT(41) reads the selector each time");
+    assert!(it.generic_event(ged, 42).unwrap());
+    let n = it.take_notifications();
+    assert_eq!(n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(), [(slpb, 0x80)]);
+    // A device without _EVT or _CRS.
+    assert!(!it.generic_event(pwrb, 41).unwrap());
+    assert!(it.event_interrupts(pwrb).unwrap().is_empty());
+}
+
 // ---- Hand-assembled AML ------------------------------------------------
 
 /// A DSDT around `body` (revision 2), its checksum right.
@@ -491,7 +522,7 @@ fn mutated_tables_never_panic() {
         seed ^= seed << 17;
         seed
     };
-    for name in ["ops", "regions", "devices", "prt"] {
+    for name in ["ops", "regions", "devices", "prt", "power", "ged"] {
         let original = fixture(name);
         for _ in 0..150 {
             let mut t = original.clone();

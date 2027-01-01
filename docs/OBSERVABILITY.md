@@ -819,7 +819,12 @@ Lines that tools and agents rely on:
   routed: no ACPI events). Each SCI: a line per PM1 block with what
   fired (`acpi: SCI: PM1a status 0x0100: the power button`) and per GPE
   with its method (`acpi: SCI: GPE 0x02: \_GPE._E02`; one enabled with
-  no method is a warning); each Notify, `acpi: Notify(\_SB_.LID0,
+  no method is a warning); a hardware-reduced machine's Generic Event
+  Devices at boot (`acpi: Generic Event Device \_SB_.GED_: interrupt
+  [41] (edge, active high)`, `... interrupt 41 routed (GIC SPI, edge)`
+  or a warning that it is not), and each of their interrupts (`...
+  interrupt 41: _EVT(41) evaluated in N us`, or the failure with its
+  place); each Notify, `acpi: Notify(\_SB_.LID0,
   0x80): the lid's status changed`. The power button: `power: the power
   button: shutting down (Windows' default action)`, then the `shutdown`
   event (`"by":"power button"`) and `power: the power button asks to
