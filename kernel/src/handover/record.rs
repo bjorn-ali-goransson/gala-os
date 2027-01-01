@@ -170,8 +170,8 @@ pub mod tag {
     // Desktops (ROADMAP R9 "Next" 2, RS B5; `handover::desktop` has their
     // formats). REQUIRED, written only when a session has a desktop with
     // windows, a window station or desktop object is carried, or a
-    // process is connected to one. 45 to 47 are left to the release
-    // sections next to RELEASE.
+    // process is connected to one. 45 to 47 are taken below (ASSIST,
+    // LAYERS, SCANOUT).
     /// Each session's window state: the window registry, the WinEvent
     /// hooks, the window state shasha shows (windows and their last
     /// pixels, input for programs) and its shell's own.
@@ -189,6 +189,24 @@ pub mod tag {
     /// for a sleep: a reader that skipped it would find the devices as
     /// the wake left them.
     pub const SLEEP: u32 = 52;
+    // What shows a desktop beside its windows (ROADMAP R9 "Next" 2):
+    /// Remote assistance under way (the helper, the frame's size;
+    /// `handover::assist`). REQUIRED, written only when one is.
+    pub const ASSIST: u32 = 45;
+    /// The windows' composition layers (DirectComposition's pictures and
+    /// where they show) and the painted pictures under them, per session
+    /// (`handover::desktop`). REQUIRED, written only when a window has
+    /// one.
+    pub const LAYERS: u32 = 46;
+    /// A virtio-gpu left running, showing the last picture, and the
+    /// memory it was given (`handover::scanout`). REQUIRED, written only
+    /// when the device is left running.
+    pub const SCANOUT: u32 = 47;
+    /// The wireless interfaces' sessions (wlanapi's handles), the
+    /// connection and each desktop's network icon with its agent
+    /// (`handover::wifi`). REQUIRED, written only when the device was
+    /// opened or a desktop has an agent.
+    pub const WIFI: u32 = 53;
 }
 
 /// What a kept physical range is (KEPT section).

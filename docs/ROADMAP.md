@@ -287,7 +287,7 @@ has a section under "Open items".
 | KI | Kiosk mode: one application, full screen | done (follow-ups listed) | `gala kiosk`: the program full screen with no taskbar or start menu and the system's key combinations held back, restarted with a back-off when it ends, ended by a watchdog when it stops taking its input, left only by an administrator (`gala kiosk off`); scenarios `kiosk`, `kiosk_watchdog`; ARCHITECTURE "Kiosk mode". Follow-ups in the section |
 | FL | A fleet of machines managed from afar | planned | authenticated remote actions (`gala mcp`'s tools that change things), Wi-Fi changed from afar with a rollback, updates and health across many machines |
 | CAM | Cameras | later | USB video class and Media Foundation; privacy first where people are filmed |
-| WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | in progress | layer 1 begun: with `net=dhcp` the card's address, gateway and DNS come from DHCP, and programs see them through GetAdaptersAddresses, GetAdaptersInfo and NotifyAddrChange (`dhcp_test`, `wow64_dhcp_test`), a link that goes down and comes back (`dhcp_link_test`), a static address taken away while the link is down and put back with it, as Windows' media sense does (`static_link_test`; GetIpAddrTable), a renewal's new lease times (`dhcp_renew`), a USB adapter unplugged and plugged in again (`nic_hotplug_test`) and a second adapter beside the first, routes chosen by Windows' metrics (`multi_nic_test`); layer 3 begun: the WPA2-PSK supplicant's core (`kernel/wpa`: PSK, PTK, EAPOL-Key, the 4-way and group key handshakes, CCMP with its receive replay counters, keys wiped on drop), WPA3's SAE on P-256 and protected management frames (MFPC/MFPR negotiation, the IGTK, BIP-CMAC-128 with its IPN replay counter, CCMP of unicast management frames) (host tests against the standard's and the RFCs' vectors), and the MLME (scanning, open and SAE authentication, association, the handshakes, CCMP data, deauthentication with reason codes, unprotected robust frames dropped under MFP, SA Query) run by the `wlan=sim` adapter against simulated access points over real 802.11 frames, each failure with its WLAN_REASON_CODE; a change of network as a trial that rolls back when the endpoint is not reached (`gala wifi connect --trial`, `wifi_trial`); layer 2: gala's own `wlanapi.dll` over the kernel's `\Device\GalaWlan` with a simulated adapter (`wlan=sim`): handles, interfaces, queries, scan with its notification, the available network, BSS and profile lists (`wlan_test`, measured on Windows 11), connecting with its notifications and the profiles' XML, kept on C: with sealed keys (`wlan_connect_test`, `wlan_persist`), and its UI: `gala wifi` (status, scan, connect, disconnect, forget) and the taskbar's network icon and flyout, keyboard-operable, on `gala wifi agent` (`wifi_cli`, `wifi_none`, `wifi_ui`); next running that on Windows, the discovery modes and settings, roaming and Annex J's vectors, the card's driver through DR |
+| WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | in progress | layer 1 begun: with `net=dhcp` the card's address, gateway and DNS come from DHCP, and programs see them through GetAdaptersAddresses, GetAdaptersInfo and NotifyAddrChange (`dhcp_test`, `wow64_dhcp_test`), a link that goes down and comes back (`dhcp_link_test`), a static address taken away while the link is down and put back with it, as Windows' media sense does (`static_link_test`; GetIpAddrTable), a renewal's new lease times (`dhcp_renew`), a USB adapter unplugged and plugged in again (`nic_hotplug_test`) and a second adapter beside the first, routes chosen by Windows' metrics (`multi_nic_test`); layer 3 begun: the WPA2-PSK supplicant's core (`kernel/wpa`: PSK, PTK, EAPOL-Key, the 4-way and group key handshakes, CCMP with its receive replay counters, keys wiped on drop), WPA3's SAE on P-256 and protected management frames (MFPC/MFPR negotiation, the IGTK, BIP-CMAC-128 with its IPN replay counter, CCMP of unicast management frames) (host tests against the standard's and the RFCs' vectors), and the MLME (scanning, open and SAE authentication, association, the handshakes, CCMP data, deauthentication with reason codes, unprotected robust frames dropped under MFP, SA Query) run by the `wlan=sim` adapter against simulated access points over real 802.11 frames, each failure with its WLAN_REASON_CODE; a change of network as a trial that rolls back when the endpoint is not reached (`gala wifi connect --trial`, `wifi_trial`); layer 2: gala's own `wlanapi.dll` over the kernel's `\Device\GalaWlan` with a simulated adapter (`wlan=sim`): handles, interfaces, queries, scan with its notification, the available network, BSS and profile lists (`wlan_test`, measured on Windows 11), connecting with its notifications and the profiles' XML, kept on C: with sealed keys (`wlan_connect_test`, `wlan_persist`), and its UI: `gala wifi` (status, scan, connect, disconnect, forget) and the taskbar's network icon and flyout, keyboard-operable, on `gala wifi agent` (`wifi_cli`, `wifi_none`, `wifi_ui`), all of it across a kernel handover (`wifi_handover`); next running that on Windows, the discovery modes and settings, roaming and Annex J's vectors, the card's driver through DR |
 | BR | A web browser: stock Edge | in progress | stage 1 done: chromium_version, chromium_dump (a page's script runs), chromium_https (a page from the guest's nginx over TLS) and chromium_host (a page from the host network) pass in the gate; stage 2 (a window) under way: chromium_window |
 | OF | Microsoft 365 apps and the new Outlook | in progress | the gap analysis done; the Click-to-Run install completes (`office_install_local`); Word loads its code and resources and puts its splash window on the screen, on a Direct3D 11 device (DXVK on lavapipe) and the Direct2D 1.0 path it takes over gala's `d3d10_1.dll` (`d2d1_device_test`, `d3d10_1_test`), every call of which it gets S_OK from; it then faults in `Mso30win32client.dll` on an index of -1 read from a table MSO built earlier, with no gap and no divergence in the calls before it. Ruled out, each by measurement, so that none is read again: mlang's refusal of `{E19C7100-9709-4DB7-9373-E7B518B47086}` (Windows' CMultiLanguage refuses it too), xmllite's `SetProperty(MultiLanguage)` (kept, S_OK), the 47 `c2r64.dll` names that are no export of the shipped DLL, the 64 TLS and FLS slots, the font metrics and the text layout (no frame of theirs on the fault's path), the template's exclusive-then-shared open, its parts and content types (`Default.dotx`, served whole), and a handled access violation the import trace itself causes. Next: name the earlier answer that table was built from (a stack capture on the call that fills it), then Excel and PowerPoint (`office_excel`, `office_powerpoint`), then the new Outlook; the OF section has the load list and the order |
 
@@ -303,7 +303,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold, the clipboard and program-made desktops too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (composition layers, a Linux program's windows) |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold, the clipboard, program-made desktops, remote assistance, composition layers, the virtio-gpu's picture and the Wi-Fi agent with its icon too); real machines take the updater's handover request (only the updater's); next what programs hold that is refused (jobs, pipe and completion-port requests in flight, ...) and a Linux program's windows (after LX carries Linux programs) |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -1762,12 +1762,13 @@ already have (mstsc, the Windows App, FreeRDP).
    and the processes' connections (`handover_desk`, ARCHITECTURE
    "Desktops across a handover"); a non-console session's Test or Remote
    frame is attached again; console windows (`handover_desk_console`,
-   "Console windows across a handover"). A handover refuses while
-   remote assistance is under way (`handover_desk_assist`), so the
-   updater waits. Next: carrying remote assistance (the helper's frame
-   and banner remade by the next kernel), registry keys (R9
-   "Next" 2), remote clients reconnecting after it (rdpsrv reads the new
-   frame; its TCP connection is carried as any program's).
+   "Console windows across a handover"); remote assistance under way
+   (`handover_desk_assist`: the next kernel makes the helper's frame and
+   banner again, rdpsrv reads the new frame over the same connection,
+   and xtask's RDP client gets frames and input after it; rdpsrv's
+   open registry keys and its log on the volume come along). Next: a
+   remote session's client reconnecting after a handover that ended its
+   connection.
 6. Later: several desktops per session, a secure desktop; H.264 in
    RDP's graphics pipeline (an encoder and its licence); remote shasha,
    gala's own protocol (the server owning window state, the client the
@@ -9265,15 +9266,17 @@ and an update's floor raised only after the updater's self-check
    exchanged for its new copy in one sector write, the floor raised to
    the installed release, the old loaders and releases removed (the one
    this boot reads stays until the next cold boot). Where no handover
-   can be taken (`handover=0`, or what the desktop holds that a handover
-   cannot carry yet, such as a window's composition layers: R9 "Next" 2) apply
+   can be taken (`handover=0`, what the desktop holds that a handover
+   cannot carry yet, such as the network flyout open: R9 "Next" 2, or
+   what a program holds that every handover refuses, such as a job
+   object: R9 "Next" 1) apply
    stages and says the release waits for a live handover, why, and that
    nothing is switched (`gala system update status`, the hardware
    report's `release:` line, the log). Scenarios `update_installed`
    (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
    `update_waits` (staged, waits, cold boot runs release 3),
-   `update_waits_desktop` (a boot that takes handovers, its live
-   desktop holding a window's composition layer: staged, waits),
+   `update_waits_desktop` (a boot that takes handovers, its desktop
+   live and a program holding a job object: staged, waits),
    `update_desktop`
    (an installed machine with its desktop on the screen and no test
    options takes release 4 by itself: the boot thread takes the
@@ -9283,7 +9286,7 @@ and an update's floor raised only after the updater's self-check
    each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`
      as SYSTEM every 6 hours (and at boot), once R9 carries the rest a
-     running desktop's programs hold (registry keys, R9 "Next" 2).
+     running desktop's programs hold (the clipboard, R9 "Next" 2).
    - C:'s files in the running boot: after the commit, programs started
      before the next cold boot still map the old release's DLLs (C:'s
      boot files are the boot's); the Windows way (new processes get the
@@ -9348,7 +9351,7 @@ flight, timers, hooks, input queued and keys held (released once), the
 pointer, the start menu's recent programs and the tray, window stations
 and processes' connections to them, the screen kept through the pause
 on a framebuffer (`handover_desk`, `handover_desk_upgrade`,
-`handover_desk_downgrade_refused`, `handover_desk_screen`), and console
+`handover_desk_downgrade_refused`, `handover_desk_screen`), console
 windows with what they show, the keys typed and a half-typed line
 (`handover_desk_console`); the registry and the keys programs hold
 (Task Manager's and Explorer's): the registry's volatile keys and,
@@ -9359,27 +9362,36 @@ clipboard with its formats and bytes, owner, listeners and sequence
 numbers (`handover_desk_clipboard`); window stations and desktops a
 program made, as Chromium's sandbox makes them, with their descriptors,
 the windows on them and the processes and threads set there
-(`handover_desk_altdesk`). What cannot be carried
-makes the handover refuse cleanly with the reason.
+(`handover_desk_altdesk`); remote assistance under way: the helper's
+frame and banner made again, the RDP server's connection going on
+(`handover_desk_assist`); a window's composition layers, with what
+its program painted under them (`handover_desk_layers`); on
+virtio-gpu the device left running with its picture, dark only from
+the next kernel's reset to that picture shown again
+(`handover_desk_virtio`); the taskbar's network icon with its agent,
+the programs' wlanapi sessions (a thread waiting for a notification
+makes the wait again) and the Wi-Fi connection, joined again by the
+next kernel without a word to the sessions (`wifi_handover`). What
+cannot be carried makes the handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
 1. Carry what is refused today: threads blocked over 3 s in calls that
    are not restartable (pipe writes on a full pipe, pipe listens); files
    and pipes bound to completion ports and asynchronous pipe requests in
    flight (carry the request: status block, event, port, APC); `gala
-   console attach`'s attachments; jobs; a synchronous registry change
+   console attach`'s attachments; jobs (what keeps
+   `update_waits_desktop` waiting: `handover::carry::held_refusal`); a
+   synchronous registry change
    notification waiting (NtNotifyChangeKey's thread is not made again);
    program-made object directories and links; writable file views; a
    handle to the AFD device.
 2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
-   "Refused"), in this order: a Linux program's windows (the
-   Wayland server's connections); the Wi-Fi agent's state; a
-   window's composition layers (DirectComposition); remote
-   assistance under way (`handover_desk_assist`: the helper's frame and
-   banner; galaremote's UDP socket and rdpsrv's TCP connection already
-   cross a handover, their DTLS and SCTP state is the programs'
-   memory); no blank
-   screen on virtio-gpu (the next kernel resets the device). Real
+   "Refused"): a Linux program's windows (the Wayland server's
+   connections), which wait on a Linux program
+   being carried at all (ROADMAP LX: `collect_process` refuses every
+   personality but NT, and the Wayland clients are all Linux
+   programs). Done: the Wi-Fi agent and its icon, the wlanapi sessions
+   and the connection (WIFI, `wifi_handover`). Real
    machines take the updater's handover request (only the updater's:
    `syscalls::take_handover_requests`, `update_desktop`). Also neither
    carried nor refused today: byte-range
@@ -11186,7 +11198,11 @@ owner's laptop):
    mode and q35's ECAM window set again, the clock moved on by the
    sleep, `\_WAK(3)`, `\_TTS(0)` and PBT_APMRESUMEAUTOMATIC
    (`acpi_sleep`, `shutdown_sleep`, `shutdown_sleep_refused`,
-   `handover_net_sleep`, `desktop_sleep`; q35 with `-global
+   `handover_net_sleep`, `desktop_sleep`, `desktop_sleep_virtio`: a
+   virtio-gpu's picture is not kept through a sleep, its device reset
+   and set up again; what a handover carries of a desktop, remote
+   assistance, layers and the network icon included, comes across a
+   sleep too; q35 with `-global
    ICH9-LPC.disable_s3=0`, woken by the monitor's `system_wakeup`,
    under SeaBIOS and OVMF). Next: the wake sources armed (`_PRW`,
    `_PSW`, the GPEs' wake enables: today only the host's

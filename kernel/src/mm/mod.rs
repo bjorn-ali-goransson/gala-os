@@ -66,6 +66,17 @@ pub fn init(info: &BootInfo) -> Result<(), InitError> {
             alloc.claim(range.base / PAGE_SIZE, (range.base + range.len).div_ceil(PAGE_SIZE));
         }
     }
+    // A virtio-gpu the previous kernel left running still uses its memory
+    // (`handover::scanout`): kept until `display::init` resets it.
+    let scanout = info
+        .handover
+        .as_ref()
+        .and_then(|r| r.record.section(crate::handover::record::tag::SCANOUT));
+    if let Some(section) = scanout {
+        for range in crate::handover::scanout::ranges(section) {
+            alloc.claim(range.base / PAGE_SIZE, (range.base + range.len).div_ceil(PAGE_SIZE));
+        }
+    }
     set_frames(alloc);
     Ok(())
 }

@@ -95,6 +95,9 @@ pub const WAIT_NO_HANDOVER: u64 = 1;
 /// composition layers, a mouse button held, ...:
 /// `desktop::handover_refusal`).
 pub const WAIT_NOT_CARRIED: u64 = 2;
+/// A program holds what every handover refuses (a job object:
+/// `handover::carry::held_refusal`).
+pub const WAIT_HELD: u64 = 3;
 /// The status's flags.
 const SIGNED: u64 = 1;
 const BY_UPDATE: u64 = 2;
@@ -539,6 +542,8 @@ fn wait() -> WaitText {
         WaitText(WAIT_NO_HANDOVER, None)
     } else if let Some(why) = crate::nt::desktop::handover_refusal() {
         WaitText(WAIT_NOT_CARRIED, Some(why))
+    } else if let Some(why) = crate::handover::carry::held_refusal() {
+        WaitText(WAIT_HELD, Some(why))
     } else {
         WaitText(WAIT_NONE, None)
     }
@@ -560,6 +565,11 @@ impl core::fmt::Display for WaitText {
             WAIT_NOT_CARRIED => write!(
                 f,
                 "the desktop holds what a handover cannot carry yet: {} (ROADMAP R9 \"Next\" 2)",
+                self.1.unwrap_or("not known")
+            ),
+            WAIT_HELD => write!(
+                f,
+                "a program holds what a handover cannot carry yet: {} (ROADMAP R9 \"Next\" 1)",
                 self.1.unwrap_or("not known")
             ),
             _ => f.write_str("none"),

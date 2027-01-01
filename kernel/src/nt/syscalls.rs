@@ -5635,6 +5635,11 @@ pub fn restartable(number: u32) -> bool {
             // across a handover").
             | GALA_CONSOLE_INPUT_EVENTS
             | GALA_CONSOLE_CTRL
+            // A wlanapi session's wait for its next notification
+            // (IOCTL_WAIT, `restart_as` checks it is that): the queue
+            // is carried, and a notification is taken only as the call
+            // returns (ARCHITECTURE "The Wi-Fi agent across a handover").
+            | NT_DEVICE_IO_CONTROL_FILE
     )
 }
 
@@ -5655,6 +5660,26 @@ pub fn restart_as(process: &Process, number: u32, regs: &UserRegs) -> Option<(u3
     }
     if !restartable(number) {
         return None;
+    }
+    if number == NT_DEVICE_IO_CONTROL_FILE {
+        // Only IOCTL_WAIT on a wlanapi session (any other request may
+        // have done part of its work).
+        let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
+            return None;
+        };
+        let entry = process.handles.lock().get(Handle(handle))?;
+        if !matches!(&entry.object.body, ObjectBody::WlanFile(_)) {
+            return None;
+        }
+        let code = match super::abi::saved_arg(process.guest, regs, 5) {
+            ArgSlot::Value(v) => v as u32,
+            ArgSlot::Stack(at) => {
+                let mut b = [0u8; 4];
+                process.read(at, &mut b).ok()?;
+                u32::from_le_bytes(b)
+            }
+        };
+        return (code == super::wlan::IOCTL_WAIT).then_some((number, *regs));
     }
     if number == NT_READ_FILE {
         let ArgSlot::Value(handle) = super::abi::saved_arg(process.guest, regs, 0) else {
