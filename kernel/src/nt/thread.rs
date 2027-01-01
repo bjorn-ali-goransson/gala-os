@@ -1224,9 +1224,20 @@ pub fn request_termination(object: &ObjectRef, status: NtStatus) {
         return;
     }
     t.ended_by_other.store(true, Ordering::Relaxed);
-    t.terminate_request.lock().get_or_insert(status);
-    if let Some(tid) = *t.sched_id.lock() {
+    // Asked before anyone can see the request: a wait ends for it
+    // (`is_terminating`), and a thread back from its wait and not asked
+    // yet would go on with its program, into its exit, and be ended there
+    // with the loader lock (`tls_limits`). Its id is read after the
+    // request is stored: a thread that has none yet looks for the request
+    // once it has (`thread_entry`).
+    let mut request = t.terminate_request.lock();
+    request.get_or_insert(status);
+    let tid = *t.sched_id.lock();
+    if let Some(tid) = tid {
         platform::ask(tid);
+    }
+    drop(request);
+    if let Some(tid) = tid {
         platform::wake(tid);
         platform::interrupt(tid);
     }

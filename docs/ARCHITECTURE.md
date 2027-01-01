@@ -9148,6 +9148,12 @@ reads like a gap in the DLL and not a gap in the list.
   entries whose thread handle is signaled are freed before a thread is
   refused one (`tls_limits`: 100 loads of tlsdll.dll, 1100 terminated
   threads).
+  A thread that is ended by another runs nothing of its program after the
+  wait it is in: the return hook runs only for a thread that has been asked
+  (`sched::ask`), so `request_termination` asks under the lock of the
+  request, before a wait can end for it. One that got out first would be
+  ended in its own exit, with the loader lock, and no thread could start
+  again (`tls_limits` counts the waits that end).
 - **Also in ntdll**: the exception and APC dispatchers and vectored
   handlers ("Exceptions"), the account of the exceptions a program's own
   handlers took (`handled.rs`, OBSERVABILITY "Handled exceptions"), `RtlNtStatusToDosError`, C runtime helpers
