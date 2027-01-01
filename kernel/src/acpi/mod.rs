@@ -13,9 +13,12 @@
 //! routing found. The state dump's `acpi:` lines: the namespace's size,
 //! the error count and the last errors, the accesses refused.
 
+mod backlight;
+mod ec;
 mod events;
 mod platform;
 mod power;
+pub mod sleep;
 
 use crate::boot::acpi::Fadt;
 use crate::mm::heap::TryVec;
@@ -77,6 +80,13 @@ static ROUTES: IrqMutex<Vec<PciInterrupt>> = IrqMutex::named("acpi.routes", Vec:
 /// The FADT's power fields (None without a FADT).
 static FADT: IrqMutex<Option<Fadt>> = IrqMutex::named("acpi.fadt", None);
 
+/// The FACS the FADT names (None without one): the waking vectors.
+static FACS: IrqMutex<Option<crate::boot::acpi::Facs>> = IrqMutex::named("acpi.facs", None);
+
+/// The ECDT (None without one): the embedded controller before the
+/// namespace is loaded.
+static ECDT: IrqMutex<Option<crate::boot::acpi::Ecdt>> = IrqMutex::named("acpi.ecdt", None);
+
 /// Whether the interpreter is up (loaded and initialized).
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -89,6 +99,10 @@ pub fn pci_interrupt(bus: u8, device: u8, pin: u8) -> Option<PciInterrupt> {
 }
 
 /// The FADT's power fields.
+fn facs() -> Option<crate::boot::acpi::Facs> {
+    *FACS.lock()
+}
+
 pub fn fadt() -> Option<Fadt> {
     *FADT.lock()
 }
@@ -106,6 +120,8 @@ struct Stats {
     methods_run: u64,
     max_steps: u64,
     refused: u64,
+    ec: Option<aml::ec::Stats>,
+    ec_failed: u64,
 }
 
 static STATS: IrqMutex<Option<Stats>> = IrqMutex::named("acpi.stats", None);
@@ -119,6 +135,21 @@ pub enum Request {
     PowerOff,
     /// Read the AC adapters and batteries again (`power_status`).
     Power,
+    /// The panel's brightness (`nt::lcd`: `backlight`).
+    Brightness(backlight::Ask),
+    /// Sleep (S3), its first step (`sleep::begin`): asked by `cause`,
+    /// with the screen on the framebuffer at `screen` (physical).
+    SleepBegin { cause: &'static str, screen: Option<u64> },
+    /// `\_PTS(3)` (`sleep::prepare`).
+    SleepPrepare,
+    /// The sleep begun will not happen (`sleep::abandon`; `pts`: after
+    /// `SleepPrepare`).
+    SleepAbandon { pts: bool },
+    /// The machine woke from S3 (`sleep::woke`).
+    Woke,
+    /// Whether the machine offers S3 at all (`sleep::offered`): the FADT's
+    /// registers, `\_S3`, the FACS.
+    SleepOffered,
 }
 
 /// What a request came to: Err(why) for one that failed.
@@ -172,7 +203,7 @@ pub fn call(request: Request) -> Option<Answer> {
 /// Reads the FADT, copies the DSDT and the SSDTs, starts the acpi thread
 /// and has it load them (the boot waits: the drivers that follow read
 /// the routing). `acpi=off` stops before the interpreter.
-pub fn init(info: &crate::boot::BootInfo, off: bool) {
+pub fn init(info: &crate::boot::BootInfo, off: bool, ec_sim: bool) {
     let hhdm = info.hhdm_offset;
     if info.rsdp == 0 {
         info!("acpi: no RSDP: no AML read (no PCI routing, no ACPI power)");
@@ -185,6 +216,22 @@ pub fn init(info: &crate::boot::BootInfo, off: bool) {
         None => warn!("acpi: no FADT (or one whose checksum fails): no DSDT, no ACPI power"),
     }
     *FADT.lock() = fadt;
+    let facs = fadt.and_then(|f| crate::boot::acpi::read_facs(hhdm, f.facs));
+    match (&facs, fadt.map_or(0, |f| f.facs)) {
+        (Some(f), at) => info!(
+            "acpi: FACS at {at:#x}: version {}, {} bytes, hardware signature {:#x}",
+            f.version, f.length, f.hardware_signature
+        ),
+        (None, 0) => info!("acpi: the FADT names no FACS (no sleep states to wake from)"),
+        (None, at) => warn!("acpi: the FADT's FACS at {at:#x} is not one (no waking vector)"),
+    }
+    *FACS.lock() = facs;
+    let ecdt = crate::boot::acpi::read_ecdt(hhdm, info.rsdp);
+    *ECDT.lock() = ecdt;
+    ec::set_simulated(ec_sim);
+    if ec_sim {
+        info!("acpi: ec=sim: the embedded controller is gala's model, not the machine's ports");
+    }
     if !crate::arch::firmware_io::init(&info.memory_map, hhdm) {
         warn!("acpi: no memory for the memory map's ranges: AML's SystemMemory accesses refused");
     }
@@ -319,7 +366,37 @@ fn serve(it: &mut Aml, request: Request) -> Answer {
             events::notifications(it);
             Ok(())
         }
+        Request::Brightness(ask) => backlight::serve(it, ask, events::on_ac()),
+        Request::SleepBegin { cause, screen } => sleep::begin(it, fadt(), facs(), cause, screen),
+        Request::SleepPrepare => {
+            sleep::prepare(it);
+            Ok(())
+        }
+        Request::SleepOffered => sleep::offered(it, fadt(), facs().is_some()),
+        Request::SleepAbandon { pts } => {
+            sleep::abandon(it, pts);
+            Ok(())
+        }
+        Request::Woke => {
+            sleep::woke(it);
+            events::refresh_power(it, true);
+            events::notifications(it);
+            Ok(())
+        }
     }
+}
+
+/// The panel's backlight as last read (None: no panel with `_BCL`).
+pub fn backlight() -> Option<crate::nt::platform::Backlight> {
+    backlight::known()
+}
+
+/// Sets the panel's AC and battery levels (`policy` bit 0 AC, bit 1
+/// battery) and moves the panel to the power source's; with `read`,
+/// reads its level again instead. On the acpi thread.
+pub fn set_backlight(policy: u8, ac: u8, dc: u8, read: bool) -> Answer {
+    let ask = if read { backlight::Ask::Read } else { backlight::Ask::Set { policy, ac, dc } };
+    call(Request::Brightness(ask)).unwrap_or(Err("no AML interpreter running"))
 }
 
 /// The AC adapters and batteries as the AML says now (read again on the
@@ -328,6 +405,12 @@ pub fn power_status() -> crate::nt::platform::PowerStatus {
     if ready() {
         let _ = call(Request::Power);
     }
+    events::power().unwrap_or_default()
+}
+
+/// The power status the acpi thread last read (at boot, on a battery's
+/// or AC adapter's Notify, or for `power_status`), without asking it.
+pub fn power_status_known() -> crate::nt::platform::PowerStatus {
     events::power().unwrap_or_default()
 }
 
@@ -342,6 +425,12 @@ pub fn power_off() -> &'static str {
     }
 }
 
+/// Sleep (S3)'s steps on the acpi thread (`sleep`): Err(why) when there
+/// is no interpreter to take them.
+pub fn sleep_step(request: Request) -> Answer {
+    call(request).unwrap_or(Err("no AML interpreter running"))
+}
+
 /// The FADT's reset register, written (logged); returns when there is
 /// none or it did not restart the machine.
 pub fn reset() {
@@ -351,6 +440,9 @@ pub fn reset() {
 /// Loads, initializes, routes.
 fn boot(it: &mut Aml) {
     let Some(tables) = BOOT.lock().take() else { return };
+    // The ECDT's EC reaches its region before any table is loaded.
+    let ecdt = *ECDT.lock();
+    let ecdt_found = ecdt.and_then(|e| ec::from_ecdt(it, &e));
     let mut loaded = 0u32;
     for t in &tables {
         let before = it.error_count;
@@ -387,6 +479,8 @@ fn boot(it: &mut Aml) {
         Err(e) => warn!("acpi: \\_PIC({model}) failed: {}", ErrorLine(it, &e)),
     }
     log_errors(it, before);
+    // The EC device, its _REG, before the _INI methods that may read it.
+    let ec = ec::discover(it, ecdt_found);
     let before = it.error_count;
     let init = it.initialize();
     log_errors(it, before);
@@ -409,7 +503,11 @@ fn boot(it: &mut Aml) {
     );
     log_osi(it);
     route_pci(it);
-    events::arm(it, fadt());
+    events::arm(it, fadt(), ec);
+    backlight::find(it, events::on_ac());
+    if ec::simulated() {
+        ec::start_sim(ec.and_then(|e| e.gpe));
+    }
     events::notifications(it);
     READY.store(true, Ordering::Release);
 }
@@ -580,6 +678,8 @@ fn note_stats(it: &mut Aml) {
         methods_run: it.methods_run,
         max_steps: it.max_steps,
         refused: it.platform.refused,
+        ec: ec::stats(it),
+        ec_failed: it.platform.ec_failed,
     });
 }
 
@@ -607,12 +707,30 @@ pub fn dump() {
         ROUTES.try_lock().map_or(0, |r| r.len())
     );
     info!(
-        "statedump: acpi: {} SCIs ({} pending), {} fixed events and GPEs serviced, {} Notify operations",
+        "statedump: acpi: {} SCIs and GED interrupts ({} pending), {} fixed events, GPEs and GED events serviced, {} Notify operations",
         events::SCIS.load(Ordering::Relaxed),
         if events::SCI_PENDING.load(Ordering::Relaxed) { 1 } else { 0 },
         events::EVENTS.load(Ordering::Relaxed),
         events::NOTIFIES.load(Ordering::Relaxed)
     );
+    if let Some(e) = s.ec {
+        info!(
+            "statedump: acpi: EC: {} reads, {} writes, {} queries, {} timeouts, {} stale bytes dropped, {} us the longest wait; {} region accesses failed{}",
+            e.reads,
+            e.writes,
+            e.queries,
+            e.timeouts,
+            e.stale,
+            e.max_wait_us,
+            s.ec_failed,
+            if ec::simulated() { " (ec=sim)" } else { "" }
+        );
+        if let Some(t) = e.last_timeout {
+            info!("statedump: acpi: EC: the last timeout: {t}");
+        }
+    }
+    backlight::dump();
+    sleep::dump();
     for l in &s.last[..s.last_count] {
         info!("statedump: acpi: error {}", l.as_str());
     }

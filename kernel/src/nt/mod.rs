@@ -28,6 +28,7 @@ pub mod keyed_mutex;
 pub mod kiosk;
 pub mod kuser;
 pub mod layout;
+pub mod lcd;
 pub mod ledger;
 pub mod locks;
 pub mod logtee;
@@ -111,6 +112,10 @@ pub fn init() {
     // service is not running (nt::wlan).
     if let Err(e) = wlan::init() {
         warn!("wlan: cannot name the wireless device: {e:?}");
+    }
+    // `\\.\LCD`, the panel's brightness (nt::lcd; opens fail without one).
+    if let Err(e) = lcd::init() {
+        warn!("lcd: cannot name the panel's device: {e:?}");
     }
     if let Err(e) = pipe::init() {
         panic!("named pipes: {e:?}");

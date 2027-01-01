@@ -249,7 +249,7 @@ fn usage() -> ExitCode {
 fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, String> {
     #[cfg(target_os = "linux")]
     use galavm::kvm as backend;
-    use galavm::pci::{Device, Pci};
+    use galavm::pci::{Device, Interrupts, Pci};
     use galavm::virtio::{Backend, Virtio};
     #[cfg(windows)]
     use galavm::whp as backend;
@@ -315,13 +315,14 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
             servers: Box::new(net::servers),
         })));
     }
+    let interrupts = Arc::new(Interrupts::default());
     let mut devices: Vec<Arc<dyn Device>> = Vec::new();
     for backend in backends {
         let len = Virtio::registers_len();
         let registers = Ram::new(Box::new(backend::Mapping::new(len as usize)?), len);
-        devices.push(Arc::new(Virtio::new(ram.clone(), backend, registers)));
+        devices.push(Arc::new(Virtio::new(ram.clone(), backend, registers, interrupts.clone())));
     }
-    let pci = (!devices.is_empty()).then(|| Arc::new(Pci::new(devices)));
+    let pci = (!devices.is_empty()).then(|| Arc::new(Pci::new(devices, interrupts)));
     if let Some(pci) = &pci {
         ports = ports.with_pci(pci.clone());
     }

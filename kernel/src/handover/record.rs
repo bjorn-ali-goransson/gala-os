@@ -183,6 +183,12 @@ pub mod tag {
     /// Console sessions (conhost's: output not taken, keys, the line
     /// being typed, modes, the processes in each).
     pub const CONSOLE_SESSIONS: u32 = 51;
+    /// A sleep's (ARCHITECTURE "Sleep (S3)"): the waking stub's page
+    /// below 1 MiB, the PCI functions' headers and the display's mode as
+    /// they were, which the woken kernel restores. REQUIRED, written only
+    /// for a sleep: a reader that skipped it would find the devices as
+    /// the wake left them.
+    pub const SLEEP: u32 = 52;
     // What shows a desktop beside its windows (ROADMAP R9 "Next" 2):
     /// Remote assistance under way (the helper, the frame's size;
     /// `handover::assist`). REQUIRED, written only when one is.

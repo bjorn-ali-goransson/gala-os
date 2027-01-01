@@ -1,9 +1,10 @@
 //! An Ethernet card the stack sends on: a virtio-net card, or a USB
 //! CDC-ECM/NCM adapter (`usb::cdc`, driven by `usb::xhci`), as one smoltcp
 //! `Device` (the stack has one per card, `tcp::Nic`); and the frame
-//! counters all keep together. Neither raises an
-//! interrupt the stack waits on: the `net` thread polls every
-//! millisecond while a card is up (`tcp::Stack::poll_delay_ms`).
+//! counters all keep together. A virtio-net card interrupts; a USB
+//! adapter does not, nor a virtio-net card that was lent no vector: with
+//! one of them up the `net` thread polls every millisecond
+//! (`tcp::Stack::poll_delay_ms`).
 
 use super::virtio_net::{self, VirtioNet};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,22 @@ impl Card {
         match self {
             Card::Virtio(v) => Some(v.link_up()),
             Card::Usb(_) => None,
+        }
+    }
+
+    /// The interrupts it took; None: it has none, and must be polled.
+    pub fn interrupts(&self) -> Option<u64> {
+        match self {
+            Card::Virtio(v) => v.interrupts(),
+            Card::Usb(_) => None,
+        }
+    }
+
+    /// `VirtioNet::watch`.
+    pub fn watch(&mut self, on: bool) -> bool {
+        match self {
+            Card::Virtio(v) => v.watch(on),
+            Card::Usb(_) => false,
         }
     }
 

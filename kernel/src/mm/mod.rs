@@ -182,6 +182,27 @@ pub fn boot_memory_taken_back(mut f: impl FnMut(u64, u64)) {
     }
 }
 
+/// Frees the whole pages of `[start, end)`, bootloader memory that
+/// `take_back_boot_memory` kept (the kernel's file, kept for a sleep the
+/// machine turns out not to offer), and lists them with what it freed (a
+/// handover's map shows them usable); the pages freed, or Err when the
+/// list has no room (nothing freed).
+pub fn give_back_boot_memory(start: u64, end: u64) -> Result<u64, &'static str> {
+    let (start, end) = (start.next_multiple_of(PAGE_SIZE), end & !(PAGE_SIZE - 1));
+    if end <= start {
+        return Ok(0);
+    }
+    TAKEN_BACK
+        .lock()
+        .try_push((start, end))
+        .map_err(|_| "no memory for the list of what was freed")?;
+    let mut n = 0;
+    for f in start / PAGE_SIZE..end / PAGE_SIZE {
+        n += u64::from(free_frame(Frame::from_number(f)).is_ok());
+    }
+    Ok(n)
+}
+
 /// A host platform's frames (`host_std`): gala-um's are the pages of a
 /// memfd of `size` bytes, mapped whole at `hhdm_offset`; the browser's a
 /// region of linear memory (frame 0 stays unused, like low memory on a

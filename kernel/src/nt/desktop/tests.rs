@@ -2424,3 +2424,120 @@ fn the_drawn_wallpaper_is_kept() {
         }
     }
 }
+
+/// acpi_battery's battery (kernel/aml/fixtures/power.asl): 30000 of
+/// 40000 mWh, discharging at 10000 mW, AC off line.
+fn discharging() -> platform::PowerStatus {
+    platform::PowerStatus {
+        ac_online: Some(false),
+        battery_present: true,
+        charging: false,
+        discharging: true,
+        max_mwh: 40000,
+        remaining_mwh: 30000,
+        rate_mw: -10000,
+        estimated_s: Some(3 * 3600),
+        alert_low: 2000,
+        alert_warning: 4000,
+    }
+}
+
+fn tip_of(s: &platform::PowerStatus) -> alloc::string::String {
+    let mut b = [0u8; 96];
+    let n = battery::tip(&battery::Shown::of(s).unwrap(), &mut b);
+    alloc::string::String::from(core::str::from_utf8(&b[..n]).unwrap())
+}
+
+/// The battery's tip in Windows' words for each state, and the charge
+/// rounded down as GetSystemPowerStatus rounds it.
+#[test]
+fn the_battery_tip_says_what_windows_says() {
+    let s = discharging();
+    assert_eq!(tip_of(&s), "Battery status: 3 hr 00 min (75%) remaining");
+    let s2 = platform::PowerStatus { estimated_s: Some(5400 + 59), ..s };
+    assert_eq!(tip_of(&s2), "Battery status: 1 hr 30 min (75%) remaining");
+    let s3 = platform::PowerStatus { estimated_s: None, remaining_mwh: 39999, ..s };
+    assert_eq!(tip_of(&s3), "Battery status: 99% remaining");
+    let charging = platform::PowerStatus {
+        ac_online: Some(true),
+        charging: true,
+        discharging: false,
+        rate_mw: 20000,
+        estimated_s: None,
+        ..s
+    };
+    assert_eq!(tip_of(&charging), "Battery status: 75% available (plugged in, charging)");
+    let held = platform::PowerStatus { charging: false, rate_mw: 0, ..charging };
+    assert_eq!(tip_of(&held), "Battery status: 75% available (plugged in, not charging)");
+    let full = platform::PowerStatus { remaining_mwh: 40000, ..held };
+    assert_eq!(tip_of(&full), "Battery status: fully charged (100%)");
+    // No battery: no icon.
+    assert_eq!(battery::Shown::of(&platform::PowerStatus::default()), None);
+    let mut b = [0u8; 160];
+    let n = battery::words(battery::Shown::of(&s).as_ref(), &mut b);
+    assert_eq!(&b[..n], b"75%, on battery, 3 hr 00 min left");
+}
+
+/// The battery icon: in the slot next to the clock while there is a
+/// battery (the programs' icons left of it), its fill as far as the
+/// charge goes, red when low, a bolt while charging, its tip under the
+/// pointer; it follows the status and goes with the battery.
+#[test]
+fn the_battery_icon_follows_the_power_status() {
+    let (mut d, _) = desktop_with_window();
+    assert!(d.set_power(&platform::PowerStatus::default()).is_none(), "no battery, no change");
+    let s = discharging();
+    let (before, now) = d.set_power(&s).unwrap();
+    assert_eq!(before, None);
+    assert_eq!(now.and_then(|n| n.percent), Some(75));
+    assert!(d.set_power(&s).is_none(), "the same status is no change");
+    let r = d.battery_slot().unwrap();
+    assert_eq!(r, Rect { x: 1024 - CLOCK_W - tray::SLOT, y: 768 - 48 + 4, w: tray::SLOT, h: 40 });
+    // The icon's 16 x 16 square, centred: the body's outline at its
+    // left, the fill up to 75 percent of the inside's 9 pixels (7).
+    let (ix, iy) = (r.x + (r.w - 16) / 2, r.y + (r.h - 16) / 2);
+    assert_eq!(d.pixel(ix, iy + 8), TEXT, "the outline");
+    assert_eq!(d.pixel(ix + 2, iy + 8), TEXT, "the fill's start");
+    assert_eq!(d.pixel(ix + 8, iy + 8), TEXT, "the fill at 7 of 9");
+    assert_eq!(d.pixel(ix + 10, iy + 8), 0x00ff_ffff, "the empty part");
+    assert_eq!(d.pixel(ix + 14, iy + 8), TEXT, "the nub");
+    // A program's icon goes left of it.
+    let data = tray::Data {
+        flags: tray::NIF_MESSAGE | tray::NIF_ICON,
+        hwnd: 0x20040,
+        uid: 3,
+        callback: 0x8001,
+        icon: [0xffff_0000u32; tray::ICON * tray::ICON].to_vec(),
+        ..tray::Data::default()
+    };
+    d.tray_op(7, tray::NIM_ADD, &data).unwrap();
+    let t = d.tray_rect(tray::Key::Id(0x20040, 3)).unwrap();
+    assert_eq!(t.x, r.x - tray::SLOT);
+    // Its tip under the pointer.
+    go(&mut d, r.x + r.w / 2, r.y + r.h / 2, 0);
+    let card = d.card.as_ref().map(|(c, _)| *c).unwrap();
+    assert!(card.y + card.h <= 768 - 48);
+    assert_eq!(d.pixel(card.x + 4, card.y + card.h / 2), MENU_COLOR);
+    // Low: red.
+    let low = platform::PowerStatus { remaining_mwh: 4000, estimated_s: Some(1440), ..s };
+    d.set_power(&low).unwrap();
+    assert_eq!(d.pixel(ix + 2, iy + 8), battery::LOW);
+    // Charging: the bolt.
+    let charging = platform::PowerStatus {
+        ac_online: Some(true),
+        charging: true,
+        discharging: false,
+        estimated_s: None,
+        ..s
+    };
+    let (_, now) = d.set_power(&charging).unwrap();
+    assert!(now.is_some_and(|n| n.charging && n.plugged));
+    let bolt = (0..16).flat_map(|y| (0..16).map(move |x| (x, y)));
+    assert!(bolt.into_iter().any(|(x, y)| d.pixel(ix + x, iy + y) == battery::BOLT));
+    // The battery taken out: no icon, no tip.
+    let (_, now) = d.set_power(&platform::PowerStatus::default()).unwrap();
+    assert_eq!(now, None);
+    assert!(d.battery_slot().is_none());
+    assert!(d.card.is_none());
+    assert_eq!(d.tray_rect(tray::Key::Id(0x20040, 3)).unwrap().x, r.x);
+}

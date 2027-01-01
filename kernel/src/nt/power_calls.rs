@@ -19,6 +19,22 @@
 //! with why. Each call is logged (`power:`) with an event (`shutdown` or
 //! `restart`, category process): `nt::power::shut_down`, which the power
 //! button takes too.
+//!
+//! NtInitiatePowerAction(SystemAction, LightestSystemState, Flags,
+//! Asynchronous), under powrprof's SetSuspendState: POWER_ACTION's
+//! PowerActionSleep (2) with a LightestSystemState of
+//! PowerSystemSleeping1 to 3 (2 to 4: gala's machines offer S3, which
+//! each allows) asks for a sleep (`nt::power::sleep`; ARCHITECTURE
+//! "Sleep (S3)"). SeShutdownPrivilege enabled is required
+//! (STATUS_PRIVILEGE_NOT_HELD), as SetSuspendState's documentation says.
+//! A synchronous call returns once the machine woke (STATUS_SUCCESS: the
+//! sleep's handover carries the caller as done) or the sleep was refused
+//! (STATUS_NOT_SUPPORTED, the refusal logged with why); an asynchronous
+//! one returns STATUS_SUCCESS once asked. PowerActionNone (0) is
+//! STATUS_SUCCESS; hibernation (3) and the other actions are
+//! STATUS_NOT_SUPPORTED, logged (gala has no S4; a shutdown is
+//! NtShutdownSystem's); a value past PowerActionDisplayOff (8) or a state
+//! that is not a sleeping one, STATUS_INVALID_PARAMETER.
 
 use super::super::platform;
 use super::super::status::NtStatus;
@@ -60,6 +76,57 @@ pub(super) fn nt_shutdown_system(call: &mut Call<'_>) -> NtStatus {
         what,
     );
     NtStatus::NOT_SUPPORTED
+}
+
+const POWER_ACTION_NONE: u32 = 0;
+const POWER_ACTION_SLEEP: u32 = 2;
+const POWER_ACTION_DISPLAY_OFF: u32 = 8;
+/// SYSTEM_POWER_STATE: PowerSystemSleeping1 to PowerSystemSleeping3.
+const POWER_SYSTEM_SLEEPING: core::ops::RangeInclusive<u32> = 2..=4;
+
+/// NtInitiatePowerAction(SystemAction, LightestSystemState, Flags,
+/// Asynchronous).
+pub(super) fn nt_initiate_power_action(call: &mut Call<'_>) -> NtStatus {
+    let (action, state) = (arg!(call, 0) as u32, arg!(call, 1) as u32);
+    let asynchronous = arg!(call, 3) as u8 != 0;
+    let (pid, name) = (call.process.id, call.process.name);
+    match action {
+        POWER_ACTION_NONE => return NtStatus::SUCCESS,
+        POWER_ACTION_SLEEP if POWER_SYSTEM_SLEEPING.contains(&state) => {}
+        POWER_ACTION_SLEEP => return NtStatus::INVALID_PARAMETER_2,
+        a if a > POWER_ACTION_DISPLAY_OFF => return NtStatus::INVALID_PARAMETER,
+        a => {
+            crate::warn!(
+                "power: pid {pid} ({name}) asked for power action {a} (NtInitiatePowerAction): gala does only sleep (2)"
+            );
+            return NtStatus::NOT_SUPPORTED;
+        }
+    }
+    if !security_calls::effective_privilege(call, SE_SHUTDOWN) {
+        crate::warn!(
+            "power: pid {pid} ({name}) asked the machine to sleep without SeShutdownPrivilege enabled: refused"
+        );
+        return NtStatus::PRIVILEGE_NOT_HELD;
+    }
+    let event = match super::super::power::sleep(pid, name) {
+        Ok(e) => e,
+        Err(why) => {
+            crate::warn!("power: pid {pid} ({name}): no sleep: {why}");
+            return NtStatus::NOT_SUPPORTED;
+        }
+    };
+    if asynchronous {
+        return NtStatus::SUCCESS;
+    }
+    let status = super::super::wait::wait_for(
+        core::slice::from_ref(&event),
+        false,
+        super::super::wait::Timeout::Infinite,
+    );
+    if status != NtStatus::SUCCESS {
+        return status;
+    }
+    super::super::power::sleep_answer()
 }
 
 /// POWER_INFORMATION_LEVEL's SystemBatteryState.

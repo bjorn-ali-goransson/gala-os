@@ -168,7 +168,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 /// - WIFI 1 (R9 "Next" 2): the wlanapi sessions, the interface's
 ///   connection and the desktops' network icons with their agents;
 ///   written only when the device was opened or a desktop has an agent.
-pub const KINDS: [Kind; 52] = [
+/// - SLEEP 1: a sleep's waking stub, PCI headers and display mode, written
+///   only for a sleep (`handover::sleep`).
+pub const KINDS: [Kind; 53] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -228,6 +230,7 @@ pub const KINDS: [Kind; 52] = [
     present(tag::LAYERS, "LAYERS", 1, 0),
     present(tag::SCANOUT, "SCANOUT", 1, 0),
     present(tag::WIFI, "WIFI", 1, 0),
+    present(tag::SLEEP, "SLEEP", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

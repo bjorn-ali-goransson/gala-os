@@ -29,6 +29,7 @@
 //! desktop workloads" and "Presenters (B3a)".
 
 mod assist;
+pub mod battery;
 mod consent;
 pub mod edid;
 pub mod linux;
@@ -668,6 +669,8 @@ enum Hit {
     /// The network icon (the shell's own, right of the programs'), and
     /// its open flyout.
     WifiIcon,
+    /// The battery icon (the shell's own, next to the clock).
+    BatteryIcon,
     WifiPanel,
     /// The balloon (NIF_INFO) on show.
     Balloon,
@@ -937,6 +940,8 @@ pub struct Desktop {
     typing: Typing,
     /// The network icon and flyout (`wifi`).
     wifi: wifi::Wifi,
+    /// The battery icon (`battery`): None without a battery.
+    battery: Option<battery::Shown>,
     /// The system key combination kiosk mode last held back (`kiosk_key`)
     /// for the free functions to log (a `Desktop` method must not), and
     /// how many it held back.
@@ -1024,6 +1029,7 @@ impl Desktop {
             session: 0,
             typing: Typing::Nothing,
             wifi: wifi::Wifi::new(),
+            battery: None,
             held_back: None,
             held_back_count: 0,
         }
@@ -1675,7 +1681,7 @@ impl Desktop {
     fn tray_slots(&self) -> Vec<((u64, u32), Rect)> {
         let n = self.tray.visible().count() as i64;
         let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
-        let own = i64::from(self.wifi_slot().is_some());
+        let own = i64::from(self.wifi_slot().is_some()) + i64::from(self.battery.is_some());
         let x0 = self.s.screen.0 - CLOCK_W - (n + own) * tray::SLOT;
         let mut out = Vec::new();
         for (i, icon) in self.tray.visible().enumerate() {
@@ -1690,7 +1696,36 @@ impl Desktop {
     fn wifi_slot(&self) -> Option<Rect> {
         self.wifi.shown()?;
         let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
+        let right = self.s.screen.0 - CLOCK_W - i64::from(self.battery.is_some()) * tray::SLOT;
+        Some(Rect { x: right - tray::SLOT, y: top, w: tray::SLOT, h: 40 })
+    }
+
+    /// The battery icon's slot, next to the clock (the network icon left
+    /// of it), while the machine has a battery.
+    fn battery_slot(&self) -> Option<Rect> {
+        self.battery?;
+        let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
         Some(Rect { x: self.s.screen.0 - CLOCK_W - tray::SLOT, y: top, w: tray::SLOT, h: 40 })
+    }
+
+    /// The machine's power status now: the battery icon follows it. The
+    /// icon's words before and after when it changed.
+    pub fn set_power(
+        &mut self,
+        status: &platform::PowerStatus,
+    ) -> Option<(Option<battery::Shown>, Option<battery::Shown>)> {
+        let now = battery::Shown::of(status);
+        if now == self.battery {
+            return None;
+        }
+        let before = core::mem::replace(&mut self.battery, now);
+        if now.is_none() && self.hover == Hit::BatteryIcon {
+            self.hover = Hit::Nothing;
+        }
+        self.taskbar_dirty = true;
+        self.card_dirty = true;
+        self.refresh();
+        Some((before, now))
     }
 
     /// The open network flyout's rectangle: at the right, above the
@@ -1911,6 +1946,9 @@ impl Desktop {
             }
             if self.wifi_slot().is_some_and(|r| r.contains(x, y)) {
                 return Hit::WifiIcon;
+            }
+            if self.battery_slot().is_some_and(|r| r.contains(x, y)) {
+                return Hit::BatteryIcon;
             }
             for (key, r) in self.tray_slots() {
                 if r.contains(x, y) {
@@ -2178,7 +2216,7 @@ impl Desktop {
         for h in [old, hit] {
             match h {
                 Hit::Start | Hit::Task(_) | Hit::Taskbar => self.taskbar_dirty = true,
-                Hit::Tray(..) | Hit::WifiIcon => {
+                Hit::Tray(..) | Hit::WifiIcon | Hit::BatteryIcon => {
                     self.taskbar_dirty = true;
                     self.card_dirty = true;
                 }
@@ -2279,7 +2317,12 @@ impl Desktop {
                 }
             }
             Hit::WifiPanel => self.wifi_pointer(x, y, true, false),
-            Hit::Nothing | Hit::Taskbar | Hit::Balloon | Hit::BarMenuItem | Hit::BarMenu => {}
+            Hit::Nothing
+            | Hit::Taskbar
+            | Hit::Balloon
+            | Hit::BarMenuItem
+            | Hit::BarMenu
+            | Hit::BatteryIcon => {}
         }
     }
 
@@ -3298,6 +3341,15 @@ impl Desktop {
             let (ix, iy) = (x + (r.w - side) / 2, y + (r.h - side) / 2);
             wifi::bars_icon(&mut c, ix, iy, state.bars, state.is_connected());
         }
+        // The battery icon, lit under the pointer.
+        if let (Some(r), Some(shown)) = (self.battery_slot(), self.battery) {
+            let (x, y) = (r.x, r.y - top);
+            if self.hover == Hit::BatteryIcon {
+                c.round_rect(x + 2, y + 4, r.w - 4, r.h - 8, 4, 0x00ff_ffff, 0x00ff_ffff, 130);
+            }
+            let side = tray::ICON as i64;
+            battery::icon(&mut c, x + (r.w - side) / 2, y + (r.h - side) / 2, &shown);
+        }
         // The clock: the time over the date, right-aligned.
         let (time, tn, date, dn) = clock(self.minute);
         let tw = Font::Ui12.measure(time[..tn].iter().map(|&b| b as char));
@@ -3343,6 +3395,20 @@ impl Desktop {
                 c.text(16, y, utf16(&b.text[from..to]), TEXT_DIM, Font::Ui12, r.w - 16);
                 y += 18;
             }
+            return Some((r, c));
+        }
+        if self.hover == Hit::BatteryIcon {
+            let shown = self.battery?;
+            let slot = self.battery_slot()?;
+            let mut tip = [0u8; 96];
+            let n = battery::tip(&shown, &mut tip);
+            let text = core::str::from_utf8(&tip[..n]).unwrap_or("Battery");
+            let tw = Font::Ui12.measure(text.chars()).min(420);
+            let r = self.card_rect(tw + 18, 30, Some(slot));
+            let mut c = Canvas::new(r.w, r.h, 0)?;
+            c.round_rect(0, 0, r.w, r.h, 4, MENU_COLOR, MENU_COLOR, 255);
+            c.round_outline(0, 0, r.w, r.h, 4, MENU_BORDER, 255);
+            c.text(9, 8, text.chars(), TEXT, Font::Ui12, r.w - 9);
             return Some((r, c));
         }
         if self.hover == Hit::WifiIcon && self.wifi.flyout.is_none() {
@@ -6722,6 +6788,14 @@ pub fn tick() {
     let changed = platform::screen_changed();
     let minute = platform::system_time() / 600_000_000;
     let Ok(ids) = super::session::ids() else { return };
+    // The batteries read again every POLL_TICKS (those that change
+    // without a Notify), else the status last read (a Notify reads it).
+    let n = CLOCK_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let power = if n.is_multiple_of(battery::POLL_TICKS) {
+        platform::power_status()
+    } else {
+        platform::power_status_known()
+    };
     for id in ids {
         let Some(desk) = super::session::desk(id) else { continue };
         let mut d = desk.shell.d.lock();
@@ -6734,6 +6808,7 @@ pub fn tick() {
             resize(&mut d, w, h);
         }
         d.set_minute(minute);
+        let battery = d.set_power(&power);
         if d.tray.tick() {
             d.tray_changed();
             d.refresh();
@@ -6742,7 +6817,53 @@ pub fn tick() {
         let posts = d.take_tray_posts();
         drop(d);
         tell_tray(&desk.shell, posts);
+        if let Some((_, now)) = battery {
+            tell_battery(id, now.as_ref());
+        }
     }
+}
+
+/// WM_POWERBROADCAST.
+const WM_POWERBROADCAST: u32 = 0x0218;
+
+/// WM_POWERBROADCAST with `event` (a PBT_ value: PBT_APMSUSPEND before a
+/// sleep, PBT_APMRESUMEAUTOMATIC after it), posted to every top-level
+/// window of every session, shown or not (not the message-only ones), as
+/// Windows broadcasts it; how many windows it went to.
+pub fn power_broadcast(event: u64) -> usize {
+    let Ok(ids) = super::session::ids() else { return 0 };
+    ids.into_iter()
+        .filter_map(super::session::desk)
+        .map(|desk| desk.windows.broadcast(WM_POWERBROADCAST, event, 0))
+        .sum()
+}
+
+/// Whether a message of `power_broadcast`'s still waits for its program,
+/// in any session.
+pub fn broadcast_waiting() -> bool {
+    let Ok(ids) = super::session::ids() else { return false };
+    ids.into_iter()
+        .filter_map(super::session::desk)
+        .any(|desk| desk.windows.waiting(WM_POWERBROADCAST))
+}
+
+/// The battery icon's change in the log and as a `window` event.
+fn tell_battery(session: u32, now: Option<&battery::Shown>) {
+    let mut b = [0u8; 160];
+    let n = battery::words(now, &mut b);
+    let words = core::str::from_utf8(&b[..n]).unwrap_or("");
+    crate::info!("desktop: battery icon: {words}");
+    let mut t = [0u8; 96];
+    let tn = now.map_or(0, |s| battery::tip(s, &mut t));
+    crate::events::emit(
+        crate::events::Category::Window,
+        "battery icon",
+        format_args!(
+            r#""session":{session},"icon":{},"tip":{}"#,
+            crate::events::Str(words),
+            crate::events::Str(core::str::from_utf8(&t[..tn]).unwrap_or(""))
+        ),
+    );
 }
 
 /// The screen is now w x h: the shell is laid out again and everything

@@ -361,6 +361,18 @@ impl Firmware for Kernel {
         }
         crate::arch::power::power_off()
     }
+    fn request_sleep(cause: &'static str) -> Result<(), &'static str> {
+        // ACPI's S3, taken by the boot thread as a handover (`acpi::sleep`).
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::sleep::request(cause)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = cause;
+            Err("this architecture has no sleep")
+        }
+    }
     fn power_status() -> crate::nt::platform::PowerStatus {
         // The firmware's AC adapters and batteries (`_PSR`, `_BST`).
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -369,6 +381,33 @@ impl Firmware for Kernel {
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         crate::nt::platform::PowerStatus::default()
+    }
+    fn power_status_known() -> crate::nt::platform::PowerStatus {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::power_status_known()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        crate::nt::platform::PowerStatus::default()
+    }
+    fn backlight() -> Option<crate::nt::platform::Backlight> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::backlight()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        None
+    }
+    fn set_backlight(policy: u8, ac: u8, dc: u8, read: bool) -> Result<(), &'static str> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::set_backlight(policy, ac, dc, read)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = (policy, ac, dc, read);
+            Err("no ACPI on this architecture")
+        }
     }
     fn firmware_variables() -> bool {
         crate::arch::efi::available()
@@ -414,6 +453,11 @@ fn take_screen() {
 
 impl Display for Kernel {
     fn screen_size() -> Option<(u32, u32)> {
+        // In the server profile nothing draws: whoever asks (the monitor's
+        // EDID) gets the size, and the console keeps the screen.
+        if crate::nt::desktop::server_profile() && !crate::display::present() {
+            return crate::console::framebuffer_size();
+        }
         take_screen();
         if crate::display::present() {
             return crate::display::size();

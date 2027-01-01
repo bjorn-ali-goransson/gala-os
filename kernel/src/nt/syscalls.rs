@@ -232,6 +232,8 @@ pub const NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f63;
 /// the pinned build (reached through ntdll's export).
 pub const NT_SHUTDOWN_SYSTEM: u32 = 0x7f79;
 pub const NT_POWER_INFORMATION: u32 = 0x7f7a;
+/// NtInitiatePowerAction (gala's number until verified).
+pub const NT_INITIATE_POWER_ACTION: u32 = 0x7f7b;
 pub const GALA_WINDOW_REGISTER: u32 = 0x7f41;
 pub const GALA_WINDOW_UPDATE: u32 = 0x7f42;
 pub const GALA_WINDOW_UNREGISTER: u32 = 0x7f43;
@@ -462,6 +464,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     ),
     (NT_SHUTDOWN_SYSTEM, "NtShutdownSystem", 1, power_calls::nt_shutdown_system),
     (NT_POWER_INFORMATION, "NtPowerInformation", 5, power_calls::nt_power_information),
+    (NT_INITIATE_POWER_ACTION, "NtInitiatePowerAction", 4, power_calls::nt_initiate_power_action),
     (NT_SET_INFORMATION_THREAD, "NtSetInformationThread", 4, nt_set_information_thread),
     (NT_YIELD_EXECUTION, "NtYieldExecution", 0, nt_yield_execution),
     (NT_QUEUE_APC_THREAD, "NtQueueApcThread", 5, nt_queue_apc_thread),
@@ -5706,6 +5709,13 @@ pub fn keyed_event_kind(number: u32) -> Option<bool> {
     }
 }
 
+/// Asks the boot thread for a sleep (S3), which it takes as a handover
+/// (`acpi::sleep::request` has noted the cause): false where this boot
+/// takes no handover requests (`handover=0`).
+pub fn request_sleep() -> bool {
+    request_handover()
+}
+
 /// GalaRequestHandover(): asks the kernel to hand the machine over to a
 /// fresh copy of itself (test-only, `handover=<n>`); it happens once every
 /// thread of every program is at a safe point (ROADMAP R9 (b)).
@@ -7302,6 +7312,11 @@ impl Call<'_> {
         self.names_device(attrs_ptr, |b| matches!(b, ObjectBody::WlanDevice))
     }
 
+    /// Whether OBJECT_ATTRIBUTES names `\Device\LCD` (nt::lcd).
+    fn names_lcd(&self, attrs_ptr: u64) -> Result<Option<ObjectRef>, NtStatus> {
+        self.names_device(attrs_ptr, |b| matches!(b, ObjectBody::LcdDevice))
+    }
+
     /// The serial port OBJECT_ATTRIBUTES names (`\Device\Serial1`,
     /// `\??\COM2`; nt::serial), if it names one. Nothing below a port.
     fn names_serial(&self, attrs_ptr: u64) -> Result<Option<(ObjectRef, u8)>, NtStatus> {
@@ -7398,6 +7413,9 @@ impl Call<'_> {
         } else if let Some(device) = tri!(self.names_wlan(attrs_ptr)) {
             granted = tri!(security_calls::check_object(self, &device, access));
             (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
+        } else if let Some(device) = tri!(self.names_lcd(attrs_ptr)) {
+            granted = tri!(security_calls::check_object(self, &device, access));
+            (tri!(super::lcd::open(self.process.id)), file::FILE_OPENED)
         } else if let Some(device) = tri!(self.names_gpu(attrs_ptr)) {
             // The device's descriptor decides (nt::gpu); each open is one
             // DrmFile.
@@ -8387,6 +8405,27 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_iosb(iosb, NtStatus::SUCCESS, out.len() as u64));
         finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
         return NtStatus::SUCCESS;
+    }
+    if let ObjectBody::Lcd(_) = &entry.object.body {
+        // nt::lcd: every request completes in the call.
+        let apc = tri!(io_apc(call, iosb));
+        let mut data = [0u8; 3];
+        let n = (input_len as usize).min(data.len());
+        if input != 0 && call.process.read(input, &mut data[..n]).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        let event = tri!(start_io(call, &entry.object, event));
+        let (status, information) =
+            match super::lcd::control(call.process.id, code, &data[..n], output_len as usize) {
+                Ok(a) if a.len > 0 && call.process.write(output, &a.bytes[..a.len]).is_err() => {
+                    (NtStatus::ACCESS_VIOLATION, 0)
+                }
+                Ok(a) => (NtStatus::SUCCESS, a.len as u64),
+                Err(e) => (e, 0),
+            };
+        tri!(call.write_iosb(iosb, status, information));
+        finish_io(&entry.object, event.as_ref(), apc, status);
+        return status;
     }
     if let ObjectBody::SharedGpuFile(file) = &entry.object.body {
         let _ = apc;
@@ -10711,6 +10750,7 @@ fn nt_query_volume_information_file(call: &mut Call<'_>) -> NtStatus {
         ObjectBody::Null(_) => Some(0x15), // FILE_DEVICE_NULL
         ObjectBody::Disk(_) => Some(super::disk::FILE_DEVICE_DISK),
         ObjectBody::SerialFile(_) => Some(super::serial::FILE_DEVICE_SERIAL_PORT),
+        ObjectBody::Lcd(_) => Some(super::lcd::FILE_DEVICE_VIDEO),
         ObjectBody::VolumeFile(_) if class == file::FILE_FS_DEVICE_INFORMATION => {
             Some(super::disk::FILE_DEVICE_DISK)
         }

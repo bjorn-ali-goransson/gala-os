@@ -188,13 +188,20 @@ mod kernel_side {
     /// SCANOUT) and the device reaches memory by its physical address
     /// (no IOMMU domain of its own, whose tables go at the handover).
     /// Drawing stops until the jump or `thaw_after_handover`. None: no
-    /// virtio-gpu, or it is reset with the other devices (said why).
-    pub fn keep_for_handover(next_knows: bool) -> Option<scanout::Kept> {
+    /// virtio-gpu, or it is reset with the other devices (said why). A
+    /// sleep (`sleeping`, S3) never keeps it: the machine powers the
+    /// device down, so there is no picture to take over at the wake, and
+    /// the woken kernel sets it up as at boot.
+    pub fn keep_for_handover(next_knows: bool, sleeping: bool) -> Option<scanout::Kept> {
         use crate::mm::heap::TryVec;
         let mut gpu = GPU.lock();
         let gpu = gpu.as_mut()?;
         let at = gpu.transport().at;
-        let why = if !next_knows {
+        let why = if sleeping {
+            Some(
+                "the machine sleeps (S3 powers the device down; the woken kernel sets it up again)",
+            )
+        } else if !next_knows {
             Some("the next kernel cannot take it over (it does not read SCANOUT)")
         } else if gpu.transport().in_domain() {
             Some("it is in an IOMMU domain of its own, whose tables go at the handover")

@@ -70,8 +70,11 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
   repository is public) runs on every pull request and on main after a
   merge (a branch without a pull request gets no run; a newer push to a
   pull request cancels the older run). Work reaches main through a pull
-  request once its checks are green, or by a direct push after the local
-  gate (`cargo xtask test`) passed; main's ruleset allows both for now.
+  request once its checks are green: main's ruleset (`main-run-ci`, no
+  one exempt) requires `windows`, `linux` and `ci-ok`, the last of which
+  passes only when every job did, the boot groups included. Auto-merge
+  waits for the required checks and no others, so a job is binding on it
+  only through `ci-ok`.
   The workflow's token can read the repository and nothing more
   (`permissions: contents: read`), every checkout is made with
   `persist-credentials: false` (no token is left in `.git/config` for a
@@ -570,7 +573,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 52 and 51 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 53 and 52 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -2870,6 +2873,8 @@ code `xtask/src/trust.rs`).
   (`test-signing.seed`, the private Ed25519 seed, mode 0600, never
   committed; `test-signing.pub`). Every kernel xtask builds trusts it
   (`GALA_TRUST_KEY` = its public key in hex, read at compile time).
+  Several threads or processes may want it first at once: the seed
+  appears whole, and the first one made is everyone's.
   Deleting `target/trust/` makes a new key: the next build recompiles
   the kernels with it. A kernel from another checkout refuses this
   checkout's manifests: `manifest: ... refused: signed by key X, this
@@ -3261,7 +3266,7 @@ where the site learns it.
 
   `GALA_PAGE_DIR=none` leaves `/try/` without its bundle; such a build is
   not published. `check-micro` plays the page in Chromium as a visitor: keys,
-  mouse, a phone's fingers and keyboard, Arabic, and that it uses no
+  mouse, a phone's fingers and keyboard, full screen, Arabic, and that it uses no
   processor time while a program waits. ci.yml's `micro` job runs it on a
   change to the system, website.yml on the published bundle. The page's
   scripts are copied beside each language's page: a Worker is under the
@@ -4404,6 +4409,39 @@ scenarios' expected lines change with them. The power button is QEMU's
 `system_powerdown` sent through the monitor when the program says it
 waits (`LINK_STEPS`); before ACPI mode and PWRBTN_EN it does nothing,
 so a step sent too early is lost, not queued.
+
+A laptop's embedded controller (`EC_SCENARIOS`: `acpi_ec`,
+`battery_ui_ec`, `acpi_backlight`) is gala's EC SSDT and its ECDT
+(`kernel/aml/fixtures/ec.aml`, `ecdt.aml`; the ECDT is a data table,
+`iasl ecdt.asl`) with `-acpitable`, the kernel's `ec=sim` (gala's model
+of an EC's firmware behind the ports) and QEMU's `-device pc-testdev`,
+whose port 0xe0 carries the host's events: `o /b 0xe0 0x01` in the
+monitor plugs the AC adapter in (the codes are `acpi::ec::event`). The
+monitor's `o` and `i` take `/b` or `/w`, not `/l`; without pc-testdev
+the port reads 0xff, which the model ignores. The battery's numbers
+live in `acpi::ec`'s `sim_world_init`, in ec.asl's units (10 mWh):
+change them, power_test's `ec` checks and the expected lines together.
+
+Sleep (S3; `S3_SCENARIOS`: `acpi_sleep`, `shutdown_sleep`,
+`handover_net_sleep`, `desktop_sleep`, `desktop_sleep_virtio`) runs on q35 with `-global
+ICH9-LPC.disable_s3=0` (QEMU 11's default as well: `NO_S3_SCENARIOS`,
+`shutdown_sleep_refused`, set it to 1 for a machine without `\_S3`).
+The wake is a `LINK_STEPS` step of its own, `SYSTEM_WAKEUP` on the
+line `acpi: S3: SLP_EN`: xtask polls the monitor's `info status` until
+QEMU says `suspended` (QEMU refuses `system_wakeup` before), keeps the
+machine asleep `SLEEP_HOLD` (2 s) and wakes it, noting both times
+(`xtask: link: the guest suspended at N s; "system_wakeup" at N s`).
+Pitfalls: a screen check holds the run's loop while it waits for its
+lines, so a scenario with both starts its screen check at the wake
+(`DESKTOP_SLEEP_SCREEN`'s marker), or the wakeup step is never sent;
+QEMU resets the whole machine at `system_wakeup` (every PCI BAR and
+command register, the standard VGA back to text mode, q35's PCIEXBAR),
+SeaBIOS's resume sets up none of it again and OVMF's only the chipset,
+so what the woken kernel needs is in the SLEEP record section
+(ARCHITECTURE "ACPI in the kernel", Sleep); a wake that goes wrong
+early shows in the `gala: wake:` lines on the serial port and in the
+firmware's own log (`test-<scenario>.bios.log`: `In resume`, `Jump to
+resume vector`).
 
 ### Reproducible user binaries
 
@@ -6409,7 +6447,8 @@ nothing on the screen: its frame is what screen checks read). `--scenario S` add
 repository (scripts, archives). The kernel's screen console shows the
 same log as the serial port (green header bar; warnings yellow, errors
 and panics red). The boot splash replaces the text console: add
-`bootlog` to see the log.
+`bootlog` to see the log (`profile=server` shows it anyway, below the
+fort).
 
     cargo xtask screenshot --name demo --at 6 run=hello.exe,smp_test.exe args=,cpus=2
     cargo xtask screenshot --name tcc --scenario tcc --at 16 run=busybox.exe "args=sh%20C:/gala/tcc.sh%20C:/gala/tcc.tar"

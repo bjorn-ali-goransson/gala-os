@@ -341,6 +341,9 @@ pub fn recv_from(id: SocketId, out: &mut [u8], peek: bool) -> Result<Received, N
         // What smoltcp holds since the last poll first.
         drain_one(s, id.index as usize);
         let entry = s.entry(id)?;
+        if udp_of(entry)?.queue.is_empty() {
+            return Err(NetError::WouldBlock);
+        }
         entry.last = STALE;
         let u = udp_of(entry)?;
         let d = u.queue.first().ok_or(NetError::WouldBlock)?;

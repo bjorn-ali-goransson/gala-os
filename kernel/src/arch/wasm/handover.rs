@@ -43,6 +43,7 @@ pub fn prepare(
     _image: &KernelImage<'_>,
     _regions: impl Iterator<Item = MemoryRegion>,
     _hw_ids: &[u32],
+    _wake_page: Option<u64>,
 ) -> Result<Prepared, HandoverError> {
     Err(HandoverError::OutOfMemory)
 }

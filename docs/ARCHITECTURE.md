@@ -685,16 +685,23 @@ bootloader and the machine at once (its options are listed at the top of
   is its device 0, then come the disks in the order of the options, the
   card last. A device has one 32-bit memory BAR, placed as a PC's
   firmware would, which stays there (a guest that moves it is logged),
-  and no interrupt, neither a pin nor MSI; the MADT names no I/O APIC.
-  Without either the kernel's drivers poll ("MsiError").
+  and MSI-X, no pin; the MADT names no I/O APIC. The MSI-X table (two
+  entries, one a queue) and its pending bits are in the BAR, at 0x3000
+  and 0x3800. A device that gave buffers back signals the queue's entry
+  once for the batch, unless the driver's NO_INTERRUPT asks for none; a
+  masked entry's message waits in the pending bits. The message goes to
+  the processor's own APIC through the hypervisor (`KVM_SIGNAL_MSI`,
+  `WHvRequestInterrupt`; `pci::Interrupts`).
 - **A device's registers** (`mmio.rs`): host memory mapped read-only
   into the guest (`KVM_MEM_READONLY`, `WHvMapGpaRangeFlagRead`), so a
   driver that polls reads them without an exit. A write comes out, and
   the device then changes what is read. KVM hands over the bytes
   written. WHP gives the address and the instruction's bytes (or none:
   they are then read at RIP through the guest's page tables), and
-  `mmio::store` decodes a MOV of a register or an immediate (88, 89, C6,
-  C7 and their prefixes), which is what a volatile write is compiled to.
+  `mmio::store` decodes a MOV, an OR or an AND of a register or an
+  immediate (88, 89, C6, C7; 08, 09, 20, 21, 80, 81, 83; their prefixes),
+  which is what a volatile write is compiled to: a register read, a bit
+  of it changed and written back becomes one OR or AND.
   Any other instruction that writes there ends the machine.
 - **Virtio devices** (`virtio.rs`): the modern PCI interface alone
   (virtio 1.2), which the kernel's `arch::virtio` drives: the registers
@@ -703,8 +710,8 @@ bootloader and the machine at once (its options are listed at the top of
   thread of the device's serves its queues, so the processor that asked
   goes on at once; after the last request the thread looks for another
   for 50 us (`LINGER`) before it sleeps. Meanwhile the used ring says
-  that no notification is needed, but gala's drivers do not read that:
-  each of their notifications is an exit. A driver that accepts features
+  that no notification is needed, which spares the guest an exit each
+  (`ModernDevice::notify`). A driver that accepts features
   that were not offered, or not VIRTIO_F_VERSION_1, is refused and
   logged. Invariant: once `Backend::stop` has returned (the driver reset
   the device, or the machine ended), nothing of the device touches guest
@@ -3725,7 +3732,10 @@ does and chapter 20 for the encoding.
   operators, conversions and references), `regions` (fields of every
   kind against the model), `devices` (the `_STA`/`_INI` order), `prt` (a
   `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
-  machine has). QEMU's own generated tables are not stored (see
+  machine has), `power` (the battery, AC adapter and lid of the power
+  scenarios), `ged` (a Generic Event Device's `_CRS` and `_EVT`), `ec`
+  (a laptop's EC and the battery, AC adapter, lid and panel behind it;
+  with `ecdt`, its ECDT, a data table). QEMU's own generated tables are not stored (see
   THIRD_PARTY.md): the boot scenarios run the interpreter on them.
 
 ### ACPI in the kernel
@@ -3822,15 +3832,198 @@ routing (`acpi` boot phase).
   its enable, cleared what fired (an edge GPE before its `_Exx`, a level
   one after its `_Lxx`), logged each (`acpi: SCI: ...`), and handled the
   Notify operations they made. A hardware-reduced machine (aarch64
-  virt) has no PM1 or GPE0 blocks: the devices are found and read, no
-  SCI is routed.
+  virt) has no PM1 or GPE0 blocks and no SCI: its events come through
+  its Generic Event Devices (below).
+- **The embedded controller** (ACPI 6.5 chapter 12; ROADMAP HW step 5
+  (g)): the protocol is `aml::ec` (host-tested): RD_EC (0x80), WR_EC
+  (0x81) and QR_EC (0x84) through the command/status and data ports,
+  each byte waiting for IBF clear or OBF set (polled, at most 100 ms,
+  `aml::ec::WAIT_US`, the specification giving no bound; else a timeout
+  naming the command, what it waited for, the step and the status it
+  saw, which fails the field's access and is logged), a stale output
+  byte read and counted before a command; an EmbeddedControl field of any width is byte
+  accesses in order. The ECDT (5.2.16, `boot::acpi::read_ecdt`) puts
+  the driver behind the platform's region handler before any table is
+  loaded (`acpi: EC: the ECDT names \_SB.EC0 (UID 1): data port 0x62,
+  command/status port 0x66, GPE 0x17`); after the load the PNP0C09
+  device is found (`_STA`, `_CRS`'s two I/O ports, data first, `_GPE`;
+  with an ECDT, its ports are kept and a differing `_CRS` or `_GPE`
+  logged, `_GPE` taken), and its `_REG(3, 1)` run
+  before any `_INI`, since the firmware reads the EC only once `_REG`
+  told it the region is there (`acpi: EC \_SB_.EC0_: _REG(3, 1)
+  evaluated`). Its GPE is enabled with the others (`... 0x17 (the
+  embedded controller's)`); when it fires, its status is cleared
+  first, then the EC is asked (QR_EC) and each query's `_Qxx` run
+  until SCI_EVT clears (at most 16 a GPE, `aml::ec::MAX_QUERIES`; `acpi: EC: query 0x50:
+  \_SB_.EC0_._Q50 evaluated in N us`), their Notify handled as any.
+  Without an EC, the region is refused as before (`no embedded
+  controller found`), each failure logged up to 8 times. `ec=sim`
+  (QEMU has none) puts gala's model of an EC's firmware
+  (`aml::ec::model`: IBF/OBF, the three commands, SCI_EVT and a query
+  queue, a 256-byte space, and counts of every protocol error it sees)
+  behind the ports the ECDT or `_CRS` names, with a laptop in its space
+  (`acpi::ec`'s `space`: on battery, 75 percent of 40000 mWh, 10000 mW
+  out, the lid open); the host's events reach it through QEMU's
+  pc-testdev, whose port 0xe0 is a byte the monitor writes (`o /b 0xe0
+  1`: the AC adapter in; 2 out, 3 and 4 the lid, 5 and 6 the brightness
+  keys), read every 50 ms by the `ecsim` thread, which changes the
+  model's space, queues the query and raises the EC's GPE
+  (`events::raise_gpe`, taken as the GPE0 block's at the next service:
+  `acpi: SCI: GPE 0x17: the embedded controller's (raised by ec=sim's
+  model)`). A model rather than a device of QEMU's: QEMU has no EC, and
+  the alternatives fall short of the protocol (a shared-memory model in
+  the host cannot clear IBF as the byte is taken, isa-debugcon keeps no
+  state); the same model tests the driver in the host tests, so the
+  kernel and the tests meet one firmware. The dump: `statedump: acpi:
+  EC: R reads, W writes, Q queries, T timeouts, ...`.
+- **The panel's backlight** (appendix B, "Video Extensions"; ROADMAP
+  HW step 5 (h); `acpi::backlight`): the first display output device
+  with `_BCL` (`aml::power::brightness_levels`: its level on full power
+  and on battery, then the levels in percent, kept ascending and each
+  once, as firmware lists them in any order; `acpi: panel
+  \_SB_.GFX0.DD1F: brightness levels [0, 10, ...] (on full power 80,
+  on battery 40); now 50 (_BQC)`). Two levels are kept, as Windows'
+  power plan has them, one for AC power and one for battery, starting
+  at `_BCL`'s two; the panel is set to the power source's at boot and
+  whenever the source changes (`_BCM`, read back with `_BQC`; `acpi:
+  panel ...: on battery at boot: 50 -> 40 percent (_BCM in N us; _BQC
+  says 40)`). A brightness key's Notify on the panel (0x86 up, 0x87
+  down, B.7) moves it to the next level that way and keeps it for the
+  power source now; 0x85, 0x88 and 0x89 (cycle, zero, display off) are
+  logged, not acted on. Programs see it as Windows offers it
+  (`nt::lcd`): `\\.\LCD` (gala's NT device `\Device\LCD`; an open
+  without a panel is STATUS_OBJECT_NAME_NOT_FOUND) and ntddvdeo.h's
+  IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS (the levels, a byte each, the
+  returned length their count), IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS
+  (DISPLAY_BRIGHTNESS: the power source's policy, DISPLAYPOLICY_AC or
+  _DC, and the two levels) and IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS (the
+  policy's bits say which levels change; a level goes to the nearest
+  supported, the lower of two as near), run on the acpi thread
+  (`Request::Brightness`). Each set is logged (`lcd: pid P sets the
+  brightness: on AC power 70 percent, on battery unchanged`), a boot's
+  first 8 queries, every refusal, and the dump has the counts
+  (`statedump: lcd: ...`, `statedump: acpi: panel: ...`).
+- **The Generic Event Device** (ACPI0013, 5.6.9 "Interrupt-signaled
+  Events"; ROADMAP HW step 5 (f)): each one's `_CRS` read at boot
+  (`aml::power::event_interrupts`: every Interrupt descriptor, in
+  order; one `acpi: Generic Event Device <path>: interrupt [n] (edge,
+  active high)` line each), and on aarch64 each interrupt routed as a
+  GIC SPI (ACPI's GSIV is the GIC's INTID; `arch::gic::route_spi`,
+  group 1 at the ordinary priority, to the boot CPU, edge or level as
+  the descriptor says; `... interrupt 41 routed (GIC SPI, edge)`). Its
+  interrupt only marks the entry pending and wakes the acpi thread, as
+  the SCI does (a level one is masked until serviced,
+  `gic::spi_serviced`); the thread runs `_EVT(<GSIV>)`
+  (`aml::power::generic_event`; `acpi: Generic Event Device <path>:
+  interrupt 41: _EVT(41) evaluated in N us`), then the Notify
+  operations it made. QEMU virt's GED reads its event selector in
+  `_EVT` and notifies its power button device (PNP0C0C) 0x80 for
+  `system_powerdown`, which shuts the machine down below
+  (`arm_power_button`). On x86-64 a GED's interrupts are not routed
+  (logged): no machine gala runs on has one there.
 - **Notify** (`events::notifications`, after the boot's `_INI`s, each
   SCI and each power request): each one logged with its device and what
   the value means for it (`acpi: Notify(\_SB_.LID0, 0x80): the lid's
   status changed`). A battery's or AC adapter's re-reads the power
   status; a lid's reads `_LID` (closed: Windows' default is to sleep,
-  which gala cannot yet, S3: logged, nothing done); a control-method
-  power button's 0x80 is a press.
+  below); a control-method power button's 0x80 is a press, a sleep
+  button's asks to sleep.
+- **Sleep (S3)** (chapter 16 and chapter 4's FACS; `acpi::sleep`,
+  `handover::sleep`, `arch::x86_64::sleep`; ROADMAP HW step 5 (i)): a
+  sleep is a kernel handover to this kernel's own file (Kernel
+  handover), entered through the firmware instead of a jump. The lid's
+  close and the sleep button (Windows' default action) and a program's
+  SetSuspendState (powrprof, NtInitiatePowerAction(PowerActionSleep),
+  gala's number 0x7f7b until verified; SeShutdownPrivilege enabled,
+  else STATUS_PRIVILEGE_NOT_HELD) ask the boot thread through the
+  handover request event (`acpi::sleep::request`; a boot with
+  `handover=0` takes none and refuses). Its steps, each logged with
+  its time since the request:
+  - On the acpi thread (`begin`): the FADT's PM1 or sleep control
+    registers, `\_S3`'s sleep types, the FACS, then each PCI function
+    a driver holds, asked whether it comes back (`cannot_come_back`):
+    every driver of a device the wake resets and the woken kernel sets
+    up afresh (virtio net, block, GPU, input, sound and console, AHCI,
+    NVMe, xHCI, the AMD IOMMU), and the standard VGA (1234:1111) when it
+    holds the screen (its mode set again through its DISPI registers).
+    Any other driver (a test device's, a display gala cannot set up
+    again) refuses the sleep with its reason while it is in use; an
+    unclaimed function is not in use. Then `\_TTS(3)`.
+  - On the boot thread (`handover::sleep::sleep`): 5-level paging
+    refuses (the waking entry builds 4-level tables), so do fewer than 8
+    usable pages below 1 MiB (the entry takes the highest 4, the
+    processors' trampoline the lowest 4); PBT_APMSUSPEND posted to every
+    top-level window of every session (`desktop::power_broadcast`, not
+    the message-only ones), the programs given up to 2 s to take it, as
+    Windows gives them; then the handover as any (`go_for`,
+    `Purpose::Sleep`): the programs and their waits carried (a thread
+    waiting in NtInitiatePowerAction is carried as returning
+    STATUS_SUCCESS: its call returns TRUE after the wake), the new
+    tables mapping the waking entry's page at its own address, no CPU
+    parked (the woken kernel starts them all from the MADT), and the
+    SLEEP section written. Then `\_PTS(3)` (`prepared`): past it a
+    failure still returns (`\_WAK(3)`, `\_TTS(0)`, the reason logged,
+    STATUS_NOT_SUPPORTED to a waiting program, PBT_APMRESUMEAUTOMATIC).
+  - The point of no return (`arch::handover::quiesce_and_sleep`): the
+    other CPUs stopped, the devices quiesced as for a handover, bus
+    mastering off on every PCI function, the waking entry written into
+    its 4 low pages (its GDT, the new kernel's page tables, the
+    trampoline's entry, stack, record and HHDM), the FACS's
+    FIRMWARE_WAKING_VECTOR set to it (the 64-bit X_ vector cleared, so
+    the firmware enters it in real mode), WAK_STS cleared, the TSC, the
+    monotonic clock and the RTC noted in the entry's page, the caches
+    written back (wbinvd), SLP_TYP then SLP_TYP | SLP_EN into PM1a/b_CNT
+    (or the sleep control register). A machine still running 1 s later
+    did not sleep: the new kernel is entered directly (the entry's
+    `reached` is 0 and it says so).
+  - The wake: the firmware (SeaBIOS, OVMF) jumps to the waking vector
+    in real mode (CS = vector >> 4); the entry prints `gala: wake: real
+    mode`, `protected mode` and `long mode, into the kernel` to COM1
+    (with a bounded wait on the UART: a failed wake leaves on the
+    serial port how far it got), goes to protected mode on its own GDT,
+    to long mode on its own identity tables (PAE, EFER.LME|NXE,
+    CR0.PG|WP), loads the new kernel's CR3 and enters the handover's
+    trampoline as a handover does. The kernel that starts sets up its
+    own GDT, IDT, TSS, MSRs, local APICs, I/O APIC, HPET and drivers as
+    after any handover (nothing of them is saved); before anything
+    draws or probes (`wake_early`) it reads the SLEEP section: how far
+    the entry got, every PCI function's header as before the sleep
+    (dwords 0x00-0x3f, a bridge's bus numbers first and the command
+    register last; a function whose ids no longer answer is logged and
+    left), the standard VGA's DISPI mode and the chipset registers the
+    firmware's resume leaves reset (`CHIPSET_REGISTERS`: q35's PCIEXBAR,
+    the ECAM window, which SeaBIOS's resume does not set again). Its
+    clock goes on by the sleep (`handover::sleep::clock`): the TSC's
+    count when it went on through the sleep and agrees with the RTC's
+    within 2 s, else the RTC's whole seconds; the monotonic clock, and
+    so GetTickCount and a program's timers, count the time asleep, as
+    Windows' interrupt time does. After the AML is loaded, `\_WAK(3)`
+    and `\_TTS(0)`; after the programs resume, PBT_APMRESUMEAUTOMATIC
+    to every top-level window and a `woke` event (`sleep`, `sleep
+    refused` and `woke` in the event stream).
+  - What a handover carries of a desktop comes across a sleep the
+    same way (the record is a handover's): remote assistance (ASSIST,
+    its RDP connection carried as any TCP connection), composition
+    layers (LAYERS: memory), the network icon and wlanapi sessions
+    (WIFI: the woken kernel joins the network again) and what refuses
+    a handover refuses the sleep, with its reason. A virtio-gpu's
+    picture is never kept (no SCANOUT: the machine powers the device
+    down): `display::keep_for_handover` says `the virtio-gpu at ... is
+    reset with the other devices: the machine sleeps ...`, and the woken
+    kernel sets it up as at boot.
+  - The kernel's own file, which a sleep needs, is kept from the
+    bootloader's memory on every boot that takes handover requests,
+    and freed once the AML says the machine offers no S3 (`sleep: the
+    machine offers no S3 (...): the kernel's file freed`).
+  Tested on q35 with `-global ICH9-LPC.disable_s3=0` and the monitor's
+  `system_wakeup` (xtask's `SYSTEM_WAKEUP` step): `acpi_sleep` (the
+  lid; power_test's 100 ms wait across the sleep takes over a second),
+  `shutdown_sleep` and `shutdown_sleep_refused` (SetSuspendState, the
+  broadcasts, a machine without `\_S3`), `handover_net_sleep` (TCP
+  connections, the listener's backlog and a UDP port across the sleep)
+  and `desktop_sleep` (OVMF's resume; the desktop drawn again and the
+  start menu answering a key), `desktop_sleep_virtio` (the same on a
+  virtio-gpu, reset at the sleep and set up again at the wake).
 - **The power button**: the fixed event's PWRBTN_STS or the device's
   Notify takes Windows' default action, shutting down
   (`nt::power::power_button`): on a `shutdown` kernel thread (the acpi
@@ -3855,18 +4048,29 @@ routing (`acpi` boot phase).
   (the percent of the last full charge; BatteryFlag high above 66, low
   below 33, low and critical below 5, charging; 128 with no battery; the
   life times while discharging on battery, the full one scaled from the
-  remaining, -1 otherwise). The desktop's taskbar shows no battery yet.
+  remaining, -1 otherwise). The desktop's taskbar shows it ("The
+  taskbar's battery icon"), from `power_status_known` (the status last
+  read, without running AML) each second.
 - **Limits**: one interpreter, loaded once (no Load/LoadTable, no
   tables added later); devices behind PCI-to-PCI bridges are not routed
   (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
   bridge swizzle); a PCI segment other than 0 is refused; aarch64's
-  routes are read but no driver takes a GIC line from them; no
-  embedded controller (an EC's region is refused, so a laptop's
-  battery, whose `_BST` reads the EC, answers with an error); a GPE
-  block 1 is not read; no sleep (S3) for the lid or the sleep button;
-  a hardware-reduced machine's events come through its Generic Event
-  Device (ACPI0013: `_CRS`'s interrupts, `_EVT`), which is not wired, so
-  aarch64 virt's power button (PNP0C0C, found) does nothing.
+  routes are read but no driver takes a GIC line from them; one
+  embedded controller (a second PNP0C09 is logged and not used), on
+  I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
+  its burst mode not used, and its region's accesses answered from the
+  acpi thread only (by polling IBF/OBF); a GPE
+  block 1 is not read; sleep (S3) is x86-64's only (aarch64's PSCI
+  SYSTEM_SUSPEND is not used: refused, logged), PBT_APMRESUMESUSPEND
+  (sent once a person is at the machine again) is not sent, the wake
+  sources (`_PRW`, `_PSW`, the GPEs' wake enables) are not armed, and a
+  wake that fails past the serial lines leaves no record on disk;
+  neither hibernation (S4) nor modern standby exists;
+  a Generic Event Device's interrupts are taken on aarch64 only, at
+  most 64 of them; one panel (the first display output device with
+  `_BCL`), `_DOS` not called (so firmware that changes the brightness
+  itself on its keys does, besides gala's step), no WMI brightness
+  classes (WmiMonitorBrightness) and no Settings slider for it yet.
 
 ## UEFI runtime services
 
@@ -4553,8 +4757,11 @@ or a GICv2m frame, which gala has no driver for): `allocate` fails with
 virtio queues ask for no interrupts by default; `ModernDevice::route_queue`
 points a queue at an MSI-X entry (queue_msix_vector, read back: a
 device that cannot use it answers NO_VECTOR, `InitError::VectorRefused`)
-and clears the queue's NO_INTERRUPT hint. No virtio driver of gala's
-uses it yet (they still poll); `pcitest=msix` does, on a virtio-rng (the
+and clears the queue's NO_INTERRUPT hint. The virtio-net driver uses it
+("The stack": the `net` thread), the other virtio drivers still poll.
+`ModernDevice::notify` does not tell a device that says it is looking
+(the used ring's NO_NOTIFY): under a hypervisor each telling is an exit
+from the machine. `pcitest=msix` routes a virtio-rng's queue (the
 scenarios `msix_test` on q35 and `pci_ports` on i440fx). The NVMe
 driver routes its completion queues' entries through `Msix` and the
 AHCI driver its MSI through `Msi` ("Disk"); the xHCI driver takes its
@@ -14560,10 +14767,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   finishing on another card are dropped. The next kernel finds a USB
   adapter again by enumeration. Not followed: a virtio-net card's
   removal.
-- A `net` kernel thread polls them all: every millisecond while a card
-  exists (no device interrupts yet), otherwise only when smoltcp's
-  timers ask or when kicked (`net::kick`, after every socket call that
-  queued something). After each poll it compares every socket's
+- A `net` kernel thread polls them all: when kicked (`net::kick`: after
+  every socket call that queued something, and by the virtio-net card's
+  interrupt), when smoltcp's timers ask, and every 100 ms while a card
+  is there (its link, which does not interrupt). A card without an
+  interrupt (a USB adapter; a virtio-net card on aarch64 or one that was
+  refused a vector, which is logged) is polled every millisecond. The
+  interrupt is off while the thread works: **invariant** (`VirtioNet::
+  watch`): it is turned on before the thread sleeps and the used ring
+  looked at once more after that, so a frame that came in between is
+  polled for, not slept on. The transmit queue interrupts only if a
+  frame found it full. After each poll it compares every socket's
   readiness with the previous poll and calls the notify hook with the
   socket's token for each change; `nt::afd` uses it to signal the
   endpoint (so blocked callers re-check).
@@ -18666,7 +18880,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   (160 px) over the wordmark (220 px) on a dark gradient, with a
   progress bar each log line advances (toward 90%, by an estimate of 60
   lines); the log goes to the serial port only. The boot option
-  `bootlog` shows the text console instead, and a panic switches to it
+  `bootlog` shows the text console instead, `profile=server` the fort in
+  characters over the text console, and a panic switches to the text
   (`emergency_println`). Limine runs with `quiet: yes`, so the
   firmware's screen goes straight to the splash.
 
@@ -19137,6 +19352,42 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   most ten networks; no wired adapter's icon; no hidden networks (an
   SSID typed by hand), 802.1X or WEP profiles from the flyout.
 
+#### The taskbar's battery icon
+
+Code: `desktop/battery.rs` (what the icon shows, its pixels, its tip;
+host tests in `desktop/tests.rs`), its wiring in `desktop/mod.rs` (the
+slot, the hit, the tip's card, `tick`). Test: `battery_ui` (gala's
+battery SSDT, BATTERY_UI_SCREEN); ROADMAP HW step 5 (e).
+
+- **What it shows** is the machine's power status
+  (`nt::platform::PowerStatus`, "ACPI in the kernel"), the same the
+  programs read through GetSystemPowerStatus: the desktop's clock takes
+  it each second, the status the acpi thread last read
+  (`power_status_known`: at boot, and again on every battery's or AC
+  adapter's Notify) and every `POLL_TICKS` (60) a fresh read
+  (`power_status`, the batteries' `_BST` run again), for batteries
+  whose charge changes without a Notify. A change is on the taskbar
+  within a second of its Notify.
+- **The icon**: in the slot next to the clock (the network icon and
+  the programs' icons left of it), only while a battery is present: a
+  battery on its side, its inside filled from the left as far as the
+  charge goes (the percent rounded down, as GetSystemPowerStatus'),
+  red at 10 percent and below while not charging (Windows' default
+  low-battery level), a green bolt over it while charging, a small plug
+  below it on AC power and not charging; the inside dim when the
+  batteries give no capacity.
+- **Its tip** under the pointer, in Windows' words: `Battery status: 3
+  hr 00 min (75%) remaining` (discharging with a time), `... 75%
+  remaining` (without one), `... 75% available (plugged in, charging)`
+  or `(plugged in, not charging)`, `... fully charged (100%)`.
+- **Observability**: `desktop: battery icon: 75%, on battery, 3 hr 00
+  min left` (`charging`, `plugged in`, `low`; `none (no battery)`) each
+  time what it shows changes, and a `window` event `battery icon` with
+  the words and the tip.
+- **Limits**: no flyout (a click does nothing); no battery saver; one
+  icon for all batteries (the status sums them, as SYSTEM_BATTERY_STATE
+  does).
+
 #### Window behaviour
 
 Every action on a window (taskbar, caption buttons, Snap keys, the
@@ -19400,7 +19651,13 @@ draws nothing; user32 loads gdi32 lazily).
   windows (1280x800), shown by none (server profile)`), the PS/2
   keyboard and mouse reach none, `console=` starts no conhost.exe, and
   `gala`'s window commands are not supported (gala_cli_test's `server`
-  mode). The screen keeps the text console.
+  mode). The screen has gala's fort in characters under the header, for
+  good, and the log below it (`console::Show::Fort`; scenario
+  `server_profile_screen`): the splash waits for a desktop to take the
+  screen, and none comes. Asking for the screen's size (the monitor's
+  EDID, `platform::screen_size`) leaves the screen to the console there,
+  and takes it for the desktop elsewhere. `bootlog` gives the log every row, without the
+  fort; so does a screen with fewer than 26 rows of text.
 
 #### CLI parity: named actions
 
@@ -32397,6 +32654,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
+| 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 | 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
 
 #### Memory
@@ -32985,9 +33243,9 @@ its agent, `user/wifi_test`: "The Wi-Fi agent across a handover").
   was dark N us ...`); `handover_desk_virtio` reads the red window at
   the next kernel's first line and once the device is taken over, and
   checks the dark time against the pause. Otherwise (a next kernel that
-  does not read SCANOUT, an IOMMU domain) the device is reset with the
-  others, logged with the reason, and the screen is dark until the
-  desktop draws.
+  does not read SCANOUT, an IOMMU domain, a sleep: S3 powers the device
+  down) the device is reset with the others, logged with the reason,
+  and the screen is dark until the desktop draws.
   A Test frame is the next kernel's own (a new address, logged as at
   boot); a Remote frame's client, and a remote helper, see the pause
   and read the new frame through GalaSession as before.
@@ -33316,7 +33574,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 52 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 53 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -34016,7 +34274,7 @@ ROADMAP.
 - Registry: symbolic link keys, Vista's WOW64 reflection, hive files in
   Windows' format.
 - Files on the disk are kept in memory, not read on demand (D2).
-- Devices are polled: no interrupts for virtio-net, virtio-blk,
+- Devices are polled: no interrupts for virtio-blk,
   virtio-gpu or the serial ports' 16550 (nt::serial polls it every
   millisecond while a port is open).
 - Sockets: AcceptEx with receive data (refused, recorded in the

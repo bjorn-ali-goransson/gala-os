@@ -1,16 +1,16 @@
 //! gala's powrprof.dll: CallNtPowerInformation for processor information
 //! (the JVM reads processor frequencies) and the battery's state
-//! (ntdll's NtPowerInformation, the firmware's AML in the kernel). gala
-//! does no processor power management: every processor runs at its base
-//! frequency, read from CPUID leaf 0x16 (0 where the processor does not
-//! report it).
+//! (ntdll's NtPowerInformation, the firmware's AML in the kernel), and
+//! SetSuspendState (ntdll's NtInitiatePowerAction: the kernel's sleep,
+//! ARCHITECTURE "Sleep (S3)"). gala does no processor power management:
+//! every processor runs at its base frequency, read from CPUID leaf 0x16
+//! (0 where the processor does not report it).
 
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod scheme;
-mod unimplemented;
 
 // The 32-bit build (SysWOW64) takes the memory routines, 64-bit
 // division helpers and unwind personality from ntrt's x86 runtime
@@ -53,6 +53,8 @@ unsafe extern "system" {
         output: *mut u8,
         output_length: u32,
     ) -> u32;
+    fn NtInitiatePowerAction(action: u32, lightest: u32, flags: u32, asynchronous: u8) -> u32;
+    fn RtlNtStatusToDosError(status: u32) -> u32;
 }
 
 #[cfg_attr(
@@ -62,6 +64,42 @@ unsafe extern "system" {
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn GetSystemInfo(info: *mut u8);
+    fn SetLastError(error: u32);
+}
+
+/// POWER_ACTION's PowerActionSleep and PowerActionHibernate;
+/// SYSTEM_POWER_STATE's PowerSystemSleeping1 and PowerSystemHibernate;
+/// POWER_ACTION_DISABLE_WAKES and POWER_ACTION_CRITICAL (ntpoapi.h).
+const POWER_ACTION_SLEEP: u32 = 2;
+const POWER_ACTION_HIBERNATE: u32 = 3;
+const POWER_SYSTEM_SLEEPING1: u32 = 2;
+const POWER_SYSTEM_HIBERNATE: u32 = 5;
+const POWER_ACTION_DISABLE_WAKES: u32 = 0x4000_0000;
+const POWER_ACTION_CRITICAL: u32 = 0x8000_0000;
+
+/// SetSuspendState(bHibernate, bForce, bWakeupEventsDisabled): sleeps (or
+/// hibernates) the machine through NtInitiatePowerAction, synchronously:
+/// TRUE once the machine woke again; FALSE with the last error the
+/// status's (ERROR_PRIVILEGE_NOT_HELD without SeShutdownPrivilege
+/// enabled, ERROR_NOT_SUPPORTED when the sleep is refused or for
+/// hibernation, which gala does not have).
+#[unsafe(no_mangle)]
+pub extern "system" fn SetSuspendState(hibernate: u8, force: u8, wakes_disabled: u8) -> u8 {
+    let (action, state) = if hibernate != 0 {
+        (POWER_ACTION_HIBERNATE, POWER_SYSTEM_HIBERNATE)
+    } else {
+        (POWER_ACTION_SLEEP, POWER_SYSTEM_SLEEPING1)
+    };
+    let flags = if force != 0 { POWER_ACTION_CRITICAL } else { 0 }
+        | if wakes_disabled != 0 { POWER_ACTION_DISABLE_WAKES } else { 0 };
+    // SAFETY: plain values.
+    let status = unsafe { NtInitiatePowerAction(action, state, flags, 0) };
+    if status == STATUS_SUCCESS {
+        return 1;
+    }
+    // SAFETY: plain values.
+    unsafe { SetLastError(RtlNtStatusToDosError(status)) };
+    0
 }
 
 #[cfg(target_arch = "x86")]

@@ -155,6 +155,7 @@ pub fn prepare(
     image: &KernelImage<'_>,
     regions: impl Iterator<Item = MemoryRegion>,
     hw_ids: &[u32],
+    _wake_page: Option<u64>,
 ) -> Result<Prepared, HandoverError> {
     let hhdm = crate::mm::hhdm_offset();
     if hw_ids.len() > crate::arch::smp::MAX_CPUS {

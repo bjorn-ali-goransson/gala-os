@@ -616,7 +616,7 @@ in brackets):
    thread, handle, socket or mapping (the profiler's earlier find:
    `nt::thread::current` scanned every thread on each system call).
 2. Polling where an event would do (the `net` thread's 1 ms poll while a
-   card exists; virtio devices without interrupts: ARCHITECTURE
+   USB adapter is there; virtio devices without interrupts: ARCHITECTURE
    "Known limits").
 3. Fixed sizes that cap throughput or waste memory (TCP buffers: item
    N4; virtqueue slot counts).
@@ -1381,7 +1381,8 @@ desktop can do is reachable from the command line.
 
 **Done so far**:
 - `profile=server` (scenarios `server_profile`,
-  `server_profile_windows`): nothing draws a desktop even with a screen,
+  `server_profile_windows`, `server_profile_screen`): nothing draws a
+  desktop even with a screen (it has the fort and the log below it),
   each session's keeps its windows shown by none, `console=` starts no
   conhost.exe, `gala`'s window commands are not supported.
 - **CLI parity** (scenario `gala_cli`): one kernel entry point,
@@ -11168,22 +11169,48 @@ owner's laptop):
    `_BIF` and `_BST` under GetSystemPowerStatus and
    CallNtPowerInformation(SystemBatteryState) (`power_test` and its
    aarch64 twin, `acpi_battery` and `acpi_power_button` on gala's own
-   SSDT). Next, in this order: (e) the taskbar's battery (the desktop's
-   tray reads `nt::platform::power_status`); (f) the Generic Event
-   Device (ACPI0013) on hardware-reduced machines, its `_CRS`
-   interrupts taken from the GIC and `_EVT` run (aarch64 virt's power
-   button, `system_powerdown` on `arm_` scenarios); (g) the embedded
-   controller (ACPI 6.5 chapter 12: its region, `_GPE` and query
-   methods), which a laptop's battery and lid are behind; (h) the
-   backlight (`_BCL`/`_BCM`/`_BQC`, the display output devices under
-   the graphics adapter); (i) S3, which the lid's default needs:
-   `\_S3`'s sleep types, `_PTS(3)`, the waking vector in the FACS
-   (a real-mode entry that comes back to a 64-bit kernel through
-   the boot path's trampoline), every driver's state saved and its
-   device brought back on `_WAK` (AHCI, xHCI, virtio, the I/O APIC
-   and the local APICs, the HPET), tested on QEMU's S3 (`-global
-   ICH9-LPC.disable_s3=0`, woken through the monitor's
-   `system_wakeup`).
+   SSDT); (e) done: the taskbar's battery icon and its tip, following
+   the power status each second and a Notify at once (ARCHITECTURE
+   "The taskbar's battery icon"; `battery_ui`); (f) done: the Generic
+   Event Device (ACPI0013) on hardware-reduced machines, its `_CRS`'s
+   interrupts taken as GIC SPIs and `_EVT` run, so aarch64 virt's power
+   button shuts the machine down (`arm_power_button`); (g) done: the
+   embedded controller (ACPI 6.5 chapter 12: the ECDT, its region
+   through the protocol, `_REG`, its `_GPE` and `_Qxx` queries), which
+   a laptop's battery and lid are behind, tested on gala's EC SSDT with
+   `ec=sim`, gala's model of an EC's firmware behind its ports
+   (`acpi_ec`, `battery_ui_ec`; ARCHITECTURE "ACPI in the kernel");
+   (h) done: the backlight (`_BCL`/`_BCM`/`_BQC` of the display output
+   device) as Windows offers it, `\\.\LCD`'s IOCTL_VIDEO_*_BRIGHTNESS,
+   with a level for AC power and one for battery and the brightness
+   keys' Notify 0x86/0x87 (`acpi_backlight`; the answer's policy byte and
+   the levels' order are gala's reading of the documentation, to be
+   checked on Windows); (i) done on x86-64: sleep (S3) as a kernel
+   handover to this kernel's own file entered through the firmware
+   (ARCHITECTURE "ACPI in the kernel", Sleep): the lid's close, the
+   sleep button and SetSuspendState (NtInitiatePowerAction) ask it;
+   `\_TTS(3)`, each driver in use asked whether it comes back (the ones
+   the woken kernel sets up afresh do; any other refuses the sleep with
+   its reason), PBT_APMSUSPEND, the programs carried, `\_PTS(3)`, the
+   waking vector and SLP_EN; after the wake the real-mode entry back to
+   the 64-bit kernel through the handover's trampoline, every CPU
+   started again from the MADT, the PCI headers, the standard VGA's
+   mode and q35's ECAM window set again, the clock moved on by the
+   sleep, `\_WAK(3)`, `\_TTS(0)` and PBT_APMRESUMEAUTOMATIC
+   (`acpi_sleep`, `shutdown_sleep`, `shutdown_sleep_refused`,
+   `handover_net_sleep`, `desktop_sleep`, `desktop_sleep_virtio`: a
+   virtio-gpu's picture is not kept through a sleep, its device reset
+   and set up again; what a handover carries of a desktop, remote
+   assistance, layers and the network icon included, comes across a
+   sleep too; q35 with `-global
+   ICH9-LPC.disable_s3=0`, woken by the monitor's `system_wakeup`,
+   under SeaBIOS and OVMF). Next: the wake sources armed (`_PRW`,
+   `_PSW`, the GPEs' wake enables: today only the host's
+   `system_wakeup` wakes the machine), PBT_APMRESUMESUSPEND once a
+   person is at the machine again, a record on disk of a wake that
+   fails past the serial port's lines, aarch64's PSCI SYSTEM_SUSPEND
+   (refused today, logged), and the owner's laptop (step 6), whose
+   firmware and devices QEMU's do not stand for.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
 
@@ -11642,15 +11669,15 @@ Each entry: what, why it matters, the structural fix, the owning item.
   when all are inherited; a detached one gets NULL, one with a new hidden
   console that console's where its own would be NULL. Fix: the rule in
   `gala_create_process`, with the flags kernel32 already has.
-- **A laptop's battery and lid answer with errors** (open, HW step 5):
-  their `_BST`, `_PSR` and `_LID` read the embedded controller's
-  operation region, which gala refuses (no EC driver), so on such a
-  machine the battery is skipped with a logged AML error and
-  GetSystemPowerStatus says AC, no battery. QEMU's machines have no EC,
-  so the scenarios do not meet it. Fix: the EC (step 5 (g)).
-- **aarch64 virt's power button does nothing** (open, HW step 5): its
-  press is a Generic Event Device interrupt (ACPI0013) that gala does
-  not take. Fix: step 5 (f).
+- **Only the host wakes a sleeping machine** (open, HW step 5 (i)):
+  gala sleeps (S3) and wakes, but arms no wake source (`_PRW`, `_PSW`,
+  the GPEs' wake enables), so on real hardware the power button alone
+  may wake it, as the firmware has it; QEMU is woken by the monitor's
+  `system_wakeup`. Fix: step 5 (i)'s next item.
+- **The embedded controller is tested on a model, not a machine's**
+  (open, HW step 5): QEMU has no EC, so gala's EC driver has only met
+  gala's own model of one (`ec=sim`); a laptop's EC, with its own
+  timing and queries, is first met on the owner's laptop (step 6).
 - **A zero NtDelayExecution never says it did not yield** (open): on
   Windows a zero delay (or NtYieldExecution) with no other thread ready
   returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the
@@ -12131,9 +12158,10 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   on resume; programs told as on Windows (power broadcasts). What a
   handover refuses, hibernation refuses with the same reason (R9's and
   SN's list). It also gives CS a fallback: on a fatal error, try to
-  hibernate before restarting. Sleep (suspend to RAM) is apart and
-  harder: ACPI sleep states and drivers that save and restore device
-  state.
+  hibernate before restarting. Sleep (suspend to RAM, HW step 5 (i))
+  already works this way, the handover entered through the firmware's
+  waking vector; hibernation adds the image on disk and the resume at
+  boot.
 - **Updates that change data layouts, in place**: migrations, as a
   database has for its schema, for the two paths that cannot change a
   layout today. R9's handover needs none (the new kernel rebuilds its

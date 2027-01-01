@@ -76,7 +76,7 @@ port.
 
 It opens with gala's fort, the qal'a of `docs/images/gala-banner.png`
 drawn in the characters a serial line is sure to carry
-(`console::banner`, printed before the kernel's first word and on the
+(`kernel/assets/fort.txt`, `console::banner`, printed before the kernel's first word and on the
 page console of the WebAssembly build too). It is not decoration:
 logs are read concatenated, pasted into reports and cut at both ends,
 and the fort is what says that a boot began here and that nothing
@@ -812,8 +812,36 @@ Lines that tools and agents rely on:
   `power: PSCI SYSTEM_OFF returned ...`). Events: at boot `acpi: power
   devices: 1 batteries (\_SB_.BAT0), 1 AC adapters (\_SB_.ADP1), 1
   lids (\_SB_.LID0), 0 power button devices, 0 sleep button devices`,
-  each lid's state (`acpi: lid \_SB_.LID0: closed (Windows' default is
-  to sleep; gala does not sleep yet ...): nothing done`), each
+  each lid's state (`acpi: lid \_SB_.LID0: closed`), the FACS (`acpi:
+  FACS at 0x...: version V, 64 bytes, hardware signature 0x...`), each
+  sleep asked, by whom, and each of its steps with its time since the
+  request (`acpi: sleep (S3) asked by the lid's close ...`, `sleep: S3
+  asked by ...: a handover to this kernel through the firmware`,
+  `acpi: S3: \_S3 SLP_TYPa 1, SLP_TYPb 1 (N us)`, each driver in use
+  and whether it comes back, `acpi: S3: 00:1f.2 (8086:2922) ahci: comes
+  back (set up again after the wake)` or a warning `...: cannot come
+  back from sleep`, `sleep: PBT_APMSUSPEND to N window(s), taken (N ms
+  after the request)`, the handover's own lines, `sleep: \_PTS(3)
+  called; the devices stop now (N ms ...)`, `acpi: S3: waking stub at
+  0x9b000 ...; bus mastering off on N PCI function(s)`, `acpi: S3: FACS
+  waking vector <- 0x9b000; SLP_TYP 1/1, then SLP_EN`, `acpi: S3:
+  SLP_EN`); a refusal says why (`acpi: S3 refused: ...; the machine
+  stays on`, with a `sleep refused` event), and a machine that did not
+  sleep says so (`acpi: S3: the machine did not sleep: ...; the new
+  kernel is entered directly`, then `wake: the machine did not sleep`).
+  The wake: the waking entry's own lines on COM1 (`gala: wake: real
+  mode`, `protected mode`, `long mode, into the kernel`: a wake that
+  fails leaves on the serial port how far it got), then the woken
+  kernel's `wake: woke from S3: the waking stub at ... reached the
+  handover's trampoline`, each PCI header set again with what the wake
+  left (`wake: PCI 00:01.0 (1234:1111): header restored (the wake left
+  command 0x0000, BAR0 0x8; now 0x0103, 0xfd000008)`), the display's
+  mode and the chipset's registers, how the clock went on (`wake: the
+  TSC counted on through the sleep: N ms (the RTC: N s)` or `... the
+  clock goes on by the RTC's N s`), `wake: \_WAK(3) and \_TTS(0)
+  called` and `wake: PBT_APMRESUMEAUTOMATIC to N window(s)`; a `sleep`
+  event per program's request and a `woke` event (`"slept":true`), and
+  the dump's count of sleeps asked, refused and entered), each
   adapter's and battery's (`acpi: AC adapter \_SB_.ADP1: off line`,
   `acpi: battery \_SB_.BAT0: 40000 of 50000 mWh designed at its last
   full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)`;
@@ -824,7 +852,30 @@ Lines that tools and agents rely on:
   routed: no ACPI events). Each SCI: a line per PM1 block with what
   fired (`acpi: SCI: PM1a status 0x0100: the power button`) and per GPE
   with its method (`acpi: SCI: GPE 0x02: \_GPE._E02`; one enabled with
-  no method is a warning); each Notify, `acpi: Notify(\_SB_.LID0,
+  no method is a warning); a hardware-reduced machine's Generic Event
+  Devices at boot (`acpi: Generic Event Device \_SB_.GED_: interrupt
+  [41] (edge, active high)`, `... interrupt 41 routed (GIC SPI, edge)`
+  or a warning that it is not), and each of their interrupts (`...
+  interrupt 41: _EVT(41) evaluated in N us`, or the failure with its
+  place); the embedded controller (`acpi: EC: the ECDT names \_SB.EC0
+  (UID 1): data port 0x62, command/status port 0x66, GPE 0x17`, `acpi:
+  EC \_SB_.EC0_: _REG(3, 1) evaluated`, or `acpi: no embedded
+  controller ...`; with `ec=sim` the words saying it is gala's model,
+  and each host event, `acpi: EC: ec=sim: the AC adapter plugged in
+  (charging at 20000 mW): query 0x50 raised`), each of its GPEs (`acpi:
+  SCI: GPE 0x17: the embedded controller's`) and queries (`acpi: EC:
+  query 0x50: \_SB_.EC0_._Q50 evaluated in N us`, a failed query with
+  the command, what it waited for and the status), its region's failed
+  accesses (the first 8), and in the dump its reads, writes, queries,
+  timeouts, stale bytes and longest wait (`statedump: acpi: EC: ...`)
+  with the last timeout; the panel (`acpi: panel \_SB_.GFX0.DD1F:
+  brightness levels [...] (on full power 80, on battery 40); now 50
+  (_BQC)`, each change with why, the `_BCM`'s time and what `_BQC`
+  says after: `acpi: panel ...: the brightness-up key: 60 -> 70 percent
+  (_BCM in N us; _BQC says 70)`), the programs' requests on `\\.\LCD`
+  (`lcd: pid P sets the brightness: ...`, the first 8 queries, each
+  refusal with its request and status) and the dump's `statedump: lcd:`
+  and `statedump: acpi: panel:` lines; each Notify, `acpi: Notify(\_SB_.LID0,
   0x80): the lid's status changed`. The power button: `power: the power
   button: shutting down (Windows' default action)`, then the `shutdown`
   event (`"by":"power button"`) and `power: the power button asks to
@@ -4873,7 +4924,12 @@ status 2) stands on standard error too.
   keeps from it (twenty of either sort at most). When the card stops:
   `galavm: net: N frames from the machine, N to it; N connections out (N
   failed), N in, datagrams from N ports; N KiB sent, N KiB received; N
-  not let through, N datagrams dropped; slept N times`.
+  not let through, N datagrams dropped; slept N times`. The kernel's side
+  of it at the end of a run (`net::log_stats`): `net: N frames received,
+  N sent, ... N polls`, `net: the card interrupted N times` (or `no card
+  interrupts: any is polled every millisecond`) and `virtio: devices told
+  of new buffers N times, spared N times`, of which the second should be
+  by far the larger while there is traffic.
 - **What the guest wanted and galavm does not have**: `galavm: port
   0x...: a read of N byte(s) to a port galavm does not model (all ones)`
   or `a write ... (ignored)`, once for each port and direction; on KVM
@@ -4920,7 +4976,8 @@ The firmware's framebuffer is described at boot (`lib.rs`,
 
 The hardware report's `[display]` section holds the same, in full.
 
-The kernel's screen console mirrors the serial log on the framebuffer;
+The kernel's screen console mirrors the serial log on the framebuffer
+with `bootlog`, and in the server profile below the fort, which stays;
 `cargo xtask screenshot [--uefi] [--at 1,3,5] [--name N] [kernel
 cmdline...]` saves PNGs at chosen times in `target/screenshots/`
 (WORKFLOW "Screenshots"). A picture of a moment nobody can name in

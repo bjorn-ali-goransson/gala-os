@@ -1877,11 +1877,20 @@ impl Stack {
         let _ = changed.try_push(ADDRESS_CHANGE_TOKEN);
     }
 
+    /// The cards are to interrupt from here on (`on`), or need not:
+    /// whether one has something already (`VirtioNet::watch`).
+    fn watch(&mut self, on: bool) -> bool {
+        self.cards.iter_mut().flatten().fold(false, |any, c| c.iface.dev.watch(on) | any)
+    }
+
     fn poll_delay_ms(&mut self) -> Option<u64> {
         let now = now();
         let lo = self.lo.iface.poll_delay(now, &self.lo.sockets);
-        // The cards have no interrupts: poll them every millisecond.
-        let cards = self.any_card().then(|| smoltcp::time::Duration::from_millis(1));
+        // A card interrupts for a frame, but not for a link that went or
+        // for having been reset; one that does not interrupt is polled.
+        let cards = self.cards.iter().flatten().filter(|c| c.present());
+        let cards = cards.map(|c| if c.iface.dev.interrupts().is_some() { 100 } else { 1 });
+        let cards = cards.min().map(smoltcp::time::Duration::from_millis);
         let smoltcp = match (lo, cards) {
             (Some(a), Some(b)) => Some(a.min(b).total_millis()),
             (a, b) => a.or(b).map(|d| d.total_millis()),
@@ -2253,7 +2262,11 @@ fn net_thread(_: usize) {
         let delay = {
             let mut guard = STACK.lock();
             let Some(stack) = guard.as_mut() else { return };
+            stack.watch(false);
             stack.poll(&mut changed);
+            if stack.watch(true) {
+                KICKED.store(true, Ordering::Release);
+            }
             stack.poll_delay_ms()
         };
         let hook = *NOTIFY.lock();
@@ -2362,7 +2375,7 @@ pub fn listen(id: SocketId, backlog: usize, when_full: WhenFull) -> Result<(), N
 /// The oldest established connection waiting on a listener: its sequence
 /// number and remote address.
 pub fn pending(id: SocketId) -> Result<(u32, Addr), NetError> {
-    with_stack(|s| {
+    with_stack_quiet(|s| {
         let Kind::Listener(l) = &s.entry(id)?.kind else {
             return Err(NetError::InvalidState);
         };
@@ -2489,41 +2502,97 @@ pub fn connected(id: SocketId) -> Result<(), NetError> {
 }
 
 /// Runs `f` on a connection's socket and its byte counts.
+fn on_conn<R>(
+    s: &mut Stack,
+    id: SocketId,
+    f: impl FnOnce(&mut tcp::Socket<'static>, &mut Bytes) -> Result<R, NetError>,
+) -> Result<R, NetError> {
+    let entry = s.entry(id)?;
+    let Kind::Conn { sock, connected } = entry.kind else {
+        return Err(NetError::NotConnected);
+    };
+    let mut bytes = entry.bytes;
+    if s.bill(sock).is_some_and(|b| b.timed_out) {
+        return Err(NetError::TimedOut);
+    }
+    let socket = s.tcp(sock).ok_or(NetError::NoSocket)?;
+    if !connected && matches!(socket.state(), State::SynSent | State::SynReceived) {
+        return Err(NetError::NotConnected);
+    }
+    let r = f(socket, &mut bytes)?;
+    s.entry(id)?.bytes = bytes;
+    Ok(r)
+}
+
+/// A question to a connection's socket.
+fn ask<R>(
+    id: SocketId,
+    f: impl FnOnce(&tcp::Socket<'static>) -> Result<R, NetError>,
+) -> Result<R, NetError> {
+    with_stack_quiet(|s| on_conn(s, id, |t, _| f(t)))
+}
+
+/// Something done to a connection's socket, which the net thread is to
+/// poll for.
 fn conn<R>(
     id: SocketId,
     f: impl FnOnce(&mut tcp::Socket<'static>, &mut Bytes) -> Result<R, NetError>,
 ) -> Result<R, NetError> {
-    with_stack(|s| {
-        let entry = s.entry(id)?;
-        let Kind::Conn { sock, connected } = entry.kind else {
-            return Err(NetError::NotConnected);
-        };
+    conn_told(id, |t, bytes| f(t, bytes).map(|r| (r, true)))
+}
+
+/// The same where `f` says whether the net thread is to poll now. A
+/// failure changed nothing. **Invariant**: a call that changed nothing
+/// neither wakes the net thread nor has the socket reported; the report
+/// has waiting requests tried again, which would ask for the next.
+fn conn_told<R>(
+    id: SocketId,
+    f: impl FnOnce(&mut tcp::Socket<'static>, &mut Bytes) -> Result<(R, bool), NetError>,
+) -> Result<R, NetError> {
+    let (r, poll) = with_stack_quiet(|s| {
+        let done = on_conn(s, id, f)?;
         // What the owner does to the socket is not seen by the net thread:
         // the next poll must report the socket whatever it finds.
-        entry.last = STALE;
-        let mut bytes = entry.bytes;
-        if s.bill(sock).is_some_and(|b| b.timed_out) {
-            return Err(NetError::TimedOut);
+        s.entry(id)?.last = STALE;
+        Ok(done)
+    })?;
+    if poll {
+        kick();
+    }
+    Ok(r)
+}
+
+/// How many bytes `send` would take now; it fails as `send` does.
+pub fn writable(id: SocketId) -> Result<usize, NetError> {
+    ask(id, |t| {
+        if !t.may_send() {
+            return Err(cannot_send(t));
         }
-        let socket = s.tcp(sock).ok_or(NetError::NoSocket)?;
-        if !connected && matches!(socket.state(), State::SynSent | State::SynReceived) {
-            return Err(NetError::NotConnected);
+        match t.send_capacity() - t.send_queue() {
+            0 => Err(NetError::WouldBlock),
+            room => Ok(room),
         }
-        let r = f(socket, &mut bytes);
-        s.entry(id)?.bytes = bytes;
-        r
     })
+}
+
+/// How many bytes `recv` would give now: 0 at the end of the stream,
+/// WouldBlock if none yet.
+pub fn readable(id: SocketId) -> Result<usize, NetError> {
+    ask(id, |t| match t.recv_queue() {
+        0 if t.may_recv() => Err(NetError::WouldBlock),
+        queued => Ok(queued),
+    })
+}
+
+fn cannot_send(t: &tcp::Socket<'static>) -> NetError {
+    if t.state() == State::Closed { NetError::Reset } else { NetError::InvalidState }
 }
 
 /// Queues bytes for sending; returns how many fit (WouldBlock if none).
 pub fn send(id: SocketId, data: &[u8]) -> Result<usize, NetError> {
     conn(id, |t, bytes| {
         if !t.may_send() {
-            return Err(if t.state() == State::Closed {
-                NetError::Reset
-            } else {
-                NetError::InvalidState
-            });
+            return Err(cannot_send(t));
         }
         match t.send_slice(data) {
             Ok(0) if !data.is_empty() => Err(NetError::WouldBlock),
@@ -2537,12 +2606,18 @@ pub fn send(id: SocketId, data: &[u8]) -> Result<usize, NetError> {
 }
 
 /// Takes received bytes; Ok(0) at end of stream, WouldBlock if none yet.
+/// The net thread is to poll if the peer may be waiting for room (the
+/// buffer was more than half full: with less in it the next segment's
+/// acknowledgement says it in time), or if there is something to report:
+/// more to read, or the end of the stream.
 pub fn recv(id: SocketId, out: &mut [u8]) -> Result<usize, NetError> {
-    conn(id, |t, bytes| {
+    conn_told(id, |t, bytes| {
         if t.can_recv() {
+            let full = t.recv_queue() > t.recv_capacity() / 2;
             let n = t.recv_slice(out).map_err(|_| NetError::Reset)?;
             bytes.received += n as u64;
-            return Ok(n);
+            let news = t.recv_queue() > 0 || t.state() != State::Established;
+            return Ok((n, full || news));
         }
         if t.may_recv() {
             return Err(NetError::WouldBlock);
@@ -2550,7 +2625,7 @@ pub fn recv(id: SocketId, out: &mut [u8]) -> Result<usize, NetError> {
         // Nothing buffered and nothing more coming: end of stream.
         // TODO: tell a reset (WSAECONNRESET on Windows) from a FIN; smoltcp
         // ends both in CLOSED.
-        Ok(0)
+        Ok((0, false))
     })
 }
 
@@ -2579,11 +2654,11 @@ pub fn shutdown_send(id: SocketId) -> Result<(), NetError> {
 }
 
 pub fn local(id: SocketId) -> Result<Addr, NetError> {
-    with_stack(|s| Ok(s.entry(id)?.local))
+    with_stack_quiet(|s| Ok(s.entry(id)?.local))
 }
 
 pub fn remote(id: SocketId) -> Result<Addr, NetError> {
-    with_stack(|s| {
+    with_stack_quiet(|s| {
         let sock = match &s.entry(id)?.kind {
             Kind::Conn { sock, .. } => *sock,
             Kind::Udp(u) => return u.peer.ok_or(NetError::NotConnected),
@@ -2722,6 +2797,14 @@ pub fn stats() -> (u64, u64, u64, usize) {
     let Some(s) = guard.as_ref() else { return (0, 0, 0, 0) };
     let sockets = s.lo.count + s.on_cards();
     (POLLS.load(Ordering::Relaxed), s.lo.dev.packets, s.lo.dev.dropped, sockets)
+}
+
+/// The interrupts the cards took (`Card::interrupts`; None: no card that
+/// interrupts).
+pub fn interrupts() -> Option<u64> {
+    let stack = STACK.lock();
+    let cards = stack.as_ref()?.cards.iter().flatten();
+    cards.filter_map(|c| c.iface.dev.interrupts()).reduce(|a, b| a + b)
 }
 
 // Kernel handover (ROADMAP R9 (e), ARCHITECTURE "Sockets across a
@@ -3583,6 +3666,113 @@ mod tests {
             assert_eq!(recv(server, &mut buf).unwrap(), 24);
             assert_eq!(buf[0], round);
         }
+        *STACK.lock() = None;
+    }
+
+    /// A call that finds nothing wakes nobody: were its socket reported
+    /// for it, whoever waits for data would look again, find nothing
+    /// again and so on, for as long as it waits. One that leaves
+    /// something to do does.
+    #[test]
+    fn a_call_that_changes_nothing_wakes_nobody() {
+        let _turn = turn();
+        loopback_stack();
+        let addr = Addr::v4([127, 0, 0, 1], 4000);
+        let listener = bind(addr, 1).unwrap();
+        listen(listener, 4, WhenFull::Refuse).unwrap();
+        let client = connect(None, addr, 2).unwrap();
+        for _ in 0..4 {
+            poll();
+        }
+        let (sequence, _) = pending(listener).unwrap();
+        let server = accept(listener, sequence, 3).unwrap();
+        for _ in 0..4 {
+            poll();
+        }
+        let kicked = || KICKED.swap(false, Ordering::AcqRel);
+        let mut buf = vec![0u8; BUFFER];
+        kicked();
+        assert_eq!(recv(server, &mut buf), Err(NetError::WouldBlock));
+        assert_eq!(peek(server, &mut buf), Err(NetError::WouldBlock));
+        assert_eq!(readable(server), Err(NetError::WouldBlock));
+        assert_eq!(writable(client), Ok(BUFFER));
+        assert_eq!(pending(listener), Err(NetError::WouldBlock));
+        assert!(!kicked());
+        assert_eq!(poll(), []);
+        // Something to send; a full buffer; little read, and all of it.
+        assert_eq!(send(client, &buf[..100]), Ok(100));
+        assert!(kicked());
+        assert_eq!(send(client, &buf), Ok(BUFFER - 100));
+        assert!(kicked());
+        assert_eq!(send(client, &buf), Err(NetError::WouldBlock));
+        assert!(!kicked());
+        while readable(server) != Ok(BUFFER) {
+            poll();
+        }
+        // The peer waits for room; then some is left to read (which
+        // WSAEventSelect reports again); then neither.
+        assert_eq!(recv(server, &mut buf[..BUFFER - 200]), Ok(BUFFER - 200));
+        assert!(kicked());
+        assert_eq!(recv(server, &mut buf[..100]), Ok(100));
+        assert!(kicked());
+        assert_eq!(recv(server, &mut buf[..100]), Ok(100));
+        assert!(!kicked());
+        // The last bytes before the end of the stream: the end is news.
+        assert_eq!(send(client, &buf[..100]), Ok(100));
+        shutdown_send(client).unwrap();
+        for _ in 0..4 {
+            poll();
+        }
+        kicked();
+        assert_eq!(recv(server, &mut buf), Ok(100));
+        assert!(kicked());
+        *STACK.lock() = None;
+    }
+
+    /// `readable` and `writable` answer what `recv` and `send` then do,
+    /// their failures included.
+    #[test]
+    fn what_a_socket_says_it_takes_and_gives_it_does() {
+        let _turn = turn();
+        loopback_stack();
+        let addr = Addr::v4([127, 0, 0, 1], 4000);
+        let listener = bind(addr, 1).unwrap();
+        listen(listener, 4, WhenFull::Refuse).unwrap();
+        let client = connect(None, addr, 2).unwrap();
+        for _ in 0..4 {
+            poll();
+        }
+        let (sequence, _) = pending(listener).unwrap();
+        let server = accept(listener, sequence, 3).unwrap();
+        poll();
+        let mut buf = vec![0u8; BUFFER + 1];
+        assert_eq!(readable(server), Err(NetError::WouldBlock));
+        assert_eq!(recv(server, &mut buf), Err(NetError::WouldBlock));
+        assert_eq!(writable(client), Ok(BUFFER));
+        assert_eq!(send(client, &buf[..100]), Ok(100));
+        assert_eq!(writable(client), Ok(BUFFER - 100));
+        assert_eq!(send(client, &buf), Ok(BUFFER - 100));
+        assert_eq!(writable(client), Err(NetError::WouldBlock));
+        assert_eq!(send(client, &buf), Err(NetError::WouldBlock));
+        let mut got = 0;
+        for _ in 0..200 {
+            poll();
+            if let Ok(n) = readable(server) {
+                assert_eq!(recv(server, &mut buf), Ok(n));
+                got += n;
+            }
+        }
+        assert_eq!(got, BUFFER);
+        assert_eq!(writable(client), Ok(BUFFER));
+        // The end of the stream, and no more sending.
+        shutdown_send(client).unwrap();
+        for _ in 0..4 {
+            poll();
+        }
+        assert_eq!(readable(server), Ok(0));
+        assert_eq!(recv(server, &mut buf), Ok(0));
+        assert_eq!(writable(client), Err(NetError::InvalidState));
+        assert_eq!(send(client, &buf), Err(NetError::InvalidState));
         *STACK.lock() = None;
     }
 
