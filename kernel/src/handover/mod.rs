@@ -36,11 +36,13 @@
 //! pending requests are carried (`sockets` has the formats).
 
 pub mod carry;
+pub mod clipboard;
 pub mod consoles;
 pub mod desktop;
 pub mod elf;
 pub mod programs;
 pub mod record;
+pub mod registry;
 pub mod sockets;
 pub mod version;
 

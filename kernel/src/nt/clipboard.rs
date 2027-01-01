@@ -178,14 +178,6 @@ impl Clipboard {
         ))
     }
 
-    /// Whether it holds anything a kernel handover would lose (it is
-    /// not carried yet, ROADMAP RS B5): a format, an owner, an opener or
-    /// a format listener. A clipboard nobody used is no reason to refuse.
-    pub fn in_use(&self) -> bool {
-        let s = self.0.lock();
-        s.open.is_some() || s.owner.is_some() || !s.formats.is_empty() || !s.listeners.is_empty()
-    }
-
     /// OpenClipboard(`hwnd`) by thread `tid` of `pid`: STATUS_ACCESS_DENIED
     /// while another thread has it open, or this one with another window
     /// (an open with the same window again succeeds). The opener on
@@ -514,6 +506,121 @@ impl Clipboard {
             bytes,
             listeners: s.listeners.len(),
         }
+    }
+}
+
+/// One format as a kernel handover carries it.
+pub struct CarriedFormat {
+    pub format: u32,
+    pub kind: u32,
+    pub data: Option<KArc<Vec<u8>>>,
+    pub pid: u32,
+    pub serial: u32,
+    pub from: u32,
+    /// Whether its bytes were charged to its setter's quota (a program's
+    /// SetClipboardData): the next kernel charges them again.
+    pub charged: bool,
+}
+
+/// A clipboard as a kernel handover carries it (`handover::clipboard`):
+/// all of it. There is no viewer chain to carry: SetClipboardViewer is
+/// not modelled (ARCHITECTURE "The clipboard").
+pub struct Carried {
+    pub open: Option<Opener>,
+    pub open_sequence: u32,
+    pub owner: Option<(u32, u64)>,
+    pub formats: Vec<CarriedFormat>,
+    pub sequence: u32,
+    pub emptied: u32,
+    pub listeners: Vec<(u32, u64)>,
+}
+
+impl Carried {
+    /// The bytes its formats hold.
+    pub fn bytes(&self) -> usize {
+        self.formats.iter().map(|f| f.data.as_ref().map_or(0, |d| d.len())).sum()
+    }
+}
+
+impl Clipboard {
+    /// The clipboard as data (every program stopped), None when nobody
+    /// used it (a fresh station's: the next kernel's is the same).
+    pub fn carry(&self) -> Result<Option<Carried>, NtStatus> {
+        let s = self.0.lock();
+        if s.sequence == 0 && s.open.is_none() && s.owner.is_none() && s.listeners.is_empty() {
+            return Ok(None);
+        }
+        let mut formats = Vec::new();
+        formats.try_reserve_exact(s.formats.len()).map_err(|_| NtStatus::NO_MEMORY)?;
+        for f in &s.formats {
+            formats
+                .try_push(CarriedFormat {
+                    format: f.format,
+                    kind: f.kind,
+                    data: f.data.clone(),
+                    pid: f.pid,
+                    serial: f.serial,
+                    from: f.from,
+                    charged: f._charge.is_some(),
+                })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        let mut listeners = Vec::new();
+        listeners.try_extend_from_slice(&s.listeners).map_err(|_| NtStatus::NO_MEMORY)?;
+        Ok(Some(Carried {
+            open: s.open,
+            open_sequence: s.open_sequence,
+            owner: s.owner,
+            formats,
+            sequence: s.sequence,
+            emptied: s.emptied,
+            listeners,
+        }))
+    }
+
+    /// Takes a carried clipboard (the next kernel, before any program
+    /// runs): `charge(pid, bytes)` charges a charged format's bytes to
+    /// its setter again (None: the setter is not there, or its quota
+    /// refused: the bytes stay, uncharged). How many formats stayed
+    /// uncharged.
+    pub fn adopt(
+        &self,
+        c: Carried,
+        mut charge: impl FnMut(u32, usize) -> Option<Held>,
+    ) -> Result<usize, NtStatus> {
+        let mut formats = Vec::new();
+        formats.try_reserve_exact(c.formats.len()).map_err(|_| NtStatus::NO_MEMORY)?;
+        let mut uncharged = 0;
+        for f in c.formats {
+            let held = if f.charged {
+                let held = charge(f.pid, f.data.as_ref().map_or(0, |d| d.len()));
+                uncharged += usize::from(held.is_none());
+                held
+            } else {
+                None
+            };
+            let entry = Format {
+                format: f.format,
+                kind: f.kind,
+                data: f.data,
+                pid: f.pid,
+                serial: f.serial,
+                from: f.from,
+                _charge: held,
+            };
+            formats.try_push(entry).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        let mut s = self.0.lock();
+        s.open = c.open;
+        s.open_sequence = c.open_sequence;
+        s.owner = c.owner;
+        let gone = core::mem::replace(&mut s.formats, formats);
+        s.sequence = c.sequence;
+        s.emptied = c.emptied;
+        let listeners = core::mem::replace(&mut s.listeners, c.listeners);
+        drop(s);
+        drop((gone, listeners));
+        Ok(uncharged)
     }
 }
 

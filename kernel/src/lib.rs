@@ -434,6 +434,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // C: is made: what is older is made again by the next kernel's boot (a
     // kernel handover reopens the programs' files).
     nt::file::mark_boot_done();
+    // The registry's keys are made too: from here what programs make,
+    // change or delete is noted, so a handover carries it (with or
+    // without `persist`'s log: ARCHITECTURE "Registry keys across a
+    // handover").
+    nt::registry::mark_boot_done();
     // How desktops are shown, before the programs a handover carried go
     // on: their desktops are shown again as they come back.
     // The desktop's wallpaper (`wallpaper=<name>`, else one at random).

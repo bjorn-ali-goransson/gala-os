@@ -52,10 +52,42 @@
 //! while it lasts is refused (generation still 0); once it ends the next
 //! one goes ahead (`handover_desk_assist`).
 //!
-//! With `altdesk` a desktop of its own (CreateDesktopW, as a sandbox
-//! makes one) is open when the first handover is asked for, which is
-//! refused; once it is closed the next goes ahead
-//! (`handover_desk_altdesk`).
+//! With `altdesk` the parent holds window stations and desktops of its
+//! own across the handover, as Chromium's sandbox makes them
+//! (`handover_desk_altdesk`): a desktop `handover-desk` on its station
+//! with a window on it (made by a thread of its own, set there with
+//! SetThreadDesktop), and a window station `GalaHandoverSta` with a
+//! desktop `sandbox` on it. After the handover, with Windows' results:
+//! OpenDesktopW finds `handover-desk` and EnumDesktopWindows the window
+//! on it; the station's handle names it (UOI_NAME), OpenWindowStationW
+//! finds it with the same descriptor (GetUserObjectSecurity); on it
+//! (SetProcessWindowStation) OpenDesktopW finds `sandbox`.
+//!
+//! With `registry` the parent holds registry keys across the handover
+//! as Task Manager and Explorer do (`handover_desk_registry`), with
+//! Windows' results for each: `HKLM\SOFTWARE\GalaHandover` made with a
+//! value, a volatile subkey with a value, a subkey deleted while open
+//! (its handle reads ERROR_KEY_DELETED), an asynchronous
+//! RegNotifyChangeKeyValue waiting on the first (not signaled) and one
+//! on a second key that fired, whose key then changed with no request
+//! waiting (the change is kept). After the handover: the value and the
+//! volatile key's read the same through their handles, the volatile key
+//! opens by name, the deleted key's handle still reads
+//! ERROR_KEY_DELETED, the waiting notification fires at a value set, and
+//! a new request on the second key completes at once.
+//!
+//! With `clipboard` a third child in the console's session (`clip`)
+//! holds the clipboard of its window station (WinSta0) across the
+//! handover (`handover_desk_clipboard`): a hidden window of its own is a
+//! format listener (AddClipboardFormatListener) and the clipboard's
+//! owner, with "gala handover" as CF_UNICODETEXT and five bytes in a
+//! registered format of its own. After the handover, with Windows'
+//! results: its sequence number and owner are the same; a new process
+//! (`clipget`) finds the same formats in the same order (the two set,
+//! then CF_LOCALE and the synthesized CF_TEXT and CF_OEMTEXT), reads the
+//! same bytes from the kernel, CF_TEXT made from the text, and the owner
+//! is the first child's window; it then puts text of its own there, and
+//! the listener gets WM_CLIPBOARDUPDATE, the sequence number grown.
 //!
 //! With `screen` (the desktop on the machine's framebuffer, the Console
 //! presenter) the frame is not read here: xtask's screen check reads the
@@ -131,8 +163,13 @@ unsafe extern "system" {
     fn GetModuleFileNameW(module: Handle, name: *mut u16, size: u32) -> u32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+    fn GlobalLock(mem: Handle) -> *mut c_void;
+    fn GlobalUnlock(mem: Handle) -> Bool;
+    fn GlobalSize(mem: Handle) -> usize;
     fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
+    fn GetExitCodeThread(h: Handle, code: *mut u32) -> Bool;
     fn CreateEventW(
         sa: *const SecurityAttributes,
         manual: Bool,
@@ -140,6 +177,7 @@ unsafe extern "system" {
         name: *const u16,
     ) -> Handle;
     fn SetEvent(h: Handle) -> Bool;
+    fn ResetEvent(h: Handle) -> Bool;
     fn Sleep(ms: u32);
     fn CreateThread(
         sa: *const c_void,
@@ -179,6 +217,54 @@ unsafe extern "system" {
     ) -> Bool;
 }
 
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    #[allow(clippy::too_many_arguments)]
+    fn RegCreateKeyExW(
+        key: usize,
+        sub: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        access: u32,
+        sa: *const c_void,
+        result: *mut usize,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegOpenKeyExW(
+        key: usize,
+        sub: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut usize,
+    ) -> i32;
+    fn RegSetValueExW(
+        key: usize,
+        name: *const u16,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        len: u32,
+    ) -> i32;
+    fn RegQueryValueExW(
+        key: usize,
+        name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        len: *mut u32,
+    ) -> i32;
+    fn RegDeleteKeyW(key: usize, sub: *const u16) -> i32;
+    fn RegCloseKey(key: usize) -> i32;
+    fn RegNotifyChangeKeyValue(
+        key: usize,
+        subtree: Bool,
+        filter: u32,
+        event: Handle,
+        asynchronous: Bool,
+    ) -> i32;
+}
+
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn CreateDesktopW(
@@ -190,6 +276,37 @@ unsafe extern "system" {
         security: *const SecurityAttributes,
     ) -> Handle;
     fn CloseDesktop(desktop: Handle) -> Bool;
+    fn OpenDesktopW(name: *const u16, flags: u32, inherit: Bool, access: u32) -> Handle;
+    fn CreateWindowStationW(
+        name: *const u16,
+        flags: u32,
+        access: u32,
+        security: *const SecurityAttributes,
+    ) -> Handle;
+    fn OpenWindowStationW(name: *const u16, inherit: Bool, access: u32) -> Handle;
+    fn CloseWindowStation(station: Handle) -> Bool;
+    fn GetProcessWindowStation() -> Handle;
+    fn SetProcessWindowStation(station: Handle) -> Bool;
+    fn SetThreadDesktop(desktop: Handle) -> Bool;
+    fn EnumDesktopWindows(
+        desktop: Handle,
+        callback: extern "system" fn(Hwnd, isize) -> Bool,
+        param: isize,
+    ) -> Bool;
+    fn GetUserObjectInformationW(
+        object: Handle,
+        index: i32,
+        info: *mut u8,
+        length: u32,
+        needed: *mut u32,
+    ) -> Bool;
+    fn GetUserObjectSecurity(
+        object: Handle,
+        asked: *const u32,
+        descriptor: *mut u8,
+        length: u32,
+        needed: *mut u32,
+    ) -> Bool;
     fn RegisterClassExW(class: *const WndClassExW) -> u16;
     #[allow(clippy::too_many_arguments)]
     fn CreateWindowExW(
@@ -227,6 +344,16 @@ unsafe extern "system" {
     fn FindWindowW(class: *const u16, name: *const u16) -> Hwnd;
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Bool;
     fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn OpenClipboard(owner: Hwnd) -> Bool;
+    fn CloseClipboard() -> Bool;
+    fn EmptyClipboard() -> Bool;
+    fn SetClipboardData(format: u32, mem: Handle) -> Handle;
+    fn GetClipboardData(format: u32) -> Handle;
+    fn EnumClipboardFormats(format: u32) -> u32;
+    fn GetClipboardSequenceNumber() -> u32;
+    fn GetClipboardOwner() -> Hwnd;
+    fn AddClipboardFormatListener(hwnd: Hwnd) -> Bool;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -379,9 +506,18 @@ fn say_number(what: &str, n: u64) {
     out(&line[..at + 2]);
 }
 
+/// The children, by the word after the program's name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Child {
+    Window,
+    Poster,
+    Clip,
+    ClipGet,
+}
+
 /// The word after the program's name and the numbers after it, if this
-/// is a child (`win` or `post`).
-fn child_args() -> Option<(bool, [usize; 6])> {
+/// is a child (`win`, `post`, `clip` or `clipget`).
+fn child_args() -> Option<(Child, [usize; 6])> {
     // SAFETY: the process's command line, NUL-terminated.
     let line = unsafe {
         let p = GetCommandLineW();
@@ -391,10 +527,15 @@ fn child_args() -> Option<(bool, [usize; 6])> {
     let rest = line.iter().skip(1).position(|&c| c == u16::from(b'"')).map(|i| &line[i + 2..])?;
     let mut words = rest.split(|&c| c == u16::from(b' ')).filter(|w| !w.is_empty());
     let first = words.next()?;
-    let win = if first.iter().copied().eq("win".encode_utf16()) {
-        true
-    } else if first.iter().copied().eq("post".encode_utf16()) {
-        false
+    let is = |word: &str| first.iter().copied().eq(word.encode_utf16());
+    let child = if is("win") {
+        Child::Window
+    } else if is("post") {
+        Child::Poster
+    } else if is("clip") {
+        Child::Clip
+    } else if is("clipget") {
+        Child::ClipGet
     } else {
         return None;
     };
@@ -405,7 +546,7 @@ fn child_args() -> Option<(bool, [usize; 6])> {
             Some(v * 10 + usize::from(d))
         })?;
     }
-    Some((win, numbers))
+    Some((child, numbers))
 }
 
 /// Whether the parent was started with `word` after its name: `refused`
@@ -1021,9 +1162,9 @@ fn run() -> Result<bool, u32> {
     if assist {
         assisted_handover_refused(&c)?;
     }
-    if asked("altdesk") {
-        altdesk_handover_refused(&c)?;
-    }
+    let alt = if asked("altdesk") { Some(altdesk_made(&c)?) } else { None };
+    let keys = if asked("registry") { Some(open_keys(&c)?) } else { None };
+    let clip = if asked("clipboard") { Some(clipboard_set(&c)?) } else { None };
     c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
     let refused = asked("refused");
     if refused {
@@ -1058,6 +1199,15 @@ fn run() -> Result<bool, u32> {
     }
     if console {
         finish_prompt(&c)?;
+    }
+    if let Some(k) = keys {
+        keys_came_across(&c, k)?;
+    }
+    if let Some(clip) = clip {
+        clipboard_came_across(&c, clip)?;
+    }
+    if let Some(alt) = alt {
+        altdesk_came_across(&c, alt)?;
     }
     if !screen {
         c.eq(u64::from(pixel(&c, red_at.0, red_at.1)?), RED.1.into())?;
@@ -1133,41 +1283,382 @@ fn assisted_handover_refused(c: &Checks) -> Result<(), u32> {
     Ok(())
 }
 
-/// `altdesk`: a desktop of its own (CreateDesktopW, as Chromium's
-/// sandbox makes one) and a handover asked for while its handle is open
-/// is refused; once it is closed (and so gone) the next one goes ahead.
-fn altdesk_handover_refused(c: &Checks) -> Result<(), u32> {
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    let name = w::<16>("handover-desk");
-    // SAFETY: a NUL-terminated name; no device, mode or attributes.
-    let desk = unsafe {
-        CreateDesktopW(
-            name.as_ptr(),
-            core::ptr::null(),
-            core::ptr::null(),
+/// GENERIC_ALL: every right, READ_CONTROL (GetUserObjectSecurity) included
+/// (a maker gets what it asks for).
+const GENERIC_ALL: u32 = 0x1000_0000;
+/// What opening them again asks for: what their descriptors (inherited
+/// from the stations', a logon session's) grant their maker's user.
+const DESKTOP_LOOK: u32 = 0x0041; // DESKTOP_ENUMERATE | DESKTOP_READOBJECTS
+const WINSTA_LOOK: u32 = 0x0002_0103; // READ_CONTROL | ENUMDESKTOPS | READATTRIBUTES | ENUMERATE
+const UOI_NAME: i32 = 2;
+/// OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+const OWNER_AND_DACL: u32 = 5;
+const ALT_DESKTOP: &str = "handover-desk";
+const ALT_STATION: &str = "GalaHandoverSta";
+const SANDBOX: &str = "sandbox";
+const ALT_CLASS: &str = "GalaHandoverAlt";
+
+/// The window on `handover-desk`, and whether EnumDesktopWindows met it.
+static ALT_HWND: AtomicUsize = AtomicUsize::new(0);
+static ALT_FOUND: AtomicU32 = AtomicU32::new(0);
+
+/// What `altdesk` holds across the handover.
+struct Alt {
+    /// The process's own station (the system's, its logon session's).
+    own: Handle,
+    desk: Handle,
+    station: Handle,
+    sandbox: Handle,
+    /// The thread whose window is on `desk`, and what ends it.
+    thread: Handle,
+    quit: Handle,
+    descriptor: [u8; 512],
+    descriptor_len: usize,
+}
+
+/// The thread on `handover-desk` (its parameter: the desktop handle, the
+/// ready and quit events): a window there, kept until quit.
+extern "system" fn alt_window(param: *mut c_void) -> u32 {
+    // SAFETY: the parent's array, alive while this thread runs.
+    let [desk, ready, quit] = unsafe { *param.cast::<[usize; 3]>() };
+    let class = w::<32>(ALT_CLASS);
+    let null = core::ptr::null_mut();
+    // SAFETY: plain calls with our structures and handles.
+    unsafe {
+        if SetThreadDesktop(desk as Handle) == 0 {
+            return 1;
+        }
+        let instance = GetModuleHandleW(core::ptr::null());
+        let wc = WndClassExW {
+            size: core::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            proc_: clip_proc,
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: null,
+            cursor: null,
+            background: null,
+            menu_name: core::ptr::null(),
+            class_name: class.as_ptr(),
+            icon_small: null,
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return 2;
+        }
+        let hwnd = CreateWindowExW(
             0,
-            GENERIC_ALL,
-            core::ptr::null(),
-        )
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            200,
+            100,
+            null,
+            null,
+            instance,
+            null,
+        );
+        if hwnd.is_null() {
+            return 3;
+        }
+        ALT_HWND.store(hwnd as usize, Ordering::Relaxed);
+        SetEvent(ready as Handle);
+        WaitForSingleObject(quit as Handle, 180_000);
+        DestroyWindow(hwnd);
+    }
+    0
+}
+
+extern "system" fn alt_seen(hwnd: Hwnd, _: isize) -> Bool {
+    if hwnd as usize == ALT_HWND.load(Ordering::Relaxed) {
+        ALT_FOUND.store(1, Ordering::Relaxed);
+    }
+    1
+}
+
+/// `station`'s owner and DACL (GetUserObjectSecurity) into `out`: its
+/// length.
+fn descriptor_of(c: &Checks, station: Handle, out: &mut [u8; 512]) -> Result<usize, u32> {
+    let mut needed = 0;
+    // SAFETY: our buffer of its size and output.
+    let ok = unsafe {
+        GetUserObjectSecurity(station, &OWNER_AND_DACL, out.as_mut_ptr(), 512, &mut needed)
     };
-    c.ok(!desk.is_null(), last_error())?;
-    out(b"handover_desk_test: a desktop of its own made\r\n");
-    c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
-    // SAFETY: a plain call (the attempt is over within it).
-    unsafe { Sleep(5000) };
-    let (st, generation, _) = handover_pause();
-    c.eq(st.into(), STATUS_SUCCESS.into())?;
-    c.eq(generation, 0)?;
-    out(b"handover_desk_test: not handed over (a desktop of its own)\r\n");
-    // SAFETY: our handle.
-    c.ok(unsafe { CloseDesktop(desk) } != 0, last_error())?;
-    out(b"handover_desk_test: its desktop closed\r\n");
+    c.ok(ok != 0, last_error())?;
+    c.ok(needed > 0 && needed <= 512, u64::from(needed))?;
+    Ok(needed as usize)
+}
+
+/// `altdesk`, before the handover: its desktops, window station and the
+/// window on `handover-desk` (see the module comment).
+fn altdesk_made(c: &Checks) -> Result<Alt, u32> {
+    use core::ptr::null;
+    let (desk_name, station_name, sandbox_name) =
+        (w::<16>(ALT_DESKTOP), w::<16>(ALT_STATION), w::<16>(SANDBOX));
+    // SAFETY: plain calls with NUL-terminated names and our handles.
+    unsafe {
+        let own = GetProcessWindowStation();
+        c.ok(!own.is_null(), last_error())?;
+        let desk = CreateDesktopW(desk_name.as_ptr(), null(), null(), 0, GENERIC_ALL, null());
+        c.ok(!desk.is_null(), last_error())?;
+        let station = CreateWindowStationW(station_name.as_ptr(), 0, GENERIC_ALL, null());
+        c.ok(!station.is_null(), last_error())?;
+        // A desktop of the new station: made while it is the process's.
+        c.ok(SetProcessWindowStation(station) != 0, last_error())?;
+        let sandbox = CreateDesktopW(sandbox_name.as_ptr(), null(), null(), 0, GENERIC_ALL, null());
+        c.ok(!sandbox.is_null(), last_error())?;
+        c.ok(SetProcessWindowStation(own) != 0, last_error())?;
+        let mut descriptor = [0u8; 512];
+        let descriptor_len = descriptor_of(c, station, &mut descriptor)?;
+        let inherit =
+            SecurityAttributes { length: 24, descriptor: core::ptr::null_mut(), inherit: 0 };
+        let [ready, quit] = [(); 2].map(|_| CreateEventW(&inherit, 1, 0, null()));
+        c.ok(!ready.is_null() && !quit.is_null(), last_error())?;
+        static PARAM: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+        for (slot, v) in PARAM.iter().zip([desk as usize, ready as usize, quit as usize]) {
+            slot.store(v, Ordering::Relaxed);
+        }
+        let mut id = 0;
+        let thread = CreateThread(null(), 0, alt_window, PARAM.as_ptr() as *mut c_void, 0, &mut id);
+        c.ok(!thread.is_null(), last_error())?;
+        wait_for(c, ready, thread, 30_000)?;
+        CloseHandle(ready);
+        out(b"handover_desk_test: desktops and a window station of its own made\r\n");
+        Ok(Alt { own, desk, station, sandbox, thread, quit, descriptor, descriptor_len })
+    }
+}
+
+/// `altdesk`, after the handover: they are all there (see the module
+/// comment); then closed.
+fn altdesk_came_across(c: &Checks, a: Alt) -> Result<(), u32> {
+    let (desk_name, station_name, sandbox_name) =
+        (w::<16>(ALT_DESKTOP), w::<16>(ALT_STATION), w::<16>(SANDBOX));
+    // SAFETY: plain calls with NUL-terminated names, our buffers and
+    // handles.
+    unsafe {
+        let desk = OpenDesktopW(desk_name.as_ptr(), 0, 0, DESKTOP_LOOK);
+        c.ok(!desk.is_null(), last_error())?;
+        EnumDesktopWindows(desk, alt_seen, 0);
+        c.eq(ALT_FOUND.load(Ordering::Relaxed).into(), 1)?;
+        c.ok(CloseDesktop(desk) != 0, last_error())?;
+        let mut name = [0u16; 32];
+        let mut needed = 0;
+        c.ok(
+            GetUserObjectInformationW(
+                a.station,
+                UOI_NAME,
+                name.as_mut_ptr().cast(),
+                64,
+                &mut needed,
+            ) != 0,
+            last_error(),
+        )?;
+        c.ok(name[..ALT_STATION.len() + 1] == station_name[..ALT_STATION.len() + 1], 1)?;
+        let station = OpenWindowStationW(station_name.as_ptr(), 0, WINSTA_LOOK);
+        c.ok(!station.is_null(), last_error())?;
+        let mut descriptor = [0u8; 512];
+        let len = descriptor_of(c, station, &mut descriptor)?;
+        c.eq(len as u64, a.descriptor_len as u64)?;
+        c.ok(descriptor[..len] == a.descriptor[..len], 2)?;
+        c.ok(SetProcessWindowStation(station) != 0, last_error())?;
+        let sandbox = OpenDesktopW(sandbox_name.as_ptr(), 0, 0, DESKTOP_LOOK);
+        c.ok(!sandbox.is_null(), last_error())?;
+        c.ok(CloseDesktop(sandbox) != 0, last_error())?;
+        c.ok(SetProcessWindowStation(a.own) != 0, last_error())?;
+        out(b"handover_desk_test: its desktops and window station came across\r\n");
+        c.ok(SetEvent(a.quit) != 0, last_error())?;
+        c.eq(WaitForSingleObject(a.thread, 30_000).into(), 0)?;
+        let mut code = 0;
+        c.ok(GetExitCodeThread(a.thread, &mut code) != 0, last_error())?;
+        c.eq(code.into(), 0)?;
+        CloseHandle(a.thread);
+        CloseHandle(a.quit);
+        c.ok(CloseDesktop(a.desk) != 0, last_error())?;
+        c.ok(CloseDesktop(a.sandbox) != 0, last_error())?;
+        c.ok(CloseWindowStation(station) != 0, last_error())?;
+        c.ok(CloseWindowStation(a.station) != 0, last_error())?;
+    }
     Ok(())
 }
 
+/// HKEY_LOCAL_MACHINE, sign-extended as winreg.h's x64 value is.
+const HKLM: usize = 0xffff_ffff_8000_0002;
+const KEY_ALL_ACCESS: u32 = 0xf003f;
+const KEY_READ: u32 = 0x20019;
+const REG_OPTION_VOLATILE: u32 = 1;
+const REG_CREATED_NEW_KEY: u32 = 1;
+const REG_SZ: u32 = 1;
+const REG_DWORD: u32 = 4;
+const REG_NOTIFY_CHANGE_LAST_SET: u32 = 4;
+const ERROR_KEY_DELETED: u64 = 1018;
+const WAIT_TIMEOUT: u64 = 0x102;
+/// The value kept across: "before" with its NUL, in UTF-16.
+const KEPT: [u16; 7] = [98, 101, 102, 111, 114, 101, 0];
+
+/// The keys `open_keys` leaves open across the handover.
+struct Keys {
+    /// HKLM\SOFTWARE\GalaHandover.
+    key: usize,
+    /// Its volatile subkey `Volatile`.
+    volatile: usize,
+    /// Its subkey `Doomed`, deleted while open.
+    doomed: usize,
+    /// HKLM\SOFTWARE\GalaHandover2, whose notification fired and then
+    /// changed again with no request waiting.
+    second: usize,
+    /// The waiting notification's event (on `key`), and the second's.
+    waiting: Handle,
+    fired: Handle,
+}
+
+fn set_sz(key: usize, name: &str, value: &[u16]) -> i32 {
+    let name = w::<16>(name);
+    // SAFETY: our key, name and data.
+    unsafe {
+        RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), 2 * value.len() as u32)
+    }
+}
+
+fn set_dword(key: usize, name: &str, v: u32) -> i32 {
+    let name = w::<16>(name);
+    // SAFETY: our key, name and data.
+    unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_DWORD, (&raw const v).cast(), 4) }
+}
+
+/// RegQueryValueExW of `name` into `data`: (error, type, length).
+fn query(key: usize, name: &str, data: &mut [u8]) -> (i32, u32, u32) {
+    let name = w::<16>(name);
+    let (mut kind, mut len) = (0, data.len() as u32);
+    // SAFETY: our key, name and buffer.
+    let e = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            core::ptr::null_mut(),
+            &mut kind,
+            data.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    (e, kind, len)
+}
+
+fn create_key(c: &Checks, at: usize, sub: &str, options: u32) -> Result<usize, u32> {
+    let sub = w::<40>(sub);
+    let (mut key, mut disposition) = (0, 0);
+    // SAFETY: our names and out-parameters.
+    let e = unsafe {
+        RegCreateKeyExW(
+            at,
+            sub.as_ptr(),
+            0,
+            core::ptr::null(),
+            options,
+            KEY_ALL_ACCESS,
+            core::ptr::null(),
+            &mut key,
+            &mut disposition,
+        )
+    };
+    c.eq(e as u64, 0)?;
+    c.eq(disposition.into(), REG_CREATED_NEW_KEY.into())?;
+    Ok(key)
+}
+
+/// `registry`: the keys held across the handover (the module comment).
+fn open_keys(c: &Checks) -> Result<Keys, u32> {
+    let key = create_key(c, HKLM, "SOFTWARE\\GalaHandover", 0)?;
+    c.eq(set_sz(key, "Kept", &KEPT) as u64, 0)?;
+    let volatile = create_key(c, key, "Volatile", REG_OPTION_VOLATILE)?;
+    c.eq(set_dword(volatile, "V", 7) as u64, 0)?;
+    let doomed = create_key(c, key, "Doomed", 0)?;
+    let name = w::<8>("Doomed");
+    // SAFETY: our key and name.
+    c.eq(unsafe { RegDeleteKeyW(key, name.as_ptr()) } as u64, 0)?;
+    let mut b = [0u8; 16];
+    c.eq(query(doomed, "", &mut b).0 as u64, ERROR_KEY_DELETED)?;
+    let second = create_key(c, HKLM, "SOFTWARE\\GalaHandover2", 0)?;
+    // SAFETY: plain calls with our keys and events.
+    unsafe {
+        let [waiting, fired] =
+            [(); 2].map(|_| CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()));
+        c.ok(!waiting.is_null() && !fired.is_null(), last_error())?;
+        let notify = |k, e| RegNotifyChangeKeyValue(k, 0, REG_NOTIFY_CHANGE_LAST_SET, e, 1);
+        c.eq(notify(key, waiting) as u64, 0)?;
+        c.eq(notify(second, fired) as u64, 0)?;
+        c.eq(set_dword(second, "One", 1) as u64, 0)?;
+        c.eq(WaitForSingleObject(fired, 5000).into(), 0)?;
+        // A change with no request waiting: kept for the next one.
+        c.eq(set_dword(second, "Two", 2) as u64, 0)?;
+        c.eq(WaitForSingleObject(waiting, 0).into(), WAIT_TIMEOUT)?;
+        out(b"handover_desk_test: registry keys open\r\n");
+        Ok(Keys { key, volatile, doomed, second, waiting, fired })
+    }
+}
+
+/// `registry` after the handover: the keys read as before, the waiting
+/// notification fires at a change, the kept change completes a new
+/// request at once.
+fn keys_came_across(c: &Checks, k: Keys) -> Result<(), u32> {
+    let mut b = [0u8; 32];
+    let (e, kind, len) = query(k.key, "Kept", &mut b);
+    c.eq(e as u64, 0)?;
+    c.eq(kind.into(), REG_SZ.into())?;
+    c.eq(len.into(), 14)?;
+    c.ok(b[..14].chunks(2).zip(KEPT).all(|(p, u)| u16::from_le_bytes([p[0], p[1]]) == u), 0)?;
+    let (e, kind, len) = query(k.volatile, "V", &mut b);
+    c.eq(e as u64, 0)?;
+    c.eq(u64::from(kind) << 32 | u64::from(len), u64::from(REG_DWORD) << 32 | 4)?;
+    c.eq(u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(), 7)?;
+    let sub = w::<40>("SOFTWARE\\GalaHandover\\Volatile");
+    let mut by_name = 0;
+    // SAFETY: our name and out-parameter.
+    c.eq(unsafe { RegOpenKeyExW(HKLM, sub.as_ptr(), 0, KEY_READ, &mut by_name) } as u64, 0)?;
+    c.eq(query(by_name, "V", &mut b).0 as u64, 0)?;
+    c.eq(u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(), 7)?;
+    c.eq(query(k.doomed, "", &mut b).0 as u64, ERROR_KEY_DELETED)?;
+    // SAFETY: plain calls with our keys and events.
+    unsafe {
+        c.eq(WaitForSingleObject(k.waiting, 0).into(), WAIT_TIMEOUT)?;
+        c.eq(set_dword(k.key, "After", 1) as u64, 0)?;
+        c.eq(WaitForSingleObject(k.waiting, 5000).into(), 0)?;
+        c.ok(reset_event(k.fired), last_error())?;
+        let again = RegNotifyChangeKeyValue(k.second, 0, REG_NOTIFY_CHANGE_LAST_SET, k.fired, 1);
+        c.eq(again as u64, 0)?;
+        c.eq(WaitForSingleObject(k.fired, 0).into(), 0)?;
+        for key in [by_name, k.doomed, k.volatile] {
+            c.eq(RegCloseKey(key) as u64, 0)?;
+        }
+        let names = [w::<40>("Volatile")];
+        c.eq(RegDeleteKeyW(k.key, names[0].as_ptr()) as u64, 0)?;
+        c.eq(RegCloseKey(k.key) as u64, 0)?;
+        c.eq(RegCloseKey(k.second) as u64, 0)?;
+        for name in ["SOFTWARE\\GalaHandover", "SOFTWARE\\GalaHandover2"] {
+            let name = w::<40>(name);
+            c.eq(RegDeleteKeyW(HKLM, name.as_ptr()) as u64, 0)?;
+        }
+        CloseHandle(k.waiting);
+        CloseHandle(k.fired);
+    }
+    out(b"handover_desk_test: the registry keys came across\r\n");
+    Ok(())
+}
+
+fn reset_event(event: Handle) -> bool {
+    // SAFETY: our event.
+    unsafe { ResetEvent(event) != 0 }
+}
+
 fn main() -> u32 {
-    if let Some((win, args)) = child_args() {
-        return if win { child_window(args) } else { child_poster(args) };
+    if let Some((child, args)) = child_args() {
+        return match child {
+            Child::Window => child_window(args),
+            Child::Poster => child_poster(args),
+            Child::Clip => child_clip(args),
+            Child::ClipGet => child_clipget(args),
+        };
     }
     match run() {
         Ok(true) => {
@@ -1203,4 +1694,227 @@ fn line_text(line: u32) -> ([u8; 18], usize) {
     }
     b[7 + len] = b')';
     (b, 8 + len)
+}
+
+const CLIP_CLASS: &str = "GalaHandoverClip";
+const CF_TEXT: u32 = 1;
+const CF_OEMTEXT: u32 = 7;
+const CF_UNICODETEXT: u32 = 13;
+const CF_LOCALE: u32 = 16;
+const GMEM_MOVEABLE: u32 = 2;
+const WM_CLIPBOARDUPDATE: u32 = 0x031d;
+/// "gala handover" with its NUL.
+const CLIP_TEXT: &str = "gala handover\0";
+/// The registered format's bytes.
+const CLIP_BYTES: [u8; 5] = [1, 2, 3, 4, 5];
+const CLIP_FORMAT: &str = "GalaHandoverBytes";
+/// What `clipget` puts there after the handover.
+const CLIP_AFTER: &str = "after\0";
+
+/// WM_CLIPBOARDUPDATE's count at the clipboard child's window.
+static CLIP_UPDATES: AtomicU32 = AtomicU32::new(0);
+
+extern "system" fn clip_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == WM_CLIPBOARDUPDATE {
+        CLIP_UPDATES.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    // SAFETY: the default for the rest.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// A movable HGLOBAL holding `bytes`.
+fn global(c: &Checks, bytes: &[u8]) -> Result<Handle, u32> {
+    // SAFETY: a fresh block of its size, written within it.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        c.ok(!mem.is_null(), last_error())?;
+        let at = GlobalLock(mem).cast::<u8>();
+        c.ok(!at.is_null(), last_error())?;
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+        GlobalUnlock(mem);
+        Ok(mem)
+    }
+}
+
+/// `text` as UTF-16 bytes.
+fn wide_bytes<const N: usize>(text: &str) -> ([u8; N], usize) {
+    let mut out = [0u8; N];
+    let mut n = 0;
+    for u in text.encode_utf16() {
+        out[n..n + 2].copy_from_slice(&u.to_le_bytes());
+        n += 2;
+    }
+    (out, n)
+}
+
+/// Whether `format`'s data on the (open) clipboard begins with `want`.
+fn data_is(c: &Checks, format: u32, want: &[u8]) -> Result<(), u32> {
+    // SAFETY: the clipboard's handle, read within its size.
+    unsafe {
+        let mem = GetClipboardData(format);
+        c.ok(!mem.is_null(), u64::from(format))?;
+        c.ok(GlobalSize(mem) >= want.len(), GlobalSize(mem) as u64)?;
+        let at = GlobalLock(mem).cast::<u8>();
+        c.ok(!at.is_null(), last_error())?;
+        let got = core::slice::from_raw_parts(at, want.len());
+        let same = got == want;
+        GlobalUnlock(mem);
+        c.ok(same, u64::from(got[0]))
+    }
+}
+
+/// Pumps the clipboard child's messages until `n` updates came.
+fn clip_updates(n: u32, ms: u32) -> bool {
+    pump_until(ms, || CLIP_UPDATES.load(Ordering::Relaxed) >= n)
+}
+
+/// The clipboard child (`clip set check checked _ _ _`): see the module
+/// comment.
+fn child_clip([set, check, checked, ..]: [usize; 6]) -> u32 {
+    let c = Checks::new(0x200, true);
+    let run = || -> Result<(), u32> {
+        let class = w::<32>(CLIP_CLASS);
+        let null = core::ptr::null_mut();
+        // SAFETY: plain calls with our structures, names and inherited
+        // handles throughout.
+        unsafe {
+            let instance = GetModuleHandleW(core::ptr::null());
+            let wc = WndClassExW {
+                size: core::mem::size_of::<WndClassExW>() as u32,
+                style: 0,
+                proc_: clip_proc,
+                class_extra: 0,
+                window_extra: 0,
+                instance,
+                icon: null,
+                cursor: null,
+                background: null,
+                menu_name: core::ptr::null(),
+                class_name: class.as_ptr(),
+                icon_small: null,
+            };
+            c.ok(RegisterClassExW(&wc) != 0, last_error())?;
+            // Hidden: nothing on the screen changes.
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                null,
+                null,
+                instance,
+                null,
+            );
+            c.ok(!hwnd.is_null(), last_error())?;
+            c.ok(AddClipboardFormatListener(hwnd) != 0, last_error())?;
+            let name = w::<32>(CLIP_FORMAT);
+            let mine = RegisterClipboardFormatW(name.as_ptr());
+            c.ok(mine >= 0xc000, last_error())?;
+            let (text, n) = wide_bytes::<64>(CLIP_TEXT);
+            c.ok(OpenClipboard(hwnd) != 0, last_error())?;
+            c.ok(EmptyClipboard() != 0, last_error())?;
+            c.ok(!SetClipboardData(CF_UNICODETEXT, global(&c, &text[..n])?).is_null(), 1)?;
+            c.ok(!SetClipboardData(mine, global(&c, &CLIP_BYTES)?).is_null(), 2)?;
+            c.ok(CloseClipboard() != 0, last_error())?;
+            c.ok(clip_updates(1, 10_000), 3)?;
+            let before = GetClipboardSequenceNumber();
+            c.ok(SetEvent(set as Handle) != 0, last_error())?;
+            // Across the handover.
+            c.eq(WaitForSingleObject(check as Handle, 180_000).into(), 0)?;
+            c.eq(GetClipboardSequenceNumber().into(), before.into())?;
+            c.eq(GetClipboardOwner() as u64, hwnd as u64)?;
+            c.eq(CLIP_UPDATES.load(Ordering::Relaxed).into(), 1)?;
+            c.ok(SetEvent(checked as Handle) != 0, last_error())?;
+            // `clipget` puts its text there: the listener is told.
+            c.ok(clip_updates(2, 30_000), u64::from(CLIP_UPDATES.load(Ordering::Relaxed)))?;
+            c.ok(GetClipboardSequenceNumber() > before, u64::from(GetClipboardSequenceNumber()))?;
+            c.ok(GetClipboardOwner() != hwnd, 4)?;
+            c.ok(DestroyWindow(hwnd) != 0, last_error())?;
+        }
+        Ok(())
+    };
+    run().err().unwrap_or(0)
+}
+
+/// The reader after the handover (`clipget _ _ _ _ _ _`): see the module
+/// comment.
+fn child_clipget(_: [usize; 6]) -> u32 {
+    let c = Checks::new(0x280, true);
+    let run = || -> Result<(), u32> {
+        let class = w::<32>(CLIP_CLASS);
+        let name = w::<32>(CLIP_FORMAT);
+        // SAFETY: plain calls with our names and buffers.
+        unsafe {
+            let owner = FindWindowW(class.as_ptr(), core::ptr::null());
+            c.ok(!owner.is_null(), last_error())?;
+            c.eq(GetClipboardOwner() as u64, owner as u64)?;
+            // The format's number is the other process's: the name is
+            // registered again here, and is asked for by its place.
+            RegisterClipboardFormatW(name.as_ptr());
+            c.ok(OpenClipboard(core::ptr::null_mut()) != 0, last_error())?;
+            let mut formats = [0u32; 8];
+            let mut n = 0;
+            let mut f = EnumClipboardFormats(0);
+            while f != 0 && n < formats.len() {
+                formats[n] = f;
+                n += 1;
+                f = EnumClipboardFormats(f);
+            }
+            // The two set, then CF_LOCALE and the text formats made at
+            // the close (Windows' order).
+            c.eq(n as u64, 5)?;
+            c.eq(formats[0].into(), CF_UNICODETEXT.into())?;
+            c.ok(formats[1] >= 0xc000, u64::from(formats[1]))?;
+            c.eq(formats[2].into(), CF_LOCALE.into())?;
+            c.eq(formats[3].into(), CF_TEXT.into())?;
+            c.eq(formats[4].into(), CF_OEMTEXT.into())?;
+            let (text, len) = wide_bytes::<64>(CLIP_TEXT);
+            data_is(&c, CF_UNICODETEXT, &text[..len])?;
+            data_is(&c, formats[1], &CLIP_BYTES)?;
+            data_is(&c, CF_TEXT, CLIP_TEXT.as_bytes())?;
+            c.ok(CloseClipboard() != 0, last_error())?;
+            // Text of its own: the first child's listener is told.
+            let (after, len) = wide_bytes::<16>(CLIP_AFTER);
+            c.ok(OpenClipboard(core::ptr::null_mut()) != 0, last_error())?;
+            c.ok(EmptyClipboard() != 0, last_error())?;
+            c.ok(!SetClipboardData(CF_UNICODETEXT, global(&c, &after[..len])?).is_null(), 1)?;
+            c.ok(CloseClipboard() != 0, last_error())?;
+        }
+        Ok(())
+    };
+    run().err().unwrap_or(0)
+}
+
+/// `clipboard`, before the handover: the clipboard child sets its
+/// clipboard (the events: set, check, checked). Its process handle and
+/// events.
+fn clipboard_set(c: &Checks) -> Result<(Handle, [Handle; 3]), u32> {
+    let inherit = SecurityAttributes { length: 24, descriptor: core::ptr::null_mut(), inherit: 1 };
+    // SAFETY: plain calls.
+    let events = unsafe { [(); 3].map(|_| CreateEventW(&inherit, 1, 0, core::ptr::null())) };
+    c.ok(!events.iter().any(|h| h.is_null()), last_error())?;
+    let numbers = [events[0] as usize, events[1] as usize, events[2] as usize, 0, 0, 0];
+    let child = spawn(c, "clip", numbers)?;
+    wait_for(c, events[0], child, 30_000)?;
+    out(b"handover_desk_test: the clipboard holds text and bytes\r\n");
+    Ok((child, events))
+}
+
+/// `clipboard`, after the handover: the child finds its clipboard as it
+/// was, a new process reads it, and the child's listener hears of the
+/// new process's change.
+fn clipboard_came_across(c: &Checks, (child, events): (Handle, [Handle; 3])) -> Result<(), u32> {
+    // SAFETY: our event.
+    c.ok(unsafe { SetEvent(events[1]) } != 0, last_error())?;
+    wait_for(c, events[2], child, 30_000)?;
+    let reader = spawn(c, "clipget", [0; 6])?;
+    ends_well(c, reader)?;
+    ends_well(c, child)?;
+    out(b"handover_desk_test: the clipboard came across\r\n");
+    Ok(())
 }

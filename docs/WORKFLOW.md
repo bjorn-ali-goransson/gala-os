@@ -570,7 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 45 and 44 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 48 and 47 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -7764,8 +7764,16 @@ handover"):
   windows on the screen and in the registry, the messages and the input
   carried; a count that differs between them is the place to look
   (`collect_desktops`, `restore_desktops`). A refusal names the
-  desktop's state (`a mouse button held down on the desktop`, `the
-  clipboard's contents (not carried yet)`, ...): `desktop::carry_refusal`.
+  desktop's state (`a mouse button held down on the desktop`, `a
+  program's composition layers on its window`, ...):
+  `desktop::carry_refusal`.
+- A program's window station or desktop that OpenWindowStation or
+  OpenDesktop does not find after the handover: `handover: 1 window
+  station(s) and 2 desktop(s) a program made, made again` counts what
+  `restore_stations` made; each is pinned (`NamePin`) until the handles
+  and connections hold it, and loses its name if the pin goes first
+  (its last "handle" closed). One made with the wrong descriptor: its
+  SECURITY entry (the made object starts without one).
 - A window that comes back blank or at the wrong place: its pixels are
   winstate's `client` in DESKTOPS (checked against its client size on
   reading: `INVALID_PARAMETER` in `cannot resume the programs` with
@@ -7803,6 +7811,21 @@ windows across a handover"):
   (`action::menu_token`), so the prompt is on the desktop the test
   reads; a console window's output is also in the serial log, which is
   where the scenario finds `C:\users>` and `C:\windows>`.
+
+**Registry keys** (`handover_desk_registry`, ARCHITECTURE "Registry
+keys across a handover"):
+
+- `handover: carrying N open registry key(s) ...` and `handover: N open
+  registry key(s) resumed, M change notification(s)` must agree; a key
+  the next kernel does not find is named (`the open registry key
+  \REGISTRY\... is not in this kernel's registry`): its REGISTRY change
+  was skipped (`... applied: ... K skipped`) or never carried -- a key
+  made before `registry::mark_boot_done` is a boot key, which the next
+  kernel's boot must make again itself.
+- A notification that never fires after the handover: the watch's
+  owner is the new key object (`regnotify::adopt`); one that fires at
+  once: its `changed` was carried set (a change with no request
+  waiting), as on Windows.
 
 **Changing the record's format** (R9 (d)): change the section's writer
 and reader (fields at the end only), raise its version in

@@ -296,6 +296,9 @@ fn stations_and_connections_round_trip() {
         station: "WinSta0".encode_utf16().collect(),
         desktop: Some("Default".encode_utf16().collect()),
         owner: None,
+        made_station: false,
+        made_desktop: false,
+        heap: 20480,
     };
     // A logon session's station: its user goes with it.
     let logon = Named {
@@ -303,6 +306,9 @@ fn stations_and_connections_round_trip() {
         station: "Service-0x0-3e5$".encode_utf16().collect(),
         desktop: None,
         owner: Some(crate::nt::token::Sid::new(5, &[19])),
+        made_station: false,
+        made_desktop: false,
+        heap: 0,
     };
     let c = CarriedConnection {
         origin: Origin::Parent(4),
@@ -348,6 +354,83 @@ fn stations_and_connections_round_trip() {
     assert_eq!(read_connection(&mut s.entry().unwrap()).unwrap(), (12, c));
     assert_eq!(read_connection(&mut s.entry().unwrap()).unwrap(), (20, failed));
     assert!(s.entry().is_none());
+}
+
+/// A program's station and its desktop (a sandbox's) are carried as such,
+/// with the desktop's heap size, and need a version-2 reader; the
+/// system's alone do not. A version-1 entry reads as the system's.
+#[test]
+fn a_programs_station_and_desktop_are_marked() {
+    let station = Named {
+        session: 1,
+        station: "GalaHandoverSta".encode_utf16().collect(),
+        desktop: None,
+        owner: Some(crate::nt::token::LOCAL_SYSTEM),
+        made_station: true,
+        made_desktop: false,
+        heap: 0,
+    };
+    let desktop = Named {
+        desktop: Some("sandbox".encode_utf16().collect()),
+        made_desktop: true,
+        heap: 768,
+        station: station.station.clone(),
+        ..station
+    };
+    let on_the_systems = Named {
+        station: "WinSta0".encode_utf16().collect(),
+        desktop: Some("handover-desk".encode_utf16().collect()),
+        owner: None,
+        made_station: false,
+        made_desktop: true,
+        heap: 768,
+        session: 1,
+    };
+    let mut w = Writer::new(1).unwrap();
+    w.section_needing(tag::WINDOW_STATIONS, 2, record::REQUIRED, stations_must_read(true)).unwrap();
+    for (id, n) in [(3, &station), (4, &desktop), (5, &on_the_systems)] {
+        write_station(&mut w, id, n).unwrap();
+    }
+    let bytes = w.finish().unwrap();
+    let rec = record::parse(&bytes).unwrap();
+    let section = rec.sections().find_map(|s| s.ok().filter(|s| s.tag == tag::WINDOW_STATIONS));
+    assert_eq!(section.unwrap().must_read, 2);
+    let mut s = rec.section(tag::WINDOW_STATIONS).unwrap();
+    for (id, n) in [(3, &station), (4, &desktop), (5, &on_the_systems)] {
+        assert_eq!(read_station(&mut s.entry().unwrap()).unwrap(), (id, clone(n)));
+    }
+    assert_eq!(
+        stations_must_read(false),
+        version::kind_of(tag::WINDOW_STATIONS).unwrap().must_read
+    );
+    // Version 1 (no flags, no heap): the system's.
+    let mut w = Writer::new(1).unwrap();
+    w.section(tag::WINDOW_STATIONS, 1, record::REQUIRED).unwrap();
+    let e = w.begin_entry().unwrap();
+    for v in [7, 1, 0] {
+        w.u32(v).unwrap();
+    }
+    w.wide(&station.station).unwrap();
+    w.wide(&[]).unwrap();
+    w.u32(0).unwrap();
+    w.end_entry(e).unwrap();
+    let bytes = w.finish().unwrap();
+    let rec = record::parse(&bytes).unwrap();
+    let (_, old) =
+        read_station(&mut rec.section(tag::WINDOW_STATIONS).unwrap().entry().unwrap()).unwrap();
+    assert!(!old.made_station && !old.made_desktop && old.heap == 0);
+}
+
+fn clone(n: &Named) -> Named {
+    Named {
+        session: n.session,
+        station: n.station.clone(),
+        desktop: n.desktop.clone(),
+        owner: n.owner,
+        made_station: n.made_station,
+        made_desktop: n.made_desktop,
+        heap: n.heap,
+    }
 }
 
 /// The desktop sections are written only when there is a desktop, and a

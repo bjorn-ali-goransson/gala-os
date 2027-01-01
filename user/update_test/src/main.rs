@@ -81,10 +81,11 @@
 //!   release 3 and waits for a live handover (`gala` exits 3, saying
 //!   why); nothing is switched: the loader boots release 3.
 //! - `waits_desktop` (`handover=1`, after windc_test made the console
-//!   session's desktop live): text put on the clipboard first, the same,
+//!   session's desktop live): a window of its own given a composition
+//!   layer first (GalaWindowCompose, as dcomp.dll gives one), the same,
 //!   the reason what the desktop holds that a handover cannot carry yet
-//!   (the clipboard's contents, ROADMAP R9 "Next" 2; a live desktop
-//!   alone is carried: scenario update_desktop).
+//!   (composition layers, ROADMAP R9 "Next" 2; a live desktop alone is
+//!   carried: scenario update_desktop).
 //! - `badfile`: a DLL of the release changed after it was signed: the
 //!   kernel refuses it, the release is dropped (`gala` exits 4), its
 //!   directory removed, nothing switched.
@@ -160,54 +161,111 @@ unsafe extern "system" {
     fn FindClose(h: Handle) -> Bool;
     fn LoadLibraryA(name: *const u8) -> Handle;
     fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
-    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
-    fn GlobalLock(mem: Handle) -> *mut c_void;
-    fn GlobalUnlock(mem: Handle) -> Bool;
 }
 
-/// Text on the clipboard (CF_UNICODETEXT "gala"), through user32 loaded
-/// here (the other cases do not need it). Whether it is there.
-fn fill_clipboard() -> bool {
-    type Open = unsafe extern "system" fn(usize) -> Bool;
-    type Plain = unsafe extern "system" fn() -> Bool;
-    type Set = unsafe extern "system" fn(u32, Handle) -> Handle;
-    // SAFETY: NUL-terminated names; each function's type is user32's.
+/// WNDCLASSEXW.
+#[repr(C)]
+struct WndClassExW {
+    size: u32,
+    style: u32,
+    proc_: *const c_void,
+    class_extra: i32,
+    window_extra: i32,
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    background: Handle,
+    menu_name: *const u16,
+    class_name: *const u16,
+    icon_small: Handle,
+}
+
+/// A window of its own with a composition layer (GalaWindowCompose, as
+/// dcomp.dll gives one: a 4 x 4 opaque picture over its client area),
+/// through user32 loaded here (the other cases do not need it): what a
+/// desktop holds that a handover does not carry yet. It lasts as long as
+/// the process. Whether it is there.
+fn compose_layer() -> bool {
+    type Register = unsafe extern "system" fn(*const WndClassExW) -> u16;
+    type Create = unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        u32,
+        i32,
+        i32,
+        i32,
+        i32,
+        Handle,
+        Handle,
+        Handle,
+        *mut c_void,
+    ) -> usize;
+    // SAFETY: NUL-terminated names; each function's type is user32's; our
+    // structures, request and pixels.
     unsafe {
         let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
         if user32.is_null() {
             return false;
         }
         let f = |name: &core::ffi::CStr| GetProcAddress(user32, name.as_ptr().cast());
-        let (open, empty, set, close) = (
-            f(c"OpenClipboard"),
-            f(c"EmptyClipboard"),
-            f(c"SetClipboardData"),
-            f(c"CloseClipboard"),
+        let (default, register, create) =
+            (f(c"DefWindowProcW"), f(c"RegisterClassExW"), f(c"CreateWindowExW"));
+        if [default, register, create].iter().any(|p| p.is_null()) {
+            return false;
+        }
+        let register: Register = core::mem::transmute(register);
+        let create: Create = core::mem::transmute(create);
+        let mut class = [0u16; 16];
+        for (c, b) in class.iter_mut().zip(b"UpdateTestLayer") {
+            *c = u16::from(*b);
+        }
+        let null = core::ptr::null_mut();
+        let wc = WndClassExW {
+            size: core::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            proc_: default,
+            class_extra: 0,
+            window_extra: 0,
+            instance: null,
+            icon: null,
+            cursor: null,
+            background: null,
+            menu_name: core::ptr::null(),
+            class_name: class.as_ptr(),
+            icon_small: null,
+        };
+        if register(&wc) == 0 {
+            return false;
+        }
+        // WS_OVERLAPPEDWINDOW, not shown.
+        let hwnd = create(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            0x00cf_0000,
+            10,
+            10,
+            120,
+            90,
+            null,
+            null,
+            null,
+            null,
         );
-        if [open, empty, set, close].iter().any(|p| p.is_null()) {
+        if hwnd == 0 {
             return false;
         }
-        let open: Open = core::mem::transmute(open);
-        let empty: Plain = core::mem::transmute(empty);
-        let set: Set = core::mem::transmute(set);
-        let close: Plain = core::mem::transmute(close);
-        let text = GlobalAlloc(2, 16); // GMEM_MOVEABLE
-        if text.is_null() || open(0) == 0 {
-            return false;
-        }
-        let p = GlobalLock(text).cast::<u16>();
-        for (i, &ch) in b"gala\0".iter().enumerate() {
-            *p.add(i) = u16::from(ch);
-        }
-        GlobalUnlock(text);
-        let ok = empty() != 0 && set(13, text) == text; // CF_UNICODETEXT
-        close() != 0 && ok
+        let pixels = [0xff20_4080u32; 16];
+        let request = [40u32, 1, 4, 4, 0, 0, 4, 4, 0, 0];
+        GalaWindowCompose(hwnd as u64, request.as_ptr(), pixels.as_ptr().cast(), 16) == 0
     }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GalaUpdate(op: u64, a: u64, b: u64, c: u64, d: u64) -> u32;
+    fn GalaWindowCompose(hwnd: u64, request: *const u32, pixels: *const u8, stride: usize) -> u32;
 }
 
 #[allow(dead_code)]
@@ -575,11 +633,11 @@ fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
         })(),
         b"waits" | b"waits_desktop" => (|| {
             // Why it waits: `handover=0`, or (`waits_desktop`, a boot that
-            // takes handovers) the clipboard's contents on the desktop,
-            // which a handover cannot carry yet.
+            // takes handovers) a window's composition layer on the
+            // desktop, which a handover cannot carry yet.
             let desktop = case == b"waits_desktop";
             if desktop {
-                c.ok(fill_clipboard(), b"text is on the clipboard")?;
+                c.ok(compose_layer(), b"a window of its own has a composition layer")?;
             }
             let (why, reason): (&[u8], u64) = if desktop {
                 (b"waits for a live handover: the desktop holds what a handover cannot carry yet", 2)

@@ -8387,7 +8387,10 @@ The configuration manager (`nt::registry`, the services in
 memory: one tree rooted at `\REGISTRY` with `MACHINE` and `USER` below
 it, nodes in an arena under one `IrqMutex`. With `persist` its changes are
 kept on the disk ("The registry kept"); without it writes last until
-shutdown.
+shutdown. A kernel handover carries them, volatile keys and the keys
+programs hold included ("Registry keys across a handover"): from the end
+of the boot's own keys (`registry::mark_boot_done`) the registry notes
+what is made, changed and deleted, with or without the log.
 
 - **Names**: the registry is not part of the object manager's directory
   tree: NtOpenKey/NtCreateKey take an absolute `\Registry\...` name (first
@@ -25215,11 +25218,10 @@ program makes; also through WOW64).
 - **Limits**: SwitchDesktop does not exist, so nothing on a made desktop
   can be seen; names have at most 256 characters; SetThreadDesktop does
   not count a thread's hooks; a console program on a made desktop has
-  its console's window on the user's; a process holding a station or
-  desktop handle, or on a desktop a program made, is refused by a kernel
-  handover (B5), and a carried process connects again from its logon
-  session; no atom table per station yet (each station has its
-  clipboard: "The clipboard").
+  its console's window on the user's; no atom table per station yet
+  (each station has its clipboard: "The clipboard"). A kernel handover
+  carries the stations and desktops, a program's included, with the
+  processes' connections to them ("Desktops across a handover").
 - **Observability**: the first call logs where the process is and why
   (`winsta: pid 4 (x.exe, session 1) is on WinSta0\Default (its logon
   session's)`, or `(STARTUPINFO.lpDesktop)`, `(the shell's: started from
@@ -25320,7 +25322,8 @@ to each other). ROADMAP LD step 3.
   processes and the bitmap and metafile synthesized formats, the viewer
   chain (SetClipboardViewer), registered formats per process
   (user32's table), CF_LOCALE's code pages (the system's), no DACL check
-  for WINSTA_ACCESSCLIPBOARD (stations have none).
+  for WINSTA_ACCESSCLIPBOARD (stations have none). A kernel handover
+  carries it ("The clipboard across a handover").
 - **Observability**: events (category `ipc`, `"ev":"clipboard"`, each
   with pid, tid, session and station): `open` (hwnd), `open denied`
   (the holder's pid, tid and window), `empty` (the previous owner),
@@ -32380,8 +32383,11 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
 | 40 | RELEASE | (physical address, length) of the signed manifest of the release the next kernel is (optional; kept pages, `KEPT`-style carved out of the map): written when the updater staged a release, or when this kernel itself came by an update; the next kernel verifies it with its own key, checks that its own image is listed, and runs as that release ("The updater") |
 | 41 | POLICIES | REQUIRED, written only when a program gave something up: per process its mitigation policies (a word each, by their number) and the ids of the threads that may make code all the same ("Mitigation policies"). A policy more is a new version that must be read |
+| 42 | REGISTRY | REQUIRED, written only when there is any: what the next kernel's boot would not make again of the registry, as the change log's records ("Registry keys across a handover") |
+| 43 | REGISTRY_KEYS | REQUIRED, written only when a program holds a key: the key objects by their keys' full names, with their change notifications |
+| 44 | CLIPBOARDS | REQUIRED, written only when a clipboard was used: each window station's clipboard by the station's name, formats and bytes, owner, opener, listeners and sequence numbers ("The clipboard across a handover") |
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
-| 49 | WINDOW_STATIONS | window station and desktop objects by session and name (REQUIRED, written only when one is carried) |
+| 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 
@@ -32707,9 +32713,10 @@ older entries).
   program's windows (the Wayland server's), a window station whose
   clipboard holds anything, a window station or desktop a program made,
   a window's composition layers, remote assistance under way;
-- jobs; registry keys (a key the program created or changed would need
-  the registry's volatile state and, without `persist`, its unsaved
-  changes); object directories and symbolic links made by programs (and
+- a synchronous registry change notification waiting (its thread is in
+  NtNotifyChangeKey, which is not made again; asynchronous ones are
+  carried: "Registry keys across a handover");
+- jobs; object directories and symbolic links made by programs (and
   named objects in them); the system's keyed event handle; device opens
   (NUL, the disk, the volume); the pipe device; writable views of files;
   files deleted on close or written since boot (without `persist`);
@@ -32719,7 +32726,7 @@ older entries).
 
 **Not carried and not refused**: byte-range locks; a pipe client's
 captured security context (FSCTL_PIPE_IMPERSONATE on a carried pipe
-fails); the registry's volatile keys.
+fails).
 
 #### Sockets across a handover
 
@@ -32857,9 +32864,8 @@ build), `handover_desk_upgrade` (to `handover_next`, DESKTOPS 1 read as
 on), `handover_desk_screen` (on UEFI's framebuffer: the screen read
 before and during the pause), `handover_desk_assist` (refused while
 remote assistance is under way, handed over once it ends),
-`handover_desk_altdesk` (refused while a program holds a desktop of its
-own, handed over once it is closed), on
-`user/handover_desk_test`.
+`handover_desk_altdesk` (a program's window station and desktops, a
+window on one, carried), on `user/handover_desk_test`.
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
   each, after a header: the next HWND's index, so HWNDs are never handed
@@ -32938,17 +32944,36 @@ own, handed over once it is closed), on
   touch screen, UAC's consent prompt up, an install or a launch from the
   start menu under way, the Wi-Fi agent's state on the taskbar (not
   carried yet), a Linux program's windows (served by the Wayland server,
-  whose connections are kernel state), a window station whose clipboard
-  holds anything (not carried yet), a window station or desktop a
-  program made (CreateWindowStation, CreateDesktop: a sandbox's, with
-  the program's descriptor; not carried yet), a window's composition
+  whose connections are kernel state), a window's composition
   layers (DirectComposition's pictures, Chromium's GPU process: not
   carried yet), remote assistance under way (the
   helper's frame, the banner and the RDP server's use of them are not in
   the record: carried, the next kernel would end it without a word;
   its end not yet logged counts too), and what programs hold that the
-  programs' rules refuse (registry keys, a console window still being
-  made: "Console windows across a handover").
+  programs' rules refuse (a console window still being made: "Console
+  windows across a handover"). The registry keys programs hold and the
+  window stations' clipboards are carried ("Registry keys across a
+  handover", "The clipboard across a handover").
+- **Window stations and desktops** (WINDOW_STATIONS, by session and
+  name, objects the handles, connections and windows name by id): the
+  system's are found or made as a session makes them; a program's
+  (CreateWindowStation, CreateDesktop: Chromium's sandbox's) are marked
+  so (with the desktop's heap size) and made again by name
+  (`winsta::find_named`: `winsta: window station X in session N made
+  again (a program's)`), stations before their desktops, empty, their
+  descriptors the SECURITY section's. Each is pinned as by a handle
+  (`NamePin`) until the handles and connections hold it, so it keeps
+  its name; a window on one keeps its desktop through DESKTOPS' `on`
+  table, a thread set there (SetThreadDesktop) and a process on one
+  (SetProcessWindowStation) through WINSTA_CONNECTIONS. Logs: `handover:
+  carrying the desktop Service-0x0-3e7$\handover-desk in session 0 a
+  program made (1 handle(s))` per one before, `handover: 1 window station(s) and
+  2 desktop(s) a program made, made again` after; one not found or made
+  is named (`handover: window station X in session N not found or
+  made: ...`) and the rebuild fails at WINDOW_STATIONS. WINDOW_STATIONS 2
+  carries the marks; a record with a program's needs a version-2 reader
+  (`desktop::stations_must_read`), so a kernel that reads only version 1
+  refuses it before the point of no return.
 - **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
   REQUIRED and written only when there is such state (`version::present`),
   so programs without a desktop still go to a kernel that predates them,
@@ -32960,8 +32985,52 @@ own, handed over once it is closed), on
   version)`).
 - **Limits**: the record holds every window's client pixels and the
   programs' heap copies of them while it is written (a few megabytes per
-  full-screen window); the clipboard and the registry's open keys are
-  refused, not carried.
+  full-screen window).
+
+#### The clipboard across a handover
+
+Every window station's clipboard that anyone used comes across whole:
+its formats in their order with their bytes, serials and setters (a
+synthesized format still made from its source), the owner, the thread
+that has it open, the format listeners, the sequence number and the
+one of the last EmptyClipboard; a program's GetClipboardSequenceNumber,
+GetClipboardOwner and GetClipboardData answer the same after it, and
+the next change reaches the listeners. Code: `handover::clipboard`
+(the format; host tests: a clipboard comes back the same to every
+caller, a logon station's owner and the charges, an unused clipboard is
+not carried), `nt::clipboard` (`Clipboard::carry`, `Clipboard::adopt`),
+`handover::carry` (`collect_clipboards`, `restore_clipboards`).
+Scenario `handover_desk_clipboard` (`user/handover_desk_test`
+`clipboard`).
+
+- **By the station's name** (CLIPBOARDS, tag 44): each session's
+  stations are walked (`winsta::station_names`), not only those a
+  carried handle names, since a clipboard outlives the handles to its
+  station (a program that set it may be the only one connected, or
+  gone). The entry names the station as WINDOW_STATIONS does (session,
+  name, a logon station's owner), and the next kernel finds or makes
+  it (`winsta::find_named`) after the desktops are back, so the owner's
+  and listeners' windows are there, with the same HWNDs, and the pids
+  and thread ids are the programs' own.
+- **Charges**: bytes a program's SetClipboardData copied are charged to
+  its paged pool quota again (`clipboard::charge`); a setter not carried
+  (it ended: its bytes stay, as on Windows) or a quota that refuses
+  leaves them uncharged, logged (`handover: N format(s) on WinSta0's
+  clipboard in session 1 not charged again: ...`).
+- **Not there to carry**: the viewer chain (SetClipboardViewer is not
+  modelled, "The clipboard"); delayed rendering's and GDI handles'
+  formats are carried as they are (a handle value, or nothing), valid
+  in their setter as before.
+- **Logs**: `handover: carrying WinSta0's clipboard in session 1: 5
+  format(s) (37 bytes), sequence number 3, owner pid 32 window 0x20010,
+  1 listener(s)` (and `, open by thread T of pid P (window W)`) before,
+  `handover: WinSta0's clipboard in session 1 resumed: 5 format(s) (37
+  bytes), sequence number 3` after; a station the next kernel cannot
+  find or make is named (`handover: the clipboard's window station X in
+  session N is not in this kernel: ...`) and the programs' rebuild fails
+  at CLIPBOARDS.
+- **Versions**: CLIPBOARDS 1, REQUIRED and written only when a
+  clipboard was used (`version::present`).
 
 #### Console windows across a handover
 
@@ -33010,6 +33079,77 @@ the window, `exit`).
   refused before the point of no return while a console is open, and
   takes programs without one.
 
+#### Registry keys across a handover
+
+The registry and the keys programs hold come across: a handle reads the
+same key, a key deleted while open still reads STATUS_KEY_DELETED, a
+volatile key is still there (by handle and by name), a change
+notification waiting fires at the next change, and a change that came
+while none waited completes the next request at once. This is what
+Task Manager and Explorer hold on a desktop. Code: `handover::registry`
+(the formats; host tests: a round trip, volatile keys alone, a damaged
+change named by its index), `handover::carry` (`collect_registry`,
+`restore_registry`, `restore_watch`), over `nt::registry`
+(`mark_boot_done`, `Registry::carry_each`, `apply_as`, `adopt_key`;
+host tests `a_handover_carries_the_changes_and_the_volatile_keys`,
+`a_deleted_key_is_adopted_as_deleted`) and `nt::regnotify`
+(`carry`/`adopt`). Scenario `handover_desk_registry`
+(`user/handover_desk_test` `registry`).
+
+- **The registry's state** (REGISTRY): the next kernel builds its
+  registry from the seed and its boot's keys, then (`persist`) replays
+  the disk's change log. What neither gives is carried: every volatile
+  key with its descriptor and values (no log keeps one), and, when no
+  change log records the registry (no `persist`: the header's WHOLE
+  flag), every key made or changed since boot and the boot keys deleted
+  -- `snapshot_each`'s walk, parents first. To know them without a log
+  the registry notes changes from the end of the boot's own keys
+  (`registry::mark_boot_done`, called with `file::mark_boot_done`):
+  keys made after it are not boot keys, changed ones are dirty, deleted
+  boot keys are tombstones, as `persist`'s recording marks them. Each
+  change is the log's own record (`reglog::RegOp`'s encoding, CRC and
+  all) with a volatile flag; the next kernel applies them in order
+  after its own registry is made, before any program object
+  (`Registry::apply_as`: a CreateKey makes its last missing component
+  volatile when flagged). A change whose key is not there is skipped
+  and logged, as a log's replay skips it.
+- **The key objects** (REGISTRY_KEYS, with the other objects' ids): each
+  by its key's stored full name (`\REGISTRY\...`) and the name it was
+  opened by (KeyNameInformation's spelling), its handles' access in
+  HANDLES as any object's. A key deleted while open is carried as such
+  and made again as a deleted node only its object refers to
+  (`adopt_key`). A key object's watch (`nt::regnotify`): its filter,
+  subtree flag, whether a change is kept, its subordinate key object
+  (NtNotifyChangeMultipleKeys, an object carried with it) and each
+  waiting request (process, IO_STATUS_BLOCK, event, completion routine
+  with its thread and arguments, the thread it ends with, 0 for
+  REG_NOTIFY_THREAD_AGNOSTIC); each request's APC slot is reserved again
+  in the next kernel. The watch belongs to the new key object
+  (`KeyObject::owner`, its address there).
+- **Logs**: `handover: carrying the registry's changes since boot: 3
+  key(s) (1 volatile) and 4 value(s), 0 boot key(s) deleted` (with
+  `persist`: `(the volatile keys: the disk's log keeps the rest)`),
+  `handover: carrying 5 open registry key(s) (1 deleted), 2 change
+  notification(s) (1 request(s) waiting, 1 change(s) kept)` before;
+  `handover: the registry's changes since boot applied: ... 0 skipped`
+  and `handover: 5 open registry key(s) resumed, 2 change
+  notification(s)` after. A key whose name the next kernel does not
+  find is named (`handover: the open registry key \REGISTRY\... is not
+  in this kernel's registry`) and the programs' rebuild fails at
+  REGISTRY_KEYS; a change not applied is named by its index.
+- **Refused**: a synchronous change notification waiting (NtNotifyChangeKey
+  with Asynchronous FALSE: its thread's call is not made again, so the
+  thread refuses the handover first; `regnotify::carry` refuses it too).
+- **Versions**: REGISTRY 1 and REGISTRY_KEYS 1, REQUIRED and written only
+  when there is such state (`version::present`): programs without keys
+  and a registry without changes still go to a kernel that predates
+  them.
+- **Limits**: without `persist` the record holds the registry's changes
+  since boot whole (an installed program's keys are many: the record
+  grows with them). The registry's changes are carried only with
+  programs; a handover with none leaves a registry without `persist`
+  to the next kernel's boot.
+
 #### Versions and negotiation
 
 A kernel hands over to a newer build (or an older one) whose state
@@ -33044,7 +33184,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 45 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 48 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
