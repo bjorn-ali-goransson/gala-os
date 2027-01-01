@@ -3725,7 +3725,10 @@ does and chapter 20 for the encoding.
   operators, conversions and references), `regions` (fields of every
   kind against the model), `devices` (the `_STA`/`_INI` order), `prt` (a
   `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
-  machine has). QEMU's own generated tables are not stored (see
+  machine has), `power` (the battery, AC adapter and lid of the power
+  scenarios), `ged` (a Generic Event Device's `_CRS` and `_EVT`), `ec`
+  (a laptop's EC and the battery, AC adapter, lid and panel behind it;
+  with `ecdt`, its ECDT, a data table). QEMU's own generated tables are not stored (see
   THIRD_PARTY.md): the boot scenarios run the interpreter on them.
 
 ### ACPI in the kernel
@@ -3822,15 +3825,118 @@ routing (`acpi` boot phase).
   its enable, cleared what fired (an edge GPE before its `_Exx`, a level
   one after its `_Lxx`), logged each (`acpi: SCI: ...`), and handled the
   Notify operations they made. A hardware-reduced machine (aarch64
-  virt) has no PM1 or GPE0 blocks: the devices are found and read, no
-  SCI is routed.
+  virt) has no PM1 or GPE0 blocks and no SCI: its events come through
+  its Generic Event Devices (below).
+- **The embedded controller** (ACPI 6.5 chapter 12; ROADMAP HW step 5
+  (g)): the protocol is `aml::ec` (host-tested): RD_EC (0x80), WR_EC
+  (0x81) and QR_EC (0x84) through the command/status and data ports,
+  each byte waiting for IBF clear or OBF set (polled, at most 100 ms,
+  `aml::ec::WAIT_US`, the specification giving no bound; else a timeout
+  naming the command, what it waited for, the step and the status it
+  saw, which fails the field's access and is logged), a stale output
+  byte read and counted before a command; an EmbeddedControl field of any width is byte
+  accesses in order. The ECDT (5.2.16, `boot::acpi::read_ecdt`) puts
+  the driver behind the platform's region handler before any table is
+  loaded (`acpi: EC: the ECDT names \_SB.EC0 (UID 1): data port 0x62,
+  command/status port 0x66, GPE 0x17`); after the load the PNP0C09
+  device is found (`_STA`, `_CRS`'s two I/O ports, data first, `_GPE`;
+  with an ECDT, its ports are kept and a differing `_CRS` or `_GPE`
+  logged, `_GPE` taken), and its `_REG(3, 1)` run
+  before any `_INI`, since the firmware reads the EC only once `_REG`
+  told it the region is there (`acpi: EC \_SB_.EC0_: _REG(3, 1)
+  evaluated`). Its GPE is enabled with the others (`... 0x17 (the
+  embedded controller's)`); when it fires, its status is cleared
+  first, then the EC is asked (QR_EC) and each query's `_Qxx` run
+  until SCI_EVT clears (at most 16 a GPE, `aml::ec::MAX_QUERIES`; `acpi: EC: query 0x50:
+  \_SB_.EC0_._Q50 evaluated in N us`), their Notify handled as any.
+  Without an EC, the region is refused as before (`no embedded
+  controller found`), each failure logged up to 8 times. `ec=sim`
+  (QEMU has none) puts gala's model of an EC's firmware
+  (`aml::ec::model`: IBF/OBF, the three commands, SCI_EVT and a query
+  queue, a 256-byte space, and counts of every protocol error it sees)
+  behind the ports the ECDT or `_CRS` names, with a laptop in its space
+  (`acpi::ec`'s `space`: on battery, 75 percent of 40000 mWh, 10000 mW
+  out, the lid open); the host's events reach it through QEMU's
+  pc-testdev, whose port 0xe0 is a byte the monitor writes (`o /b 0xe0
+  1`: the AC adapter in; 2 out, 3 and 4 the lid, 5 and 6 the brightness
+  keys), read every 50 ms by the `ecsim` thread, which changes the
+  model's space, queues the query and raises the EC's GPE
+  (`events::raise_gpe`, taken as the GPE0 block's at the next service:
+  `acpi: SCI: GPE 0x17: the embedded controller's (raised by ec=sim's
+  model)`). A model rather than a device of QEMU's: QEMU has no EC, and
+  the alternatives fall short of the protocol (a shared-memory model in
+  the host cannot clear IBF as the byte is taken, isa-debugcon keeps no
+  state); the same model tests the driver in the host tests, so the
+  kernel and the tests meet one firmware. The dump: `statedump: acpi:
+  EC: R reads, W writes, Q queries, T timeouts, ...`.
+- **The panel's backlight** (appendix B, "Video Extensions"; ROADMAP
+  HW step 5 (h); `acpi::backlight`): the first display output device
+  with `_BCL` (`aml::power::brightness_levels`: its level on full power
+  and on battery, then the levels in percent, kept ascending and each
+  once, as firmware lists them in any order; `acpi: panel
+  \_SB_.GFX0.DD1F: brightness levels [0, 10, ...] (on full power 80,
+  on battery 40); now 50 (_BQC)`). Two levels are kept, as Windows'
+  power plan has them, one for AC power and one for battery, starting
+  at `_BCL`'s two; the panel is set to the power source's at boot and
+  whenever the source changes (`_BCM`, read back with `_BQC`; `acpi:
+  panel ...: on battery at boot: 50 -> 40 percent (_BCM in N us; _BQC
+  says 40)`). A brightness key's Notify on the panel (0x86 up, 0x87
+  down, B.7) moves it to the next level that way and keeps it for the
+  power source now; 0x85, 0x88 and 0x89 (cycle, zero, display off) are
+  logged, not acted on. Programs see it as Windows offers it
+  (`nt::lcd`): `\\.\LCD` (gala's NT device `\Device\LCD`; an open
+  without a panel is STATUS_OBJECT_NAME_NOT_FOUND) and ntddvdeo.h's
+  IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS (the levels, a byte each, the
+  returned length their count), IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS
+  (DISPLAY_BRIGHTNESS: the power source's policy, DISPLAYPOLICY_AC or
+  _DC, and the two levels) and IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS (the
+  policy's bits say which levels change; a level goes to the nearest
+  supported, the lower of two as near), run on the acpi thread
+  (`Request::Brightness`). Each set is logged (`lcd: pid P sets the
+  brightness: on AC power 70 percent, on battery unchanged`), a boot's
+  first 8 queries, every refusal, and the dump has the counts
+  (`statedump: lcd: ...`, `statedump: acpi: panel: ...`).
+- **The Generic Event Device** (ACPI0013, 5.6.9 "Interrupt-signaled
+  Events"; ROADMAP HW step 5 (f)): each one's `_CRS` read at boot
+  (`aml::power::event_interrupts`: every Interrupt descriptor, in
+  order; one `acpi: Generic Event Device <path>: interrupt [n] (edge,
+  active high)` line each), and on aarch64 each interrupt routed as a
+  GIC SPI (ACPI's GSIV is the GIC's INTID; `arch::gic::route_spi`,
+  group 1 at the ordinary priority, to the boot CPU, edge or level as
+  the descriptor says; `... interrupt 41 routed (GIC SPI, edge)`). Its
+  interrupt only marks the entry pending and wakes the acpi thread, as
+  the SCI does (a level one is masked until serviced,
+  `gic::spi_serviced`); the thread runs `_EVT(<GSIV>)`
+  (`aml::power::generic_event`; `acpi: Generic Event Device <path>:
+  interrupt 41: _EVT(41) evaluated in N us`), then the Notify
+  operations it made. QEMU virt's GED reads its event selector in
+  `_EVT` and notifies its power button device (PNP0C0C) 0x80 for
+  `system_powerdown`, which shuts the machine down below
+  (`arm_power_button`). On x86-64 a GED's interrupts are not routed
+  (logged): no machine gala runs on has one there.
 - **Notify** (`events::notifications`, after the boot's `_INI`s, each
   SCI and each power request): each one logged with its device and what
   the value means for it (`acpi: Notify(\_SB_.LID0, 0x80): the lid's
   status changed`). A battery's or AC adapter's re-reads the power
   status; a lid's reads `_LID` (closed: Windows' default is to sleep,
-  which gala cannot yet, S3: logged, nothing done); a control-method
-  power button's 0x80 is a press.
+  below); a control-method power button's 0x80 is a press, a sleep
+  button's asks to sleep.
+- **Sleep (S3)** (chapter 16; `acpi::sleep`; ROADMAP HW step 5 (i)):
+  the FACS the FADT names is read at boot (`boot::acpi::read_facs`:
+  its version, hardware signature and waking vectors; `acpi: FACS at
+  0x1ffe0000: version 0, 64 bytes, ...`). The lid's close and the
+  sleep button ask to sleep (Windows' default action); sleeping is
+  only sound when everything that loses its state in S3 comes back on
+  `_WAK`, and nothing does yet, so the request is refused before
+  anything is committed (no `\_TTS(3)`, `\_PTS(3)` or SLP_EN): `\_S3`'s
+  sleep types and the FACS are read and logged with times, then each
+  part that could not come back is named (`acpi: S3: the processor (no
+  real-mode entry for the FACS waking vector back to the 64-bit kernel
+  yet): cannot come back from sleep`, then the other processors, the
+  interrupt controllers and timers, and each PCI function with a
+  driver, `acpi: S3: AHCI (SATA) at 00:1f.2 (8086:2922: ...)`), and
+  `acpi: S3 refused after N us: ...; the machine stays on` with a
+  `sleep refused` event (`acpi_sleep`).
 - **The power button**: the fixed event's PWRBTN_STS or the device's
   Notify takes Windows' default action, shutting down
   (`nt::power::power_button`): on a `shutdown` kernel thread (the acpi
@@ -3855,18 +3961,25 @@ routing (`acpi` boot phase).
   (the percent of the last full charge; BatteryFlag high above 66, low
   below 33, low and critical below 5, charging; 128 with no battery; the
   life times while discharging on battery, the full one scaled from the
-  remaining, -1 otherwise). The desktop's taskbar shows no battery yet.
+  remaining, -1 otherwise). The desktop's taskbar shows it ("The
+  taskbar's battery icon"), from `power_status_known` (the status last
+  read, without running AML) each second.
 - **Limits**: one interpreter, loaded once (no Load/LoadTable, no
   tables added later); devices behind PCI-to-PCI bridges are not routed
   (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
   bridge swizzle); a PCI segment other than 0 is refused; aarch64's
-  routes are read but no driver takes a GIC line from them; no
-  embedded controller (an EC's region is refused, so a laptop's
-  battery, whose `_BST` reads the EC, answers with an error); a GPE
-  block 1 is not read; no sleep (S3) for the lid or the sleep button;
-  a hardware-reduced machine's events come through its Generic Event
-  Device (ACPI0013: `_CRS`'s interrupts, `_EVT`), which is not wired, so
-  aarch64 virt's power button (PNP0C0C, found) does nothing.
+  routes are read but no driver takes a GIC line from them; one
+  embedded controller (a second PNP0C09 is logged and not used), on
+  I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
+  its burst mode not used, and its region's accesses answered from the
+  acpi thread only (by polling IBF/OBF); a GPE
+  block 1 is not read; sleep (S3) is refused (above), and neither
+  hibernation (S4) nor modern standby exists;
+  a Generic Event Device's interrupts are taken on aarch64 only, at
+  most 64 of them; one panel (the first display output device with
+  `_BCL`), `_DOS` not called (so firmware that changes the brightness
+  itself on its keys does, besides gala's step), no WMI brightness
+  classes (WmiMonitorBrightness) and no Settings slider for it yet.
 
 ## UEFI runtime services
 
@@ -19137,6 +19250,42 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   again if it ends; the US layout for passwords; the flyout lists at
   most ten networks; no wired adapter's icon; no hidden networks (an
   SSID typed by hand), 802.1X or WEP profiles from the flyout.
+
+#### The taskbar's battery icon
+
+Code: `desktop/battery.rs` (what the icon shows, its pixels, its tip;
+host tests in `desktop/tests.rs`), its wiring in `desktop/mod.rs` (the
+slot, the hit, the tip's card, `tick`). Test: `battery_ui` (gala's
+battery SSDT, BATTERY_UI_SCREEN); ROADMAP HW step 5 (e).
+
+- **What it shows** is the machine's power status
+  (`nt::platform::PowerStatus`, "ACPI in the kernel"), the same the
+  programs read through GetSystemPowerStatus: the desktop's clock takes
+  it each second, the status the acpi thread last read
+  (`power_status_known`: at boot, and again on every battery's or AC
+  adapter's Notify) and every `POLL_TICKS` (60) a fresh read
+  (`power_status`, the batteries' `_BST` run again), for batteries
+  whose charge changes without a Notify. A change is on the taskbar
+  within a second of its Notify.
+- **The icon**: in the slot next to the clock (the network icon and
+  the programs' icons left of it), only while a battery is present: a
+  battery on its side, its inside filled from the left as far as the
+  charge goes (the percent rounded down, as GetSystemPowerStatus'),
+  red at 10 percent and below while not charging (Windows' default
+  low-battery level), a green bolt over it while charging, a small plug
+  below it on AC power and not charging; the inside dim when the
+  batteries give no capacity.
+- **Its tip** under the pointer, in Windows' words: `Battery status: 3
+  hr 00 min (75%) remaining` (discharging with a time), `... 75%
+  remaining` (without one), `... 75% available (plugged in, charging)`
+  or `(plugged in, not charging)`, `... fully charged (100%)`.
+- **Observability**: `desktop: battery icon: 75%, on battery, 3 hr 00
+  min left` (`charging`, `plugged in`, `low`; `none (no battery)`) each
+  time what it shows changes, and a `window` event `battery icon` with
+  the words and the tip.
+- **Limits**: no flyout (a click does nothing); no battery saver; one
+  icon for all batteries (the status sums them, as SYSTEM_BATTERY_STATE
+  does).
 
 #### Window behaviour
 

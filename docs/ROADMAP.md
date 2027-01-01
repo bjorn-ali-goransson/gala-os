@@ -11157,22 +11157,37 @@ owner's laptop):
    `_BIF` and `_BST` under GetSystemPowerStatus and
    CallNtPowerInformation(SystemBatteryState) (`power_test` and its
    aarch64 twin, `acpi_battery` and `acpi_power_button` on gala's own
-   SSDT). Next, in this order: (e) the taskbar's battery (the desktop's
-   tray reads `nt::platform::power_status`); (f) the Generic Event
-   Device (ACPI0013) on hardware-reduced machines, its `_CRS`
-   interrupts taken from the GIC and `_EVT` run (aarch64 virt's power
-   button, `system_powerdown` on `arm_` scenarios); (g) the embedded
-   controller (ACPI 6.5 chapter 12: its region, `_GPE` and query
-   methods), which a laptop's battery and lid are behind; (h) the
-   backlight (`_BCL`/`_BCM`/`_BQC`, the display output devices under
-   the graphics adapter); (i) S3, which the lid's default needs:
-   `\_S3`'s sleep types, `_PTS(3)`, the waking vector in the FACS
-   (a real-mode entry that comes back to a 64-bit kernel through
-   the boot path's trampoline), every driver's state saved and its
-   device brought back on `_WAK` (AHCI, xHCI, virtio, the I/O APIC
-   and the local APICs, the HPET), tested on QEMU's S3 (`-global
-   ICH9-LPC.disable_s3=0`, woken through the monitor's
-   `system_wakeup`).
+   SSDT); (e) done: the taskbar's battery icon and its tip, following
+   the power status each second and a Notify at once (ARCHITECTURE
+   "The taskbar's battery icon"; `battery_ui`); (f) done: the Generic
+   Event Device (ACPI0013) on hardware-reduced machines, its `_CRS`'s
+   interrupts taken as GIC SPIs and `_EVT` run, so aarch64 virt's power
+   button shuts the machine down (`arm_power_button`); (g) done: the
+   embedded controller (ACPI 6.5 chapter 12: the ECDT, its region
+   through the protocol, `_REG`, its `_GPE` and `_Qxx` queries), which
+   a laptop's battery and lid are behind, tested on gala's EC SSDT with
+   `ec=sim`, gala's model of an EC's firmware behind its ports
+   (`acpi_ec`, `battery_ui_ec`; ARCHITECTURE "ACPI in the kernel");
+   (h) done: the backlight (`_BCL`/`_BCM`/`_BQC` of the display output
+   device) as Windows offers it, `\\.\LCD`'s IOCTL_VIDEO_*_BRIGHTNESS,
+   with a level for AC power and one for battery and the brightness
+   keys' Notify 0x86/0x87 (`acpi_backlight`; the answer's policy byte and
+   the levels' order are gala's reading of the documentation, to be
+   checked on Windows); (i) S3, which the lid's default needs, begun:
+   the FACS read, the lid's close and the sleep button asking to
+   sleep, `\_S3`'s sleep types read, and the sleep refused before
+   anything is committed with each part that could not come back
+   named (`acpi_sleep`, on QEMU's S3, `-global
+   ICH9-LPC.disable_s3=0`). Next, in this order: the waking path (a
+   real-mode entry at the FACS waking vector that comes back to the
+   64-bit kernel through the boot path's trampoline, the BSP's
+   registers, GDT, IDT, TSS, MSRs and CR3 restored), the application
+   processors parked before and started again after, the local APICs,
+   the I/O APIC and the HPET saved and restored, then each driver's
+   save and restore (AHCI, xHCI, virtio, NVMe, the display), each one
+   taken off `acpi::sleep`'s refusals as it lands; then `\_TTS(3)`,
+   `\_PTS(3)`, the waking vector written, SLP_EN, and `\_WAK(3)` on
+   the way back, tested with the monitor's `system_wakeup`.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
 
@@ -11631,15 +11646,14 @@ Each entry: what, why it matters, the structural fix, the owning item.
   when all are inherited; a detached one gets NULL, one with a new hidden
   console that console's where its own would be NULL. Fix: the rule in
   `gala_create_process`, with the flags kernel32 already has.
-- **A laptop's battery and lid answer with errors** (open, HW step 5):
-  their `_BST`, `_PSR` and `_LID` read the embedded controller's
-  operation region, which gala refuses (no EC driver), so on such a
-  machine the battery is skipped with a logged AML error and
-  GetSystemPowerStatus says AC, no battery. QEMU's machines have no EC,
-  so the scenarios do not meet it. Fix: the EC (step 5 (g)).
-- **aarch64 virt's power button does nothing** (open, HW step 5): its
-  press is a Generic Event Device interrupt (ACPI0013) that gala does
-  not take. Fix: step 5 (f).
+- **A laptop does not sleep** (open, HW step 5 (i)): closing the lid
+  or pressing the sleep button is refused, logged with every part that
+  could not come back from S3; the machine stays on. Fix: step 5 (i)'s
+  waking path and drivers.
+- **The embedded controller is tested on a model, not a machine's**
+  (open, HW step 5): QEMU has no EC, so gala's EC driver has only met
+  gala's own model of one (`ec=sim`); a laptop's EC, with its own
+  timing and queries, is first met on the owner's laptop (step 6).
 - **A zero NtDelayExecution never says it did not yield** (open): on
   Windows a zero delay (or NtYieldExecution) with no other thread ready
   returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the

@@ -1073,6 +1073,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wifi_cli", "kernel32.dll", "Windows/System32"),
     ("wifi_cli", "wlanapi.dll", "Windows/System32"),
     ("wifi_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("battery_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("battery_ui_ec", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("wifi_ui", "user32.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
@@ -8467,6 +8469,8 @@ const UEFI_SCENARIOS: &[&str] = &[
     "tray_test",
     "d2d1_window",
     "wifi_ui",
+    "battery_ui",
+    "battery_ui_ec",
 ];
 
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
@@ -8843,6 +8847,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
     "arm_sched",
     "arm_fault_ud",
     "arm_fault_pagefault",
+    "arm_power_button",
 ];
 
 /// x64 scenarios that also run on the aarch64 kernel, as `arm_<name>`
@@ -10052,6 +10057,15 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
     }
+    if S3_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-global", "ICH9-LPC.disable_s3=0"]);
+    }
+    if EC_SCENARIOS.contains(&iso_scenario(iso)) {
+        for table in [EC_SSDT, EC_ECDT] {
+            cmd.arg("-acpitable").arg(format!("file={}", root().join(table).display()));
+        }
+        cmd.args(["-device", "pc-testdev"]);
+    }
     // A framebuffer of its own shape: the display device in place of
     // q35's `-vga std` (FB_SHAPES).
     if let Some(shape) = fb_shape(iso_scenario(iso)) {
@@ -10182,6 +10196,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "; 0 errors; ",
             "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
             "boot: stopping after boot phase acpi (stop_after)",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (f): aarch64 virt's power button, a
+        // hardware-reduced machine's: QEMU's system_powerdown (sent when
+        // power_test waits, LINK_STEPS) raises the Generic Event Device's
+        // interrupt (ACPI0013, its _CRS's GIC SPI), the acpi thread runs
+        // its _EVT, which reads the event selector and notifies the power
+        // button device (PNP0C0C) 0x80, and the machine shuts down as
+        // Windows' default has it: \_TTS and \_PTS where virt has them,
+        // then PSCI SYSTEM_OFF.
+        name: "arm_power_button",
+        cmdline: "run=power_test.exe args=button",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "acpi: Generic Event Device \\_SB_.GED_: interrupt 41 routed (GIC SPI, edge)",
+            "power_test: waiting for the power button",
+            "acpi: Generic Event Device \\_SB_.GED_: interrupt 41: _EVT(41) evaluated",
+            "acpi: Notify(\\_SB_.PWRB, 0x80): the power button pressed",
+            "power: the power button: shutting down (Windows' default action)",
+            "power: the power button asks to turn off the machine (C: written back)",
+            "acpi: entering S5 (soft off) by the architecture's way",
         ],
     },
     Scenario {
@@ -11753,19 +11789,144 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // a battery at 75 percent discharging, a closed lid whose _INI
         // says so with Notify 0x80. GetSystemPowerStatus and
         // SystemBatteryState give the battery's numbers; the lid is
-        // logged with what Windows would do (sleep) and gala does not.
+        // logged closed at boot (a sleep is asked on its close, not for
+        // the state it boots in: acpi_sleep).
         name: "acpi_battery",
         cmdline: "qemu_exit run=power_test.exe args=battery",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "acpi: SSDT \"POWER\" (revision 2, ",
             "acpi: power devices: 1 batteries (\\_SB_.BAT0), 1 AC adapters (\\_SB_.ADP1), 1 lids (\\_SB_.LID0)",
-            "acpi: lid \\_SB_.LID0: closed (Windows' default is to sleep; ",
+            "acpi: lid \\_SB_.LID0: closed",
             "acpi: AC adapter \\_SB_.ADP1: off line",
             "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
             "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
             "power_test: ok",
             "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (e): the taskbar's battery icon on the same
+        // SSDT (ACPI_TABLE_SCENARIOS), the desktop the boot ends on
+        // (BATTERY_UI_SCREEN checks the icon and its tip); power_test
+        // checks the battery as programs read it first. xtask stops the
+        // machine after the screen check.
+        name: "battery_ui",
+        cmdline: "wallpaper=night run=power_test.exe args=battery",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "power_test: ok",
+            "desktop: session 1 is live",
+            "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (g): a laptop's battery, AC adapter and lid
+        // behind an embedded controller (EC_SCENARIOS: gala's EC SSDT
+        // and ECDT; ec=sim, gala's model of an EC's firmware behind its
+        // ports). The ECDT's EC reaches its region before the tables
+        // load, the EC device's _REG(3, 1) lets the firmware read it,
+        // power_test reads the battery through it (RD_EC for every
+        // field), then the host plugs the AC adapter in (EC_AC_STEPS):
+        // the model raises SCI_EVT and its GPE, the acpi thread asks it
+        // (QR_EC) and runs _Q50, whose Notify reads the status again.
+        name: "acpi_ec",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=ec",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: EC: the ECDT names \\_SB.EC0 (UID 1): data port 0x62, command/status port 0x66, GPE 0x17 (ec=sim: ",
+            "acpi: SSDT \"EC\" (revision 2, ",
+            "acpi: EC \\_SB_.EC0_: the ECDT's EC",
+            "acpi: AML Debug: gala SSDT: EC _REG",
+            "acpi: EC \\_SB_.EC0_: _REG(3, 1) evaluated",
+            "0x17 (the embedded controller's)",
+            "acpi: battery \\_SB_.BAT0: 40000 of 50000 mWh designed at its last full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)",
+            "acpi: EC: ec=sim: the host's events from pc-testdev's port 0xe0",
+            "power_test: plug in the AC adapter",
+            "acpi: EC: ec=sim: the AC adapter plugged in (charging at 20000 mW): query 0x50 raised",
+            "acpi: SCI: GPE 0x17: the embedded controller's (raised by ec=sim's model)",
+            "acpi: EC: query 0x50: \\_SB_.EC0_._Q50 evaluated in ",
+            "acpi: Notify(\\_SB_.ADP1, 0x80): the AC adapter's status changed",
+            "acpi: AC adapter \\_SB_.ADP1: on line",
+            "power_test: on AC power",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (i): the lid closed (the host's event
+        // through ec=sim's EC, EC_LID_STEPS) asks to sleep, Windows'
+        // default; q35 offers S3 (S3_SCENARIOS). gala reads \_S3 and the
+        // FACS, then refuses before committing anything, naming each
+        // part of the machine that could not come back, and the machine
+        // stays on: power_test, waiting through it, sees it awake.
+        name: "acpi_sleep",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=lid",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: FACS at 0x",
+            "power_test: close the lid",
+            "acpi: EC: ec=sim: the lid closed: query 0x52 raised",
+            "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
+            "acpi: lid \\_SB_.LID0: closed",
+            "acpi: sleep (S3) asked by the lid's close (Windows' default action: sleep)",
+            "acpi: S3: \\_S3 SLP_TYPa ",
+            "acpi: S3: the FACS at 0x",
+            "acpi: S3: the processor (no real-mode entry for the FACS waking vector back to the 64-bit kernel yet): cannot come back from sleep",
+            "acpi: S3: the interrupt controllers and timers",
+            "acpi: S3: AHCI (SATA) at ",
+            "acpi: S3 refused after ",
+            "the machine stays on",
+            "power_test: the machine is still awake",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5 (h): the panel's backlight (the EC SSDT's
+        // display output device, its _BCL, _BCM and _BQC through the EC)
+        // as Windows offers it, `\\.\LCD`'s brightness requests
+        // (power_test args=backlight), and the brightness-up key: the
+        // host's event (EC_BRIGHTNESS_UP_STEPS), the EC's query 0x53,
+        // _Q53's Notify 0x86 on the panel, one level up.
+        name: "acpi_backlight",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=backlight",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: panel \\_SB_.GFX0.DD1F: brightness levels [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] (on full power 80, on battery 40); now 50 (_BQC)",
+            "acpi: panel \\_SB_.GFX0.DD1F: on battery at boot: 50 -> 40 percent (_BCM in ",
+            "us; _BQC says 40)",
+            "lcd: pid 4 reads its brightness levels",
+            "lcd: pid 4 sets the brightness: on AC power 70 percent, on battery 60 percent",
+            "acpi: panel \\_SB_.GFX0.DD1F: a program's brightness: 40 -> 60 percent",
+            "lcd: pid 4 sets the brightness: on AC power 90 percent, on battery unchanged",
+            "power_test: press the brightness-up key",
+            "acpi: EC: ec=sim: the brightness-up key: query 0x53 raised",
+            "acpi: EC: query 0x53: \\_SB_.EC0_._Q53 evaluated in ",
+            "acpi: Notify(\\_SB_.GFX0.DD1F, 0x86): the brightness-up key",
+            "acpi: panel \\_SB_.GFX0.DD1F: the brightness-up key: 60 -> 70 percent (_BCM in ",
+            "power_test: the brightness went up",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The battery icon following the EC's Notify on screen
+        // (BATTERY_UI_EC_SCREEN plugs the AC adapter in through the
+        // monitor once the desktop shows the battery, and sees the icon
+        // charging; the desktop comes after the boot's program, so
+        // power_test only reads the battery). xtask stops the machine
+        // after the screen check.
+        name: "battery_ui_ec",
+        cmdline: "wallpaper=night ec=sim run=power_test.exe args=battery",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "power_test: ok",
+            "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+            "acpi: EC: query 0x50: \\_SB_.EC0_._Q50 evaluated in ",
+            "desktop: battery icon: 75%, charging",
+            "xtask: screen ok",
         ],
     },
     Scenario {
@@ -23657,6 +23818,12 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("shutdown_reboot", "shutdown_test"),
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
+    ("battery_ui", "power_test"),
+    ("acpi_ec", "power_test"),
+    ("acpi_backlight", "power_test"),
+    ("acpi_sleep", "power_test"),
+    ("battery_ui_ec", "power_test"),
+    ("arm_power_button", "power_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
     ("kernel32_misc_admin", "kernel32_misc_test"),
@@ -24295,6 +24462,7 @@ fn own_devices(name: &str) -> bool {
         PCI_SCENARIOS,
         IOMMU_SCENARIOS,
         ACPI_TABLE_SCENARIOS,
+        EC_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -25127,6 +25295,11 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wifi_cli", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_none", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
+    ("battery_ui", "needs a screen (the battery icon is on the taskbar)"),
+    ("battery_ui_ec", "needs a screen (the battery icon is on the taskbar)"),
+    ("acpi_ec", "needs the firmware's ACPI tables and an embedded controller"),
+    ("acpi_backlight", "needs the firmware's ACPI tables and an embedded controller"),
+    ("acpi_sleep", "needs the firmware's ACPI tables and an embedded controller"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
@@ -30357,6 +30530,70 @@ const TRAY_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The taskbar's battery icon (kernel/src/nt/desktop/battery.rs) on
+/// acpi_battery's SSDT: 75 percent, discharging, 3 hours left. On a 1280
+/// x 800 screen its slot is the one left of the clock (1152 - 1184), the
+/// icon's 16 x 16 square from (1160, 768): the body's outline from x 1160
+/// (y 772 - 779), the fill from x 1162 over 7 of the inside's 9 pixels
+/// (to 1168), the empty rest white, the nub at x 1173 - 1174. The pointer
+/// over it: the tip above the taskbar ("Battery status: 3 hr 00 min
+/// (75%) remaining", dark text on the card, which ends 12 above the
+/// taskbar at y 740).
+const BATTERY_UI_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1160, 776, 0x1b1b1b), // the outline
+                PixelCheck::At(1163, 776, 0x1b1b1b), // the fill
+                PixelCheck::At(1168, 776, 0x1b1b1b), // its end, 75 percent
+                PixelCheck::At(1170, 776, 0xffffff), // the empty part
+                PixelCheck::At(1174, 776, 0x1b1b1b), // the nub
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the icon (1168, 776).
+            input: &["mouse_move 255 255", "mouse_move 255 121", "mouse_move 18 0"],
+            pixels: &[
+                PixelCheck::AnyIn(1000, 712, 180, 24, 0x1b1b1b), // the tip's text
+                PixelCheck::AnyIn(1000, 712, 180, 24, 0xf2f4f8), // its card
+            ],
+        },
+    ],
+};
+
+/// The battery icon following a Notify (battery_ui_ec: the battery behind
+/// ec=sim's EC, BATTERY_UI_SCREEN's place): 75 percent on battery, then
+/// the AC adapter plugged in by the host's event (the EC's query 0x50,
+/// the adapter's and battery's Notify 0x80), and the icon charging within
+/// at once: the bolt over the body (green at (1165, 777)), the fill
+/// beside it still there.
+const BATTERY_UI_EC_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: battery icon: 75%, on battery, 3 hr 00 min left",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1163, 776, 0x1b1b1b), // the fill
+                PixelCheck::At(1170, 776, 0xffffff), // the empty part
+            ],
+        },
+        ScreenStep { after: "", input: &[EC_AC_IN], pixels: &[] },
+        ScreenStep {
+            after: "desktop: battery icon: 75%, charging",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1165, 777, 0x107c10), // the bolt
+                PixelCheck::At(1162, 776, 0x1b1b1b), // the fill under it
+            ],
+        },
+    ],
+};
+
 /// The taskbar's network icon and flyout (user/wifi_test `ui`, `wlan=sim`:
 /// kernel/src/nt/desktop/wifi.rs). On a 1280 x 800 screen the icon is
 /// the slot left of the clock (1152 - 1184, its 16 x 16 bars from (1160,
@@ -31184,6 +31421,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
     ("wifi_ui", WIFI_UI_SCREEN),
+    ("battery_ui", BATTERY_UI_SCREEN),
+    ("battery_ui_ec", BATTERY_UI_EC_SCREEN),
     ("d2d1_window", D2D1_WINDOW_SCREEN),
     ("lx_wl_input", WL_INPUT_SCREEN),
     ("lx_simple_shm", SIMPLE_SHM_SCREEN),
@@ -32216,6 +32455,9 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         // one ABS_MT_POSITION event, the command a SYN_REPORT.
         Some("touch_down" | "touch_move") => Ok((0, 2 + 2 + 1)),
         Some("touch_up") => Ok((0, 2 + 1)),
+        // A write to an I/O port (`o /b <port> <value>`: ec=sim's host
+        // events through pc-testdev, EC_SCENARIOS) queues no input.
+        Some("o") => Ok((0, 0)),
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
@@ -32241,7 +32483,7 @@ fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             Ok((0, packets + if wheel { USB_WHEEL_REPORTS } else { 0 }))
         }
         Some("mouse_button") => ps2_bytes(command, 1, buttons),
-        Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        Some("sendkey" | "o") => ps2_bytes(command, 1, &mut 0),
         // usb-tablet (`qmp_input`): a report per command.
         Some("abs") => Ok((0, 1)),
         Some("abs_button") => {
@@ -32320,6 +32562,9 @@ fn ps2_bytes(command: &str, packet: u64, buttons: &mut u8) -> Result<(u64, u64)>
             }
             (bytes, 0)
         }
+        // A write to an I/O port (`o /b <port> <value>`: ec=sim's host
+        // events through pc-testdev, EC_SCENARIOS) queues no input.
+        Some("o") => (0, 0),
         _ => {
             return Err(format!(
                 "input command {command:?}: what it queues is not known (ps2_bytes)"
@@ -33047,6 +33292,10 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_serial_slow_gone", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
     ("acpi_power_button", POWER_BUTTON_STEPS),
+    ("arm_power_button", POWER_BUTTON_STEPS),
+    ("acpi_ec", EC_AC_STEPS),
+    ("acpi_backlight", EC_BRIGHTNESS_UP_STEPS),
+    ("acpi_sleep", EC_LID_STEPS),
 ];
 
 /// acpi_power_button's step: the power button pressed (QEMU's ACPI power
@@ -33056,7 +33305,37 @@ const POWER_BUTTON_STEPS: &[(&str, &str)] =
 
 /// Scenarios whose machine has gala's own SSDT besides QEMU's tables
 /// (`POWER_SSDT`, `-acpitable`): an AC adapter, a battery and a lid.
-const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button"];
+const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button", "battery_ui"];
+
+/// Scenarios whose machine has a laptop's embedded controller: gala's
+/// SSDT with an EC and the battery, AC adapter and lid behind it
+/// (`EC_SSDT`) and its ECDT (`EC_ECDT`), both with `-acpitable`; the
+/// kernel's `ec=sim` puts gala's model of an EC's firmware behind its
+/// ports (QEMU has no EC), and QEMU's pc-testdev carries the host's
+/// events to it (`o /b 0xe0 <n>` in the monitor: `EC_AC_IN` and the
+/// other bytes of kernel/src/acpi/ec.rs' `event`).
+const EC_SCENARIOS: &[&str] = &["acpi_ec", "battery_ui_ec", "acpi_backlight", "acpi_sleep"];
+
+/// Scenarios whose q35 offers S3 (`\_S3` in QEMU's DSDT:
+/// `-global ICH9-LPC.disable_s3=0`).
+const S3_SCENARIOS: &[&str] = &["acpi_sleep"];
+const EC_SSDT: &str = "kernel/aml/fixtures/ec.aml";
+const EC_ECDT: &str = "kernel/aml/fixtures/ecdt.aml";
+
+/// The host's event for ec=sim: the AC adapter plugged in.
+const EC_AC_IN: &str = "o /b 0xe0 0x01";
+
+/// acpi_ec's step: the AC adapter plugged in once power_test waits.
+const EC_AC_STEPS: &[(&str, &str)] = &[("power_test: plug in the AC adapter", EC_AC_IN)];
+
+/// acpi_sleep's step: the lid closed (ec=sim's event 3) once power_test
+/// waits.
+const EC_LID_STEPS: &[(&str, &str)] = &[("power_test: close the lid", "o /b 0xe0 0x03")];
+
+/// acpi_backlight's step: the brightness-up key (ec=sim's event 5) once
+/// power_test waits.
+const EC_BRIGHTNESS_UP_STEPS: &[(&str, &str)] =
+    &[("power_test: press the brightness-up key", "o /b 0xe0 0x05")];
 
 /// gala's SSDT for ACPI_TABLE_SCENARIOS, compiled from its ASL beside it
 /// (WORKFLOW "ACPI test tables").

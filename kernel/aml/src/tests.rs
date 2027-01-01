@@ -21,6 +21,9 @@ struct Model {
     log: Vec<(bool, u8, u64, u8, u64)>,
     debug: Vec<Vec<u8>>,
     slept_ms: u64,
+    /// The EmbeddedControl space: the EC driver over gala's model of an
+    /// EC's firmware (crate::ec), when a test gives one.
+    ec: Option<crate::ec::Ec<crate::ec::model::Model>>,
 }
 
 fn key(space: u8, address: u64, pci: Option<PciAddress>) -> u64 {
@@ -43,6 +46,10 @@ impl Platform for Model {
         width: u8,
     ) -> Result<u64, Refused> {
         let k = key(space, address, pci);
+        if space == space::EMBEDDED_CONTROL {
+            let ec = self.ec.as_mut().ok_or(Refused)?;
+            return ec.read_bits(address, width).map_err(|_| Refused);
+        }
         if space == space::SYSTEM_IO && address == 0x10d {
             let v = u64::from(*self.indexed.get(&self.index).unwrap_or(&0));
             self.log.push((false, space, k, width, v));
@@ -66,7 +73,8 @@ impl Platform for Model {
     ) -> Result<(), Refused> {
         let k = key(space, address, pci);
         if space == space::EMBEDDED_CONTROL {
-            return Err(Refused);
+            let ec = self.ec.as_mut().ok_or(Refused)?;
+            return ec.write_bits(address, width, value).map_err(|_| Refused);
         }
         if space == space::SYSTEM_IO && address == 0x10c {
             self.index = value;
@@ -367,6 +375,89 @@ fn power_devices() {
     assert_eq!(said[2], "gala SSDT: _PTS");
 }
 
+/// A Generic Event Device (fixtures/ged.asl): its interrupts from `_CRS`,
+/// and `_EVT` with the one that came, which reads the event selector and
+/// notifies the power button only when its bit says so.
+#[test]
+fn generic_event_device() {
+    let mut it = loaded("ged");
+    let ged = it.find_devices(b"ACPI0013").unwrap()[0];
+    let pwrb = it.find_devices(b"PNP0C0C").unwrap()[0];
+    let slpb = it.find_devices(b"PNP0C0E").unwrap()[0];
+    let irqs = it.event_interrupts(ged).unwrap();
+    assert_eq!(irqs.len(), 2);
+    assert_eq!((irqs[0].list(), irqs[0].edge, irqs[0].extended), (&[41][..], true, true));
+    assert_eq!((irqs[1].list(), irqs[1].edge), (&[42][..], false));
+    // The selector says nothing: no Notify.
+    assert!(it.generic_event(ged, 41).unwrap());
+    assert!(it.take_notifications().is_empty());
+    // A power button press.
+    it.platform.bytes.insert((space::SYSTEM_MEMORY, 0x0908_0000), 2);
+    assert!(it.generic_event(ged, 41).unwrap());
+    let n = it.take_notifications();
+    assert_eq!(n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(), [(pwrb, 0x80)]);
+    let read = it.platform.log.iter().filter(|l| !l.0 && l.2 == 0x0908_0000).count();
+    assert_eq!(read, 2, "_EVT(41) reads the selector each time");
+    assert!(it.generic_event(ged, 42).unwrap());
+    let n = it.take_notifications();
+    assert_eq!(n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(), [(slpb, 0x80)]);
+    // A device without _EVT or _CRS.
+    assert!(!it.generic_event(pwrb, 41).unwrap());
+    assert!(it.event_interrupts(pwrb).unwrap().is_empty());
+}
+
+/// A laptop's battery, AC adapter and lid behind an embedded controller
+/// (fixtures/ec.asl, whose space the kernel's `ec=sim` fills the same
+/// way): nothing read from the EC before `_REG(3, 1)`; then `_BST`,
+/// `_PSR`, `_LID` and `_BIX` through RD_EC on the model, without a byte
+/// the EC would lose; a query's `_Qxx` notifies the devices.
+#[test]
+fn a_battery_behind_an_embedded_controller() {
+    use crate::ec::Ec;
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    let mut ec = Ec::new(crate::ec::model::Model::new(3));
+    ec.port.ram[0] = 0b110; // a battery, the lid open, off line
+    ec.port.ram[1] = 1; // discharging
+    ec.port.ram[2..4].copy_from_slice(&1000u16.to_le_bytes());
+    ec.port.ram[4..6].copy_from_slice(&3000u16.to_le_bytes());
+    ec.port.ram[6..8].copy_from_slice(&11100u16.to_le_bytes());
+    ec.port.ram[8..10].copy_from_slice(&4000u16.to_le_bytes());
+    ec.port.ram[10..12].copy_from_slice(&5000u16.to_le_bytes());
+    it.platform.ec = Some(ec);
+    let s = it.load_table(&fixture("ec")).unwrap();
+    assert_eq!(s.errors, 0);
+    let ecdev = it.find_devices(b"PNP0C09").unwrap()[0];
+    let bat = it.find_devices(b"PNP0C0A").unwrap()[0];
+    let adp = it.find_devices(b"ACPI0003").unwrap()[0];
+    let lid = it.find_devices(b"PNP0C0D").unwrap()[0];
+    // Before _REG: the firmware does not touch the EC.
+    assert_eq!(it.status(bat).unwrap() & crate::sta::BATTERY, 0);
+    assert_eq!(it.platform.ec.as_ref().unwrap().stats.reads, 0);
+    it.call(ecdev, *b"_REG", &mut [Value::Integer(3), Value::Integer(1)]).unwrap();
+    assert_eq!(it.status(bat).unwrap() & crate::sta::BATTERY, crate::sta::BATTERY);
+    let st = it.battery_status(bat).unwrap().unwrap();
+    assert_eq!((st.state, st.rate, st.remaining, st.voltage), (1, 10000, 30000, 11100));
+    let info = it.battery_info(bat).unwrap().unwrap();
+    assert_eq!((info.design, info.last_full), (50000, 40000));
+    assert_eq!(it.power_source(adp).unwrap(), Some(false));
+    assert_eq!(it.lid_open(lid).unwrap(), Some(true));
+    // Every access went through the protocol without a lost byte.
+    let e = it.platform.ec.as_ref().unwrap();
+    assert!(e.stats.reads > 10);
+    assert_eq!((e.port.overruns, e.port.underruns, e.port.strays, e.port.unknown), (0, 0, 0, 0));
+    // The AC adapter plugged in: query 0x50, its _Q50.
+    let ec = it.platform.ec.as_mut().unwrap();
+    ec.port.ram[0] |= 1;
+    ec.port.raise(0x50);
+    assert!(ec.event_pending());
+    assert_eq!(ec.query(), Ok(0x50));
+    assert!(!ec.event_pending());
+    it.call(ecdev, *b"_Q50", &mut []).unwrap().unwrap();
+    let n = it.take_notifications();
+    assert_eq!(n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(), [(adp, 0x80), (bat, 0x80)]);
+    assert_eq!(it.power_source(adp).unwrap(), Some(true));
+}
+
 // ---- Hand-assembled AML ------------------------------------------------
 
 /// A DSDT around `body` (revision 2), its checksum right.
@@ -491,7 +582,7 @@ fn mutated_tables_never_panic() {
         seed ^= seed << 17;
         seed
     };
-    for name in ["ops", "regions", "devices", "prt"] {
+    for name in ["ops", "regions", "devices", "prt", "power", "ged", "ec"] {
         let original = fixture(name);
         for _ in 0..150 {
             let mut t = original.clone();
@@ -548,4 +639,45 @@ fn the_limits_fit_a_kernel_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// The panel behind the EC (fixtures/ec.asl's GFX0.DD1F, appendix B):
+/// `_BCL`'s two defaults and its levels, ascending and each once though
+/// the table repeats one and lists them out of order; `_BCM` writes the
+/// EC's BKLV, `_BQC` reads it; the brightness keys' queries notify the
+/// panel 0x86 and 0x87.
+#[test]
+fn a_panel_behind_an_embedded_controller() {
+    use crate::ec::Ec;
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    let mut ec = Ec::new(crate::ec::model::Model::new(1));
+    ec.port.ram[0x10] = 50;
+    it.platform.ec = Some(ec);
+    it.load_table(&fixture("ec")).unwrap();
+    let ecdev = it.find_devices(b"PNP0C09").unwrap()[0];
+    let mut panel = None;
+    it.ns.walk(ROOT, |n, _| {
+        if it.ns.child(n, *b"_BCL").is_some() {
+            panel = Some(n);
+        }
+        true
+    });
+    let panel = panel.unwrap();
+    // Before _REG: the level the table keeps itself.
+    assert_eq!(it.brightness_now(panel).unwrap(), Some(50));
+    it.call(ecdev, *b"_REG", &mut [Value::Integer(3), Value::Integer(1)]).unwrap();
+    let b = it.brightness_levels(panel).unwrap().unwrap();
+    assert_eq!((b.full_power, b.on_battery), (80, 40));
+    assert_eq!(b.levels, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+    assert_eq!(it.brightness_now(panel).unwrap(), Some(50));
+    assert!(it.set_brightness(panel, 70).unwrap());
+    assert_eq!(it.platform.ec.as_ref().unwrap().port.ram[0x10], 70);
+    assert_eq!(it.brightness_now(panel).unwrap(), Some(70));
+    it.call(ecdev, *b"_Q53", &mut []).unwrap().unwrap();
+    it.call(ecdev, *b"_Q54", &mut []).unwrap().unwrap();
+    let n = it.take_notifications();
+    assert_eq!(
+        n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(),
+        [(panel, 0x86), (panel, 0x87)]
+    );
 }

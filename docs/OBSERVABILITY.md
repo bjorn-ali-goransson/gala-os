@@ -807,8 +807,14 @@ Lines that tools and agents rely on:
   `power: PSCI SYSTEM_OFF returned ...`). Events: at boot `acpi: power
   devices: 1 batteries (\_SB_.BAT0), 1 AC adapters (\_SB_.ADP1), 1
   lids (\_SB_.LID0), 0 power button devices, 0 sleep button devices`,
-  each lid's state (`acpi: lid \_SB_.LID0: closed (Windows' default is
-  to sleep; gala does not sleep yet ...): nothing done`), each
+  each lid's state (`acpi: lid \_SB_.LID0: closed`), the FACS (`acpi:
+  FACS at 0x...: version V, 64 bytes, hardware signature 0x...`), each
+  sleep asked, by whom, its steps with their times and the refusal
+  naming every part that could not come back (`acpi: sleep (S3) asked
+  by the lid's close ...`, `acpi: S3: \_S3 SLP_TYPa 1, SLP_TYPb 1 (N
+  us)`, `acpi: S3: AHCI (SATA) at 00:1f.2 (...): cannot come back from
+  sleep`, `acpi: S3 refused after N us: ...`; a `sleep refused` event,
+  and the dump's count), each
   adapter's and battery's (`acpi: AC adapter \_SB_.ADP1: off line`,
   `acpi: battery \_SB_.BAT0: 40000 of 50000 mWh designed at its last
   full charge (_BIX); discharging at 10000 mW, 30000 mWh left (75%)`;
@@ -819,7 +825,30 @@ Lines that tools and agents rely on:
   routed: no ACPI events). Each SCI: a line per PM1 block with what
   fired (`acpi: SCI: PM1a status 0x0100: the power button`) and per GPE
   with its method (`acpi: SCI: GPE 0x02: \_GPE._E02`; one enabled with
-  no method is a warning); each Notify, `acpi: Notify(\_SB_.LID0,
+  no method is a warning); a hardware-reduced machine's Generic Event
+  Devices at boot (`acpi: Generic Event Device \_SB_.GED_: interrupt
+  [41] (edge, active high)`, `... interrupt 41 routed (GIC SPI, edge)`
+  or a warning that it is not), and each of their interrupts (`...
+  interrupt 41: _EVT(41) evaluated in N us`, or the failure with its
+  place); the embedded controller (`acpi: EC: the ECDT names \_SB.EC0
+  (UID 1): data port 0x62, command/status port 0x66, GPE 0x17`, `acpi:
+  EC \_SB_.EC0_: _REG(3, 1) evaluated`, or `acpi: no embedded
+  controller ...`; with `ec=sim` the words saying it is gala's model,
+  and each host event, `acpi: EC: ec=sim: the AC adapter plugged in
+  (charging at 20000 mW): query 0x50 raised`), each of its GPEs (`acpi:
+  SCI: GPE 0x17: the embedded controller's`) and queries (`acpi: EC:
+  query 0x50: \_SB_.EC0_._Q50 evaluated in N us`, a failed query with
+  the command, what it waited for and the status), its region's failed
+  accesses (the first 8), and in the dump its reads, writes, queries,
+  timeouts, stale bytes and longest wait (`statedump: acpi: EC: ...`)
+  with the last timeout; the panel (`acpi: panel \_SB_.GFX0.DD1F:
+  brightness levels [...] (on full power 80, on battery 40); now 50
+  (_BQC)`, each change with why, the `_BCM`'s time and what `_BQC`
+  says after: `acpi: panel ...: the brightness-up key: 60 -> 70 percent
+  (_BCM in N us; _BQC says 70)`), the programs' requests on `\\.\LCD`
+  (`lcd: pid P sets the brightness: ...`, the first 8 queries, each
+  refusal with its request and status) and the dump's `statedump: lcd:`
+  and `statedump: acpi: panel:` lines; each Notify, `acpi: Notify(\_SB_.LID0,
   0x80): the lid's status changed`. The power button: `power: the power
   button: shutting down (Windows' default action)`, then the `shutdown`
   event (`"by":"power button"`) and `power: the power button asks to

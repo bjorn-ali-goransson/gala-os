@@ -281,9 +281,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     phase(&cmdline, "pci");
     // The firmware's AML: loaded, its devices initialized and the PCI
     // interrupt routing read before the drivers that need it
-    // (`acpi=off`: the FADT read, no AML).
+    // (`acpi=off`: the FADT read, no AML; `ec=sim`: gala's model of an
+    // embedded controller behind the EC's ports, QEMU having none).
     #[cfg(all(metal, any(target_arch = "x86_64", target_arch = "aarch64")))]
-    acpi::init(&info, cmdline.value("acpi") == Some("off"));
+    acpi::init(&info, cmdline.value("acpi") == Some("off"), cmdline.value("ec") == Some("sim"));
     phase(&cmdline, "acpi");
     // The event stream by DMA when the machine has a virtio console (x86:
     // its port costs an exit a byte; aarch64 writes a file by semihosting).

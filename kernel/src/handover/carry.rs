@@ -1295,6 +1295,8 @@ fn check_object(
         | ObjectBody::NullDevice
         | ObjectBody::SharedGpuDevice
         | ObjectBody::WlanDevice
+        | ObjectBody::LcdDevice
+        | ObjectBody::Lcd(_)
         | ObjectBody::SerialDevice(_)
         | ObjectBody::MupDevice
         | ObjectBody::Null(_) => return Err(refuse("a device handle")),
