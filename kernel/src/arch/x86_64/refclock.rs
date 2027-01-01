@@ -195,6 +195,69 @@ pub fn rtc_seconds() -> Option<u8> {
     r
 }
 
+/// The RTC's date and time as seconds since 1970-01-01 (as the RTC keeps
+/// them: a sleep's length is the difference of two readings), or None
+/// while it keeps updating or reads as no date. The MC146818's registers
+/// (seconds 0x00, minutes 0x02, hours 0x04, day 0x07, month 0x08, year
+/// 0x09; status B's bit 2 binary, bit 1 24-hour, else BCD and hour bit 7
+/// PM), read twice until two readings agree outside an update; the
+/// century is taken as 19xx for years 70-99, else 20xx.
+pub fn rtc_unix_seconds() -> Option<u64> {
+    const CMOS_STATUS_B: u8 = 0x0b;
+    const BINARY: u8 = 1 << 2;
+    const HOURS_24: u8 = 1 << 1;
+    let restore = cpu::disable_interrupts();
+    let read_all = || -> Option<[u8; 6]> {
+        // An update lasts under 2 ms; a reading taken in one is dropped.
+        for _ in 0..100_000 {
+            if cmos_read(CMOS_STATUS_A) & CMOS_UPDATING == 0 {
+                return Some([0x00, 0x02, 0x04, 0x07, 0x08, 0x09].map(cmos_read));
+            }
+        }
+        None
+    };
+    let mut got = None;
+    let mut last = read_all();
+    for _ in 0..8 {
+        let now = read_all();
+        if now.is_some() && now == last {
+            got = now;
+            break;
+        }
+        last = now;
+    }
+    let b = cmos_read(CMOS_STATUS_B);
+    if restore {
+        cpu::enable_interrupts();
+    }
+    let [s, m, h, day, month, year] = got?;
+    let bcd = |v: u8| if b & BINARY != 0 { v } else { (v >> 4) * 10 + (v & 0xf) };
+    let pm = b & HOURS_24 == 0 && h & 0x80 != 0;
+    let mut hour = bcd(h & 0x7f);
+    if b & HOURS_24 == 0 {
+        hour = hour % 12 + if pm { 12 } else { 0 };
+    }
+    unix_seconds(bcd(year), bcd(month), bcd(day), hour, bcd(m), bcd(s))
+}
+
+/// The UNIX time of an RTC's date and time (binary, 24-hour): `year` its
+/// two digits (70-99: 19xx, else 20xx); None for values out of range.
+pub fn unix_seconds(year: u8, month: u8, day: u8, hour: u8, m: u8, s: u8) -> Option<u64> {
+    if s > 59 || m > 59 || hour > 23 || !(1..=31).contains(&day) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let year = u64::from(year) + if year >= 70 { 1900 } else { 2000 };
+    let leap = |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+    let mut days: u64 = (1970..year).map(|y| if leap(y) { 366 } else { 365 }).sum();
+    const MONTH_DAYS: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    days += MONTH_DAYS[..usize::from(month) - 1].iter().sum::<u64>();
+    if month > 2 && leap(year) {
+        days += 1;
+    }
+    days += u64::from(day) - 1;
+    Some(days * 86_400 + u64::from(hour) * 3600 + u64::from(m) * 60 + u64::from(s))
+}
+
 /// The rates CPUID states.
 #[derive(Clone, Copy, Debug)]
 pub struct Stated {
@@ -236,4 +299,20 @@ pub fn stated() -> Option<Stated> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod rtc_tests {
+    use super::unix_seconds;
+
+    #[test]
+    fn an_rtc_date_is_its_unix_time() {
+        assert_eq!(unix_seconds(70, 1, 1, 0, 0, 0), Some(0));
+        // 2000-03-01 00:00:00 (after a leap day of a year divisible by 400).
+        assert_eq!(unix_seconds(0, 3, 1, 0, 0, 0), Some(951_868_800));
+        // 2027-01-01 12:34:56.
+        assert_eq!(unix_seconds(27, 1, 1, 12, 34, 56), Some(1_798_806_896));
+        assert_eq!(unix_seconds(27, 13, 1, 0, 0, 0), None);
+        assert_eq!(unix_seconds(27, 1, 1, 24, 0, 0), None);
+    }
 }

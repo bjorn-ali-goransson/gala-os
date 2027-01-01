@@ -172,6 +172,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
 
     log_boot_info(&info);
     handover::report(&info);
+    // After a sleep (S3): the PCI functions' headers and the display's
+    // mode back before anything draws or probes (ARCHITECTURE "Sleep
+    // (S3)").
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    handover::sleep::wake_early(&info);
     let summary = log_memory_map(&info);
     #[cfg(all(metal, not(test)))]
     if let Some(id) = hwreport {
@@ -277,6 +282,14 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // embedded controller behind the EC's ports, QEMU having none).
     #[cfg(all(metal, any(target_arch = "x86_64", target_arch = "aarch64")))]
     acpi::init(&info, cmdline.value("acpi") == Some("off"), cmdline.value("ec") == Some("sim"));
+    // After a sleep: `\_WAK(3)`, `\_TTS(0)`; the kernel's file kept only
+    // if the machine sleeps or a handover= asks for it.
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    {
+        handover::sleep::after_acpi();
+        let wanted = handover::wanted(&cmdline) && cmdline.value("handover_image").is_none();
+        handover::sleep::keep_kernel_file(&mut info, wanted);
+    }
     phase(&cmdline, "acpi");
     // The event stream by DMA when the machine has a virtio console (x86:
     // its port costs an exit a byte; aarch64 writes a file by semihosting).
@@ -460,6 +473,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
     handover::resume_programs(&info);
+    // After a sleep: the windows told the machine is back.
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    handover::sleep::after_programs();
     // Handover requests: the updater's (`gala system update apply`, for
     // the release it staged) on every boot but `handover=0`'s; with
     // `handover=<n>` any program's too (GalaRequestHandover, tests).
@@ -1710,9 +1726,15 @@ fn take_back_boot_memory(info: &mut BootInfo, cmdline: &Cmdline) {
         );
         return;
     }
-    // The kernel's own file is read only by a handover to the same kernel,
-    // which `handover=` alone asks for (not with `handover_image=`).
-    let file_kept = handover::wanted(cmdline) && cmdline.value("handover_image").is_none();
+    // The kernel's own file is read only by a handover to the same kernel:
+    // `handover=` alone asks for one (not with `handover_image=`), and so
+    // does a sleep (S3) on x86_64, on every boot that takes handover
+    // requests (not `handover=0`): kept until the AML says whether the
+    // machine sleeps (`handover::sleep::keep_kernel_file`).
+    let for_sleep =
+        cfg!(all(metal, target_arch = "x86_64")) && cmdline.value("handover") != Some("0");
+    let file_kept =
+        for_sleep || handover::wanted(cmdline) && cmdline.value("handover_image").is_none();
     let file = info.kernel_file;
     if !file_kept {
         info.kernel_file = None;
@@ -2650,6 +2672,12 @@ fn run_linux_programs(
 /// A handover request came (the updater's, or a test's): hands over, or
 /// logs why not and goes on in this kernel.
 fn take_handover(info: &BootInfo, cmdline: &Cmdline) {
+    // A sleep (S3) asked for is a handover of its own (`handover::sleep`).
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    if let Some(cause) = acpi::sleep::take_pending() {
+        handover::sleep::sleep(info, cmdline, cause);
+        return;
+    }
     match handover::go(info, cmdline) {
         handover::HandoverError::Refused(why) => warn!("handover: refused: {why}"),
         handover::HandoverError::Incompatible(why) => warn!("handover: refused: {why}"),

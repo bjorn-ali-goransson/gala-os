@@ -6,7 +6,7 @@ use super::port::Port;
 use crate::sync::IrqMutex;
 
 /// I/O base of the first legacy serial port.
-const COM1_BASE: u16 = 0x3f8;
+pub const COM1_BASE: u16 = 0x3f8;
 
 /// The first legacy serial port, used as the kernel console.
 // SAFETY: 0x3f8 is the standard COM1 UART; this is its only regular handle.

@@ -53,8 +53,12 @@
 //! DISPLAYPOLICY_DC) and the levels ascending: gala's reading of the
 //! documentation, not checked against Windows yet.
 //! `lid` is `ec`'s machine whose lid the host closes (the EC's query
-//! 0x52, the lid's Notify): Windows' default action is to sleep, after
-//! which the program goes on; it waits 3 seconds and reads the battery
+//! 0x52, the lid's Notify): Windows' default action is to sleep (S3),
+//! and the program goes on after the wake. It waits in steps of 100 ms
+//! (Sleep) for up to a minute: the step the sleep falls in ends only
+//! after the wake, and the clock (GetTickCount64, which counts the time
+//! asleep) says it took over a second (the host keeps the machine asleep
+//! for two: xtask's `system_wakeup` step); then it reads the battery
 //! again.
 //!
 //! Prints `power_test: ok` and exits with 0, or prints `power_test: check
@@ -101,6 +105,7 @@ unsafe extern "system" {
     fn GetCommandLineW() -> *const u16;
     fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> Bool;
     fn Sleep(ms: u32);
+    fn GetTickCount64() -> u64;
 }
 
 #[link(name = "powrprof", kind = "raw-dylib")]
@@ -327,14 +332,31 @@ fn run() -> Result<(), u32> {
         backlight(&mut c)?;
     }
     if ask == Ask::Lid {
-        // Windows sleeps (the program goes on after the wake); gala, which
-        // cannot come back from S3 yet, refuses and stays on (logged).
+        // Windows sleeps; the program goes on after the wake.
         Line::new().s(NAME.as_bytes()).s(b": close the lid\r\n").print();
-        // SAFETY: plain call.
-        unsafe { Sleep(3000) };
+        let mut slept = 0;
+        for _ in 0..600 {
+            // SAFETY: plain calls.
+            let (before, after) = unsafe {
+                let before = GetTickCount64();
+                Sleep(100);
+                (before, GetTickCount64())
+            };
+            if after - before >= 1000 {
+                slept = after - before;
+                break;
+            }
+        }
+        c.ok(slept >= 1000, slept)?;
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": the machine slept: a 100 ms wait took ")
+            .dec(slept)
+            .s(b" ms\r\n")
+            .print();
         let (s, _) = read_and_check(&mut c)?;
         c.eq(u64::from(s.ac_line_status), 0)?;
-        Line::new().s(NAME.as_bytes()).s(b": the machine is still awake\r\n").print();
+        Line::new().s(NAME.as_bytes()).s(b": awake again\r\n").print();
     }
     if ask == Ask::Ec {
         Line::new().s(NAME.as_bytes()).s(b": plug in the AC adapter\r\n").print();

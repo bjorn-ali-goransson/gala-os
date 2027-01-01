@@ -18,7 +18,7 @@ mod ec;
 mod events;
 mod platform;
 mod power;
-mod sleep;
+pub mod sleep;
 
 use crate::boot::acpi::Fadt;
 use crate::mm::heap::TryVec;
@@ -137,6 +137,19 @@ pub enum Request {
     Power,
     /// The panel's brightness (`nt::lcd`: `backlight`).
     Brightness(backlight::Ask),
+    /// Sleep (S3), its first step (`sleep::begin`): asked by `cause`,
+    /// with the screen on the framebuffer at `screen` (physical).
+    SleepBegin { cause: &'static str, screen: Option<u64> },
+    /// `\_PTS(3)` (`sleep::prepare`).
+    SleepPrepare,
+    /// The sleep begun will not happen (`sleep::abandon`; `pts`: after
+    /// `SleepPrepare`).
+    SleepAbandon { pts: bool },
+    /// The machine woke from S3 (`sleep::woke`).
+    Woke,
+    /// Whether the machine offers S3 at all (`sleep::offered`): the FADT's
+    /// registers, `\_S3`, the FACS.
+    SleepOffered,
 }
 
 /// What a request came to: Err(why) for one that failed.
@@ -354,6 +367,22 @@ fn serve(it: &mut Aml, request: Request) -> Answer {
             Ok(())
         }
         Request::Brightness(ask) => backlight::serve(it, ask, events::on_ac()),
+        Request::SleepBegin { cause, screen } => sleep::begin(it, fadt(), facs(), cause, screen),
+        Request::SleepPrepare => {
+            sleep::prepare(it);
+            Ok(())
+        }
+        Request::SleepOffered => sleep::offered(it, fadt(), facs().is_some()),
+        Request::SleepAbandon { pts } => {
+            sleep::abandon(it, pts);
+            Ok(())
+        }
+        Request::Woke => {
+            sleep::woke(it);
+            events::refresh_power(it, true);
+            events::notifications(it);
+            Ok(())
+        }
     }
 }
 
@@ -394,6 +423,12 @@ pub fn power_off() -> &'static str {
         Some(Ok(())) => "the machine is still on",
         None => "no AML interpreter running",
     }
+}
+
+/// Sleep (S3)'s steps on the acpi thread (`sleep`): Err(why) when there
+/// is no interpreter to take them.
+pub fn sleep_step(request: Request) -> Answer {
+    call(request).unwrap_or(Err("no AML interpreter running"))
 }
 
 /// The FADT's reset register, written (logged); returns when there is

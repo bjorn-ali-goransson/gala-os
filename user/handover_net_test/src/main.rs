@@ -27,6 +27,16 @@
 //! it, which also asks for the UDP datagrams. The client checks every
 //! answer and that no connection was reset.
 //!
+//! The line `sleep` (the `sleep_net` scenario, ROADMAP HW step 5 (i))
+//! asks the machine to sleep instead: answered `<n> sleep requested` at
+//! once, a thread of the program enables SeShutdownPrivilege and calls
+//! powrprof's SetSuspendState(FALSE, FALSE, FALSE); the connections, the
+//! listener and the UDP port carry on across the sleep as across a
+//! handover, and at the end the program checks that the call returned
+//! TRUE after over a second (the host keeps the machine asleep for two;
+//! GetTickCount64 counts the time asleep), printing
+//! `handover_net_test: SetSuspendState returned TRUE after <ms> ms`.
+//!
 //! With the argument `self` a thread of its own plays xtask's client over
 //! loopback (127.0.0.1:7), so the program also runs alone, on Windows
 //! (user/bin/run-all.ps1) and in the `handover_net_self` scenario: the
@@ -61,6 +71,9 @@ unsafe extern "system" {
         id: *mut u32,
     ) -> Handle;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn LoadLibraryA(name: *const u8) -> Handle;
+    fn GetCurrentProcess() -> Handle;
+    fn GetTickCount64() -> u64;
     fn GetExitCodeThread(h: Handle, code: *mut u32) -> i32;
     fn Sleep(ms: u32);
 }
@@ -244,6 +257,62 @@ fn request_handover() -> u32 {
     status
 }
 
+/// SetSuspendState's answer for the line `sleep`: 0 not asked, 1
+/// asking, 2 FALSE, 3 TRUE; and the milliseconds the call took.
+static SLEPT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SLEPT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static mut SLEEPER: Handle = core::ptr::null_mut();
+
+/// The export `name` of the DLL `dll` (NUL-terminated both), or null.
+fn export(dll: &core::ffi::CStr, name: &core::ffi::CStr) -> *mut c_void {
+    // SAFETY: NUL-terminated names.
+    unsafe {
+        let m = LoadLibraryA(dll.as_ptr().cast());
+        if m.is_null() { m } else { GetProcAddress(m, name.as_ptr().cast()) }
+    }
+}
+
+/// The line `sleep`'s thread: SeShutdownPrivilege enabled (advapi32's
+/// OpenProcessToken and AdjustTokenPrivileges), then SetSuspendState.
+extern "system" fn sleeper(_: *mut c_void) -> u32 {
+    type OpenToken = extern "system" fn(Handle, u32, *mut Handle) -> i32;
+    type Adjust = extern "system" fn(Handle, i32, *const u32, u32, *mut u8, *mut u32) -> i32;
+    type Suspend = extern "system" fn(u8, u8, u8) -> u8;
+    let (open, adjust, suspend) = (
+        export(c"advapi32.dll", c"OpenProcessToken"),
+        export(c"advapi32.dll", c"AdjustTokenPrivileges"),
+        export(c"powrprof.dll", c"SetSuspendState"),
+    );
+    if open.is_null() || adjust.is_null() || suspend.is_null() {
+        SLEPT.store(2, core::sync::atomic::Ordering::Relaxed);
+        return 1;
+    }
+    // SAFETY: the exports have these signatures; TOKEN_PRIVILEGES with
+    // one entry (count, SeShutdownPrivilege's LUID 19, SE_PRIVILEGE_ENABLED).
+    let ok = unsafe {
+        let (open, adjust, suspend) = (
+            core::mem::transmute::<*mut c_void, OpenToken>(open),
+            core::mem::transmute::<*mut c_void, Adjust>(adjust),
+            core::mem::transmute::<*mut c_void, Suspend>(suspend),
+        );
+        let mut token = core::ptr::null_mut();
+        let tp = [1u32, 19, 0, 2];
+        if open(GetCurrentProcess(), 0x28, &mut token) == 0
+            || adjust(token, 0, tp.as_ptr(), 16, core::ptr::null_mut(), core::ptr::null_mut()) == 0
+        {
+            false
+        } else {
+            Sleep(300);
+            let before = GetTickCount64();
+            let r = suspend(0, 0, 0);
+            SLEPT_MS.store(GetTickCount64() - before, core::sync::atomic::Ordering::Relaxed);
+            r != 0
+        }
+    };
+    SLEPT.store(if ok { 3 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
+    0
+}
+
 /// Sends all of `data`.
 fn send_all(s: Socket, data: &[u8]) -> Result<(), u32> {
     let mut sent = 0;
@@ -323,6 +392,27 @@ fn serve(s: Socket, udp: Socket, count: &mut u64) -> Result<u64, u32> {
                         STATUS_ACCESS_DENIED => b"handover skipped (none allowed)",
                         _ => b"handover failed",
                     }
+                });
+            } else if line == b"sleep" {
+                put(if !on_gala() {
+                    b"sleep skipped (not gala)"
+                } else {
+                    SLEPT.store(1, core::sync::atomic::Ordering::Relaxed);
+                    // SAFETY: a thread of this program; SLEEPER is this
+                    // (the main) thread's alone.
+                    let t = unsafe {
+                        CreateThread(
+                            core::ptr::null_mut(),
+                            0,
+                            sleeper,
+                            core::ptr::null_mut(),
+                            0,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    // SAFETY: as above.
+                    unsafe { SLEEPER = t };
+                    if t.is_null() { b"sleep failed" } else { b"sleep requested" }
                 });
             } else if line == b"udp" {
                 put(b"udp ");
@@ -610,6 +700,25 @@ fn run() -> Result<(), u32> {
         }
         if WSACleanup() != 0 {
             return Err(fail(8));
+        }
+        if !SLEEPER.is_null() {
+            if WaitForSingleObject(SLEEPER, u32::MAX) != 0 {
+                return Err(17);
+            }
+            let ms = SLEPT_MS.load(core::sync::atomic::Ordering::Relaxed);
+            if SLEPT.load(core::sync::atomic::Ordering::Relaxed) != 3 {
+                out(b"handover_net_test: SetSuspendState returned FALSE\r\n");
+                return Err(18);
+            }
+            let mut d = [0u8; 20];
+            out_line(&[
+                b"handover_net_test: SetSuspendState returned TRUE after ",
+                decimal(ms, &mut d),
+                b" ms\r\n",
+            ]);
+            if ms < 1000 {
+                return Err(19);
+            }
         }
     }
     Ok(())

@@ -149,7 +149,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   keeps of each console window); written only when one is carried.
 /// - POLICIES 1: processes' mitigation policies, written only when one has
 ///   any (a policy more is a new version that must be read).
-pub const KINDS: [Kind; 45] = [
+/// - SLEEP 1: a sleep's waking stub, PCI headers and display mode, written
+///   only for a sleep (`handover::sleep`).
+pub const KINDS: [Kind; 46] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -202,6 +204,7 @@ pub const KINDS: [Kind; 45] = [
     present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 1, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),
     present(tag::CONSOLE_SESSIONS, "CONSOLE_SESSIONS", 1, 0),
+    present(tag::SLEEP, "SLEEP", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

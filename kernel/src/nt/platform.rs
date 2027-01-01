@@ -481,6 +481,12 @@ pub trait Firmware {
     fn power_off() -> &'static str {
         "this platform has no machine of its own to turn off"
     }
+    /// Asks the machine to sleep (S3) for `cause`; Err(why) when it cannot
+    /// be asked (none by default). The sleep happens later, or is refused
+    /// (`nt::power::sleep_refused`).
+    fn request_sleep(_cause: &'static str) -> Result<(), &'static str> {
+        Err("this platform has no machine of its own to put to sleep")
+    }
     /// The power source and batteries now (the default: AC, none).
     fn power_status() -> PowerStatus {
         PowerStatus::default()
@@ -1014,6 +1020,10 @@ pub fn power_off_offered() -> bool {
 #[inline]
 pub fn power_off() -> &'static str {
     <P as Firmware>::power_off()
+}
+#[inline]
+pub fn request_sleep(cause: &'static str) -> Result<(), &'static str> {
+    <P as Firmware>::request_sleep(cause)
 }
 #[inline]
 pub fn power_status() -> PowerStatus {

@@ -215,7 +215,12 @@ pub fn release() {
 /// Err with the reason (the programs run on) if they cannot be carried.
 /// On Ok(Some) the threads stay stopped: the handover goes on, or
 /// `release` lets them run.
-pub fn collect() -> Result<Option<Programs>, Refusal> {
+///
+/// For a sleep (`sleep`), a thread waiting in the NtInitiatePowerAction
+/// that asked for it has what it waits for once the machine wakes: it is
+/// carried as having returned STATUS_SUCCESS.
+pub fn collect(sleep: bool) -> Result<Option<Programs>, Refusal> {
+    FOR_SLEEP.store(sleep, core::sync::atomic::Ordering::Relaxed);
     let processes = process::running()?;
     if processes.is_empty() {
         return Ok(None);
@@ -247,6 +252,9 @@ pub fn collect() -> Result<Option<Programs>, Refusal> {
     }
     collected.map(Some)
 }
+
+/// Whether the programs are being carried across a sleep (`collect`).
+static FOR_SLEEP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// When `wait_quiet` last began to stop the programs (raw monotonic ns;
 /// 0: never): from then on a thread whose wait ends does not get back to
@@ -368,6 +376,14 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
         } else if let (Some(p), true) = (&snap.parked, snap.suspended > 0) {
             // Suspended on its way back to user mode.
             Resume::User { regs: p.regs, fx: p.fx.clone() }
+        } else if let Some((number, regs)) = snap.in_syscall
+            && number == syscalls::NT_INITIATE_POWER_ACTION
+            && FOR_SLEEP.load(core::sync::atomic::Ordering::Relaxed)
+            && let (UserWait::Waiting(_), Some(fx)) = (state, fx.clone())
+        {
+            // The sleep it asked for: done once the machine wakes.
+            let done = platform::SyscallFrame::from_regs(&regs, SUCCESS).return_regs();
+            Resume::User { regs: done, fx }
         } else if let Some((number, regs)) = snap.in_syscall {
             let call = Some(syscalls::service_name(number));
             let Some((number, regs)) = syscalls::restart_as(&snap.process, number, &regs) else {

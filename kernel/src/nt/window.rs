@@ -578,6 +578,53 @@ impl Windows {
         self.0.lock().windows.get(i).copied()
     }
 
+    /// Posts `message` from the system to every top-level window (not the
+    /// message-only ones, which no broadcast reaches: Windows' HWND_BROADCAST
+    /// rule), each process's event set (`wake`, outside the lock): how
+    /// many windows. A queue that is full leaves its window out.
+    pub fn broadcast(&self, message: u32, wparam: u64, lparam: u64) -> usize {
+        let mut wakes: [Option<ObjectRef>; 16] = Default::default();
+        let mut n = 0;
+        {
+            let mut r = self.0.lock();
+            let Registry { windows, posted, listeners, .. } = &mut *r;
+            for w in windows.iter().filter(|w| w.parent == 0) {
+                if posted.len() >= MAX_POSTED
+                    || posted
+                        .try_push(Posted {
+                            pid: w.pid,
+                            tid: 0,
+                            hwnd: w.hwnd,
+                            message,
+                            wparam,
+                            lparam,
+                        })
+                        .is_err()
+                {
+                    continue;
+                }
+                n += 1;
+                let event = listeners.iter().find(|(p, _)| *p == w.pid).map(|(_, e)| e.clone());
+                if let Some(e) = event
+                    && !wakes.iter().flatten().any(|x| crate::mm::heap::KArc::ptr_eq(x, &e))
+                    && let Some(slot) = wakes.iter_mut().find(|s| s.is_none())
+                {
+                    *slot = Some(e);
+                }
+            }
+        }
+        for e in wakes.iter().flatten() {
+            super::wait::set_signal(e, 1);
+        }
+        n
+    }
+
+    /// Whether a message `broadcast` posted (`message`) still waits in a
+    /// queue.
+    pub fn waiting(&self, message: u32) -> bool {
+        self.0.lock().posted.iter().any(|m| m.message == message && m.tid == 0)
+    }
+
     /// Whether window `hwnd` is in this registry (whose process, if so).
     pub fn holds(&self, hwnd: u64) -> Option<u32> {
         self.0.lock().windows.iter().find(|w| w.hwnd == hwnd).map(|w| w.pid)

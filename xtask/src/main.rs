@@ -1146,6 +1146,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("shutdown_test", "bcrypt.dll", "Windows/System32"),
     ("shutdown_test", "user32.dll", "Windows/System32"),
     ("shutdown_test", "gdi32.dll", "Windows/System32"),
+    // SetSuspendState (`shutdown_sleep`, `shutdown_sleep_refused`).
+    ("shutdown_test", "powrprof.dll", "Windows/System32"),
     ("power_test", "ntdll.dll", "Windows/System32"),
     ("power_test", "kernel32.dll", "Windows/System32"),
     ("power_test", "powrprof.dll", "Windows/System32"),
@@ -1937,6 +1939,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("handover_net_test", "ntdll.dll", "Windows/System32"),
     ("handover_net_test", "kernel32.dll", "Windows/System32"),
     ("handover_net_test", "ws2_32.dll", "Windows/System32"),
+    // The line `sleep` (`handover_net_sleep`): SetSuspendState, with
+    // SeShutdownPrivilege enabled through advapi32.
+    ("handover_net_test", "powrprof.dll", "Windows/System32"),
+    ("handover_net_test", "advapi32.dll", "Windows/System32"),
+    ("handover_net_test", "secur32.dll", "Windows/System32"),
+    ("handover_net_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("handover_net_test", "bcrypt.dll", "Windows/System32"),
     ("go_hello", "ntdll.dll", "Windows/System32"),
     ("go_hello", "kernel32.dll", "Windows/System32"),
     ("go_hello", "bcryptprimitives.dll", "Windows/System32"),
@@ -8461,6 +8470,9 @@ const UEFI_SCENARIOS: &[&str] = &[
     "kiosk_watchdog",
     "cmd_prompt",
     "desktop_at_boot",
+    // S3 under OVMF: its resume to the FACS waking vector, the screen
+    // drawn again after the wake.
+    "desktop_sleep",
     "taskmgr",
     "taskstats",
     "explorer",
@@ -8543,6 +8555,9 @@ enum NetClient {
     /// handover_net_test's line protocol across a kernel handover
     /// (`handover_net_client`).
     HandoverNet,
+    /// The same across a sleep (S3) the program asks for: the line
+    /// `sleep` in place of `handover`.
+    SleepNet,
     /// UDP datagrams to the guest's port 7, echoed (`udp_client`), and a
     /// name resolved by the guest through QEMU's DNS (10.0.2.3).
     Udp,
@@ -8614,6 +8629,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("udp_echo", "udp_test: listening on port 7", NetClient::Udp),
     ("handover_net", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("handover_net_uefi", "handover_net_test: listening on port 7", NetClient::HandoverNet),
+    ("handover_net_sleep", "handover_net_test: listening on port 7", NetClient::SleepNet),
     ("go_http", "go_http: listening on port 7", NetClient::Http(GO_HTTP_PAGE)),
     ("net_reset", "go_http: listening on port 7", NetClient::Http(GO_HTTP_PAGE)),
     ("nginx", "using the \"select\" event method", NetClient::Nginx),
@@ -10058,6 +10074,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     }
     if S3_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-global", "ICH9-LPC.disable_s3=0"]);
+    }
+    if NO_S3_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-global", "ICH9-LPC.disable_s3=1"]);
     }
     if EC_SCENARIOS.contains(&iso_scenario(iso)) {
         for table in [EC_SSDT, EC_ECDT] {
@@ -11765,6 +11784,50 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // SetSuspendState (user/shutdown_test args=sleep; ROADMAP HW step
+        // 5 (i)): refused without SeShutdownPrivilege enabled; enabled,
+        // the window gets PBT_APMSUSPEND, the machine sleeps (a handover
+        // to the same kernel through the firmware, S3_SCENARIOS), xtask
+        // wakes it (WAKE_STEPS), the calling thread's wait is carried and
+        // answered TRUE, and the window gets PBT_APMRESUMEAUTOMATIC.
+        name: "shutdown_sleep",
+        cmdline: "qemu_exit as=system run=shutdown_test.exe args=sleep",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " asked the machine to sleep without SeShutdownPrivilege enabled: refused",
+            "shutdown_test: SetSuspendState(FALSE, FALSE, FALSE)",
+            " asks the machine to sleep (NtInitiatePowerAction)",
+            "sleep: S3 asked by a program (NtInitiatePowerAction: SetSuspendState)",
+            "shutdown_test: WM_POWERBROADCAST 0x0000000000000004",
+            "sleep: PBT_APMSUSPEND to 1 window(s), taken",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: woke from S3",
+            "wake: PBT_APMRESUMEAUTOMATIC",
+            "shutdown_test: WM_POWERBROADCAST 0x0000000000000012",
+            "shutdown_test: SetSuspendState returned TRUE after ",
+            "shutdown_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SetSuspendState on a q35 without \_S3 (NO_S3_SCENARIOS): refused
+        // (ERROR_NOT_SUPPORTED), logged, no broadcast; the machine stays
+        // on, and the kernel's file, kept for a sleep, is freed once the
+        // AML says there is none.
+        name: "shutdown_sleep_refused",
+        cmdline: "qemu_exit as=system run=shutdown_test.exe args=sleep_refused",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sleep: the machine offers no S3 (the firmware has no \\_S3 (sleep)): the kernel's file freed",
+            "sleep: S3 asked by a program (NtInitiatePowerAction: SetSuspendState)",
+            "acpi: S3 refused: the firmware has no \\_S3 (sleep); the machine stays on",
+            "shutdown_test: the sleep was refused: ERROR_NOT_SUPPORTED",
+            "shutdown_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The power source and battery a program reads (user/power_test:
         // GetSystemPowerStatus, CallNtPowerInformation's
         // SystemBatteryState) on QEMU's machine, which has neither an AC
@@ -11856,10 +11919,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // ROADMAP HW step 5 (i): the lid closed (the host's event
         // through ec=sim's EC, EC_LID_STEPS) asks to sleep, Windows'
-        // default; q35 offers S3 (S3_SCENARIOS). gala reads \_S3 and the
-        // FACS, then refuses before committing anything, naming each
-        // part of the machine that could not come back, and the machine
-        // stays on: power_test, waiting through it, sees it awake.
+        // default; q35 offers S3 (S3_SCENARIOS). The sleep is a handover
+        // to the same kernel through the firmware: every device in use
+        // comes back, power_test is carried, the machine sleeps (SLP_EN);
+        // xtask keeps it asleep 2 s and wakes it (`system_wakeup`); the
+        // waking stub goes from real mode to the kernel, which restores
+        // the PCI headers, moves its clock on by the sleep, starts the
+        // other CPUs again and calls \_WAK(3). power_test's 100 ms wait
+        // across the sleep took over a second.
         name: "acpi_sleep",
         cmdline: "qemu_exit ec=sim run=power_test.exe args=lid",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -11870,14 +11937,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "acpi: Notify(\\_SB_.LID0, 0x80): the lid's status changed",
             "acpi: lid \\_SB_.LID0: closed",
             "acpi: sleep (S3) asked by the lid's close (Windows' default action: sleep)",
+            "sleep: S3 asked by the lid's close",
             "acpi: S3: \\_S3 SLP_TYPa ",
             "acpi: S3: the FACS at 0x",
-            "acpi: S3: the processor (no real-mode entry for the FACS waking vector back to the 64-bit kernel yet): cannot come back from sleep",
-            "acpi: S3: the interrupt controllers and timers",
-            "acpi: S3: AHCI (SATA) at ",
-            "acpi: S3 refused after ",
-            "the machine stays on",
-            "power_test: the machine is still awake",
+            "ahci: comes back (set up again after the wake)",
+            "acpi: S3: begun",
+            "handover: carrying 1 process(es)",
+            "sleep: \\_PTS(3) called",
+            "acpi: S3: waking stub at 0x",
+            "acpi: S3: SLP_EN",
+            "gala: wake: real mode",
+            "gala: wake: long mode, into the kernel",
+            "handover: generation 1 (from generation 0)",
+            "wake: woke from S3: the waking stub at 0x",
+            " PCI function header(s) restored, 0 not there",
+            "wake: the TSC ",
+            "handover: clock monotonic",
+            "CPUs online again",
+            "wake: \\_WAK(3) and \\_TTS(0) called",
+            "handover: resumed process power_test.exe",
+            "power_test: the machine slept: a 100 ms wait took ",
+            "power_test: awake again",
             "power_test: ok",
             "exited with status 0x00000000",
         ],
@@ -12997,6 +13077,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "Hello from user mode!",
             "boot: the boot thread's work is done; it waits for the updater's handover requests",
             "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // desktop_at_boot's desktop across a sleep (ROADMAP HW step 5
+        // (i)), booted by UEFI (OVMF's resume): the lid closed once the desktop is live
+        // (ec=sim, EC_LID_SLEEP_STEPS), the machine asleep and woken,
+        // the desktop drawn again on the standard VGA whose mode the wake
+        // reset and the start menu answering the keyboard
+        // (DESKTOP_SLEEP_SCREEN).
+        name: "desktop_sleep",
+        cmdline: "ec=sim run=hello.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: session 1 is live",
+            "acpi: sleep (S3) asked by the lid's close",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: woke from S3",
+            "wake: PBT_APMRESUMEAUTOMATIC",
             "xtask: screen ok",
         ],
     },
@@ -17963,6 +18063,34 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "handover_net_test: connection 3: 3 line(s), 20 in all",
             "handover_net_test: self client ok",
             "handover_net_test: ok",
+        ],
+    },
+    Scenario {
+        // handover_net across a sleep (S3) the program asks for
+        // (SetSuspendState, the line `sleep`; ROADMAP HW step 5 (i)):
+        // the connections, the one waiting in the backlog and the UDP
+        // port carry on across the sleep and the wake (WAKE_STEPS), and
+        // the call returns TRUE after the time asleep.
+        name: "handover_net_sleep",
+        cmdline: "qemu_exit run=handover_net_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_net_test: listening on port 7",
+            "sleep: S3 asked by a program (NtInitiatePowerAction: SetSuspendState)",
+            "handover: carrying 1 process(es)",
+            "socket(s): 2 TCP connection(s), 1 listener(s), 1 UDP socket(s); the network is \
+             stopped",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: woke from S3",
+            "handover: resumed process handover_net_test.exe",
+            "socket(s) resumed; the network was stopped for",
+            "handover_net_test: connection 1: 15 line(s), 15 in all",
+            "handover_net_test: connection 3: 3 line(s), 20 in all",
+            "handover_net_test: SetSuspendState returned TRUE after ",
+            "handover_net_test: ok",
+            "xtask: net client: sleep ok",
+            "exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -23738,6 +23866,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("fwenv_bios", "fwenv_test"),
     ("shutdown_poweroff", "shutdown_test"),
     ("shutdown_reboot", "shutdown_test"),
+    ("shutdown_sleep", "shutdown_test"),
+    ("shutdown_sleep_refused", "shutdown_test"),
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
     ("battery_ui", "power_test"),
@@ -23768,6 +23898,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
     ("handover_net_self", "handover_net_test"),
+    ("handover_net_sleep", "handover_net_test"),
     ("handover_dhcp", "dhcp_test"),
     ("dhcp_renew", "dhcp_test"),
     ("handover_dhcp_renew", "dhcp_test"),
@@ -25196,6 +25327,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
+    ("desktop_sleep", "needs a screen (the desktop drawn again after the wake) and S3"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
     ("install_bios", "a disk and two boots by BIOS (the installer, then the installed disk)"),
     ("install_gui", "a disk, two boots and the installer's window on a screen"),
@@ -27098,13 +27230,17 @@ fn run_vm_once(
         if let Some(&(line, command)) = link_steps.get(link_sent)
             && fs::read(&log).is_ok_and(|b| b.windows(line.len()).any(|w| w == line.as_bytes()))
         {
-            let note = match monitor_command(&socket, command) {
-                Ok(reply) if reply.is_empty() => format!(
-                    "xtask: link: {command:?} at {:.1} s ({line:?})\n",
-                    start.elapsed().as_secs_f64()
-                ),
-                Ok(reply) => format!("xtask: link: {command:?}: QEMU said {reply:?}\n"),
-                Err(e) => format!("xtask: link: {command:?} not sent: {e}\n"),
+            let note = if command == SYSTEM_WAKEUP {
+                wake_from_s3(&socket, start)
+            } else {
+                match monitor_command(&socket, command) {
+                    Ok(reply) if reply.is_empty() => format!(
+                        "xtask: link: {command:?} at {:.1} s ({line:?})\n",
+                        start.elapsed().as_secs_f64()
+                    ),
+                    Ok(reply) => format!("xtask: link: {command:?}: QEMU said {reply:?}\n"),
+                    Err(e) => format!("xtask: link: {command:?} not sent: {e}\n"),
+                }
             };
             eprint!("{}", note.replace("xtask: ", &format!("xtask: {}: ", iso_scenario(iso))));
             link_notes += &note;
@@ -29859,6 +29995,34 @@ const DESKTOP_AT_BOOT_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// desktop_sleep's: once the machine woke from the sleep the lid's close
+/// asked for (EC_LID_SLEEP_STEPS), the desktop drawn again on the
+/// standard VGA the wake reset, and the start menu answering the key.
+const DESKTOP_SLEEP_SCREEN: ScreenCheck = ScreenCheck {
+    // A screen check holds the run's loop while it waits: begun at the
+    // wake, so that the link steps (the lid, the wakeup) go out before.
+    marker: "wake: PBT_APMRESUMEAUTOMATIC",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(880, 780, 40, 12, 0xe0e7f3), // the taskbar
+                PixelCheck::AnyIn(600, 760, 80, 30, 0x167fd6), // the fortress
+                PixelCheck::Varied(0, 0, 1280, 700, 2),        // a wallpaper
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey meta_l"],
+            pixels: &[
+                PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the menu
+                PixelCheck::AnyIn(392, 182, 60, 18, 0x1b1b1b), // "Pinned"
+            ],
+        },
+    ],
+};
+
 /// gala in WebAssembly's page (`wasm_launch`, ROADMAP WA milestone 4):
 /// programs started from the desktop, from the page's bundle and
 /// interpreted. The start menu's "Hello window" tile starts gui_test, a
@@ -31254,6 +31418,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("start_menu_args", START_MENU_ARGS_SCREEN),
     ("wasm_start_menu_args", START_MENU_ARGS_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
+    ("desktop_sleep", DESKTOP_SLEEP_SCREEN),
     // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
     ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
     ("wasm_gui_test", GUI_TEST_SCREEN),
@@ -33193,7 +33358,19 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("acpi_ec", EC_AC_STEPS),
     ("acpi_backlight", EC_BRIGHTNESS_UP_STEPS),
     ("acpi_sleep", EC_LID_STEPS),
+    ("shutdown_sleep", WAKE_STEPS),
+    ("desktop_sleep", EC_LID_SLEEP_STEPS),
+    ("handover_net_sleep", WAKE_STEPS),
 ];
+
+/// desktop_sleep's steps: the lid closed once the desktop is live, then
+/// the machine woken once it sleeps.
+const EC_LID_SLEEP_STEPS: &[(&str, &str)] =
+    &[("desktop: session 1 is live", "o /b 0xe0 0x03"), ("acpi: S3: SLP_EN", SYSTEM_WAKEUP)];
+
+/// The step of a scenario whose program asks to sleep: the machine woken
+/// once it sleeps (`SYSTEM_WAKEUP`).
+const WAKE_STEPS: &[(&str, &str)] = &[("acpi: S3: SLP_EN", SYSTEM_WAKEUP)];
 
 /// acpi_power_button's step: the power button pressed (QEMU's ACPI power
 /// button event, PWRBTN_STS) once power_test waits for it.
@@ -33211,11 +33388,18 @@ const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button", "ba
 /// ports (QEMU has no EC), and QEMU's pc-testdev carries the host's
 /// events to it (`o /b 0xe0 <n>` in the monitor: `EC_AC_IN` and the
 /// other bytes of kernel/src/acpi/ec.rs' `event`).
-const EC_SCENARIOS: &[&str] = &["acpi_ec", "battery_ui_ec", "acpi_backlight", "acpi_sleep"];
+const EC_SCENARIOS: &[&str] =
+    &["acpi_ec", "battery_ui_ec", "acpi_backlight", "acpi_sleep", "desktop_sleep"];
 
 /// Scenarios whose q35 offers S3 (`\_S3` in QEMU's DSDT:
-/// `-global ICH9-LPC.disable_s3=0`).
-const S3_SCENARIOS: &[&str] = &["acpi_sleep"];
+/// `-global ICH9-LPC.disable_s3=0`, QEMU's default, named so that the
+/// scenario does not depend on it).
+const S3_SCENARIOS: &[&str] =
+    &["acpi_sleep", "shutdown_sleep", "handover_net_sleep", "desktop_sleep"];
+
+/// Scenarios whose q35 offers no S3 (`-global ICH9-LPC.disable_s3=1`: no
+/// `\_S3`).
+const NO_S3_SCENARIOS: &[&str] = &["shutdown_sleep_refused"];
 const EC_SSDT: &str = "kernel/aml/fixtures/ec.aml";
 const EC_ECDT: &str = "kernel/aml/fixtures/ecdt.aml";
 
@@ -33225,9 +33409,51 @@ const EC_AC_IN: &str = "o /b 0xe0 0x01";
 /// acpi_ec's step: the AC adapter plugged in once power_test waits.
 const EC_AC_STEPS: &[(&str, &str)] = &[("power_test: plug in the AC adapter", EC_AC_IN)];
 
-/// acpi_sleep's step: the lid closed (ec=sim's event 3) once power_test
-/// waits.
-const EC_LID_STEPS: &[(&str, &str)] = &[("power_test: close the lid", "o /b 0xe0 0x03")];
+/// acpi_sleep's steps: the lid closed (ec=sim's event 3) once power_test
+/// waits, then the machine woken once it sleeps (`SYSTEM_WAKEUP`).
+const EC_LID_STEPS: &[(&str, &str)] =
+    &[("power_test: close the lid", "o /b 0xe0 0x03"), ("acpi: S3: SLP_EN", SYSTEM_WAKEUP)];
+
+/// The step that wakes a machine from S3 (`wake_from_s3`): QEMU's
+/// `system_wakeup`, once QEMU says the guest is suspended (it refuses a
+/// wakeup before), after `SLEEP_HOLD` asleep.
+const SYSTEM_WAKEUP: &str = "system_wakeup";
+/// How long a scenario's machine is kept asleep: long enough that the
+/// guest's clock must count it (a 100 ms wait across it ends after it).
+const SLEEP_HOLD: Duration = Duration::from_secs(2);
+/// How long the guest may take from its SLP_EN line to being suspended
+/// before the step reports it never slept (the write follows the line).
+const SUSPEND_WAIT: Duration = Duration::from_secs(30);
+
+/// `SYSTEM_WAKEUP`'s step: waits for QEMU to say the guest is suspended,
+/// keeps it asleep `SLEEP_HOLD`, wakes it; the note for the run's
+/// output (when it suspended and woke, from the run's start).
+fn wake_from_s3(socket: &Path, start: Instant) -> String {
+    let asked = Instant::now();
+    loop {
+        match monitor_command(socket, "info status") {
+            Ok(r) if r.contains("suspended") => break,
+            Ok(r) if asked.elapsed() >= SUSPEND_WAIT => {
+                return format!(
+                    "xtask: link: the guest did not suspend within {} s of its SLP_EN line (QEMU: {r:?})\n",
+                    SUSPEND_WAIT.as_secs()
+                );
+            }
+            Ok(_) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => return format!("xtask: link: \"info status\" not sent: {e}\n"),
+        }
+    }
+    let suspended = start.elapsed().as_secs_f64();
+    thread::sleep(SLEEP_HOLD);
+    match monitor_command(socket, SYSTEM_WAKEUP) {
+        Ok(r) if r.is_empty() => format!(
+            "xtask: link: the guest suspended at {suspended:.1} s; {SYSTEM_WAKEUP:?} at {:.1} s\n",
+            start.elapsed().as_secs_f64()
+        ),
+        Ok(r) => format!("xtask: link: {SYSTEM_WAKEUP:?}: QEMU said {r:?}\n"),
+        Err(e) => format!("xtask: link: {SYSTEM_WAKEUP:?} not sent: {e}\n"),
+    }
+}
 
 /// acpi_backlight's step: the brightness-up key (ec=sim's event 5) once
 /// power_test waits.
@@ -37217,7 +37443,7 @@ fn net_client(port: u16) -> Result {
 /// connection opened before the handover that waits in the listener's
 /// backlog with its first line unread, a third opened after it. Every
 /// answer must come, in order, and no connection may be reset.
-fn handover_net_client(port: u16) -> Result {
+fn handover_net_client(port: u16, across: &str) -> Result {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     type Conn = (TcpStream, BufReader<TcpStream>);
@@ -37263,7 +37489,7 @@ fn handover_net_client(port: u16) -> Result {
     // the handover.
     udp.send(b"early-udp").map_err(|e| format!("udp send: {e}"))?;
     thread::sleep(Duration::from_millis(500));
-    ask(&mut first, "handover", "3 handover requested")?;
+    ask(&mut first, across, &format!("3 {across} requested"))?;
     // Sent at once: it reaches a kernel that is stopping or starting.
     ask(&mut first, "during", "4 during")?;
     for i in 0..10 {
@@ -37451,7 +37677,8 @@ fn run_net_client(
         NetClient::Ftp => ftp_client(port),
         NetClient::WebDriver => webdriver_client(port),
         NetClient::Wpt => wpt::client(port, serve_log, monitor),
-        NetClient::HandoverNet => handover_net_client(port),
+        NetClient::HandoverNet => handover_net_client(port, "handover"),
+        NetClient::SleepNet => handover_net_client(port, "sleep"),
         NetClient::Udp => udp_client(port),
         NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
         NetClient::Rdp => rdp_client_check(port, "check"),
@@ -37475,6 +37702,7 @@ fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String
         NetClient::Psql => "psql",
         NetClient::Ftp => "ftp",
         NetClient::HandoverNet => "handover",
+        NetClient::SleepNet => "sleep",
         NetClient::Udp => "udp",
         NetClient::WebDriver => "webdriver",
         NetClient::Wpt => "wpt",
