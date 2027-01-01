@@ -404,13 +404,18 @@ pub fn start(mode: &str, xwayland: bool) -> Result<(), StartError> {
     Ok(())
 }
 
+/// How long thread `id` has run on a processor.
+fn cpu_time_ns(id: crate::nt::platform::ThreadId) -> u64 {
+    crate::nt::platform::cpu_times(id).unwrap_or_default().total()
+}
+
 /// The server's thread: rounds of work, then a wait until a socket
 /// changes.
 fn serve(_: usize) {
     let me = runtime::current();
     loop {
         ROUND_BEGAN.store(runtime::monotonic_ns(), Ordering::Relaxed);
-        ROUND_CPU.store(crate::nt::platform::cpu_time_ns(me), Ordering::Relaxed);
+        ROUND_CPU.store(cpu_time_ns(me), Ordering::Relaxed);
         let (areas, pixels, copied) = crate::nt::desktop::composed();
         ROUND_COMPOSES.store(areas, Ordering::Relaxed);
         ROUND_COMPOSED.store(pixels, Ordering::Relaxed);
@@ -707,8 +712,7 @@ impl Connection {
         // Waiting when the input came: the wait ended after it.
         let asleep = wait_ended > since && wait_began <= since;
         let ms = |ns: u64| ns / 1_000_000;
-        let cpu = crate::nt::platform::cpu_time_ns(runtime::current())
-            .saturating_sub(ROUND_CPU.load(Ordering::Relaxed));
+        let cpu = cpu_time_ns(runtime::current()).saturating_sub(ROUND_CPU.load(Ordering::Relaxed));
         let (areas, pixels, copied) = crate::nt::desktop::composed();
         let areas = areas.saturating_sub(ROUND_COMPOSES.load(Ordering::Relaxed));
         let pixels = pixels.saturating_sub(ROUND_COMPOSED.load(Ordering::Relaxed));

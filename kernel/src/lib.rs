@@ -24,11 +24,13 @@ pub mod arch;
 #[allow(unsafe_code)]
 pub mod boot;
 pub mod calendar;
+pub mod callcosts;
 pub mod clockcal;
 pub mod clockctl;
 pub mod cmdline;
 #[macro_use]
 pub mod console;
+pub mod counters;
 pub mod crash;
 pub mod disk;
 pub mod display;
@@ -467,6 +469,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         if cmdline::percent_decode(dir, &mut decoded).is_ok() {
             nt::logtee::configure(core::str::from_utf8(&decoded).unwrap_or(""));
         }
+    }
+    if cmdline.flag("callcosts") {
+        callcosts::arm();
     }
     sched::CHECK_USER_RETURN.store(cmdline.flag("checkuser"), Ordering::Relaxed);
     arch::smp::set_tlb_paranoid(cmdline.flag("tlbparanoid"));
@@ -912,6 +917,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     nt::desktop::log_clock_stats();
     nt::log_armed_stats();
     info!("nt: {}", nt::stats::Summary);
+    info!("nt: {}", nt::stats::Breakdown);
+    if callcosts::armed() {
+        info!("stats: call path: {}", callcosts::Summary);
+    }
+    info!("stats: locks waited for: {}", sync::contention::Summary);
     if fs::bootvol::serving() {
         info!("boot volume: {}", fs::bootvol::Summary);
     }
@@ -956,6 +966,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             "stats: threads: {} made since boot, {threads} in the scheduler's table \
              ({dead} dead not reaped yet), {slots} slots",
             sched::threads_made()
+        );
+        let ((ticks, tick_ns), (passes, idle_ns)) = (time::tick_costs(), sched::idle_costs());
+        info!(
+            "stats: ticks: {ticks} in {} us; passes of an idle processor: {passes} in {} us",
+            tick_ns / 1000,
+            idle_ns / 1000
         );
     }
     // R8 step 6: this release has booted and done its work; the disk's

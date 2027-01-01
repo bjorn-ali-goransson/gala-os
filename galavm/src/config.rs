@@ -6,9 +6,10 @@
 //! differs is refused, as Limine refuses it.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::blake2b;
+use crate::blake2b::Blake2b;
 
 /// A file the entry names: where it is in the tree, the path Limine
 /// gives the kernel (`/boot/...`), its digest if the config has one.
@@ -81,26 +82,72 @@ pub fn parse(text: &str) -> Result<Entry, String> {
     Ok(e)
 }
 
-/// Reads `file` from the tree at `root` and checks its digest (when the
-/// config gives one and asks for the check).
-pub fn read(root: &Path, file: &FileRef, check: bool) -> Result<Vec<u8>, String> {
-    let at: PathBuf = root.join(file.path.trim_start_matches('/'));
-    let bytes = fs::read(&at).map_err(|e| format!("{}: {e}", at.display()))?;
-    if let (true, Some(want)) = (check, &file.hash) {
-        let got = blake2b::hex(&bytes);
-        if &got != want {
-            return Err(format!(
-                "{}: BLAKE2B {got} where limine.conf has {want}: refused (hash_mismatch_panic)",
-                file.path
-            ));
+/// A file of the tree that is yet to be read.
+#[derive(Clone, Debug)]
+pub struct Source {
+    at: PathBuf,
+    /// Its path in the tree, for messages.
+    path: String,
+    len: u64,
+    /// The digest it must have.
+    want: Option<String>,
+}
+
+/// How much of a file is read, then digested, at a time: it is in the
+/// processor's cache for the second.
+const PIECE: usize = 256 << 10;
+
+impl Source {
+    /// `file` of the tree at `root`, its digest to be checked when the
+    /// config gives one and asks for it.
+    pub fn new(root: &Path, file: &FileRef, check: bool) -> Result<Source, String> {
+        let at = root.join(file.path.trim_start_matches('/'));
+        let len = fs::metadata(&at).map_err(|e| format!("{}: {e}", at.display()))?.len();
+        let want = file.hash.clone().filter(|_| check);
+        Ok(Source { at, path: file.path.clone(), len, want })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reads the file into `out`, `len` bytes long.
+    pub fn read(&self, out: &mut [u8]) -> Result<(), String> {
+        let failed = |e| format!("{}: {e}", self.at.display());
+        let mut file = fs::File::open(&self.at).map_err(failed)?;
+        let mut digest = Blake2b::default();
+        for piece in out.chunks_mut(PIECE) {
+            file.read_exact(piece).map_err(failed)?;
+            if self.want.is_some() {
+                digest.update(piece);
+            }
+        }
+        match &self.want {
+            Some(want) if digest.hex() != *want => Err(format!(
+                "{}: its BLAKE2B is not {want}, which limine.conf has: refused \
+                 (hash_mismatch_panic)",
+                self.path
+            )),
+            _ => Ok(()),
         }
     }
-    Ok(bytes)
+
+    /// The file's bytes.
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0; self.len as usize];
+        self.read(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blake2b;
 
     #[test]
     fn reads_gala_entry() {
@@ -137,10 +184,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("boot")).unwrap();
         std::fs::write(dir.join("boot/m"), b"abc").unwrap();
         let good = FileRef { path: "/boot/m".into(), hash: Some(blake2b::hex(b"abc")) };
-        assert_eq!(read(&dir, &good, true).unwrap(), b"abc");
+        let read = |file, check| Source::new(&dir, file, check)?.bytes();
+        assert_eq!(read(&good, true).unwrap(), b"abc");
         let bad = FileRef { path: "/boot/m".into(), hash: Some(blake2b::hex(b"abd")) };
-        assert!(read(&dir, &bad, true).unwrap_err().contains("refused"));
-        assert!(read(&dir, &bad, false).is_ok());
+        assert!(read(&bad, true).unwrap_err().contains("refused"));
+        assert!(read(&bad, false).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

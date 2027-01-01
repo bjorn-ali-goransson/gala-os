@@ -11,3 +11,6 @@ test = false
 bench = false
 
 [dependencies]
+
+[target.'cfg(target_arch = "x86")'.dependencies]
+ntrt = { path = "../ntrt" }

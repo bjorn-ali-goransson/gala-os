@@ -1348,6 +1348,7 @@ fn event(what: &str, session: u32, pid: u64, rest: core::fmt::Arguments) {
 pub fn init() -> Result<(), NtStatus> {
     let device =
         KObject::with_permanence(ObjectBody::WlanDevice, true).map_err(|_| NtStatus::NO_MEMORY)?;
+    *device.security.lock() = Some(super::disk::open_device_descriptor(false)?);
     let mut name = Vec::new();
     for c in DEVICE.encode_utf16() {
         name.try_push(c).map_err(|_| NtStatus::NO_MEMORY)?;

@@ -508,6 +508,18 @@ fn run() -> Result<(), u32> {
         c.ok(size <= list.len(), size as u64)?;
         c.ok(InitializeProcThreadAttributeList(list.as_mut_ptr(), 2, 0, &mut size) != 0, 0)?;
         let ideal: [u8; 4] = [0, 0, 0, 0]; // PROCESSOR_NUMBER: group 0, number 0
+        // A wrong size: ERROR_BAD_LENGTH.
+        let r = UpdateProcThreadAttribute(
+            list.as_mut_ptr(),
+            0,
+            0x30005,
+            ideal.as_ptr().cast(),
+            2,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        c.eq(r as u64, 0)?;
+        c.eq(GetLastError().into(), 24)?;
         let r = UpdateProcThreadAttribute(
             list.as_mut_ptr(),
             0,
@@ -529,27 +541,16 @@ fn run() -> Result<(), u32> {
             core::ptr::null_mut(),
         );
         c.ok(r != 0, GetLastError().into())?;
-        // A wrong size: ERROR_BAD_LENGTH.
-        let r = UpdateProcThreadAttribute(
-            list.as_mut_ptr(),
-            0,
-            0x30005,
-            ideal.as_ptr().cast(),
-            2,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
-        c.eq(r as u64, 0)?;
-        c.eq(GetLastError().into(), 24)?;
         // PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY (Chromium sets it for its
-        // child processes): a DWORD64 or two; another size fails.
+        // child processes): a DWORD64 or two (or a DWORD); another size
+        // fails.
         let mut size = 0;
         InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut size);
         let mut list2 = [0u8; 512];
         c.ok(size <= list2.len(), size as u64)?;
         c.ok(InitializeProcThreadAttributeList(list2.as_mut_ptr(), 1, 0, &mut size) != 0, 0)?;
         let policy: [u64; 2] = [0, 1 << 28]; // CET user shadow stacks always off
-        for (len, ok) in [(16usize, true), (4, false)] {
+        for (len, ok) in [(12usize, false), (16, true)] {
             let r = UpdateProcThreadAttribute(
                 list2.as_mut_ptr(),
                 0,

@@ -1,0 +1,383 @@
+//! Composition layers (DirectComposition; ARCHITECTURE "Composition
+//! layers"): pictures a program keeps over (or under) what is painted
+//! into a window, blended by the desktop. A layer belongs to a window of
+//! the registry (an HWND, often a child, whose program may be another
+//! than the top-level window's: Chromium's GPU process) and shows in the
+//! top-level window that HWND is in now, at its client area, so it is
+//! kept here until its window goes, shown or not.
+//!
+//! A top-level window with a layer keeps two pictures: `base`, what its
+//! program painted, and `client`, that with the layers blended in, which
+//! is what everything that composes or reads the desktop goes on reading.
+//! Painting under a layer therefore changes nothing the layer covers, and
+//! a layer that goes gives back what was painted. Without layers `base`
+//! is not there and `client` is the program's.
+
+use super::{MAX_SIDE, Rect, State, Window};
+use crate::mm::heap::TryVec;
+use crate::nt::status::NtStatus;
+use alloc::vec::Vec;
+
+/// Which layer of a window: DirectComposition keeps one above the
+/// window's children and one below them. Everything a window's tree
+/// paints is one picture here, so both are above it, the lower first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Level {
+    Below,
+    Above,
+}
+
+/// Where a layer shows: the top-level window's id on the screen, the
+/// place of the layer's first pixel and the part it may cover, both from
+/// that window's outer corner.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub window: u32,
+    pub x: i64,
+    pub y: i64,
+    pub clip: Rect,
+}
+
+/// One window's picture: `w` x `h` premultiplied 0xAARRGGBB pixels.
+pub struct Layer {
+    pub hwnd: u64,
+    owner: u64,
+    level: Level,
+    w: u32,
+    h: u32,
+    pixels: Vec<u32>,
+    place: Option<Place>,
+}
+
+/// A part of a picture on its way in: `r` of a `w` x `h` layer, its
+/// pixels as little-endian bytes in rows `stride` bytes apart.
+pub struct Part<'a> {
+    pub w: u32,
+    pub h: u32,
+    pub r: Rect,
+    pub bytes: &'a [u8],
+    pub stride: usize,
+}
+
+/// `src` (premultiplied) over `dst`; the fourth byte of the result means
+/// nothing.
+fn over(src: u32, dst: u32) -> u32 {
+    let keep = 255 - (src >> 24);
+    let scale = |v: u32| {
+        // Two channels at once, each v * keep / 255 rounded.
+        let t = v * keep + 0x0080_0080;
+        ((t + ((t >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+    };
+    let rb = (src & 0x00ff_00ff) + scale(dst & 0x00ff_00ff);
+    let g = ((src >> 8) & 0xff) + scale((dst >> 8) & 0xff);
+    // A colour above its alpha (not premultiplied) must not carry over.
+    let (r, b) = ((rb >> 16).min(255), (rb & 0xffff).min(255));
+    (r << 16) | (g.min(255) << 8) | b
+}
+
+impl<X> Window<X> {
+    /// What the window's program painted last, where it is written.
+    pub(super) fn painted(&mut self) -> &mut Vec<u32> {
+        self.base.as_mut().unwrap_or(&mut self.client)
+    }
+
+    /// Blends `area` (client coordinates) of `client` again from `base`
+    /// and the window's layers.
+    pub(super) fn blend(&mut self, layers: &[Layer], area: Rect) {
+        let size = self.client_size();
+        let frame = self.frame();
+        let Some(base) = &self.base else { return };
+        let ((cw, ch), (b, top)) = (size, frame);
+        let Some(area) = area.clip(cw.into(), ch.into()) else { return };
+        let row = |y: i64, x: i64| (y * i64::from(cw) + x) as usize;
+        for y in area.y..area.y + area.h {
+            let (from, to) = (row(y, area.x), row(y, area.x + area.w));
+            let (Some(out), Some(under)) = (self.client.get_mut(from..to), base.get(from..to))
+            else {
+                return;
+            };
+            out.copy_from_slice(under);
+        }
+        for level in [Level::Below, Level::Above] {
+            for l in layers.iter().filter(|l| l.level == level) {
+                let Some(p) = l.place.filter(|p| p.window == self.id) else { continue };
+                let (x, y) = (p.x - i64::from(b), p.y - i64::from(top));
+                let picture = Rect { x, y, w: l.w.into(), h: l.h.into() };
+                let Some(r) = picture
+                    .intersect(p.clip.offset(-i64::from(b), -i64::from(top)))
+                    .and_then(|r| r.intersect(area))
+                else {
+                    continue;
+                };
+                for line in r.y..r.y + r.h {
+                    let at = ((line - y) * i64::from(l.w) + (r.x - x)) as usize;
+                    let (from, n) = (row(line, r.x), r.w as usize);
+                    let (Some(src), Some(dst)) =
+                        (l.pixels.get(at..at + n), self.client.get_mut(from..from + n))
+                    else {
+                        return;
+                    };
+                    // Most rows are opaque from end to end: a copy.
+                    if src.iter().fold(u32::MAX, |a, p| a & p) >> 24 == 255 {
+                        dst.copy_from_slice(src);
+                        continue;
+                    }
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d = match s >> 24 {
+                            255 => s,
+                            0 if s == 0 => *d,
+                            _ => over(s, *d),
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<X: Default> State<X> {
+    /// Whether any window has a layer (most desktops have none).
+    pub fn has_layers(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
+    /// The windows with a layer.
+    pub fn layered(&self) -> impl Iterator<Item = u64> + '_ {
+        self.layers.iter().map(|l| l.hwnd)
+    }
+
+    /// Takes a part of `hwnd`'s picture; a picture of a new size starts
+    /// transparent. It shows once the window has a place.
+    pub fn compose(
+        &mut self,
+        hwnd: u64,
+        owner: u64,
+        level: Level,
+        part: &Part<'_>,
+    ) -> Result<(), NtStatus> {
+        let (w, h, r) = (part.w, part.h, part.r);
+        let inside = r.x >= 0
+            && r.y >= 0
+            && r.w > 0
+            && r.h > 0
+            && r.x + r.w <= i64::from(w)
+            && r.y + r.h <= i64::from(h);
+        if w > MAX_SIDE || h > MAX_SIDE || !inside || part.stride < 4 * r.w as usize {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let known = self.layers.iter().position(|l| l.hwnd == hwnd && l.level == level);
+        let at = match known {
+            Some(i) if (self.layers[i].w, self.layers[i].h) == (w, h) => i,
+            _ => {
+                let n = w as usize * h as usize;
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(n).map_err(|_| NtStatus::NO_MEMORY)?;
+                pixels.resize(n, 0);
+                match known {
+                    Some(i) => {
+                        let l = &mut self.layers[i];
+                        (l.w, l.h, l.pixels) = (w, h, pixels);
+                        let place = l.place;
+                        // What the old size covered and the new does not.
+                        self.reblend(place);
+                        i
+                    }
+                    None => {
+                        let place = self.layers.iter().find(|l| l.hwnd == hwnd);
+                        let place = place.and_then(|l| l.place);
+                        self.layers
+                            .try_push(Layer { hwnd, owner, level, w, h, pixels, place })
+                            .map_err(|_| NtStatus::NO_MEMORY)?;
+                        self.layers.len() - 1
+                    }
+                }
+            }
+        };
+        let l = &mut self.layers[at];
+        for y in 0..r.h {
+            let from = y as usize * part.stride;
+            let to = ((r.y + y) * i64::from(w) + r.x) as usize;
+            let (Some(src), Some(dst)) = (
+                part.bytes.get(from..from + 4 * r.w as usize),
+                l.pixels.get_mut(to..to + r.w as usize),
+            ) else {
+                return Err(NtStatus::INVALID_PARAMETER);
+            };
+            for (d, s) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                *d = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            }
+        }
+        if let Some(p) = l.place {
+            self.reblend(Some(Place { clip: covered(p, r), ..p }));
+        }
+        Ok(())
+    }
+
+    /// `hwnd`'s layers show at `place` from now on (None: nowhere).
+    pub fn place_layers(&mut self, hwnd: u64, place: Option<Place>) -> Result<(), NtStatus> {
+        let place = place.filter(|p| self.windows.iter().any(|w| w.id == p.window));
+        let Some(old) = self.layers.iter().find(|l| l.hwnd == hwnd).map(|l| l.place) else {
+            return Ok(());
+        };
+        if old == place {
+            return Ok(());
+        }
+        if let Some(w) = place.and_then(|p| self.windows.iter_mut().find(|w| w.id == p.window))
+            && w.base.is_none()
+        {
+            let mut base = Vec::new();
+            base.try_extend_from_slice(&w.client).map_err(|_| NtStatus::NO_MEMORY)?;
+            w.base = Some(base);
+        }
+        for l in self.layers.iter_mut().filter(|l| l.hwnd == hwnd) {
+            l.place = place;
+        }
+        self.reblend(old);
+        self.reblend(place);
+        Ok(())
+    }
+
+    /// The top-level window `id` went: its layers show nowhere until
+    /// their windows have a place again.
+    pub(super) fn unplace_layers(&mut self, id: u32) {
+        for l in self.layers.iter_mut().filter(|l| l.place.is_some_and(|p| p.window == id)) {
+            l.place = None;
+        }
+    }
+
+    /// The layers of the windows `gone` names go, with what they showed.
+    pub fn drop_layers(&mut self, gone: impl Fn(u64, u64, Level) -> bool) {
+        let mut i = 0;
+        while i < self.layers.len() {
+            let l = &self.layers[i];
+            if gone(l.hwnd, l.owner, l.level) {
+                let place = self.layers.remove(i).place;
+                self.reblend(place);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Blends the window at `place` again where `place` covers it; one
+    /// left without layers has its program's picture back.
+    fn reblend(&mut self, place: Option<Place>) {
+        let Some(p) = place else { return };
+        let State { windows, layers, .. } = self;
+        let Some(w) = windows.iter_mut().find(|w| w.id == p.window) else { return };
+        let (b, top) = w.frame();
+        let area = p.clip.offset(-i64::from(b), -i64::from(top));
+        if layers.iter().any(|l| l.place.is_some_and(|q| q.window == p.window)) {
+            w.blend(layers, area);
+        } else if let Some(painted) = w.base.take() {
+            w.client = painted;
+        }
+        let origin = w.client_origin();
+        if w.shown() {
+            let (cw, ch) = w.client_size();
+            if let Some(area) = area.clip(cw.into(), ch.into()) {
+                self.add_damage(area.offset(origin.0, origin.1));
+            }
+        }
+    }
+}
+
+/// The part of the window `r` of a layer at `p` covers.
+fn covered(p: Place, r: Rect) -> Rect {
+    r.offset(p.x, p.y).intersect(p.clip).unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: u32 = 0xffff_0000;
+
+    fn state() -> (State<()>, u32) {
+        let mut s = State::new(super::super::tests::NONE);
+        s.screen = (800, 600);
+        let id = s.create(1, 100, 50, 40, 30, &[], super::super::STYLE_POPUP).unwrap();
+        s.show(id, 1, true).unwrap();
+        let paint = [0x0000_00ff; 40 * 30];
+        s.present(id, Rect { x: 0, y: 0, w: 40, h: 30 }, &paint, 40).unwrap();
+        s.damage.clear();
+        (s, id)
+    }
+
+    fn full(w: u32, h: u32) -> Rect {
+        Rect { x: 0, y: 0, w: w.into(), h: h.into() }
+    }
+
+    fn give(s: &mut State<()>, w: u32, h: u32, r: Rect, pixel: u32) {
+        let mut bytes = Vec::new();
+        for _ in 0..r.w * r.h {
+            bytes.extend(pixel.to_le_bytes());
+        }
+        let part = Part { w, h, r, bytes: &bytes, stride: 4 * r.w as usize };
+        s.compose(7, 2, Level::Above, &part).unwrap();
+    }
+
+    fn at(s: &State<()>, id: u32, x: usize, y: usize) -> u32 {
+        s.window(id).unwrap().client[y * 40 + x] & 0x00ff_ffff
+    }
+
+    #[test]
+    fn a_layer_covers_what_is_painted_and_gives_it_back() {
+        let (mut s, id) = state();
+        give(&mut s, 10, 8, full(10, 8), RED);
+        assert_eq!(at(&s, id, 5, 5), 0xff, "no place yet");
+        let clip = Rect { x: 4, y: 3, w: 6, h: 8 };
+        s.place_layers(7, Some(Place { window: id, x: 4, y: 3, clip })).unwrap();
+        assert_eq!((at(&s, id, 4, 3), at(&s, id, 9, 10)), (0xff_0000, 0xff_0000));
+        assert_eq!((at(&s, id, 3, 3), at(&s, id, 10, 3), at(&s, id, 4, 11)), (0xff, 0xff, 0xff));
+        assert_eq!(s.damage, [Rect { x: 104, y: 53, w: 6, h: 8 }]);
+        // Painting under it shows only beside it.
+        let green = [0x0000_ff00; 40 * 30];
+        s.present(id, full(40, 30), &green, 40).unwrap();
+        assert_eq!((at(&s, id, 4, 3), at(&s, id, 20, 3)), (0xff_0000, 0xff00));
+        // Half transparent, premultiplied, in one part of it.
+        give(&mut s, 10, 8, full(2, 2), 0x8080_0000);
+        assert_eq!((at(&s, id, 4, 3), at(&s, id, 6, 3)), (0x80_7f00, 0xff_0000));
+        // A new size starts transparent.
+        give(&mut s, 9, 8, full(1, 1), RED);
+        assert_eq!((at(&s, id, 4, 3), at(&s, id, 5, 3)), (0xff_0000, 0xff00));
+        // The window resized: the painting and the layer both stay.
+        s.place(id, 1, 100, 50, 40, 20).unwrap();
+        assert_eq!((at(&s, id, 4, 3), at(&s, id, 5, 3)), (0xff_0000, 0xff00));
+        s.drop_layers(|hwnd, _, _| hwnd == 7);
+        assert_eq!(at(&s, id, 4, 3), 0xff00);
+        assert!(s.window(id).unwrap().base.is_none() && !s.has_layers());
+    }
+
+    #[test]
+    fn a_layer_outlives_the_window_it_shows_in_and_goes_with_its_owner() {
+        let (mut s, id) = state();
+        give(&mut s, 4, 4, full(4, 4), RED);
+        let place = Place { window: id, x: 0, y: 0, clip: full(40, 30) };
+        s.place_layers(7, Some(place)).unwrap();
+        s.destroy(id, 1).unwrap();
+        assert!(s.has_layers());
+        s.place_layers(7, Some(place)).unwrap();
+        assert_eq!(s.layers[0].place, None, "that window is gone");
+        s.destroy_owned(2);
+        assert!(!s.has_layers());
+    }
+
+    #[test]
+    fn a_part_must_lie_in_its_picture() {
+        let (mut s, _) = state();
+        for r in [full(0, 1), full(5, 4), Rect { x: -1, y: 0, w: 2, h: 2 }] {
+            let part = Part { w: 4, h: 4, r, bytes: &[0; 100], stride: 20 };
+            assert_eq!(s.compose(7, 2, Level::Above, &part), Err(NtStatus::INVALID_PARAMETER));
+        }
+        let part = Part { w: 4, h: 4, r: full(4, 4), bytes: &[0; 60], stride: 16 };
+        assert_eq!(s.compose(7, 2, Level::Above, &part), Err(NtStatus::INVALID_PARAMETER));
+    }
+
+    #[test]
+    fn blending_rounds_and_never_carries_between_channels() {
+        assert_eq!(over(0x0000_0000, 0x0012_3456), 0x0012_3456);
+        assert_eq!(over(0x8000_0000, 0x00ff_ffff), 0x007f_7f7f);
+        assert_eq!(over(0x01ff_ffff, 0x00ff_ffff), 0x00ff_ffff);
+    }
+}

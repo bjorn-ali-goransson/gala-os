@@ -119,6 +119,11 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   the APCs (empty while gala uses FXSAVE; a writer that fills it marks
 ///   the section must_read 3, `programs::threads_must_read`).
 /// - TIMERS 2: the timer's APC (must_read 2: losing it loses a call).
+/// - PIPES 2: the quotas as asked for, the time WaitNamedPipe waits by
+///   default, the processes at the two ends (a version-1 reader reports the
+///   larger quotas and no processes).
+/// - IMAGE_SECTIONS 2: whether its views never run (a version-1 reader
+///   would let the program that made it so map it to run).
 /// - NET 1, SOCKETS 1 (milestone (e)): the TCP stack and the programs'
 ///   sockets, written only when a program holds a socket. SOCKETS 2: UDP
 ///   sockets and datagram requests (must_read 2 only when the record holds
@@ -134,7 +139,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   reader that skips it serves no boot table's files, as before).
 /// - RELEASE 1: the staged release's signed manifest (optional: a reader
 ///   that skips it runs as the boot's release).
-pub const KINDS: [Kind; 40] = [
+/// - POLICIES 1: processes' mitigation policies, written only when one has
+///   any (a policy more is a new version that must be read).
+pub const KINDS: [Kind; 41] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -160,9 +167,9 @@ pub const KINDS: [Kind; 40] = [
     kind(tag::PROCESS_OBJECTS, "PROCESS_OBJECTS", 1, 0, true),
     kind(tag::CONSOLES, "CONSOLES", 1, 0, true),
     kind(tag::HANDLES, "HANDLES", 1, 0, true),
-    kind(tag::IMAGE_SECTIONS, "IMAGE_SECTIONS", 1, 0, true),
+    kind(tag::IMAGE_SECTIONS, "IMAGE_SECTIONS", 2, 0, true),
     kind(tag::FILE_SECTIONS, "FILE_SECTIONS", 1, 0, true),
-    kind(tag::PIPES, "PIPES", 1, 0, true),
+    kind(tag::PIPES, "PIPES", 2, 0, true),
     kind(tag::PIPE_ENDS, "PIPE_ENDS", 1, 0, true),
     kind(tag::KEYED_EVENTS, "KEYED_EVENTS", 1, 0, true),
     kind(tag::SECURITY, "SECURITY", 1, 0, true),
@@ -182,6 +189,7 @@ pub const KINDS: [Kind; 40] = [
     kind(tag::BOOT_VOLUME, "BOOT_VOLUME", 1, 0, false),
     // The release an update handed over for (optional, as above).
     kind(tag::RELEASE, "RELEASE", 1, 0, false),
+    present(tag::POLICIES, "POLICIES", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).
@@ -585,7 +593,7 @@ mod tests {
     use alloc::vec::Vec;
 
     fn desc_of(kinds: &[Kind], framing: (u32, u32), layout: u32) -> Vec<u8> {
-        let d: [u8; DESC_HEADER + 8 * 40] = desc(framing, layout, 0b11, "test", kinds);
+        let d: [u8; DESC_HEADER + 8 * KINDS.len()] = desc(framing, layout, 0b11, "test", kinds);
         d[..DESC_HEADER + 8 * count_known(kinds)].to_vec()
     }
 
@@ -729,6 +737,26 @@ mod tests {
             check_record(&bytes, &BEFORE_NOTES),
             Err(Mismatch::Unknown { tag: tag::NET, .. })
         ));
+    }
+
+    /// What a program gave up is not lost: a kernel that does not read
+    /// POLICIES takes programs without any, no others.
+    #[test]
+    fn policies_need_a_kernel_that_reads_them() {
+        let mut kinds = KINDS;
+        for k in kinds.iter_mut().filter(|k| k.tag == tag::POLICIES) {
+            k.writes = 0;
+        }
+        let d = desc_of(&kinds, (1, 1), IMAGE_LAYOUT);
+        let old = Reads::parse(&d).unwrap();
+        assert_eq!(agree(&old, true), Ok(()));
+        let mut w = Writer::new(1).unwrap();
+        crate::handover::programs::section(&mut w, tag::POLICIES).unwrap();
+        crate::handover::programs::write_policies(&mut w, 8, &[0, 0, 3], &[12]).unwrap();
+        let bytes = w.finish().unwrap();
+        let e = check_record(&bytes, &old).unwrap_err();
+        assert!(matches!(e, Mismatch::Unknown { tag: tag::POLICIES, .. }), "{e:?}");
+        assert_eq!(check_record(&bytes, &Reads::mine()), Ok(()));
     }
 
     #[test]

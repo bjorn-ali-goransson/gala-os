@@ -212,45 +212,100 @@ impl Source {
     }
 
     /// The YAML files of a directory (names).
-    fn yaml_files(&self, host: &mut dyn Host, dir: &str) -> Vec<String> {
-        self.list(host, dir)
-            .unwrap_or_default()
+    fn yaml_files(&self, host: &mut dyn Host, dir: &str) -> Result<Vec<String>, Error> {
+        let entries = self.list(host, dir).map_err(|e| self.not_listed(dir, e))?;
+        Ok(entries
             .into_iter()
             .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".yaml"))
             .map(|e| e.name)
-            .collect()
+            .collect())
     }
 
-    /// The versions of package `id` in this source, latest first.
-    pub fn versions(&self, host: &mut dyn Host, id: &str) -> Result<Vec<String>, Error> {
+    /// The error of a directory that was not listed.
+    fn not_listed(&self, dir: &str, e: HostError) -> Error {
+        let at = self.url(dir, true).unwrap_or_else(|| self.shown(dir));
+        let github = matches!(self.location, Location::GitHub { .. });
+        let why = if github && matches!(e.code ^ HTTP_STATUS_ERROR, 403 | 429) {
+            ": GitHub answers an address 60 listings an hour; try again later, or install from a \
+             snapshot (--source <dir>)"
+        } else {
+            ""
+        };
+        Error::failed(format!("source {}: listing {at}: {e}{why}", self.root))
+    }
+
+    fn no_package(&self, id: &str) -> Error {
+        Error::not_found(format!("no package {id} in source {}", self.root))
+    }
+
+    /// What may be versions of package `id`: its directory's directories,
+    /// latest first (one listing). Another package's directory may be among
+    /// them ([`Source::files_of`] tells).
+    fn candidates(&self, host: &mut dyn Host, id: &str) -> Result<Vec<String>, Error> {
         let dir = self.package_dir(id)?;
-        let not_found = || Error::not_found(format!("no package {id} in source {}", self.root));
         let entries = match self.list(host, &dir) {
             Ok(e) => e,
-            Err(e) if e.code == 2 || e.code == 3 || e.code == HTTP_STATUS_ERROR | 404 => {
-                return Err(not_found());
+            Err(e) if !self.is_remote() || matches!(e.code, 2 | 3) => {
+                return Err(self.no_package(id));
             }
-            Err(e) if self.is_remote() => {
-                return Err(Error::failed(format!(
-                    "source {}: listing {}: {e}",
-                    self.root,
-                    self.url(&dir, true).unwrap_or_default()
-                )));
-            }
-            Err(_) => return Err(not_found()),
+            Err(e) if e.code == HTTP_STATUS_ERROR | 404 => return Err(self.no_package(id)),
+            Err(e) => return Err(self.not_listed(&dir, e)),
         };
+        let mut names: Vec<String> =
+            entries.into_iter().filter(|e| e.is_dir).map(|e| e.name).collect();
+        names.sort_by(|a, b| version::compare(b, a));
+        Ok(names)
+    }
+
+    /// The YAML files of `id`'s directory `version`; None: it holds none of
+    /// `id`'s, so it is no version of it.
+    fn files_of(
+        &self,
+        host: &mut dyn Host,
+        id: &str,
+        version: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let files = self.yaml_files(host, &format!("{}\\{version}", self.package_dir(id)?))?;
         let prefix = format!("{}.", id.to_ascii_lowercase());
+        let its = files.iter().any(|f| f.to_ascii_lowercase().starts_with(&prefix));
+        Ok(its.then_some(files))
+    }
+
+    /// The latest version of `id` among `candidates`, and its files. Only
+    /// what is later than it is looked into: a package may have a hundred
+    /// versions, and GitHub answers 60 listings an hour.
+    fn newest(
+        &self,
+        host: &mut dyn Host,
+        id: &str,
+        candidates: &[String],
+    ) -> Result<(String, Vec<String>), Error> {
+        for v in candidates {
+            if let Some(files) = self.files_of(host, id, v)? {
+                return Ok((v.clone(), files));
+            }
+        }
+        Err(self.no_package(id))
+    }
+
+    /// The latest version of package `id` in this source.
+    pub fn latest(&self, host: &mut dyn Host, id: &str) -> Result<String, Error> {
+        let candidates = self.candidates(host, id)?;
+        Ok(self.newest(host, id, &candidates)?.0)
+    }
+
+    /// The versions of package `id` in this source, latest first: a
+    /// listing for each of them ([`Source::latest`] needs one).
+    pub fn versions(&self, host: &mut dyn Host, id: &str) -> Result<Vec<String>, Error> {
         let mut versions = Vec::new();
-        for e in entries.into_iter().filter(|e| e.is_dir) {
-            let files = self.yaml_files(host, &format!("{dir}\\{}", e.name));
-            if files.iter().any(|f| f.to_ascii_lowercase().starts_with(&prefix)) {
-                versions.push(e.name);
+        for v in self.candidates(host, id)? {
+            if self.files_of(host, id, &v)?.is_some() {
+                versions.push(v);
             }
         }
         if versions.is_empty() {
-            return Err(not_found());
+            return Err(self.no_package(id));
         }
-        versions.sort_by(|a, b| version::compare(b, a));
         Ok(versions)
     }
 
@@ -258,20 +313,36 @@ impl Source {
     /// the winget reader ([`crate::winget::package`]).
     pub fn manifest(&self, host: &mut dyn Host, id: &str, version: &str) -> Result<Package, Error> {
         let dir = format!("{}\\{version}", self.package_dir(id)?);
-        let m = self.read_manifest(host, &dir)?;
+        let files = self.yaml_files(host, &dir)?;
+        self.manifest_of(host, id, &dir, files)
+    }
+
+    fn manifest_of(
+        &self,
+        host: &mut dyn Host,
+        id: &str,
+        dir: &str,
+        files: Vec<String>,
+    ) -> Result<Package, Error> {
+        let m = self.read_manifest(host, dir, files)?;
         if !eq_ci(&m.id, id) {
             return Err(Error::failed(format!(
                 "{}: the manifest is for {}, not {id}",
-                self.shown(&dir),
+                self.shown(dir),
                 m.id
             )));
         }
         Ok(m)
     }
 
-    fn read_manifest(&self, host: &mut dyn Host, dir: &str) -> Result<Package, Error> {
+    fn read_manifest(
+        &self,
+        host: &mut dyn Host,
+        dir: &str,
+        names: Vec<String>,
+    ) -> Result<Package, Error> {
         let mut files = Vec::new();
-        for f in self.yaml_files(host, dir) {
+        for f in names {
             let rel = format!("{dir}\\{f}");
             let path = self.shown(&rel);
             let bytes =
@@ -293,20 +364,24 @@ impl Source {
         id: &str,
         version: Option<&str>,
     ) -> Result<Package, Error> {
-        let versions = self.versions(host, id)?;
-        let chosen = match version {
-            None => &versions[0],
-            Some(want) => versions
-                .iter()
-                .find(|v| version::compare(v, want) == Ordering::Equal)
-                .ok_or_else(|| {
-                    Error::not_found(format!(
-                        "{id} has no version {want} (it has {})",
-                        versions.join(", ")
-                    ))
-                })?,
+        let candidates = self.candidates(host, id)?;
+        let same = |v: &&String, want| version::compare(v, want) == Ordering::Equal;
+        let asked = version.and_then(|want| candidates.iter().find(|v| same(v, want)));
+        let (chosen, files) = match (version, asked) {
+            (None, _) => self.newest(host, id, &candidates)?,
+            (Some(_), Some(v)) => {
+                (v.clone(), self.files_of(host, id, v)?.ok_or_else(|| self.no_package(id))?)
+            }
+            (Some(want), None) => {
+                // Whether it is a package at all.
+                self.newest(host, id, &candidates)?;
+                return Err(Error::not_found(format!(
+                    "{id} has no version {want} (it has {})",
+                    candidates.join(", ")
+                )));
+            }
         };
-        self.manifest(host, id, chosen)
+        self.manifest_of(host, id, &format!("{}\\{chosen}", self.package_dir(id)?), files)
     }
 
     /// Every package of the source at its latest version (a walk of the
@@ -335,7 +410,7 @@ impl Source {
             let Ok(entries) = self.list(host, &dir) else { continue };
             for e in entries.into_iter().filter(|e| e.is_dir) {
                 let sub = format!("{dir}\\{}", e.name);
-                if self.yaml_files(host, &sub).is_empty() {
+                if self.yaml_files(host, &sub).unwrap_or_default().is_empty() {
                     dirs.push(sub);
                 } else if let Some(p) = packages.iter_mut().find(|p| p.0 == dir) {
                     p.1.push(e.name);
@@ -351,7 +426,8 @@ impl Source {
                 continue;
             };
             let at = format!("{dir}\\{latest}");
-            match self.read_manifest(host, &at) {
+            let read = self.yaml_files(host, &at).and_then(|f| self.read_manifest(host, &at, f));
+            match read {
                 Ok(m) => out.push(m),
                 Err(e) => host.log(&format!("source: skipped {}: {e}", self.shown(&at))),
             }

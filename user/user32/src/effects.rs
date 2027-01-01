@@ -299,10 +299,11 @@ const SW_SHOWNA: i32 = 8;
 /// a child window and a window of another thread.
 #[unsafe(no_mangle)]
 pub extern "system" fn AnimateWindow(hwnd: Hwnd, _time: u32, flags: u32) -> i32 {
-    let Some(w) = window(hwnd) else {
-        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    // Windows says nothing of a window that is none, here.
+    if crate::window::IsWindow(hwnd) == 0 {
         return 0;
-    };
+    }
+    let Some(w) = crate::window::ours(hwnd, b"AnimateWindow") else { return 0 };
     let directions = AW_HOR_POSITIVE | AW_HOR_NEGATIVE | AW_VER_POSITIVE | AW_VER_NEGATIVE;
     let hide = flags & AW_HIDE != 0;
     let visible = crate::window::IsWindowVisible(hwnd) != 0;

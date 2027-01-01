@@ -16,6 +16,8 @@
 //! one), and `Window::look` counts changes to what a frame shows (title,
 //! icon, size, maximized), so a compositor knows when to draw it again.
 
+pub mod layers;
+
 use super::object::ObjectRef;
 use super::status::NtStatus;
 use crate::mm::heap::TryVec;
@@ -340,8 +342,10 @@ pub struct Window<X> {
     /// (docked, as Snap puts it): square corners and no shadow too.
     pub docked: bool,
     /// The client area's pixels (client_w * client_h), white at first:
-    /// its program's last ones.
+    /// its program's last ones, with its composition layers blended in.
     pub client: Vec<u32>,
+    /// Its program's pixels alone, while it has layers (`layers`).
+    base: Option<Vec<u32>>,
     /// The title (UTF-16).
     pub title: Vec<u16>,
     /// Its program's name (the executable's file name, UTF-16; empty if
@@ -455,6 +459,8 @@ pub struct State<X> {
     /// (GALA_WM_POPUP_DONE) instead of going there.
     pub popup_grab: Option<u32>,
     pub damage: Vec<Rect>,
+    /// The composition layers of the desktop's windows (`layers`).
+    layers: Vec<layers::Layer>,
     /// What the taskbar lists changed (a window shown, hidden, minimized,
     /// activated, renamed, given an icon, gone).
     pub listing_changed: bool,
@@ -524,6 +530,7 @@ impl<X: Default> State<X> {
             active: None,
             captured: None,
             popup_grab: None,
+            layers: Vec::new(),
             damage: Vec::new(),
             listing_changed: true,
             shadow,
@@ -678,6 +685,7 @@ impl<X: Default> State<X> {
             maximized: false,
             docked: false,
             client,
+            base: None,
             title: name,
             program: Vec::new(),
             icon: Vec::new(),
@@ -774,6 +782,21 @@ impl<X: Default> State<X> {
         Ok(bounds)
     }
 
+    /// The program makes a shown window the foreground one (GalaWindowShow
+    /// 3: SetForegroundWindow): on top and active, a popup too, which
+    /// showing alone does not activate. A hidden or minimized one stays
+    /// as it is.
+    pub fn foreground(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
+        let shadow = self.shadow;
+        let win = self.find(id, owner)?;
+        let (shown, bounds) = (win.shown(), win.bounds(shadow));
+        if shown {
+            self.raise(id);
+            self.activate(Some(id));
+        }
+        Ok(bounds)
+    }
+
     /// Shows a window minimized (GalaWindowShow 2: the program's
     /// SC_MINIMIZE or ShowWindow SW_MINIMIZE): on the taskbar only.
     pub fn show_minimized(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
@@ -794,7 +817,8 @@ impl<X: Default> State<X> {
         pixels: &[u32],
         stride: usize,
     ) -> Result<Rect, NtStatus> {
-        let win = self.windows.iter_mut().find(|w| w.id == id).ok_or(NtStatus::INVALID_HANDLE)?;
+        let State { windows, layers, .. } = self;
+        let win = windows.iter_mut().find(|w| w.id == id).ok_or(NtStatus::INVALID_HANDLE)?;
         let (cw, ch) = win.client_size();
         let clipped = r.clip(cw.into(), ch.into()).ok_or(NtStatus::INVALID_PARAMETER)?;
         let (dx, dy) = (clipped.x - r.x, clipped.y - r.y);
@@ -803,12 +827,13 @@ impl<X: Default> State<X> {
             let dst = ((clipped.y + row) as u32 * cw) as usize + clipped.x as usize;
             let n = clipped.w as usize;
             let (Some(from), Some(to)) =
-                (pixels.get(src..src + n), win.client.get_mut(dst..dst + n))
+                (pixels.get(src..src + n), win.painted().get_mut(dst..dst + n))
             else {
                 return Err(NtStatus::INVALID_PARAMETER);
             };
             to.copy_from_slice(from);
         }
+        win.blend(layers, clipped);
         let origin = win.client_origin();
         let area = clipped.offset(origin.0, origin.1);
         if win.shown() {
@@ -841,15 +866,26 @@ impl<X: Default> State<X> {
             let mut client = Vec::new();
             client.try_reserve_exact((nw * nh) as usize).map_err(|_| NtStatus::NO_MEMORY)?;
             client.resize((nw * nh) as usize, 0x00_ff_ff_ff);
+            let painted = win.painted();
             for y in 0..oh.min(nh) {
                 for x in 0..ow.min(nw) {
-                    client[(y * nw + x) as usize] = win.client[(y * ow + x) as usize];
+                    client[(y * nw + x) as usize] = painted[(y * ow + x) as usize];
                 }
+            }
+            if win.base.is_some() {
+                let mut base = Vec::new();
+                base.try_extend_from_slice(&client).map_err(|_| NtStatus::NO_MEMORY)?;
+                win.base = Some(base);
             }
             win.client = client;
             win.w = w;
             win.h = h;
+            let State { windows, layers, .. } = self;
+            if let Some(win) = windows.iter_mut().find(|w| w.id == id) {
+                win.blend(layers, Rect { x: 0, y: 0, w: nw.into(), h: nh.into() });
+            }
         }
+        let win = self.find(id, owner)?;
         win.x = x;
         win.y = y;
         let work = self.work();
@@ -1003,6 +1039,7 @@ impl<X: Default> State<X> {
     /// (a capture or activation of a window that is gone).
     pub fn destroy_owned(&mut self, owner: u64) {
         self.waiting.retain(|(o, _)| *o != owner);
+        self.drop_layers(|_, o, _| o == owner);
         let mut i = 0;
         while i < self.windows.len() {
             if self.windows[i].owner != owner {
@@ -1023,6 +1060,7 @@ impl<X: Default> State<X> {
 
     /// A window went: nothing refers to it any more.
     fn forget(&mut self, id: u32) {
+        self.unplace_layers(id);
         if self.captured == Some(id) {
             self.captured = None;
         }
@@ -1204,9 +1242,10 @@ impl<X: Default> State<X> {
     /// A key went down or up: to the active window as WM_KEYDOWN/WM_KEYUP
     /// (with Alt held, `alt`: WM_SYSKEYDOWN/WM_SYSKEYUP), lParam as Windows
     /// packs it (repeat 1, scan code, extended bit, context and transition
-    /// bits). Nothing without an active window.
+    /// bits). Without an active window it goes nowhere, and is noted so
+    /// (window 0).
     pub fn key_to_active(&mut self, vk: u8, scan: u8, extended: bool, down: bool, alt: bool) {
-        let Some(id) = self.active else { return };
+        let id = self.active.unwrap_or(0);
         let mut lparam = 1u64 | u64::from(scan) << 16 | u64::from(extended) << 24;
         if alt {
             lparam |= 1 << 29;
@@ -1241,7 +1280,9 @@ impl<X: Default> State<X> {
                 r#""vk":{vk},"down":{down},"message":{message},"window":{id},"owner":{owner}"#
             ),
         );
-        self.send(id, message, u64::from(vk), lparam);
+        if id != 0 {
+            self.send(id, message, u64::from(vk), lparam);
+        }
     }
 
     /// Where a mouse button went (`events=window`, as `key` for keys): the

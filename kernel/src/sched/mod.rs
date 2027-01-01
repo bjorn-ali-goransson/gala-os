@@ -18,6 +18,7 @@
 /// platform's; host-tested).
 #[cfg(any(test, feature = "web"))]
 pub mod cpus;
+pub mod cputime;
 pub mod stats;
 #[allow(unsafe_code)]
 mod switch;
@@ -35,12 +36,18 @@ use crate::arch::syscall::UserRegs;
 use crate::arch::x64_frames::DebugRegs;
 use crate::arch::xstate::XState;
 use crate::arch::{cpu, percpu, smp};
-use crate::mm::heap::{AllocError, TryVec, try_box};
+use crate::mm::heap::{AllocError, KArc, TryVec, try_box};
 use crate::personality::Personality;
 use crate::sync::IrqMutex;
 use crate::time;
 
+pub use cputime::{Load, Times};
 pub use stats::{Hist, ThreadStats, WaitClass};
+
+/// What a thread is to the layer above (`set_object`): its NT thread
+/// object. The scheduler keeps a reference to it for the thread and knows
+/// nothing else of it.
+pub type Object = crate::nt::object::KObject;
 
 /// Timer ticks a thread may run before it is preempted (also the web
 /// platform's processors' quantum, `cpus`).
@@ -121,6 +128,8 @@ enum State {
 
 struct Thread {
     name: &'static str,
+    /// What it finds about itself without this table's lock.
+    own: KArc<switch::Own>,
     state: State,
     /// Its saved registers and x87/SSE/AVX area; `None` once a dead
     /// thread is reaped (the area is a heap block per thread, and dead
@@ -165,13 +174,28 @@ struct Thread {
     /// Times a CPU switched to this thread (SYSTEM_THREAD_INFORMATION's
     /// ContextSwitches; wraps).
     switches: u32,
-    /// Nanoseconds it ran on a CPU before its current turn (the task
-    /// manager's CPU time: `cpu_time_ns`).
+    /// Nanoseconds it ran on a CPU before its current turn
+    /// (`cpu_times`).
     run_ns: u64,
+    /// What has been said of its time: what is said next is no less.
+    said: Times,
+    /// How much of its time in the kernel is in its processors'
+    /// (`Cpu::kernel_ns`).
+    charged_ns: u64,
     /// Its scheduling distributions (`sched::stats`, the task manager's
     /// Statistics view): written in place, never allocated after the
     /// thread is made.
     stats: stats::Counters,
+}
+
+impl Thread {
+    /// How the `ran` it has run divides, a kernel thread's being all the
+    /// kernel's.
+    fn divide(&mut self, ran: u64) -> Times {
+        let kernel = if self.user.is_some() { self.own.split.kernel(ran) } else { ran };
+        self.said = self.said.next(ran, kernel);
+        self.said
+    }
 }
 
 /// Why a `prepare_wait`/`wait` ended.
@@ -229,6 +253,8 @@ struct Cpu {
     since: u64,
     idle_ns: u64,
     busy_ns: u64,
+    /// How much of `busy_ns` threads were in the kernel (`cputime`).
+    kernel_ns: u64,
 }
 
 const OFFLINE: Cpu = Cpu {
@@ -242,6 +268,7 @@ const OFFLINE: Cpu = Cpu {
     since: 0,
     idle_ns: 0,
     busy_ns: 0,
+    kernel_ns: 0,
 };
 
 struct Scheduler {
@@ -307,8 +334,22 @@ impl Scheduler {
         }
         if let Some(t) = self.threads.get_mut(cur) {
             t.run_ns += span;
+            let kernel = t.divide(t.run_ns).kernel;
+            let new = kernel.saturating_sub(t.charged_ns);
+            t.charged_ns = kernel;
+            if !idle {
+                c.kernel_ns += new;
+            }
         }
         span
+    }
+
+    /// Thread `id`'s time so far, the turn it is in included, at `now`.
+    fn times(&mut self, id: ThreadId, now: u64) -> Option<Times> {
+        let running = self.cpus.iter().find(|c| c.online && c.current == id);
+        let turn = running.map_or(0, |c| now.saturating_sub(c.since));
+        let t = self.threads.get_mut(id)?;
+        Some(t.divide(t.run_ns + turn))
     }
 
     /// The thread running on this CPU.
@@ -371,6 +412,7 @@ impl Scheduler {
             return Err(thread);
         }
         let id = self.threads.insert(thread)?;
+        self.thread(id).own.set_id(id);
         MADE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(id)
     }
@@ -380,6 +422,7 @@ impl Scheduler {
 fn adopted(name: &'static str, is_idle: bool, affinity: u64) -> Result<Thread, SpawnError> {
     Ok(Thread {
         name,
+        own: KArc::try_new(switch::Own::new())?,
         state: State::Running,
         context: Some(Context::current().map_err(|_| SpawnError::OutOfMemory)?),
         stack: None,
@@ -397,6 +440,8 @@ fn adopted(name: &'static str, is_idle: bool, affinity: u64) -> Result<Thread, S
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        said: Times::default(),
+        charged_ns: 0,
         stats: stats::Counters::new(),
     })
 }
@@ -412,6 +457,7 @@ pub fn init() -> Result<(), SpawnError> {
     };
     let boot = sched.add(adopted("boot", false, ALL_CPUS)?)?;
     sched.cpus[0] = Cpu { online: true, current: boot, ..OFFLINE };
+    switch::install_own(&sched.thread(boot).own);
     crate::sync::lockdep::running(0, lockdep_holder(boot));
     *SCHED.lock() = Some(sched);
     let idle = spawn("idle", idle_loop, 0)?;
@@ -441,6 +487,7 @@ pub fn run_ap(index: u32) -> ! {
             since: time::raw_monotonic_ns(),
             ..OFFLINE
         };
+        switch::install_own(&s.thread(id).own);
         crate::sync::lockdep::running(cpu, lockdep_holder(id));
         Ok::<_, SpawnError>(())
     });
@@ -523,6 +570,7 @@ fn spawn_inner(
     let context = Context::new_thread(&stack, thread_start).map_err(|_| SpawnError::OutOfMemory)?;
     let thread = Thread {
         name,
+        own: KArc::try_new(switch::Own::new())?,
         state: State::Ready,
         context: Some(context),
         stack: Some(stack),
@@ -540,6 +588,8 @@ fn spawn_inner(
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        said: Times::default(),
+        charged_ns: 0,
         stats: stats::Counters::new(),
     };
     let thread = try_box(thread)?;
@@ -586,8 +636,71 @@ pub fn exit() -> ! {
     unreachable!("dead thread was scheduled again");
 }
 
+/// The running thread: from its own block, without the lock.
+#[inline]
 pub fn current() -> ThreadId {
-    with(|s| s.current())
+    switch::own_id()
+}
+
+/// Every thread is asked to look around on its way back to its program
+/// (`ask_all`).
+static ALL_ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Asks thread `id` to look around before it goes back to its program:
+/// the return hook runs then, and only then, so whoever leaves something
+/// for the hook to find (a termination, a suspension) stores it and asks
+/// after. A thread that runs its program meets the hook at its next tick.
+/// No effect on a thread that is gone.
+pub fn ask(id: ThreadId) {
+    with(|s| {
+        if let Some(t) = s.threads.get(id) {
+            t.own.ask();
+        }
+    });
+}
+
+/// Asks every thread, for as long as `on` (a kernel handover's hold; one
+/// store, so an NMI may ask).
+pub fn ask_all(on: bool) {
+    ALL_ASKED.store(on, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the running thread has been asked (`ask`, `ask_all`, or
+/// registers of its own to go back with, `set_pending_continue`): all a
+/// return to a program looks at when nothing is up.
+#[inline]
+pub fn asked() -> bool {
+    switch::own_asked() || ALL_ASKED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `asked`, and the thread is not asked any more: the hook looks next.
+pub fn take_asked() -> bool {
+    // Both: a thread asked twice is asked once.
+    let own = switch::own_asked() && switch::take_own_asked();
+    own || ALL_ASKED.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Sets (or, with None, takes away) what the running thread is to the
+/// layer above.
+pub fn set_object(object: Option<KArc<Object>>) {
+    // Dropped after the lock: the last reference to an object frees more
+    // than the scheduler's lock should wait for.
+    let _before = with(|s| {
+        let id = s.current();
+        s.thread(id).own.replace_object(object)
+    });
+}
+
+/// What the running thread is to the layer above; None for the kernel's
+/// own threads. No lock: every system call asks.
+#[inline]
+pub fn object() -> Option<KArc<Object>> {
+    switch::own_object()
+}
+
+/// What thread `id` is to the layer above.
+pub fn object_of(id: ThreadId) -> Option<KArc<Object>> {
+    with(|s| s.threads.get(id)?.own.object_under_lock())
 }
 
 /// The current thread's user (FS, GS) bases; (0, 0) for a kernel thread.
@@ -729,12 +842,18 @@ pub fn current_name() -> &'static str {
 pub fn set_pending_continue(regs: UserRegs) {
     with(|s| {
         let id = s.current();
-        s.thread(id).pending_continue = Some(regs);
+        let t = s.thread(id);
+        t.pending_continue = Some(regs);
+        t.own.ask();
     });
 }
 
-/// Takes the registers set by `set_pending_continue`, if any.
+/// Takes the registers set by `set_pending_continue`, if any. Called
+/// before the return hook, which clears what the thread is asked.
 pub fn take_pending_continue() -> Option<UserRegs> {
+    if !switch::own_asked() {
+        return None;
+    }
     with(|s| {
         let id = s.current();
         s.thread(id).pending_continue.take()
@@ -770,6 +889,7 @@ pub fn check_user_return() {
             (paging::active_root(), percpu::kernel_stack(), percpu::user_gs_base());
         let cpu_personality = percpu::personality();
         if others != 0
+            || current() != id
             || !t.on_cpu
             || t.state != State::Running
             || kstack != stack_top
@@ -778,11 +898,14 @@ pub fn check_user_return() {
             || cpu_personality != personality
         {
             panic!(
-                "sched: thread {id} ({}) returns to user mode on CPU {here} with others {others:#x}, \
-                 on_cpu {}, state {:?}, kernel stack {kstack:#x} (its own {stack_top:#x}), \
+                "sched: thread {id} ({}) returns to user mode on CPU {here} as {}, with others \
+                 {others:#x}, on_cpu {}, state {:?}, kernel stack {kstack:#x} (its own {stack_top:#x}), \
                  cr3 {cr3:#x} (its {root:#x}), user GS {ugs:#x} (its {gs:#x}), \
                  personality {cpu_personality} (its {personality})",
-                t.name, t.on_cpu, t.state
+                t.name,
+                current(),
+                t.on_cpu,
+                t.state
             );
         }
     });
@@ -793,31 +916,49 @@ pub fn context_switches(id: ThreadId) -> u32 {
     with(|s| s.threads.get(id).map_or(0, |t| t.switches))
 }
 
-/// Nanoseconds thread `id` has run on a CPU, its current turn included
-/// (0 for an unknown id). Counted at every `schedule` of a CPU: the
-/// span since that CPU's last one goes to the thread it ran.
-pub fn cpu_time_ns(id: ThreadId) -> u64 {
+/// How long thread `id` has run on a CPU, its current turn included, in
+/// the kernel and in its program (None for an unknown id). Counted at
+/// every `schedule` of a CPU: the span since that CPU's last one goes to
+/// the thread it ran. Neither ever goes back.
+pub fn cpu_times(id: ThreadId) -> Option<Times> {
     let now = time::raw_monotonic_ns();
-    with(|s| {
-        let Some(t) = s.threads.get(id) else { return 0 };
-        let running = s.cpus.iter().find(|c| c.online && c.current == id);
-        t.run_ns + running.map_or(0, |c| now.saturating_sub(c.since))
-    })
+    with(|s| s.times(id, now))
 }
 
-/// CPU `cpu`'s time so far: (busy, idle) nanoseconds, its current turn
-/// included; None for a CPU that does not schedule.
-pub fn cpu_load(cpu: usize) -> Option<(u64, u64)> {
+/// CPU `cpu`'s time so far, its current turn included; None for a CPU
+/// that does not schedule.
+pub fn cpu_load(cpu: usize) -> Option<Load> {
     let now = time::raw_monotonic_ns();
     with(|s| {
         let c = s.cpus.get(cpu).filter(|c| c.online)?;
         let turn = now.saturating_sub(c.since);
-        if c.idle == Some(c.current) {
-            Some((c.busy_ns, c.idle_ns + turn))
+        let (current, idle) = (c.current, c.idle == Some(c.current));
+        let mut load = Load { idle: c.idle_ns, kernel: c.kernel_ns, user: 0 };
+        let mut busy = c.busy_ns;
+        if idle {
+            load.idle += turn;
         } else {
-            Some((c.busy_ns + turn, c.idle_ns))
+            busy += turn;
+            let kernel = s.times(current, now).map_or(0, |t| t.kernel);
+            load.kernel += kernel.saturating_sub(s.thread(current).charged_ns);
         }
+        load.user = busy.saturating_sub(load.kernel);
+        Some(load)
     })
+}
+
+/// The running thread goes from its program into the kernel, for a system
+/// call or a page fault: what it runs until `leave_kernel` is the
+/// kernel's time. The clock's time (`time::raw_monotonic_ns`).
+#[inline]
+pub fn enter_kernel() -> u64 {
+    switch::own_time(|split, ran| split.enter(ran))
+}
+
+/// It goes back to its program. The clock's time.
+#[inline]
+pub fn leave_kernel() -> u64 {
+    switch::own_time(|split, ran| split.leave(ran))
 }
 
 /// The CPU the caller runs on (it may move right after).
@@ -921,6 +1062,8 @@ fn switch_away(preempt: bool) {
             s.thread(cur).stats.slice.add(slice);
         }
         s.thread(next).stats.took_cpu(now);
+        let t = s.thread(next);
+        t.own.took_cpu(t.run_ns, now);
         s.thread(next).state = State::Running;
         s.thread(next).in_wait = false;
         if NO_MIGRATE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -957,6 +1100,7 @@ fn switch_away(preempt: bool) {
             n.switches = n.switches.wrapping_add(1);
             let target = switch::Target {
                 context: n.context.as_ref()?,
+                own: core::ptr::from_ref::<switch::Own>(&n.own),
                 kernel_stack_top: n.stack.as_ref().map(KernelStack::top),
                 root: n.user.as_ref().map_or_else(paging::kernel_root, |u| u.root),
                 user_gs_base: n.user.as_ref().map_or(0, |u| u.gs_base),
@@ -1198,25 +1342,22 @@ pub fn wake(id: ThreadId) {
 
 /// Called from the boot CPU's timer interrupt (after EOI): wakes sleepers
 /// (by `raw`, the real tick count) and timed-out waiters (by `now`, the
-/// programs' clock: virtual under clock control), then does this CPU's
-/// preemption.
-pub(crate) fn on_tick(now: u64, raw: u64) {
-    {
-        let mut guard = SCHED.lock();
-        let Some(s) = guard.as_mut() else { return };
-        for i in 0..s.threads.slots() {
-            let Some(id) = s.threads.id_at(i) else { continue };
-            match s.thread(id).state {
-                State::Sleeping { until_tick } if until_tick <= raw => s.make_ready(id),
-                State::Waiting { until_tick: Some(t) } if t <= now => {
-                    s.thread(id).wake_reason = WakeReason::TimedOut;
-                    s.make_ready(id);
-                }
-                _ => {}
+/// programs' clock: virtual under clock control). This CPU's preemption
+/// (`on_tick_here`) comes after it.
+pub(crate) fn wake_due(now: u64, raw: u64) {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else { return };
+    for i in 0..s.threads.slots() {
+        let Some(id) = s.threads.id_at(i) else { continue };
+        match s.thread(id).state {
+            State::Sleeping { until_tick } if until_tick <= raw => s.make_ready(id),
+            State::Waiting { until_tick: Some(t) } if t <= now => {
+                s.thread(id).wake_reason = WakeReason::TimedOut;
+                s.make_ready(id);
             }
+            _ => {}
         }
     }
-    on_tick_here();
 }
 
 /// Called from every CPU's timer interrupt: preempts the current thread
@@ -1255,8 +1396,21 @@ pub(crate) fn on_tick_here() {
     }
 }
 
+/// The idle threads' passes and the cycles they took before halting or
+/// giving their CPU to a thread (`idle_costs`).
+static IDLE_COSTS: crate::counters::Counters<1> = crate::counters::Counters::new();
+
+/// How often a processor went idle and the nanoseconds of work that was
+/// (the reaping, the look for a thread to run): what a wake that finds an
+/// idle processor waits for, if it comes meanwhile.
+pub fn idle_costs() -> (u64, u64) {
+    let (passes, cycles) = IDLE_COSTS.get(0);
+    (passes, time::cycles_to_ns(cycles))
+}
+
 fn idle_loop(_: usize) {
     loop {
+        let from = cpu::cycles();
         // Not preempted while reaping: an idle thread switched away from
         // runs again only when its CPU has nothing else to do, and the
         // dead threads' stacks and address spaces it has taken would stay
@@ -1273,6 +1427,7 @@ fn idle_loop(_: usize) {
             cpu::disable_interrupts();
             with(|s| s.has_work(me()))
         };
+        IDLE_COSTS.add(0, cpu::cycles().wrapping_sub(from));
         if has_work {
             cpu::enable_interrupts();
             schedule();

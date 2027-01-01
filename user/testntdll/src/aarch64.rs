@@ -21,17 +21,28 @@ pub const PEB_IMAGE_BASE: usize = 0x10;
 pub const PEB_LDR: usize = 0x18;
 pub const PEB_PROCESS_PARAMETERS: usize = 0x20;
 pub const PEB_PROCESS_HEAP: usize = 0x30;
+pub const PEB_FAST_PEB_LOCK: usize = 0x38;
 pub const PEB_LOADER_LOCK: usize = 0x110;
 /// RTL_USER_PROCESS_PARAMETERS: CurrentDirectory (its DosPath; the handle
-/// follows the string) and ImagePathName.
+/// follows the string), ImagePathName, DllPath and Environment.
 pub const PARAMS_CURRENT_DIRECTORY: usize = 0x38;
 pub const PARAMS_IMAGE_PATH: usize = 0x60;
+pub const PARAMS_DLL_PATH: usize = 0x50;
+pub const PARAMS_ENVIRONMENT: usize = 0x80;
 /// The optional header's data directories (PE32+).
 pub const DATA_DIRECTORIES: usize = 112;
 /// The optional header's magic of this build's images (PE32+).
 pub const NATIVE_MAGIC: u32 = 0x20b;
 /// Where the system DLLs are (under the Windows directory).
 pub const SYSTEM_DIR: &[u8] = b"\\System32\\";
+
+/// (A 32-bit program's file system redirection: x86.rs.)
+pub fn redirected<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// (The name a 32-bit program knows a system DLL by: x86.rs.)
+pub fn known_as(_path: &mut [u16]) {}
 /// TEB.LastStatusValue.
 const TEB_LAST_STATUS: usize = 0x1250;
 

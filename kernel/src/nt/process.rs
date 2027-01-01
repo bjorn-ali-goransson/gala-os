@@ -4,6 +4,7 @@
 use super::platform;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::AtomicUsize;
 
 use super::layout::{self, peb};
 use super::object::{HandleTable, KObject, ObjectBody, ObjectRef};
@@ -59,6 +60,10 @@ pub struct Core {
     /// Mapped section views (lock order: `views`, then `vad`, then the
     /// space's own lock).
     pub views: IrqMutex<Vec<super::section::View>>,
+    /// The place in `views` of the view the last fault was in, looked at
+    /// first by the next (`section::resident`); whatever it says, the view
+    /// there is checked.
+    pub(super) last_view: AtomicUsize,
     /// Thread objects of the live threads.
     threads: IrqMutex<Vec<ObjectRef>>,
     /// Threads created so far (each thread's `ordinal`).
@@ -77,9 +82,9 @@ pub struct Core {
     /// The most it was charged (PeakPagefileUsage).
     pub commit_peak: core::sync::atomic::AtomicU64,
     pub commit_ended: core::sync::atomic::AtomicBool,
-    /// Nanoseconds its ended threads ran (each adds its own at its exit;
-    /// the live ones' are the scheduler's: `cpu_time_ns`).
-    pub cpu_ended_ns: core::sync::atomic::AtomicU64,
+    /// How long its ended threads ran; changed with `threads` locked, so
+    /// that each counts here or as a live one, never both (`cpu_times`).
+    threads_ran: IrqMutex<platform::CpuTimes>,
     /// What it is called now and the command line that goes with it,
     /// under the one lock (`Naming`).
     pub naming: IrqMutex<Naming>,
@@ -120,8 +125,15 @@ pub struct Process {
     pub(super) exception_dispatcher: core::sync::atomic::AtomicU64,
     /// ntdll!KiUserApcDispatcher in this process, or 0 (no user APCs run).
     pub apc_dispatcher: core::sync::atomic::AtomicU64,
-    /// The job object the process is in (nt::job).
+    /// The innermost job the process is in (nt::job, `jobs_of`); it
+    /// keeps it when it has ended, though the job knows it no more.
     pub job: IrqMutex<Option<ObjectRef>>,
+    /// It was ended with its job, whose completion port is not told of
+    /// each such process.
+    pub ended_by_job: core::sync::atomic::AtomicBool,
+    /// What it gave up for good (nt::mitigation).
+    pub mitigation: super::mitigation::Policies,
+    pub hints: super::hints::Hints,
     /// The priority class (PROCESS_PRIORITY_CLASS_*: 2 is NORMAL), as set
     /// through ProcessPriorityClass. Recorded only: every thread runs at
     /// the normal base priority (thread.rs).
@@ -138,12 +150,12 @@ pub struct Process {
     pub console_freed: core::sync::atomic::AtomicBool,
     /// The last exception one of its threads took (a crash report when it
     /// ends the process; nt::crashreport).
-    pub last_exception: IrqMutex<Option<super::crashreport::Note>>,
+    pub last_exception: super::crashreport::NoteSlot,
     /// The exception no handler took, as ntdll reported it before calling
     /// the top-level filter (GalaUnhandledException): reported when the
     /// process ends, whatever its status (a filter such as Crashpad's
     /// ends the process with its own code).
-    pub unhandled_exception: IrqMutex<Option<super::crashreport::Note>>,
+    pub unhandled_exception: super::crashreport::NoteSlot,
     /// Its window station and desktops (nt::winsta): what its creator
     /// asked for, resolved at its first window station or desktop call.
     pub ui: super::winsta::Connection,
@@ -231,6 +243,19 @@ impl Process {
         }
     }
 
+    /// The package whose app container it is in (nt::container), and
+    /// whether that is a less privileged one; None: in none.
+    pub fn container(&self) -> Option<(super::token::Sid, bool)> {
+        let token = self.token.lock().clone();
+        match &token.body {
+            ObjectBody::Token(t) => {
+                let data = t.data.lock();
+                data.container.as_ref().map(|c| (*c.package.sid(), c.less_privileged))
+            }
+            _ => None,
+        }
+    }
+
     /// Its console session now, if any.
     pub fn console(&self) -> Option<KArc<super::conhost::Session>> {
         self.console.lock().clone()
@@ -305,7 +330,14 @@ impl Process {
         let mut threads = self.threads.lock();
         let before = threads.len();
         threads.retain(|t| !KArc::ptr_eq(t, thread));
-        before != threads.len() && threads.is_empty()
+        if before == threads.len() {
+            return false;
+        }
+        if let ObjectBody::Thread(t) = &thread.body {
+            let mut ran = self.threads_ran.lock();
+            *ran = ran.plus(t.cpu_times());
+        }
+        threads.is_empty()
     }
 
     pub fn thread_count(&self) -> usize {
@@ -330,6 +362,17 @@ impl Process {
         for t in self.threads.lock().iter() {
             f(t);
         }
+    }
+
+    /// Its memory priority (nt::hints), which its threads get with it.
+    pub fn set_memory_priority(&self, priority: u32) -> Result<(), NtStatus> {
+        self.hints.set_memory_priority(priority)?;
+        self.for_each_thread(|o| {
+            if let ObjectBody::Thread(t) = &o.body {
+                let _ = t.hints.set_memory_priority(priority);
+            }
+        });
+        Ok(())
     }
 
     /// Its address space, while it has one (`space`): None once it has
@@ -587,6 +630,11 @@ pub fn running() -> Result<Vec<KArc<Process>>, AllocError> {
     Ok(out)
 }
 
+/// Whether process `pid` has not ended.
+pub fn is_running(pid: u64) -> bool {
+    PROCESSES.lock().iter().any(|p| p.id == pid && *p.exit_time.lock() == 0)
+}
+
 /// The state dump's process lines: each running process's commit charge
 /// and its pool and handle quotas (`process: pid P (x.exe) commit N KiB, R reservations, G regions;
 /// paged U/L (peak P) ...`).
@@ -606,6 +654,12 @@ pub fn dump() {
             p.commit.load(core::sync::atomic::Ordering::Relaxed) * 4,
             *p.quota
         );
+        if p.job.lock().is_some() {
+            info!("process: pid {} is in {}", p.id, super::job::Described(p));
+        }
+        if p.mitigation.any() {
+            info!("process: pid {} gave up: {}", p.id, super::mitigation::Described(&p.mitigation));
+        }
     }
 }
 
@@ -1012,9 +1066,11 @@ pub fn spawn_from_pe(
         handles: None,
         suspended,
         runtime_data: &[],
+        dll_path: "",
         parent_id: 0,
         token: None,
         console,
+        mitigation: super::mitigation::NONE,
     })
 }
 
@@ -1038,12 +1094,17 @@ pub struct Spawn<'a> {
     pub suspended: bool,
     /// STARTUPINFO's lpReserved2 bytes for the parameters' RuntimeData.
     pub runtime_data: &'a [u8],
+    /// SetDllDirectory's directory in its creator (empty: none), for the
+    /// parameters' DllPath: its loader searches it too.
+    pub dll_path: &'a str,
     /// The creating process's id (0: the kernel).
     pub parent_id: u64,
     /// The primary token; None: the boot user's (nt::token).
     pub token: Option<ObjectRef>,
     /// The console session (nt::conhost), if any.
     pub console: Option<KArc<super::conhost::Session>>,
+    /// The mitigation policies it starts with (`mitigation::for_child`).
+    pub mitigation: super::mitigation::Words,
 }
 
 /// Creates a process from a PE executable and starts (or prepares) its
@@ -1051,7 +1112,7 @@ pub struct Spawn<'a> {
 pub fn spawn(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError> {
     let started = platform::monotonic_ns();
     let spawned = spawn_inner(spec);
-    super::stats::PROCESSES.add_since(started);
+    super::stats::spawned(super::stats::since(started));
     spawned
 }
 
@@ -1066,9 +1127,11 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         handles,
         suspended,
         runtime_data,
+        dll_path,
         parent_id,
         token,
         console,
+        mitigation,
     } = spec;
     let info = image.info;
     if info.is_dll {
@@ -1150,10 +1213,10 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         Some(given) => given,
         None => {
             let mut handles = HandleTable::default();
-            let stdin = handles.insert_object(KObject::new(ObjectBody::ConsoleInput)?)?;
+            let stdin = handles.insert_console(KObject::new(ObjectBody::ConsoleInput)?)?;
             let output = KObject::new(ObjectBody::ConsoleOutput)?;
-            let stdout = handles.insert_object(output.clone())?;
-            let stderr = handles.insert_object(output)?;
+            let stdout = handles.insert_console(output.clone())?;
+            let stderr = handles.insert_console(output)?;
             (handles, [stdin.0, stdout.0, stderr.0])
         }
     };
@@ -1199,7 +1262,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             command_line,
             current_directory,
             current_directory_handle: cwd_handle,
-            dll_path: "",
+            dll_path,
             std_handles,
             environment: &environment,
             runtime_data,
@@ -1253,7 +1316,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             command_line,
             current_directory,
             current_directory_handle: cwd_handle,
-            dll_path: "",
+            dll_path,
             std_handles,
             environment: &environment,
             runtime_data,
@@ -1276,6 +1339,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         None
     };
     let space = KArc::try_new(platform::SpaceLock::new(space))?;
+    let last_exception = super::crashreport::note_slot()?;
+    let unhandled_exception = super::crashreport::note_slot()?;
     let process = KArc::try_new(Process {
         core: Core {
             id,
@@ -1286,6 +1351,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             space: IrqMutex::named("process.space", Some(space)),
             vad: IrqMutex::new(vad),
             views: IrqMutex::new(Vec::new()),
+            last_view: AtomicUsize::new(0),
             threads: IrqMutex::new(Vec::new()),
             threads_created: core::sync::atomic::AtomicU32::new(0),
             exit_status: IrqMutex::new(None),
@@ -1296,7 +1362,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             commit: core::sync::atomic::AtomicU64::new(0),
             commit_peak: core::sync::atomic::AtomicU64::new(0),
             commit_ended: core::sync::atomic::AtomicBool::new(false),
-            cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
+            threads_ran: IrqMutex::named("process.threads_ran", platform::CpuTimes::default()),
             naming: IrqMutex::new(Naming::EMPTY),
             security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
@@ -1310,11 +1376,14 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
+        ended_by_job: core::sync::atomic::AtomicBool::new(false),
+        mitigation: super::mitigation::Policies::new(mitigation),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
-        last_exception: IrqMutex::new(None),
-        unhandled_exception: IrqMutex::new(None),
+        last_exception,
+        unhandled_exception,
         ui: super::winsta::Connection::new(),
         // A PE image: the NT personality (an ELF loader would choose Linux).
         personality: Personality::Nt,
@@ -1418,9 +1487,16 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
     // An elevated primary token (an administrator's full token: SYSTEM's,
     // or what ShellExecute's "runas" starts) is named on the line.
     let elevated = process.elevated();
+    let container = process.container();
+    let package = super::container::Name(container.as_ref().map(|(package, _)| package));
+    let inside = match container {
+        None => "",
+        Some((_, false)) => ", in app container ",
+        Some((_, true)) => ", in less privileged app container ",
+    };
     info!(
         "process {} (pid {id}, session {session}): starting at {rip:#x}, personality \
-         {personality}{wow64}{runs}{}",
+         {personality}{wow64}{runs}{}{inside}{package}",
         process.name,
         if elevated { ", elevated token" } else { "" }
     );
@@ -1428,7 +1504,7 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
         crate::events::Category::Process,
         "process start",
         format_args!(
-            r#""pid":{id},"session":{session},"name":{},"personality":"{personality}","machine":"{machine}","ppid":{ppid},"ptid":{ptid},"elevated":{elevated},"image_base":{},"entry":{rip},"cmdline":{}"#,
+            r#""pid":{id},"session":{session},"name":{},"personality":"{personality}","machine":"{machine}","ppid":{ppid},"ptid":{ptid},"elevated":{elevated},"package":"{package}","image_base":{},"entry":{rip},"cmdline":{}"#,
             crate::events::Str(process.name),
             process.image.0,
             crate::events::Str(command_line)
@@ -1541,15 +1617,16 @@ pub fn set_naming(process: &Process, current: CurrentName, command_line: &str) {
 }
 
 impl Core {
-    /// Nanoseconds its threads have run, ended and live.
-    pub fn cpu_time_ns(&self) -> u64 {
-        let mut ns = self.cpu_ended_ns.load(core::sync::atomic::Ordering::Relaxed);
-        for t in self.threads.lock().iter() {
+    /// How long its threads have run, ended and live.
+    pub fn cpu_times(&self) -> platform::CpuTimes {
+        let threads = self.threads.lock();
+        let mut ran = *self.threads_ran.lock();
+        for t in threads.iter() {
             if let ObjectBody::Thread(t) = &t.body {
-                ns += t.cpu_time_ns();
+                ran = ran.plus(t.cpu_times());
             }
         }
-        ns
+        ran
     }
 
     /// How many live threads it has.
@@ -1592,6 +1669,8 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
     let quota = super::quota::new_block(id, bare.name)?;
     let mut handles = HandleTable::default();
     handles.attach_quota(quota.clone());
+    let last_exception = super::crashreport::note_slot()?;
+    let unhandled_exception = super::crashreport::note_slot()?;
     let process = KArc::try_new(Process {
         core: Core {
             id,
@@ -1602,6 +1681,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
             space: IrqMutex::named("process.space", Some(space)),
             vad: IrqMutex::new(bare.vad),
             views: IrqMutex::new(Vec::new()),
+            last_view: AtomicUsize::new(0),
             threads: IrqMutex::new(Vec::new()),
             threads_created: core::sync::atomic::AtomicU32::new(0),
             exit_status: IrqMutex::new(None),
@@ -1612,7 +1692,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
             commit: core::sync::atomic::AtomicU64::new(0),
             commit_peak: core::sync::atomic::AtomicU64::new(0),
             commit_ended: core::sync::atomic::AtomicBool::new(false),
-            cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
+            threads_ran: IrqMutex::named("process.threads_ran", platform::CpuTimes::default()),
             naming: IrqMutex::new(Naming::EMPTY),
             security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
@@ -1626,11 +1706,14 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
+        ended_by_job: core::sync::atomic::AtomicBool::new(false),
+        mitigation: super::mitigation::Policies::new(super::mitigation::NONE),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(bare.console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
-        last_exception: IrqMutex::new(None),
-        unhandled_exception: IrqMutex::new(None),
+        last_exception,
+        unhandled_exception,
         ui: super::winsta::Connection::new(),
         personality: bare.personality,
         wow64: None,
@@ -1742,8 +1825,8 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
         crate::lx::process_ended(process, status);
     }
     // Ended by an exception: what Windows' error report would say.
-    let note = *process.last_exception.lock();
-    let unhandled = *process.unhandled_exception.lock();
+    let note = **process.last_exception.lock();
+    let unhandled = **process.unhandled_exception.lock();
     if let Some(note) = note.filter(|n| n.status == status).or(unhandled) {
         super::crashreport::report(process, &note, status);
     }
@@ -1788,6 +1871,8 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     super::desktop::process_ended(&process.desk.shell, process.id);
     process.desk.windows.process_ended(process.id as u32);
     super::clipboard::process_ended(process);
+    // A desktop only it was on goes (nt::winsta).
+    process.ui.process_ended();
     process.desk.hooks.process_ended(process.id as u32);
     super::conhost::process_ended(process.id);
     super::action::console_host_ended(process.id);
@@ -1802,6 +1887,8 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     // The address space goes before the object is signaled, so that a
     // waiter that wakes finds the process without one (as on Windows).
     release_space(process);
+    // Its jobs' completion ports hear of it.
+    super::job::left(process, status);
     // Signaled last, as on Windows: a waiter that wakes finds the
     // process's handles closed (its named objects gone, its files and pipe
     // ends closed). Signaled first, a parent on another CPU could open a
@@ -1922,28 +2009,36 @@ fn simd_status(mxcsr: u32, compat: bool) -> NtStatus {
 /// platform's, and on the aarch64 kernel an x64 thread's from the
 /// interpreter (`abi::UserTrap`).
 fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
+    platform::enter_kernel();
+    user_exception(frame, cr2);
+    platform::leave_kernel();
+}
+
+fn user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
     let vector = frame.vector();
-    crate::events::emit(
-        crate::events::Category::Fault,
-        "fault",
-        format_args!(
-            r#""pid":{},"vector":{vector},"rip":{},"cr2":{},"error":{}"#,
-            current().map_or(0, |p| p.id),
-            frame.ip(),
-            cr2.unwrap_or(0),
-            frame.error_code()
-        ),
-    );
+    let process = current();
+    let pid = process.as_ref().map_or(0, |p| p.id);
+    if crate::events::enabled(crate::events::Category::Fault) {
+        crate::events::emit(
+            crate::events::Category::Fault,
+            "fault",
+            format_args!(
+                r#""pid":{pid},"vector":{vector},"rip":{},"cr2":{},"error":{}"#,
+                frame.ip(),
+                cr2.unwrap_or(0),
+                frame.error_code()
+            ),
+        );
+    }
     if super::syscalls::tracing() {
         info!(
-            "trace: pid {} fault: vector {vector} at rip {:#x} (cr2 {:#x}, error {:#x})",
-            current().map_or(0, |p| p.id),
+            "trace: pid {pid} fault: vector {vector} at rip {:#x} (cr2 {:#x}, error {:#x})",
             frame.ip(),
             cr2.unwrap_or(0),
             frame.error_code()
         );
     }
-    if let (Some(access), Some(addr), Some(process)) = (frame.page_fault_access(), cr2, current()) {
+    if let (Some(access), Some(addr), Some(process)) = (frame.page_fault_access(), cr2, &process) {
         let kind = match access {
             platform::FaultAccess::Execute => AccessKind::Execute,
             platform::FaultAccess::Write => AccessKind::Write,
@@ -1957,17 +2052,14 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
         // repairing the register (nt::traceimports). Before the fault is
         // resolved, because the trap page is reserved on purpose:
         // resolving it could only deny it.
-        if frame.trace_imports(&process, addr, kind == AccessKind::Execute) {
+        if frame.trace_imports(process, addr, kind == AccessKind::Execute) {
             return;
         }
-        let started = platform::monotonic_ns();
-        let resolved = vm::resolve_fault(&process, addr, kind);
-        super::stats::FAULTS.add_since(started);
-        match resolved {
+        match vm::resolve_fault(process, addr, kind) {
             vm::Fault::Resolved => return, // retry the instruction
             vm::Fault::Raise(status) => {
-                if !frame.deliver(&process, status, cr2) {
-                    frame.keep_note(&process, status, cr2);
+                if !frame.deliver(process, status, cr2) {
+                    frame.keep_note(process, status, cr2);
                     warn!(
                         "user exception: {:#x} at {} {:#x} (cr2 {addr:#x})",
                         status.0,
@@ -1993,8 +2085,8 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             // who wrote the address and the thread resumes at the
             // instruction after the write, so a program that never asked
             // to be watched is never told that it was (`nt::watch`).
-            if let Some(process) = current()
-                && super::watch::took(&process, frame)
+            if let Some(process) = &process
+                && super::watch::took(process, frame)
             {
                 return;
             }
@@ -2008,8 +2100,8 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             // with STATUS_STACK_BUFFER_OVERRUN, its crash report naming
             // where and the log the code.
             let status = NtStatus::STACK_BUFFER_OVERRUN;
-            if let Some(process) = current() {
-                frame.keep_note(&process, status, None);
+            if let Some(process) = &process {
+                frame.keep_note(process, status, None);
             }
             warn!(
                 "user exception: fast fail (code {}) at {} {:#x}: the process ends, no handler runs",
@@ -2034,13 +2126,11 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
         }
         TrapKind::PageFault | TrapKind::Other => NtStatus::ACCESS_VIOLATION,
     };
-    if let Some(process) = current()
-        && frame.deliver(&process, status, cr2)
-    {
-        return;
-    }
-    if let Some(process) = current() {
-        frame.keep_note(&process, status, cr2);
+    if let Some(process) = &process {
+        if frame.deliver(process, status, cr2) {
+            return;
+        }
+        frame.keep_note(process, status, cr2);
     }
     warn!(
         "user exception: {} at {} {:#x} (cr2 {:#x}, error {:#x})",
@@ -2138,6 +2228,8 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
     let mut handles = HandleTable::default();
     handles.attach_quota(quota.clone());
     let guest = super::abi::Guest::of_machine(a.layout.info.machine);
+    let last_exception = super::crashreport::note_slot().map_err(|_| NtStatus::NO_MEMORY)?;
+    let unhandled_exception = super::crashreport::note_slot().map_err(|_| NtStatus::NO_MEMORY)?;
     let process = KArc::try_new(Process {
         core: Core {
             id: a.id,
@@ -2148,6 +2240,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
             space: IrqMutex::named("process.space", Some(space)),
             vad: IrqMutex::new(a.vad),
             views: IrqMutex::new(a.views),
+            last_view: AtomicUsize::new(0),
             threads: IrqMutex::new(Vec::new()),
             threads_created: AtomicU32::new(a.threads_created),
             exit_status: IrqMutex::new(None),
@@ -2158,7 +2251,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
             commit: AtomicU64::new(0),
             commit_peak: AtomicU64::new(0),
             commit_ended: AtomicBool::new(false),
-            cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
+            threads_ran: IrqMutex::named("process.threads_ran", platform::CpuTimes::default()),
             naming: IrqMutex::new(Naming::EMPTY),
             security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
@@ -2172,11 +2265,15 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         exception_dispatcher: AtomicU64::new(a.exception_dispatcher),
         apc_dispatcher: AtomicU64::new(a.apc_dispatcher),
         job: IrqMutex::new(None),
+        ended_by_job: core::sync::atomic::AtomicBool::new(false),
+        // The record's POLICIES, when there are any, are read after it.
+        mitigation: super::mitigation::Policies::new(super::mitigation::NONE),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         priority_class: AtomicU8::new(a.priority_class),
         console: IrqMutex::new(None),
         console_freed: core::sync::atomic::AtomicBool::new(false),
-        last_exception: IrqMutex::new(None),
-        unhandled_exception: IrqMutex::new(None),
+        last_exception,
+        unhandled_exception,
         ui: super::winsta::Connection::new(),
         // The handover's PROCESSES record has no personality yet: NT is
         // the only one with processes (a second needs a record version).
@@ -2211,10 +2308,10 @@ pub fn program_exists(path: &str) -> bool {
 /// (IMAGE_SUBSYSTEM_WINDOWS_CUI): started from the start menu, it gets a
 /// console window, as one started from Explorer does.
 pub fn is_console_program(path: &str) -> Result<bool, NtStatus> {
-    const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
     let object = open_program(path)?;
     let ObjectBody::File(f) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
-    Ok(super::section::image_layout(f.node)?.info.subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI)
+    Ok(super::section::image_layout(f.node)?.info.subsystem
+        == super::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI)
 }
 
 /// `text` with each `%NAME%` of the initial environment (ENVIRONMENT,
@@ -2335,9 +2432,11 @@ fn spawn_program(
         handles: None,
         suspended,
         runtime_data: &[],
+        dll_path: "",
         parent_id: 0,
         token,
         console,
+        mitigation: super::mitigation::NONE,
     })
     .map_err(|e| {
         // The status folds most causes into NO_MEMORY: the log keeps which.
@@ -2389,9 +2488,11 @@ pub fn launch_service(
         handles: Some((HandleTable::default(), [0; 3])),
         suspended: true,
         runtime_data: &[],
+        dll_path: "",
         parent_id: 0,
         token: Some(token),
         console: None,
+        mitigation: super::mitigation::NONE,
     })
     .map_err(|e| match e {
         LoadError::Pe(_) | LoadError::NoWow64 => NtStatus::INVALID_IMAGE_FORMAT,

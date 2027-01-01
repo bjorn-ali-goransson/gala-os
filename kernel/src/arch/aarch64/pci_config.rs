@@ -41,6 +41,13 @@ pub fn extended() -> bool {
     ecam::mapped()
 }
 
+/// The buses the mechanism reaches at no cost, first and last (the ECAM
+/// window's), or None: the enumeration looks at those it has a reason to
+/// (`pci::for_each`).
+pub fn buses() -> Option<(u8, u8)> {
+    ecam::buses()
+}
+
 pub fn read_u32(at: Address, offset: u16) -> u32 {
     match ecam::read_u32(at, offset) {
         Some(v) => v,

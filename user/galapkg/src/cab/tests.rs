@@ -148,7 +148,7 @@ pub(crate) fn build_with(
     out[26..28].copy_from_slice(&1u16.to_le_bytes());
     out[28..30].copy_from_slice(&(files.len() as u16).to_le_bytes());
     if let Some((h, f, d)) = reserve {
-        out[30..32].copy_from_slice(&FLAG_RESERVE_PRESENT.to_le_bytes());
+        out[30..32].copy_from_slice(&Header::RESERVES.to_le_bytes());
         out[36..38].copy_from_slice(&h.to_le_bytes());
         out[38] = f;
         out[39] = d;

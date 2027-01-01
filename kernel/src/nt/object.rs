@@ -640,6 +640,7 @@ impl KObject {
     /// parked handle), as closing it would.
     pub fn release_parked(entry: HandleEntry) {
         Self::drop_handle(&entry.object);
+        Self::after_close(&entry.object);
     }
 
     /// Uncounts a handle (or a `NamePin`); removes the object's name when
@@ -650,12 +651,24 @@ impl KObject {
         let last = object.handle_count.fetch_sub(1, Ordering::AcqRel) == 1;
         if last && !object.permanent {
             super::namespace::unlink(object);
+            // A desktop's name is its station's (nt::winsta).
+            super::winsta::desktop_closed(object);
         }
         // Threads waiting in NtRemoveIoCompletion on a port whose last
         // handle closed end their wait (STATUS_ABANDONED_WAIT_0, as on
         // Windows): woken here, they find no handle (`wait::is_signaled`).
         if last && matches!(object.body, ObjectBody::IoCompletion(_)) {
             super::wait::set_signal(object, 1);
+        }
+    }
+
+    /// What the end of an object's last handle does to others, and so not
+    /// under the lock of the table it was in (`ClosedHandle`): a job ends
+    /// its processes. The count is looked at again: a job opened by name
+    /// meanwhile goes on.
+    fn after_close(object: &ObjectRef) {
+        if matches!(object.body, ObjectBody::Job(_)) && object.handle_count() == 0 {
+            super::job::closed(object);
         }
     }
 }
@@ -667,11 +680,14 @@ impl KObject {
 /// between: the opener was left with an unnamed object, and a creator's
 /// new object could lose its name before the creator's handle existed
 /// (smprace_test). Made by `namespace::lookup_pinned`/`create_pinned`
-/// only (under the namespace's lock); dropped outside it.
+/// (under the namespace's lock) and for desktops by their station, whose
+/// list is their namespace (nt::winsta, under that list's lock); dropped
+/// outside it.
 pub struct NamePin(ObjectRef);
 
 impl NamePin {
-    /// Pins `object`; the caller holds the namespace's lock.
+    /// Pins `object`; the caller holds the lock it was found under, or a
+    /// handle to it.
     pub(super) fn new(object: ObjectRef) -> NamePin {
         object.add_handle();
         NamePin(object)
@@ -689,6 +705,7 @@ impl core::ops::Deref for NamePin {
 impl Drop for NamePin {
     fn drop(&mut self) {
         KObject::drop_handle(&self.0);
+        KObject::after_close(&self.0);
     }
 }
 
@@ -766,6 +783,7 @@ impl KObject {
             ObjectBody::Timer(t) => Some(&t.dispatcher),
             ObjectBody::Thread(t) => Some(&t.dispatcher),
             ObjectBody::Process(p) => Some(&p.dispatcher),
+            ObjectBody::Job(j) => Some(&j.dispatcher),
             ObjectBody::File(f) => Some(&*f.dispatcher),
             ObjectBody::Socket(e) => Some(&e.state.dispatcher),
             ObjectBody::Pipe(p) => Some(&*p.dispatcher),
@@ -795,7 +813,6 @@ impl KObject {
             | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
             | ObjectBody::Key(_)
-            | ObjectBody::Job(_)
             | ObjectBody::KeyedEvent(_)
             | ObjectBody::Token(_)
             | ObjectBody::WindowStation(_)
@@ -871,6 +888,17 @@ impl Handle {
     pub const CURRENT_THREAD: Handle = Handle(u64::MAX - 1);
 }
 
+/// SetHandleInformation's HANDLE_FLAG_PROTECT_FROM_CLOSE: NtClose refuses
+/// the handle.
+pub const OBJ_PROTECT_CLOSE: u32 = 0x01;
+/// A child process made with bInheritHandles gets the handle
+/// (HANDLE_FLAG_INHERIT).
+pub const OBJ_INHERIT: u32 = 0x02;
+/// As OBJ_PROTECT_CLOSE, for a handle that only its own call closes (a desktop's:
+/// CloseDesktop). Set by the kernel and in no answer, and a duplicate or
+/// a child's copy of the handle does not get it, as on Windows 11.
+pub const OBJ_OWN_CLOSE: u32 = 0x8000_0000;
+
 #[derive(Clone)]
 pub struct HandleEntry {
     pub object: ObjectRef,
@@ -891,6 +919,39 @@ impl HandleEntry {
             Ok(&self.object)
         } else {
             Err(NtStatus::ACCESS_DENIED)
+        }
+    }
+}
+
+/// A handle taken out of its table (`HandleTable::close`), to be dropped
+/// with the table's lock let go: what closing it does to others happens
+/// then (`KObject::after_close`).
+#[must_use]
+pub struct ClosedHandle(HandleEntry);
+
+impl core::ops::Deref for ClosedHandle {
+    type Target = HandleEntry;
+
+    fn deref(&self) -> &HandleEntry {
+        &self.0
+    }
+}
+
+impl Drop for ClosedHandle {
+    fn drop(&mut self) {
+        KObject::after_close(&self.0.object);
+    }
+}
+
+/// All the handles of a table (`HandleTable::close_all`), to be dropped as
+/// a `ClosedHandle` is.
+#[must_use]
+pub struct ClosedHandles(Vec<Option<HandleEntry>>);
+
+impl Drop for ClosedHandles {
+    fn drop(&mut self) {
+        for entry in self.0.iter().flatten() {
+            KObject::after_close(&entry.object);
         }
     }
 }
@@ -1022,6 +1083,13 @@ impl HandleTable {
         self.insert(HandleEntry { object, access, attributes: 0 })
     }
 
+    /// `insert_object` for a console's standard handle: one to inherit, as
+    /// Windows makes them (user/stdhandles_test).
+    pub fn insert_console(&mut self, object: ObjectRef) -> Result<Handle, NtStatus> {
+        let access = object.mapping().all;
+        self.insert(HandleEntry { object, access, attributes: OBJ_INHERIT })
+    }
+
     /// Replaces a handle's attribute bits; false if there is no such handle.
     pub fn set_attributes(&mut self, handle: Handle, attributes: u32) -> bool {
         match self.entries.get_mut(slot(handle).unwrap_or(usize::MAX)) {
@@ -1086,25 +1154,40 @@ impl HandleTable {
 
     /// Closes every handle (process teardown). The entries are returned so
     /// the caller can drop them outside the handle table lock.
-    pub fn close_all(&mut self) -> Vec<HandleEntry> {
-        let mut out = Vec::new();
-        let _ = out.try_reserve(self.entries.len());
-        for i in 0..self.entries.len() {
-            if let Some(entry) = self.close(Handle((i as u64 + 1) * 4)) {
-                // Capacity was reserved; if that failed, drop in place.
-                let _ = out.try_push(entry);
-            }
+    pub fn close_all(&mut self) -> ClosedHandles {
+        let entries = core::mem::take(&mut self.entries);
+        for entry in entries.iter().flatten() {
+            self.uncount(entry);
         }
-        out
+        ClosedHandles(entries)
     }
 
-    pub fn close(&mut self, handle: Handle) -> Option<HandleEntry> {
+    /// NtClose: STATUS_HANDLE_NOT_CLOSABLE for a handle that is protected
+    /// from it.
+    pub fn close_unprotected(&mut self, handle: Handle) -> Result<ClosedHandle, NtStatus> {
+        let entry = slot(handle).and_then(|i| self.entries.get(i)?.as_ref());
+        match entry {
+            None => Err(NtStatus::INVALID_HANDLE),
+            Some(e) if e.attributes & (OBJ_PROTECT_CLOSE | OBJ_OWN_CLOSE) != 0 => {
+                Err(NtStatus::HANDLE_NOT_CLOSABLE)
+            }
+            Some(_) => self.close(handle).ok_or(NtStatus::INVALID_HANDLE),
+        }
+    }
+
+    pub fn close(&mut self, handle: Handle) -> Option<ClosedHandle> {
         let entry = self.entries.get_mut(slot(handle)?)?.take()?;
+        self.uncount(&entry);
+        Some(ClosedHandle(entry))
+    }
+
+    /// Takes a handle that leaves the table off the quota and off its
+    /// object's count.
+    fn uncount(&self, entry: &HandleEntry) {
         if let Some(q) = &self.quota {
             uncharge_entry(q);
         }
         KObject::drop_handle(&entry.object);
-        Some(entry)
     }
 }
 

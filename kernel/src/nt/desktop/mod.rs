@@ -42,6 +42,7 @@ pub mod wifi;
 use super::object::ObjectRef;
 use super::platform;
 use super::status::NtStatus;
+use super::winstate::layers::{Level, Part, Place};
 /// The window state's names, as the desktop's (the system calls, the
 /// named actions use them).
 pub use super::winstate::{
@@ -57,6 +58,7 @@ use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use paint::{Canvas, Font, Picture, Wallpaper, blend, over, round_coverage2, shadow_alpha};
 pub use present::{DEFAULT_SIZE, Frame, Kind, MAX_SIDE as MAX_FRAME_SIDE, Presenter};
 
@@ -1115,6 +1117,13 @@ impl Desktop {
         Ok(r)
     }
 
+    /// Makes a shown window the foreground one (`State::foreground`).
+    pub fn foreground(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
+        let r = self.s.foreground(id, owner)?;
+        self.refresh();
+        Ok(r)
+    }
+
     /// Shows a window without activating it (SW_SHOWNOACTIVATE).
     pub fn show_inactive(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
         let r = self.s.show_inactive(id, owner)?;
@@ -1139,6 +1148,38 @@ impl Desktop {
         stride: usize,
     ) -> Result<Rect, NtStatus> {
         self.s.present(id, r, pixels, stride)
+    }
+
+    /// The windows with a composition layer.
+    pub fn layered(&self) -> Result<Vec<u64>, NtStatus> {
+        let mut out: Vec<u64> = Vec::new();
+        for hwnd in self.s.layered() {
+            if !out.contains(&hwnd) {
+                out.try_push(hwnd).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// A part of a composition layer's picture (`State::compose`).
+    pub fn compose_layer(
+        &mut self,
+        hwnd: u64,
+        owner: u64,
+        level: Level,
+        part: &Part<'_>,
+    ) -> Result<(), NtStatus> {
+        self.s.compose(hwnd, owner, level, part)
+    }
+
+    /// Where a window's composition layers show (`State::place_layers`).
+    pub fn place_layers(&mut self, hwnd: u64, place: Option<Place>) -> Result<(), NtStatus> {
+        self.s.place_layers(hwnd, place)
+    }
+
+    /// Composition layers go (`State::drop_layers`).
+    pub fn drop_layers(&mut self, gone: impl Fn(u64, u64, Level) -> bool) {
+        self.s.drop_layers(gone);
     }
 
     /// Moves and resizes a window (outer rectangle). The area to redraw.
@@ -3945,11 +3986,30 @@ fn clock(minute: u64) -> ([u8; 8], usize, [u8; 10], usize) {
 pub struct Shell {
     session: u32,
     d: IrqMutex<Desktop>,
+    /// A program has composed a layer here (never cleared): until then a
+    /// window that changes has none to move with it.
+    layered: AtomicBool,
+}
+
+/// Whether windows of `shell`'s desktop may have composition layers.
+pub fn layered(shell: &Shell) -> bool {
+    shell.layered.load(Ordering::Acquire)
+}
+
+/// A program is about to compose its first layer on `shell`'s desktop.
+pub fn note_layers(shell: &Shell) {
+    if !shell.layered.swap(true, Ordering::AcqRel) {
+        crate::info!("desktop: session {}: composition layers in use", shell.session);
+    }
 }
 
 impl Shell {
     pub const fn new(session: u32) -> Shell {
-        Shell { session, d: IrqMutex::new(Desktop::for_session(session)) }
+        Shell {
+            session,
+            d: IrqMutex::new(Desktop::for_session(session)),
+            layered: AtomicBool::new(false),
+        }
     }
 
     /// The session whose desktop this is.
@@ -5336,28 +5396,61 @@ pub fn distro_roots() -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
 /// its tree's node (`\\wsl.localhost\<distro>`: nt::wslfs).
 pub fn distro_roots_in(hive: &str) -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
     use super::registry::{self, ROOT};
-    let mut found: Vec<(linux::Name, linux::Text<260>)> = Vec::new();
+    let mut found = Vec::new();
     let _ = registry::with(|r| {
-        let path = reg_path(&[hive, LXSS]).ok_or(NtStatus::NO_MEMORY)?;
-        let lxss = r.lookup(ROOT, &path)?;
+        let path = reg_path(&[hive]).ok_or(NtStatus::NO_MEMORY)?;
+        registered_distros(r, r.lookup(ROOT, &path)?, &mut found)
+    });
+    trees_of(found)
+}
+
+/// Every user's (`distro_roots_in`).
+pub fn every_distro_root() -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
+    use super::registry::{self, ROOT};
+    let mut found = Vec::new();
+    let _ = registry::with(|r| {
+        let path = reg_path(&["USER"]).ok_or(NtStatus::NO_MEMORY)?;
+        let users = r.lookup(ROOT, &path)?;
         let mut i = 0;
-        while let Ok(sub) = r.subkey(lxss, i) {
+        while let Ok(user) = r.subkey(users, i) {
             i += 1;
-            let value = |name: &str| {
-                let (w, n) = wide_name::<32>(name);
-                r.value(sub, &w[..n]).ok()
-            };
-            let state = value("State").and_then(|v| v.data.first().copied());
-            let name = value("DistributionName").and_then(reg_text::<{ linux::NAME }>);
-            let base = value("BasePath").and_then(reg_text::<260>);
-            if let (Some(1), Some(name), Some(base)) = (state, name, base)
-                && found.try_push((name, base)).is_err()
-            {
-                break;
-            }
+            let _ = registered_distros(r, user, &mut found);
         }
         Ok(())
     });
+    trees_of(found)
+}
+
+/// Adds the names and base paths of the distributions registered in
+/// `user`, a user's hive, to `found`.
+fn registered_distros(
+    r: &super::registry::Registry,
+    user: super::registry::KeyId,
+    found: &mut Vec<(linux::Name, linux::Text<260>)>,
+) -> Result<(), NtStatus> {
+    let path = reg_path(&[LXSS]).ok_or(NtStatus::NO_MEMORY)?;
+    let lxss = r.lookup(user, &path)?;
+    let mut i = 0;
+    while let Ok(sub) = r.subkey(lxss, i) {
+        i += 1;
+        let value = |name: &str| {
+            let (w, n) = wide_name::<32>(name);
+            r.value(sub, &w[..n]).ok()
+        };
+        let state = value("State").and_then(|v| v.data.first().copied());
+        let name = value("DistributionName").and_then(reg_text::<{ linux::NAME }>);
+        let base = value("BasePath").and_then(reg_text::<260>);
+        if let (Some(1), Some(name), Some(base)) = (state, name, base) {
+            found.try_push((name, base)).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+    }
+    Ok(())
+}
+
+/// The trees of the distributions `found`, by their names.
+fn trees_of(
+    found: Vec<(linux::Name, linux::Text<260>)>,
+) -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
     let mut out = Vec::new();
     for (name, base) in found {
         if let Some(root) = distro_root(base.as_bytes())
@@ -5556,6 +5649,19 @@ pub fn install_started(session: u32, program: &'static Program, pid: Option<u64>
     tell_quiet(&mut d);
     not_watched(watched, pid);
     redraw_damage(&mut d);
+    drop(d);
+    gone_already(&desk.shell, pid);
+}
+
+/// An installer may end (a DLL it needs is missing, say) before its pid is
+/// watched: `process_ended` then told nobody. Asked once it is watched, so
+/// one of the two always sees it.
+fn gone_already(shell: &Shell, pid: Option<u64>) {
+    let Some(pid) = pid.filter(|&p| !super::process::is_running(p)) else { return };
+    let mut d = shell.d.lock();
+    d.installers_gone(&[pid]);
+    tell_quiet(&mut d);
+    redraw_damage(&mut d);
 }
 
 /// What an install that went quiet leaves behind: a log line and a
@@ -5603,6 +5709,8 @@ pub fn linux_install_started(session: u32, name: linux::Name, pid: Option<u64>) 
     tell_quiet(&mut d);
     not_watched(watched, pid);
     redraw_damage(&mut d);
+    drop(d);
+    gone_already(&desk.shell, pid);
 }
 
 /// The catalog entry whose package is `id`: winget's ids, matched without

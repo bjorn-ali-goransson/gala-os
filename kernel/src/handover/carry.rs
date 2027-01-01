@@ -11,8 +11,9 @@
 //! timer tick, one in a system call when the call returns) with its full
 //! user context (every register, the x87/SSE state) kept as data; a thread
 //! blocked in a call that has done nothing yet (a wait, a synchronous pipe
-//! read, `syscalls::restart_as`) stays blocked and makes the call again in
-//! the next kernel with its absolute deadline; a suspended thread, or one
+//! read, `syscalls::restart_as`; of a signal and wait, the wait) stays
+//! blocked and makes the call again in the next kernel with its absolute
+//! deadline; a suspended thread, or one
 //! created suspended, is carried as it is.
 //!
 //! What cannot be carried yet makes the handover refuse, before the point
@@ -346,6 +347,9 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
             return Err(refuse("is terminating", None));
         }
         let (state, fx) = sched::user_wait(sched_id);
+        if snap.parked.as_ref().is_some_and(|p| p.early) {
+            return Err(refuse("has a context set for when its system call returns", None));
+        }
         let resume = if let Some(h) = &snap.held {
             // On its way back to user mode: every register.
             Resume::User { regs: h.regs, fx: h.fx.clone() }
@@ -354,9 +358,9 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
             Resume::User { regs: p.regs, fx: p.fx.clone() }
         } else if let Some((number, regs)) = snap.in_syscall {
             let call = Some(syscalls::service_name(number));
-            if !syscalls::restart_as(&snap.process, number, &regs) {
+            let Some((number, regs)) = syscalls::restart_as(&snap.process, number, &regs) else {
                 return Err(refuse("is in a system call that cannot be made again", call));
-            }
+            };
             let (UserWait::Waiting(deadline), Some(fx)) = (state, fx) else {
                 return Err(refuse("is not blocked yet", call));
             };
@@ -448,6 +452,11 @@ fn collect_stopped(
         return Err(Refusal::Kernel("the network did not stop"));
     }
     let stopped_ns = crate::time::raw_monotonic_ns();
+    // A desktop a program made is not carried, nor who is on it (its next
+    // window station call would find them on the user's).
+    if let Some(p) = processes.iter().find(|p| p.ui.on_made_one()) {
+        return Err(Refusal::Process { pid: p.id, what: "on a desktop a program made" });
+    }
     // Live threads' objects first (handles to them name these ids).
     for t in &threads {
         if !processes.iter().any(|q| KArc::ptr_eq(q, &t.snap.process)) {
@@ -680,6 +689,10 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
     if process.job.lock().is_some() {
         return Err(refuse("a job"));
     }
+    // The package's directory of named objects is not in the record yet.
+    if process.container().is_some() {
+        return Err(refuse("an app container"));
+    }
     // A service's process: the SCM's record of it (its status, its
     // dispatcher's request slot) is not carried yet.
     if crate::nt::scm_run::runs_service(pid) {
@@ -879,9 +892,14 @@ fn check_object(
         ObjectBody::NamedPipeDevice => return Err(refuse("a handle to the pipe device")),
         ObjectBody::Key(_) => return Err(refuse("an open registry key")),
         ObjectBody::Job(_) => return Err(refuse("a job object")),
-        ObjectBody::Token(_) => {}
+        ObjectBody::Token(t) => {
+            if t.data.lock().container.is_some() {
+                return Err(refuse("a handle to an app container's token"));
+            }
+        }
         // Window stations and desktops are carried by nobody yet (ROADMAP
-        // RS B5): a process that asked user32 for one holds a handle.
+        // RS B5): a process that asked user32 for one holds a handle (one
+        // that did not finds the system's own again: `on_made_one`).
         ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) => {
             return Err(refuse("a window station or desktop handle"));
         }
@@ -1099,6 +1117,9 @@ impl Programs {
                 server_open: c.server_open,
                 generation: c.generation,
                 inbox: [&c.inbox[0], &c.inbox[1]],
+                asked: c.asked,
+                default_wait: c.default_wait,
+                processes: [c.server_process, c.client_process],
             }
             .write(w, &c.name, [&c.messages[0], &c.messages[1]])?;
         }
@@ -1140,6 +1161,24 @@ impl Programs {
             sockets::sockets_section(w, &self.sockets)?;
             for s in &self.sockets {
                 s.write(w)?;
+            }
+        }
+        // Only when a program gave something up.
+        let mut restricted = self.processes.iter().filter(|s| s.process.mitigation.any());
+        if let Some(first) = restricted.next() {
+            programs::section(w, tag::POLICIES)?;
+            for s in core::iter::once(first).chain(restricted) {
+                let mut threads = Vec::new();
+                for t in &self.threads {
+                    if let ObjectBody::Thread(nt) = &t.object.body
+                        && nt.process.id == s.process.id
+                        && nt.makes_code()
+                    {
+                        threads.try_push(nt.id)?;
+                    }
+                }
+                let words = s.process.mitigation.words();
+                programs::write_policies(w, s.process.id, &words, &threads)?;
             }
         }
         Ok(())
@@ -1210,6 +1249,7 @@ impl Programs {
                     size: layout.size(),
                     dynamic: layout.dynamic().unwrap_or(0),
                     path: Wide(&[]),
+                    no_execute: s.image_use.no_execute,
                 }
                 .write(w, &name_of(object)?, &path)?;
             }
@@ -1344,7 +1384,7 @@ fn write_token(w: &mut Writer, id: u32, t: &crate::nt::token::Token) -> Result<(
 
 /// A token object from a TOKENS entry.
 fn read_token(e: &mut Reader<'_>) -> Result<(u32, ObjectRef), NtStatus> {
-    use crate::nt::token::{Group, Privilege, Sid, Token, TokenData, TokenType};
+    use crate::nt::token::{Group, Privilege, Sid, Token, TokenData, TokenType, process_unique};
     let (t, tables) = TokenRec::read(e);
     let sid = |b: &[u8]| Sid::parse(b).ok_or(NtStatus::INVALID_SID);
     let groups_of = |table: &record::Table<'_>| -> Result<Vec<Group>, NtStatus> {
@@ -1384,6 +1424,9 @@ fn read_token(e: &mut Reader<'_>) -> Result<(u32, ObjectRef), NtStatus> {
         // Not carried: after a handover a logon's token is impersonated
         // fully only by holders of SeImpersonatePrivilege or its user.
         logon_creator: 0,
+        unique: process_unique(),
+        // Refused before (`collect_object`).
+        container: None,
     };
     let token = Token::adopt(t.token_id, t.origin, data);
     Ok((t.id, new_object(ObjectBody::Token(token))?))
@@ -1609,14 +1652,13 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let s = ImageSectionRec::read(&mut e);
         let path = s.path.to_vec().map_err(no_memory)?;
         let o = match system_ntdll(&path, s.digest) {
-            Some(o) => o,
-            None => {
+            Some(o) if !s.no_execute => o,
+            _ => {
                 let layout = image_layout_at(&path, s.digest)?;
-                let mut section = section::Section::with_layout(layout);
                 let parts = file::components(&path, false)?;
                 let node = file::with_fs(|fs| fs.resolve(crate::fs::ramfs::ROOT, &parts))
                     .map_err(file::fs_status)?;
-                section.file_name = Some(file::nt_path(node)?);
+                let section = section::Section::of_layout(layout, node, s.no_execute)?;
                 new_object(ObjectBody::Section(section))?
             }
         };
@@ -1674,6 +1716,10 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             generation: p.generation,
             inbox: [copy(p.inbox[0])?, copy(p.inbox[1])?],
             messages: [lengths(&messages[0])?, lengths(&messages[1])?],
+            asked: p.asked,
+            default_wait: p.default_wait,
+            server_process: p.processes[0],
+            client_process: p.processes[1],
         };
         pipes.try_push((p.index, pipe::adopt(carried)?)).map_err(no_memory)
     })?;
@@ -1821,6 +1867,23 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         live.try_push((t.tid, o.clone())).map_err(no_memory)?;
         objects.set(t.object, o)
     })?;
+    each(rec, tag::POLICIES, |mut e| {
+        let (pid, words, threads) = programs::read_policies(&mut e);
+        let mut all = crate::nt::mitigation::NONE;
+        // One this kernel does not know could not be held to.
+        for (i, mut flags) in words.iter().enumerate() {
+            *all.get_mut(i).ok_or(NtStatus::NOT_SUPPORTED)? = flags.u64() as u32;
+        }
+        find(pid).ok_or(NtStatus::INVALID_CID)?.mitigation.adopt(&all);
+        for mut tid in threads.iter() {
+            let tid = tid.u64();
+            let (_, o) = live.iter().find(|(id, _)| *id == tid).ok_or(NtStatus::INVALID_CID)?;
+            if let ObjectBody::Thread(t) = &o.body {
+                t.set_makes_code(true);
+            }
+        }
+        Ok(())
+    })?;
     each(rec, tag::EXITED_THREADS, |mut e| {
         let x = ExitedThreadRec::read(&mut e);
         let process = find(x.pid).ok_or(NtStatus::INVALID_CID)?;
@@ -1940,6 +2003,9 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let object = objects.get(id).ok_or(NtStatus::INVALID_HANDLE)?;
         let mut copy = Vec::new();
         copy.try_extend_from_slice(sd).map_err(no_memory)?;
+        if let ObjectBody::Pipe(end) = &object.body {
+            end.set_security(crate::nt::security::copy_bytes(&copy)?);
+        }
         *object.security.lock() = Some(copy);
         Ok(())
     })?;

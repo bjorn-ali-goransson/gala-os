@@ -13,17 +13,28 @@ pub const PEB_IMAGE_BASE: usize = 0x10;
 pub const PEB_LDR: usize = 0x18;
 pub const PEB_PROCESS_PARAMETERS: usize = 0x20;
 pub const PEB_PROCESS_HEAP: usize = 0x30;
+pub const PEB_FAST_PEB_LOCK: usize = 0x38;
 pub const PEB_LOADER_LOCK: usize = 0x110;
 /// RTL_USER_PROCESS_PARAMETERS: CurrentDirectory (its DosPath; the handle
-/// follows the string) and ImagePathName.
+/// follows the string), ImagePathName, DllPath and Environment.
 pub const PARAMS_CURRENT_DIRECTORY: usize = 0x38;
 pub const PARAMS_IMAGE_PATH: usize = 0x60;
+pub const PARAMS_DLL_PATH: usize = 0x50;
+pub const PARAMS_ENVIRONMENT: usize = 0x80;
 /// The optional header's data directories (PE32+).
 pub const DATA_DIRECTORIES: usize = 112;
 /// The optional header's magic of this build's images (PE32+).
 pub const NATIVE_MAGIC: u32 = 0x20b;
 /// Where the system DLLs are (under the Windows directory).
 pub const SYSTEM_DIR: &[u8] = b"\\System32\\";
+
+/// (A 32-bit program's file system redirection: x86.rs.)
+pub fn redirected<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// (The name a 32-bit program knows a system DLL by: x86.rs.)
+pub fn known_as(_path: &mut [u16]) {}
 /// TEB.LastStatusValue.
 const TEB_LAST_STATUS: usize = 0x1250;
 
@@ -73,22 +84,45 @@ pub fn set_last_status(status: u32) {
     };
 }
 
+/// The body of service `$n`'s stub, byte for byte the shape Windows' have:
+/// programs that put themselves before a service (Chromium's sandbox, whose
+/// published source has the layout) compare it before they patch it, and
+/// refuse any other (`thunk_test`). `mov r10, rcx` is spelt out, as
+/// assemblers choose its other encoding. SharedUserData.SystemCall is 0
+/// here, so the interrupt after the `ret` is never reached.
+macro_rules! stub {
+    ($n:expr) => {
+        core::arch::naked_asm!(
+            ".byte 0x4c, 0x8b, 0xd1", // mov r10, rcx
+            "mov eax, {n}",
+            "test byte ptr [0x7ffe0308], 1",
+            "jne 2f",
+            "syscall",
+            "ret",
+            "2:",
+            "int 0x2e",
+            "ret",
+            n = const $n
+        )
+    };
+}
+
 /// NtContinue(Context, TestAlert): resumes `Context`; does not return on
 /// success.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "system" fn NtContinue(_context: *const u8, _test_alert: u8) -> i32 {
-    core::arch::naked_asm!("mov r10, rcx", "mov eax, {n}", "syscall", "ret", n = const NT_CONTINUE)
+    stub!(NT_CONTINUE)
 }
 
-/// System call stubs shaped like ntdll's: `mov r10, rcx; mov eax, n;
-/// syscall; ret` (stack arguments stay where the kernel expects them).
+/// The system call stubs (`stub!`; stack arguments stay where the kernel
+/// expects them).
 macro_rules! syscall_stubs {
     ($($name:ident = $n:expr, fn($($arg:ident: $ty:ty),*);)*) => {$(
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         pub extern "system" fn $name($(_: $ty),*) -> u32 {
-            core::arch::naked_asm!("mov r10, rcx", "mov eax, {n}", "syscall", "ret", n = const $n)
+            stub!($n)
         }
     )*};
 }
@@ -100,13 +134,7 @@ const NT_TERMINATE_PROCESS: u32 = 0x2c;
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub extern "system" fn NtTerminateProcess(_process: isize, _status: u32) -> i32 {
-    core::arch::naked_asm!(
-        "mov r10, rcx",
-        "mov eax, {n}",
-        "syscall",
-        "ret",
-        n = const NT_TERMINATE_PROCESS
-    )
+    stub!(NT_TERMINATE_PROCESS)
 }
 
 // KiUserApcDispatcher is in `seh`, with the other entry points the kernel

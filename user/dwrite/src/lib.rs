@@ -4,12 +4,14 @@
 //! start-up and hands it to Skia's font manager (`CHECK(!!factory)`), and
 //! its font lookup table enumerates the collection.
 //!
-//! The collection has one family, Selawik (an open font with Segoe UI's
+//! The collection's first family is Selawik (an open font with Segoe UI's
 //! metrics, the one gdi32 draws with), in four faces: SemiLight (350),
-//! Regular (400), SemiBold (600) and Bold (700), read from
-//! `C:\Windows\Fonts\selawk*.ttf`. As gdi32 does, the faces programs ask
-//! for by name that Windows ships (Segoe UI, Arial, Times New Roman, ...)
-//! are found as Selawik (`FindFamilyName`).
+//! Regular (400), SemiBold (600) and Bold (700). As gdi32 does, the faces
+//! programs ask for by name that Windows ships (Segoe UI, Arial, Times New
+//! Roman, ...) are found as Selawik (`FindFamilyName`). It has Latin alone:
+//! the other families are Noto's, for more scripts, and the system's font
+//! fallback (`fallback`, and a text layout) finds the font that has a
+//! character. The files are in `C:\Windows\Fonts`.
 //!
 //! Every object reachable from the system collection is static (one per
 //! font, file, face and string set): their AddRef and Release count
@@ -29,10 +31,11 @@
 //!
 //! Custom font files and collections (Chromium's renderer proxies its
 //! fonts through them: its loaders serve the browser's handles to the
-//! system's font files) are read through the caller's loaders and found
-//! by content among the system's fonts: CreateCustomFontFileReference
-//! gives that font's file, CreateCustomFontCollection the system
-//! collection. Other fonts are not supported (ledger).
+//! system's font files) are read through the caller's loaders:
+//! CreateCustomFontFileReference gives the system font's file with those
+//! contents, or a file of the font's own, one per contents;
+//! CreateCustomFontCollection gives a family of just the system's fonts
+//! among its files, and no other font one (ledger).
 //!
 //! Text-rendering parameters (`params`): the factory's own set, a
 //! monitor's and a custom one, in one object answering
@@ -87,6 +90,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod analyze;
+mod fallback;
 mod font;
 mod format;
 mod glyphs;
@@ -196,12 +200,14 @@ pub const IID_IDWRITE_FACTORY: Iid =
 /// answered but not implemented is worse for a program than one
 /// refused: a program asks for the revision it would like, and takes a
 /// fallback when it is refused, while a method that answers E_NOTIMPL is
-/// an answer it did not plan for. Measured too -- Chromium asks for
-/// IDWriteFactory2, and with it answered its first call
-/// (GetSystemFontFallback) ends the browser on a CHECK, where the
-/// refusal costs it only its font fallback. The refusal names the whole
-/// IID, so a run says which revision was wanted (dwrite_test step 11).
-const FACTORY_IIDS: [Iid; 1] = [IID_IDWRITE_FACTORY];
+/// an answer it did not plan for. IDWriteFactory2 is answered: only its
+/// CreateFontFallbackBuilder is a gap. The refusal of a later one names the
+/// whole IID, so a run says which revision was wanted (dwrite_test step 11).
+const FACTORY_IIDS: [Iid; 3] = [
+    IID_IDWRITE_FACTORY,
+    guid(0x30572f99, 0xdac6, 0x41db, [0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a]),
+    guid(0x0439fc60, 0xca44, 0x4994, [0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec]),
+];
 
 /// The GDI interop interfaces, which the one interop object answers.
 const GDI_INTEROP_IIDS: [Iid; 2] = [
@@ -263,13 +269,13 @@ static FACTORY_VTBL: VTable<57> = VTable([
     // method's name where a word past the end of the table would be
     // called as a function. They are also where a revision's methods
     // land when one is implemented and FACTORY_IIDS answers it.
-    factory1_GetEudcFontCollection as *const (),
-    factory1_CreateCustomRenderingParams as *const (),
-    factory2_GetSystemFontFallback as *const (),
+    fallback::factory1_GetEudcFontCollection as *const (),
+    params::factory1_CreateCustomRenderingParams as *const (),
+    fallback::factory2_GetSystemFontFallback as *const (),
     factory2_CreateFontFallbackBuilder as *const (),
-    factory2_TranslateColorGlyphRun as *const (),
-    factory2_CreateCustomRenderingParams as *const (),
-    factory2_CreateGlyphRunAnalysis as *const (),
+    fallback::factory2_TranslateColorGlyphRun as *const (),
+    params::factory2_CreateCustomRenderingParams as *const (),
+    glyphs::factory2_CreateGlyphRunAnalysis as *const (),
     factory3_CreateGlyphRunAnalysis as *const (),
     factory3_CreateCustomRenderingParams as *const (),
     factory3_CreateFontFaceReference_file as *const (),
@@ -874,11 +880,10 @@ extern "system" fn factory_get_system_font_collection(
 }
 
 /// CreateCustomFontCollection(loader, key, size, &collection): the
-/// loader's files; gala's fonts are static, so a collection of the
-/// system's font files is the system collection (Chromium's renderer
-/// builds one per family it asks its browser for, which hands it the
-/// system's files). Files of other fonts are left out (ledger); with none
-/// of gala's: DWRITE_E_FILENOTFOUND.
+/// loader's files, in one family (Chromium's renderer builds one per font
+/// it asks its browser for, which hands it the system's file). Files of
+/// other fonts are left out (ledger); with none of gala's:
+/// DWRITE_E_FILENOTFOUND.
 extern "system" fn factory_create_custom_font_collection(
     this: *const c_void,
     loader: *const c_void,
@@ -955,8 +960,8 @@ extern "system" fn factory_create_font_file_reference(
 }
 
 /// CreateCustomFontFileReference(key, size, loader, &file): the file of
-/// the system font whose contents the loader's stream serves (read now;
-/// gala's font objects are static), else DWRITE_E_FILENOTFOUND (ledger).
+/// the font the loader's stream serves (read now, `slot_for_bytes`);
+/// DWRITE_E_FILENOTFOUND when it serves nothing (ledger).
 extern "system" fn factory_create_custom_font_file_reference(
     _this: *const c_void,
     key: *const c_void,
@@ -975,7 +980,7 @@ extern "system" fn factory_create_custom_font_file_reference(
             S_OK
         }
         None => {
-            missing(b"dwrite.dll!CreateCustomFontFileReference(not a gala font)", 0);
+            missing(b"dwrite.dll!CreateCustomFontFileReference(loader failed)", 0);
             // SAFETY: as above.
             unsafe { *out = core::ptr::null() };
             DWRITE_E_FILENOTFOUND
@@ -1045,13 +1050,7 @@ macro_rules! not_impl {
 }
 
 not_impl! {
-    factory1_GetEudcFontCollection as "IDWriteFactory1::GetEudcFontCollection"
-    factory1_CreateCustomRenderingParams as "IDWriteFactory1::CreateCustomRenderingParams"
-    factory2_GetSystemFontFallback as "IDWriteFactory2::GetSystemFontFallback"
     factory2_CreateFontFallbackBuilder as "IDWriteFactory2::CreateFontFallbackBuilder"
-    factory2_TranslateColorGlyphRun as "IDWriteFactory2::TranslateColorGlyphRun"
-    factory2_CreateCustomRenderingParams as "IDWriteFactory2::CreateCustomRenderingParams"
-    factory2_CreateGlyphRunAnalysis as "IDWriteFactory2::CreateGlyphRunAnalysis"
     factory3_CreateGlyphRunAnalysis as "IDWriteFactory3::CreateGlyphRunAnalysis"
     factory3_CreateCustomRenderingParams as "IDWriteFactory3::CreateCustomRenderingParams"
     factory3_CreateFontFaceReference_file as "IDWriteFactory3::CreateFontFaceReference(file)"

@@ -14,7 +14,7 @@ use super::platform::PAGE_SIZE;
 use super::platform::UserSpace;
 use super::process::Process;
 use super::status::NtStatus;
-use super::vad::{self, Access};
+use super::vad;
 use crate::mm::heap::{KArc, TryVec};
 use crate::sync::IrqMutex;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -22,6 +22,18 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub const SEC_RESERVE: u32 = 0x400_0000;
 pub const SEC_COMMIT: u32 = 0x800_0000;
 pub const SEC_IMAGE: u32 = 0x100_0000;
+/// With SEC_IMAGE: SEC_IMAGE_NO_EXECUTE.
+pub const SEC_NOCACHE: u32 = 0x1000_0000;
+
+/// What the views of an image section are for.
+#[derive(Clone, Copy, Default)]
+pub struct ImageUse {
+    /// SEC_IMAGE_NO_EXECUTE: they are read, never run.
+    pub no_execute: bool,
+    /// The flags of the image load policy (nt::mitigation) that keep a
+    /// program from running it, by its file when the section was made.
+    pub barred_by: u32,
+}
 
 pub struct Section {
     pub size: u64,
@@ -32,6 +44,7 @@ pub struct Section {
     /// Set for SEC_IMAGE sections (shared with the image cache and other
     /// sections of the same file).
     pub image: Option<KArc<ImageLayout>>,
+    pub image_use: ImageUse,
     /// NT path of the backing file (MemoryMappedFilenameInformation).
     pub file_name: Option<Vec<u16>>,
     /// For a data section on a file: the file's pages back the section.
@@ -264,7 +277,8 @@ pub const FAULT_HOLDS: usize = 8;
 /// of them in memory after its last fault, so it completes however short
 /// memory is; without it the trimmer could drop one page while a fault
 /// made the next, and the instruction faulted for ever (conhost on the
-/// web page: one page of gdi32 built over a million times). It costs at
+/// web page: one page of gdi32 built over a million times). Kept from the
+/// first page the trimmer ever takes on (`TRIMMED`). It costs at
 /// most FAULT_HOLDS pages a thread, and keeps their layouts alive until
 /// the holds go. A newer hold lets the oldest go; a thread's end lets
 /// them all go (`release_all`, also on drop). Both hand back the layouts
@@ -886,13 +900,38 @@ impl ImageLayout {
             return None;
         }
         if !self.relocates(index) {
-            SHARED_AT_DYNAMIC.fetch_add(u64::from(make), Ordering::Relaxed);
             return self.frame(index, make);
         }
         if make {
             return self.relocated_frame(index, view_base);
         }
         self.pages.lock().slots.get(index)?.relocated
+    }
+
+    /// The frames of pages `first..` that are in memory, as a view at
+    /// `view_base` shows them (`view_frame`), under one lock; page
+    /// `touched` of them was given to a fault (`Slot::recent`).
+    fn resident_frames(
+        &self,
+        first: usize,
+        view_base: u64,
+        touched: usize,
+        frames: &mut [Option<Frame>],
+    ) {
+        let moved = view_base != self.base;
+        if moved && self.dynamic() != Some(view_base) {
+            return;
+        }
+        let mut pages = self.pages.lock();
+        for (i, frame) in frames.iter_mut().enumerate() {
+            let Some(slot) = pages.slots.get_mut(first + i) else { break };
+            let own = moved && self.relocates(first + i);
+            *frame = if own { slot.relocated } else { slot.page.as_deref().map(frame_of) };
+            if i == touched && frame.is_some() {
+                slot.recent = true;
+                SHARED_AT_DYNAMIC.fetch_add(u64::from(moved && !own), Ordering::Relaxed);
+            }
+        }
     }
 
     /// The protection of each page (headers and gaps read-only).
@@ -1286,6 +1325,7 @@ pub fn trim(want: usize) -> usize {
             }
         };
         let mut dropped = 0;
+        TRIMMED.store(true, Ordering::Relaxed);
         while gone < want && budget > 0 {
             let mut batch: [Taken; TRIM_BATCH] = [const { None }; TRIM_BATCH];
             let n = layout.take_cold(&mut batch, &mut budget);
@@ -1374,10 +1414,10 @@ impl core::fmt::Display for Named<'_> {
 /// that shows them: views at the preferred base (and the executable)
 /// map the laid-out pages, views at the alternative base the relocated
 /// frames, or the laid-out pages where relocation writes nothing
-/// (`view_frame`). Invariant: a fault maps a layout's frame only after checking,
-/// under its process's views lock, that the layout still has it
-/// (`SectionPage::current`); this takes each process's views lock after
-/// the pages left the layout, so no view keeps one once it returns.
+/// (`view_frame`). Invariant: a fault maps only frames it finds in the
+/// layout under its process's views lock (`resident`); this takes each
+/// process's views lock after the pages left the layout, so no view keeps
+/// one once it returns.
 fn unmap_everywhere(layout: &KArc<ImageLayout>, batch: &[Taken]) {
     let dynamic = layout.dynamic();
     super::process::with_each(|p| {
@@ -1449,6 +1489,7 @@ impl Section {
             attributes,
             pages: IrqMutex::new(pages),
             image: None,
+            image_use: ImageUse::default(),
             file_name: None,
             file: None,
         })
@@ -1472,6 +1513,7 @@ impl Section {
             attributes: SEC_COMMIT | SEC_FILE,
             pages: IrqMutex::new(Vec::new()),
             image: None,
+            image_use: ImageUse::default(),
             file_name: super::file::nt_path(node).ok(),
             file: Some(FileMapping { holder: FileHolder::Object(object), node, writable }),
         })
@@ -1508,6 +1550,7 @@ impl Section {
             attributes: SEC_COMMIT | SEC_FILE,
             pages: IrqMutex::new(Vec::new()),
             image: None,
+            image_use: ImageUse::default(),
             file_name: super::file::nt_path(node).ok(),
             file: Some(FileMapping { holder: FileHolder::Linux(file), node, writable: shared }),
         })
@@ -1534,12 +1577,31 @@ impl Section {
         Section {
             size: layout.size(),
             protect: vad::PAGE_EXECUTE_WRITECOPY,
-            attributes: SEC_IMAGE,
+            attributes: SEC_IMAGE | SEC_FILE,
             pages: IrqMutex::new(Vec::new()),
             image: Some(layout),
+            image_use: ImageUse::default(),
             file_name: None,
             file: None,
         }
+    }
+
+    /// The image section for file `node`, with the name views of it tell.
+    pub fn of_image(node: crate::fs::ramfs::NodeId, no_execute: bool) -> Result<Self, NtStatus> {
+        Self::of_layout(image_layout(node)?, node, no_execute)
+    }
+
+    /// `of_image`, laid out already.
+    pub fn of_layout(
+        layout: KArc<ImageLayout>,
+        node: crate::fs::ramfs::NodeId,
+        no_execute: bool,
+    ) -> Result<Self, NtStatus> {
+        let mut section = Self::with_layout(layout);
+        section.image_use =
+            ImageUse { no_execute, barred_by: super::mitigation::bars_image(node)? };
+        section.file_name = Some(super::file::nt_path(node)?);
+        Ok(section)
     }
 
     /// The frame backing page `index`: the file's page for a mapped file,
@@ -1566,16 +1628,30 @@ impl Section {
         *slot
     }
 
-    /// Whether page `index` is still at `frame` (`frame`'s answer, looked
-    /// up without making the page or reading it in): a file's page may
-    /// have left memory since (evicted, then read in again elsewhere).
-    /// Takes the file system's lock only, delivering nothing (callers
-    /// hold a process's views lock: `SectionPage::current`).
-    pub fn frame_is(&self, index: usize, frame: Frame) -> bool {
-        match &self.file {
-            Some(f) => super::file::resident_page_address(f.node, index)
-                .is_some_and(|addr| platform::frame_of_heap_page(addr) == frame),
-            None => self.pages.lock().get(index).copied().flatten() == Some(frame),
+    /// The frames of pages `first..` that are in memory, under one lock;
+    /// page `touched` of them is made if it is shared memory's and was
+    /// never touched. A file's is only looked up: reading it in may deliver
+    /// change notifications, and the caller holds its process's locks.
+    fn resident_frames(&self, first: usize, touched: usize, frames: &mut [Option<Frame>]) {
+        if let Some(f) = &self.file {
+            // As `frame`: a Linux file's section follows the file's size.
+            let end = match f.holder {
+                FileHolder::Linux(_) => usize::MAX,
+                _ => usize::try_from(self.size.div_ceil(PAGE_SIZE)).unwrap_or(usize::MAX),
+            };
+            let end = end.min(first.saturating_add(frames.len()));
+            super::file::resident_pages(f.node, first..end, |index, addr| {
+                frames[index - first] = Some(platform::frame_of_heap_page(addr));
+            });
+            return;
+        }
+        let mut pages = self.pages.lock();
+        for (i, frame) in frames.iter_mut().enumerate() {
+            let Some(slot) = pages.get_mut(first + i) else { break };
+            if slot.is_none() && i == touched {
+                *slot = UserSpace::zeroed_frame();
+            }
+            *frame = *slot;
         }
     }
 
@@ -1630,18 +1706,7 @@ impl Section {
 
     /// Whether a view with protection `protect` fits this section's.
     pub fn allows(&self, protect: u32) -> Result<(), NtStatus> {
-        let want = vad::access_of(protect)?;
-        let have = vad::access_of(self.protect)?;
-        let subset = |w: bool, h: bool| !w || h;
-        let Access { read, write, execute } = want;
-        if subset(read, have.read || have.execute)
-            && subset(write, have.write)
-            && subset(execute, have.execute)
-        {
-            Ok(())
-        } else {
-            Err(NtStatus::SECTION_PROTECTION)
-        }
+        vad::within(self.protect, protect)
     }
 }
 
@@ -1729,6 +1794,11 @@ pub fn map_view(
 ) -> Result<Mapped, NtStatus> {
     let section = section_of(object);
     if let Some(image) = &section.image {
+        // An image's pages have protections of their own, whatever is
+        // asked for; what is never to run must be asked for that way.
+        if section.image_use.no_execute && protect != vad::PAGE_READONLY {
+            return Err(NtStatus::INVALID_PAGE_PROTECTION);
+        }
         let mapped = map_image_view(process, object, image, base, offset)?;
         // Where a watch named by module and offset finds its address
         // (`watch=<module>+<offset>`, nt::watch): the one place that
@@ -1818,6 +1888,11 @@ fn map_image_view_at(
     // Measured on Windows 11 25H2: a PE32 (IL-only) DLL mapped in a 64-bit
     // process. A 64-bit image in a WOW64 process is not measured.
     let foreign = image.info.x86 && process.wow64.is_none();
+    // Not to be run: every page is read-only (copied where it is written,
+    // once the program asks for that).
+    let read_only = section_of(object).image_use.no_execute;
+    let whole = if read_only { vad::PAGE_READONLY } else { vad::PAGE_EXECUTE_WRITECOPY };
+    let page_protect = |i: usize| if read_only { whole } else { image.page_protect[i] };
     let size = image.size();
     let wanted = if base != 0 { base } else { image.base };
     let mut views = process.views.lock();
@@ -1825,9 +1900,8 @@ fn map_image_view_at(
     let mut vad = process.vad.lock();
     // The preferred base; else the image's alternative base (shared,
     // relocated frames); else anywhere (private relocated pages).
-    let reserve = |vad: &mut vad::Vad, at: Option<u64>| {
-        vad.reserve(at, size, vad::PAGE_EXECUTE_WRITECOPY, vad::MEM_IMAGE, false)
-    };
+    let reserve =
+        |vad: &mut vad::Vad, at: Option<u64>| vad.reserve(at, size, whole, vad::MEM_IMAGE, false);
     // Without a given address, an image goes below the process's limit
     // (a WOW64 process's 2 or 4 GiB: its 32-bit code must reach it), so a
     // preferred or alternative base above it counts as taken.
@@ -1864,12 +1938,13 @@ fn map_image_view_at(
     // of which a process touches a fraction; their frames are made then,
     // with no lock held).
     if delta == 0 || at_dynamic {
-        let protect = image.page_protect();
+        let count = image.page_protect.len();
         let mut i = 0;
-        while i < protect.len() {
-            let run = protect[i..].iter().take_while(|&&p| p == protect[i]).count();
+        while i < count {
+            let protect = page_protect(i);
+            let run = (i..count).take_while(|&j| page_protect(j) == protect).count();
             let va = view_base + i as u64 * PAGE_SIZE;
-            if vad.commit(va, run as u64 * PAGE_SIZE, protect[i]).is_err() {
+            if vad.commit(va, run as u64 * PAGE_SIZE, protect).is_err() {
                 let _ = vad.release(view_base, 0);
                 return Err(NtStatus::NO_MEMORY);
             }
@@ -1887,7 +1962,8 @@ fn map_image_view_at(
     let space_of = process.live_space()?;
     let mut space = space_of.lock();
     let mut page_buf = [0u8; PAGE_SIZE as usize];
-    for (i, &protect) in image.page_protect.iter().enumerate() {
+    for i in 0..image.page_protect.len() {
+        let protect = page_protect(i);
         let va = view_base + i as u64 * PAGE_SIZE;
         let fail = |vad: &mut vad::Vad, space: &mut UserSpace, status: NtStatus| {
             for j in 0..i as u64 {
@@ -1983,63 +2059,21 @@ pub fn mapped_file_name(process: &Process, addr: u64) -> Option<Result<Vec<u16>,
     Some(out.try_extend_from_slice(name).map(|()| out).map_err(|_| NtStatus::NO_MEMORY))
 }
 
-/// A section's page a fault found (`frame_for`), mapped only if it is
-/// still current under the process's views lock (`current`).
+/// A section's page made for an address (`frame_for`).
 pub struct SectionPage {
     /// The view's section (None for the executable's image); keep it
     /// while the frame is used.
     section: Option<ObjectRef>,
-    /// An image page's layout, index and view base.
-    image: Option<(KArc<ImageLayout>, usize, u64)>,
-    /// The page's index in its section.
-    index: usize,
+    /// An image page's layout and index.
+    image: Option<(KArc<ImageLayout>, usize)>,
     pub frame: Frame,
 }
 
 impl SectionPage {
-    /// An image page: kept while it is among the last `holds` (the
-    /// faulting thread's: `FaultHolds`).
-    #[must_use]
-    pub fn hold_in(&self, holds: &mut FaultHolds) -> Option<KArc<ImageLayout>> {
-        let (layout, index, _) = self.image.as_ref()?;
-        holds.hold(layout, *index)
-    }
-
-    /// Whether `addr` still shows this page: its view is still there
-    /// (`views`: the process's, locked by the caller) and an image page
-    /// is still its layout's. Invariant: the trimmer takes a page out of
-    /// its layout before it unmaps it from each process under that
-    /// process's views lock (`unmap_everywhere`), so a page checked here
-    /// and mapped before the lock goes is unmapped by it, and one taken
-    /// out first fails this check (the fault looks again).
-    ///
-    /// A data section's page: the view at `addr` shows this very page of
-    /// the section (a view unmapped since and another mapped there, at
-    /// another offset, shows another), and the section still has it at
-    /// this frame (`Section::frame_is`). Invariant: a file's page leaves
-    /// memory only while no view lists it (`RamFs::view_started`, under
-    /// the views lock as the view is made), so a page found here, under
-    /// that lock, in a view that lists it stays until the view ends,
-    /// which unmaps it first; one evicted after the lookup (its view
-    /// unmapped meanwhile) fails this check and the fault looks again.
-    pub fn current(&self, process: &Process, views: &[View], addr: u64) -> bool {
-        let there = match (&self.section, &self.image) {
-            (Some(s), Some(_)) => in_view_of(views, addr, s),
-            (Some(s), None) => views.iter().any(|v| {
-                (v.base..v.base + v.size).contains(&addr)
-                    && core::ptr::eq(&*v.section, &**s)
-                    && (addr - v.base + v.offset) / PAGE_SIZE == self.index as u64
-                    && v.section().frame_is(self.index, self.frame)
-            }),
-            (None, _) => executable_page(process, addr).is_some(),
-        };
-        there
-            && match &self.image {
-                Some((layout, index, base)) => {
-                    layout.view_frame(*index, *base, false) == Some(self.frame)
-                }
-                None => true,
-            }
+    /// What keeps it in memory for the thread it was made for, if it could
+    /// go (`Hold`).
+    pub fn hold(self) -> Option<Hold> {
+        self.image.filter(|_| holds_wanted()).map(|(layout, index)| Hold { layout, index })
     }
 
     /// Whether every process mapping its section shares the page (a
@@ -2047,6 +2081,140 @@ impl SectionPage {
     fn shared(&self) -> bool {
         self.section.as_ref().is_some_and(|s| section_of(s).writes_through())
     }
+}
+
+/// An image page a thread's fault brought in, for the thread's
+/// `FaultHolds`.
+pub struct Hold {
+    layout: KArc<ImageLayout>,
+    index: usize,
+}
+
+impl Hold {
+    /// Kept while it is among the last `holds`. Returns the layout of the
+    /// hold let go, if any, to be dropped with no lock held.
+    #[must_use]
+    pub fn hold_in(self, holds: &mut FaultHolds) -> Option<KArc<ImageLayout>> {
+        holds.hold(&self.layout, self.index)
+    }
+}
+
+/// Set for good when the trimmer first takes a page: until then no page can
+/// go, and a fault need not say which it needs (`FaultHolds`: that costs
+/// more than mapping one). A page taken just before a fault saw the mark
+/// makes the instruction fault again, and that fault holds it.
+static TRIMMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn holds_wanted() -> bool {
+    TRIMMED.load(Ordering::Relaxed)
+}
+
+/// The pages a fault maps at most, its own among them.
+const AROUND: usize = UserSpace::FAULT_AROUND;
+
+/// The pages of a section that are in memory in the `AROUND` unit of the
+/// address space a fault is in (`resident`).
+///
+/// Invariant: a page found under its process's views lock and mapped before
+/// that lock goes is unmapped if it ever leaves memory. An image's: the
+/// trimmer takes a page out of its layout before it unmaps it from each
+/// process under that process's views lock (`unmap_everywhere`), so either
+/// it is not found here or it is unmapped there. A file's leaves memory
+/// only while no view lists it (`RamFs::view_started`, under the views lock
+/// as the view is made), and the view found here lists it until it ends,
+/// which unmaps it first. Shared memory's stay as long as their section.
+pub struct Resident {
+    /// The address of `frames[0]`.
+    start: u64,
+    frames: [Option<Frame>; AROUND],
+    count: usize,
+    /// The faulted page's place in `frames`.
+    touched: usize,
+    /// The faulted page, if it is an image's and could go.
+    hold: Option<Hold>,
+}
+
+impl Resident {
+    /// The faulted page's frame, if it is in memory.
+    pub fn frame(&self) -> Option<Frame> {
+        self.frames[self.touched]
+    }
+
+    /// What keeps the faulted page in memory for the thread (`Hold`).
+    pub fn take_hold(&mut self) -> Option<Hold> {
+        self.hold.take()
+    }
+
+    /// Maps the pages in `space` where nothing is yet; how many.
+    pub fn map(
+        &self,
+        space: &mut UserSpace,
+        flags: platform::PageFlags,
+    ) -> Result<u64, platform::PagingError> {
+        space.map_around(self.start, &self.frames[..self.count], self.touched, flags)
+    }
+}
+
+/// The view at `addr` (`views`: the process's, locked by the caller). The
+/// one the last fault was in is looked at first: a program has a hundred,
+/// and runs in a few.
+fn view_at<'a>(process: &Process, views: &'a [View], addr: u64) -> Option<&'a View> {
+    let shows = |v: &View| (v.base..v.base + v.size).contains(&addr);
+    let last = process.last_view.load(Ordering::Relaxed);
+    if let Some(view) = views.get(last).filter(|v| shows(v)) {
+        return Some(view);
+    }
+    let at = views.iter().position(shows)?;
+    process.last_view.store(at, Ordering::Relaxed);
+    views.get(at)
+}
+
+/// What of the section shown at `addr` is in memory, on the page there and
+/// those around it that are in `run`, whose pages are all in one state
+/// (`Vad::at`); None if `addr` is in no view and not in the executable's
+/// image. Makes nothing but a page of shared memory touched for the first
+/// time. The caller holds the process's `views` lock and maps what it is
+/// given before that goes (`Resident`).
+pub fn resident(
+    process: &Process,
+    views: &[View],
+    addr: u64,
+    run: core::ops::Range<u64>,
+) -> Option<Resident> {
+    const UNIT: u64 = AROUND as u64 * PAGE_SIZE;
+    let view = view_at(process, views, addr);
+    // What is shown there, from which address on, and where in it that is.
+    let (image, shown, offset) = match view {
+        Some(v) => (
+            v.section().image.as_ref(),
+            v.base..(v.base + v.size).next_multiple_of(PAGE_SIZE),
+            v.offset,
+        ),
+        None => {
+            let (layout, _) = executable_page(process, addr)?;
+            (Some(layout), process.image.0..process.image.0 + layout.size(), 0)
+        }
+    };
+    let unit = addr / UNIT * UNIT;
+    let start = unit.max(run.start).max(shown.start);
+    let end = (unit + UNIT).min(run.end).min(shown.end.next_multiple_of(PAGE_SIZE));
+    let first = usize::try_from((start - shown.start + offset) / PAGE_SIZE).ok()?;
+    let touched = ((addr - start) / PAGE_SIZE) as usize;
+    let count = ((end - start) / PAGE_SIZE) as usize;
+    let mut frames = [None; AROUND];
+    let found = frames.get_mut(..count).filter(|f| touched < f.len())?;
+    let mut hold = None;
+    match (image, view) {
+        (Some(layout), _) => {
+            layout.resident_frames(first, shown.start, touched, found);
+            if holds_wanted() && found[touched].is_some() {
+                hold = Some(Hold { layout: layout.clone(), index: first + touched });
+            }
+        }
+        (None, Some(v)) => v.section().resident_frames(first, touched, found),
+        (None, None) => {}
+    }
+    Some(Resident { start, frames, count, touched, hold })
 }
 
 /// For `addr` in the process's executable image (mapped at its preferred
@@ -2076,8 +2244,7 @@ pub fn frame_for(process: &Process, addr: u64) -> Option<SectionPage> {
         let (layout, index) = executable_page(process, addr)?;
         let layout = layout.clone();
         let frame = layout.shared_frame(index)?;
-        let image = Some((layout, index, process.image.0));
-        return Some(SectionPage { section: None, image, index, frame });
+        return Some(SectionPage { section: None, image: Some((layout, index)), frame });
     };
     // An image view's page: its shared (or shared relocated) frame, made
     // now; None for a view with private pages (mapped with the view) or
@@ -2086,16 +2253,11 @@ pub fn frame_for(process: &Process, addr: u64) -> Option<SectionPage> {
         Some(image) => {
             let image = image.clone();
             let frame = image.view_frame(index, view_base, true)?;
-            Some(SectionPage {
-                section: Some(section),
-                image: Some((image, index, view_base)),
-                index,
-                frame,
-            })
+            Some(SectionPage { section: Some(section), image: Some((image, index)), frame })
         }
         None => {
             let frame = section_of(&section).frame(index)?;
-            Some(SectionPage { section: Some(section), image: None, index, frame })
+            Some(SectionPage { section: Some(section), image: None, frame })
         }
     }
 }
@@ -2116,14 +2278,6 @@ pub fn beyond_end(views: &[View], addr: u64) -> Option<bool> {
     let v = views.iter().find(|v| (v.base..v.base + v.size).contains(&addr))?;
     let offset = addr - v.base + v.offset;
     Some(offset / PAGE_SIZE >= v.section().size.div_ceil(PAGE_SIZE))
-}
-
-/// Whether `addr` is in one of `views` (the process's, locked by the
-/// caller) of `section`.
-pub fn in_view_of(views: &[View], addr: u64, section: &ObjectRef) -> bool {
-    views.iter().any(|v| {
-        (v.base..v.base + v.size).contains(&addr) && core::ptr::eq(&*v.section, &**section)
-    })
 }
 
 #[cfg(test)]

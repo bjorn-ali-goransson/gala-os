@@ -401,6 +401,12 @@ impl Threads for Um {
     fn current() -> ThreadId {
         threads::current()
     }
+    fn set_object(object: Option<crate::nt::object::ObjectRef>) {
+        threads::set_object(object)
+    }
+    fn object() -> Option<crate::nt::object::ObjectRef> {
+        threads::object()
+    }
     fn exit() -> ! {
         threads::exit()
     }

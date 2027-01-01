@@ -101,19 +101,15 @@ fn page_of(at: u32) -> u32 {
     at / PAGE as u32
 }
 
-/// (read, write, execute) of a valid protection.
-fn access_of(protect: u16) -> (bool, bool, bool) {
-    (protect & 0xee != 0, protect & 0xcc != 0, protect & 0xf0 != 0)
-}
-
 fn copies(protect: u16) -> bool {
     matches!(protect & 0xff, WRITECOPY | EXECUTE_WRITECOPY)
 }
 
-/// Whether what `max` allows includes what `want` does.
+/// Whether `want` does no more to a section's pages than `max` does. One
+/// that copies on write only reads them, and to execute is not to read
+/// (Windows' whole table: section_test).
 pub(super) fn within(want: u16, max: u16) -> bool {
-    let (want, have) = (access_of(want), access_of(max));
-    (!want.0 || have.0 || have.2) && (!want.1 || have.1) && (!want.2 || have.2)
+    [0xee, 0x44, 0xf0].iter().all(|&bits| want & bits == 0 || max & bits != 0)
 }
 
 /// NtProtectVirtualMemory in a view: what it was mapped with is the most
@@ -123,12 +119,9 @@ pub(super) fn view_protection(seg: &Seg, new: u16) -> Result<u16, u32> {
         return Err(STATUS_INVALID_PARAMETER_4); // caching is for private memory
     }
     let writable = matches!(new & 0xff, 0x04 | 0x40);
-    let copy = copies(seg.alloc_protect);
     let image = !matches!(seg.kind, Kind::Data { .. });
-    if !within(new, seg.alloc_protect) || (copy && !image && writable) {
-        return Err(STATUS_SECTION_PROTECTION);
-    }
-    Ok(if copy && writable { new & !0xff | (new & 0xff) << 1 } else { new })
+    let new = if image && writable { new & !0xff | (new & 0xff) << 1 } else { new };
+    if within(new, seg.alloc_protect) { Ok(new) } else { Err(STATUS_SECTION_PROTECTION) }
 }
 
 impl<'a> Space<'a> {

@@ -25,6 +25,8 @@
 //!   across the handover;
 //! - kernel32 state in user memory: an environment variable, a TLS slot,
 //!   VirtualAlloc'd memory with a pattern, the DLLs' own data;
+//! - a thread in SignalObjectAndWait: its semaphore is released once, not
+//!   again when it goes on waiting in the next kernel;
 //! - a thread waiting on a keyed event (released after the handover), a
 //!   thread created suspended (resumed after), and one of the busy
 //!   threads suspended across the handover.
@@ -79,6 +81,8 @@ unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn GetCurrentProcessId() -> u32;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u32, alertable: Bool) -> u32;
+    fn CreateSemaphoreW(attrs: *mut c_void, count: i32, most: i32, name: *const u16) -> Handle;
     fn CloseHandle(h: Handle) -> Bool;
     fn Sleep(ms: u32);
     fn SleepEx(ms: u32, alertable: Bool) -> u32;
@@ -172,6 +176,7 @@ static SUM: [AtomicU64; BUSY] = [const { AtomicU64::new(0) }; BUSY];
 static FSUM: [AtomicU64; BUSY] = [const { AtomicU64::new(0) }; BUSY];
 static PIPE_READ: AtomicUsize = AtomicUsize::new(0);
 static GATE: AtomicUsize = AtomicUsize::new(0);
+static SEMAPHORE: AtomicUsize = AtomicUsize::new(0);
 static TIMER: AtomicUsize = AtomicUsize::new(0);
 static APC_RAN: AtomicUsize = AtomicUsize::new(0);
 static TIMER_APC_RAN: AtomicUsize = AtomicUsize::new(0);
@@ -449,6 +454,14 @@ extern "system" fn apc_thread(_: *mut c_void) -> u32 {
     0x66
 }
 
+/// Releases SEMAPHORE and waits for GATE.
+extern "system" fn signal_thread(_: *mut c_void) -> u32 {
+    STARTED.fetch_add(1, Ordering::SeqCst);
+    let [semaphore, gate] = [&SEMAPHORE, &GATE].map(|h| h.load(Ordering::SeqCst) as Handle);
+    // SAFETY: valid handles.
+    0x500 | unsafe { SignalObjectAndWait(semaphore, gate, INFINITE, 0) }
+}
+
 extern "system" fn timer_routine(context: usize, _low: u32, _high: u32) {
     TIMER_APC_RAN.store(context, Ordering::SeqCst);
 }
@@ -564,6 +577,9 @@ fn run() -> Result<&'static str, u32> {
         let gate = CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null());
         check(!gate.is_null(), 9)?;
         GATE.store(gate as usize, Ordering::SeqCst);
+        let semaphore = CreateSemaphoreW(core::ptr::null_mut(), 0, 5, core::ptr::null());
+        check(!semaphore.is_null(), 67)?;
+        SEMAPHORE.store(semaphore as usize, Ordering::SeqCst);
         let timer = CreateWaitableTimerW(core::ptr::null_mut(), 0, core::ptr::null());
         check(!timer.is_null(), 10)?;
         TIMER.store(timer as usize, Ordering::SeqCst);
@@ -580,12 +596,13 @@ fn run() -> Result<&'static str, u32> {
         let reader = spawn(reader_thread, 0)?;
         let writer = spawn(writer_thread, 0)?;
         let apc = spawn(apc_thread, 0)?;
+        let signals = spawn(signal_thread, 0)?;
         let timed = spawn(timer_thread, 0)?;
         let cs = spawn(cs_thread, 0)?;
         let waiter = spawn(keyed_thread, 0)?;
         // CREATE_SUSPENDED: never runs before the handover.
         let late = spawn_flags(late_thread, 0x5e, 4)?;
-        while STARTED.load(Ordering::SeqCst) < BUSY as u32 + 6 {
+        while STARTED.load(Ordering::SeqCst) < BUSY as u32 + 7 {
             Sleep(1);
         }
         // The APC thread is (about to be) in its non-alertable wait.
@@ -679,7 +696,12 @@ fn run() -> Result<&'static str, u32> {
 
         // The queued APC runs once its thread waits alertably.
         check(APC_RAN.load(Ordering::SeqCst) == 0, 30)?;
+        check(WaitForSingleObject(signals, 0) == WAIT_TIMEOUT, 68)?;
         check(SetEvent(gate) != 0, 31)?;
+        check(WaitForSingleObject(signals, 10_000) == 0 && exit_code(signals) == 0x500, 69)?;
+        // Released once, before the handover.
+        check(WaitForSingleObject(semaphore, 0) == 0, 70)?;
+        check(WaitForSingleObject(semaphore, 0) == WAIT_TIMEOUT, 71)?;
         check(WaitForSingleObject(apc, 10_000) == 0, 32)?;
         check(exit_code(apc) == 0x66, 33)?;
         // The timer's completion routine ran in its thread.
@@ -732,8 +754,10 @@ fn run() -> Result<&'static str, u32> {
             check((0..PATTERN_BYTES).all(|i| memory.add(i).read_volatile() == pattern(i)), 63)?;
             check(exit_code(waiter) == 0x99 && exit_code(late) == 0xaa, 64)?;
         }
-        for h in [reader, writer, apc, timed, cs, waiter, late, keyed, gate, timer, r1, w1, r2, w2]
-        {
+        for h in [
+            reader, writer, apc, signals, timed, cs, waiter, late, keyed, gate, semaphore, timer,
+            r1, w1, r2, w2,
+        ] {
             check(CloseHandle(h) != 0, 45)?;
         }
     }

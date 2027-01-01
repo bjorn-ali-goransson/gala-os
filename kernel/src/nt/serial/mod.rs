@@ -1521,6 +1521,7 @@ fn name_port(
 ) -> Result<(ObjectRef, ObjectRef), NtStatus> {
     let object = KObject::with_permanence(ObjectBody::SerialDevice(index as u8), true)
         .map_err(|_| NtStatus::NO_MEMORY)?;
+    *object.security.lock() = Some(crate::nt::disk::open_device_descriptor(false)?);
     let device_name = wide(format_args!("{device}"))?;
     super::namespace::create(None, &device_name, object.clone(), false, false)?;
     let link = super::namespace::new_symbolic_link(&device_name)?;

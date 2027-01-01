@@ -932,7 +932,7 @@ fn entry<'a>(s: &'a mut State, hwnd: Hwnd) -> Option<&'a mut (Hwnd, usize, usize
 /// the bar its room (or takes it back).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetMenu(hwnd: Hwnd, menu: usize) -> i32 {
-    if crate::window::IsWindow(hwnd) == 0 || attach(hwnd, menu) == 0 {
+    if !crate::window::exists(hwnd) || attach(hwnd, menu) == 0 {
         return 0;
     }
     crate::tree::set_menu_bar(hwnd, menu != 0);
@@ -998,13 +998,16 @@ pub(crate) fn view(h: usize, k: usize) -> Option<View> {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetMenu(hwnd: Hwnd) -> usize {
-    with(|s| s.windows.iter().find(|e| e.0 == hwnd && hwnd != 0).map_or(0, |e| e.1))
+    if !crate::window::exists(hwnd) {
+        return 0;
+    }
+    with(|s| s.windows.iter().find(|e| e.0 == hwnd).map_or(0, |e| e.1))
 }
 
 /// DrawMenuBar: the window's menu bar again (after its items changed).
 #[unsafe(no_mangle)]
 pub extern "system" fn DrawMenuBar(hwnd: Hwnd) -> i32 {
-    if crate::window::IsWindow(hwnd) == 0 {
+    if !crate::window::exists(hwnd) {
         return 0;
     }
     crate::track::draw_bar(hwnd);
@@ -1015,7 +1018,7 @@ pub extern "system" fn DrawMenuBar(hwnd: Hwnd) -> i32 {
 /// (made on first use); revert: back to the default, NULL.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetSystemMenu(hwnd: Hwnd, revert: i32) -> usize {
-    if crate::window::IsWindow(hwnd) == 0 {
+    if !crate::window::exists(hwnd) {
         return 0;
     }
     let existing = with(|s| entry(s, hwnd).map_or(0, |e| e.2));

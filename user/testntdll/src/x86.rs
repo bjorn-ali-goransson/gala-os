@@ -18,17 +18,22 @@ pub const PEB_IMAGE_BASE: usize = 0x08;
 pub const PEB_LDR: usize = 0x0c;
 pub const PEB_PROCESS_PARAMETERS: usize = 0x10;
 pub const PEB_PROCESS_HEAP: usize = 0x18;
+pub const PEB_FAST_PEB_LOCK: usize = 0x1c;
 pub const PEB_LOADER_LOCK: usize = 0xa0;
 /// RTL_USER_PROCESS_PARAMETERS (x86): CurrentDirectory (its DosPath; the
-/// handle follows the string) and ImagePathName.
+/// handle follows the string), ImagePathName, DllPath and Environment.
 pub const PARAMS_CURRENT_DIRECTORY: usize = 0x24;
 pub const PARAMS_IMAGE_PATH: usize = 0x38;
+pub const PARAMS_DLL_PATH: usize = 0x30;
+pub const PARAMS_ENVIRONMENT: usize = 0x48;
 /// The optional header's data directories (PE32).
 pub const DATA_DIRECTORIES: usize = 96;
 /// The optional header's magic of this build's images (PE32).
 pub const NATIVE_MAGIC: u32 = 0x10b;
-/// Where the 32-bit system DLLs are (under the Windows directory).
-pub const SYSTEM_DIR: &[u8] = b"\\SysWOW64\\";
+/// Where the 32-bit system DLLs are for a 32-bit program (under the
+/// Windows directory): the file system's redirection makes it SysWOW64
+/// (`redirected`).
+pub const SYSTEM_DIR: &[u8] = b"\\System32\\";
 /// TEB32.LastStatusValue.
 const TEB_LAST_STATUS: usize = 0xbf4;
 
@@ -382,6 +387,33 @@ core::arch::global_asm!(
 #[unsafe(no_mangle)]
 pub extern "system" fn GalaWow64FsRedirection(_disable: usize, _old: *mut usize) -> u32 {
     core::arch::naked_asm!("mov eax, 0x7ffe", "call dword ptr fs:[0xc0]", "ret 8")
+}
+
+/// `f` with this thread's file system redirection on: the loader finds its
+/// files also while the program has it switched off (`dllpath_test`).
+pub fn redirected<R>(f: impl FnOnce() -> R) -> R {
+    let (mut off, mut on) = (0usize, 0usize);
+    GalaWow64FsRedirection(0, &mut off);
+    let r = f();
+    if off != 0 {
+        GalaWow64FsRedirection(off, &mut on);
+    }
+    r
+}
+
+/// Gives a module's path the name a 32-bit program knows it by: what is in
+/// the Windows directory's SysWOW64 is in its System32, whichever of the
+/// two the program said (`dllpath_test`).
+pub fn known_as(path: &mut [u16]) {
+    let mut under = [0u16; crate::MAX_DIRECTORY];
+    let n = crate::windows_directory(&mut under, b"\\syswow64\\");
+    let small = |c: u16| if (0x41..=0x5a).contains(&c) { c + 32 } else { c };
+    let there = path.len() > n && path.iter().zip(&under[..n]).all(|(&a, &b)| small(a) == small(b));
+    if there {
+        for (slot, &b) in path[n - 9..n - 1].iter_mut().zip(b"System32") {
+            *slot = u16::from(b);
+        }
+    }
 }
 
 /// RtlWow64EnableFsRedirectionEx(Disable, *OldValue): turns this thread's

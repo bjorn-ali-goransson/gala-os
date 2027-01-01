@@ -14,6 +14,9 @@ const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
 const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815;
+const ERROR_RESOURCE_ENUM_USER_STOP: u32 = 15106;
+/// What Windows answers for an enumeration without a callback.
+const ERROR_NOACCESS: u32 = 998;
 
 fn rd32(a: usize) -> u32 {
     // SAFETY: inside a mapped image (the caller checked the directory).
@@ -249,24 +252,146 @@ pub(crate) fn message(module: Handle, id: u32, lang: u16) -> Option<(&'static [u
     None
 }
 
+/// The offset fields of a directory's entries, in its order (the names
+/// first, then the ids, both ascending).
+fn entries(dir: usize) -> impl Iterator<Item = usize> {
+    let n = usize::from(rd16(dir + 12)) + usize::from(rd16(dir + 14));
+    (0..n).map(move |i| dir + 16 + 8 * i)
+}
+
+/// `call` with a type's or name's entry as Windows' callbacks get it: an
+/// id as MAKEINTRESOURCE, a name as a NUL-terminated copy.
+fn with_key(root: usize, entry: usize, call: impl FnOnce(*const u16) -> Bool) -> Bool {
+    let id = rd32(entry);
+    if id & 0x8000_0000 == 0 {
+        return call(id as usize as *const u16);
+    }
+    let s = root + (id & 0x7fff_ffff) as usize;
+    let len = usize::from(rd16(s));
+    let copy =
+        crate::heap::HeapAlloc(crate::heap::GetProcessHeap(), 0, 2 * (len + 1)).cast::<u16>();
+    if copy.is_null() {
+        // What the caller sees is an enumeration that ended early.
+        return 0;
+    }
+    // SAFETY: `len` characters inside the mapped image, our allocation of
+    // one more.
+    unsafe {
+        core::ptr::copy_nonoverlapping((s + 2) as *const u8, copy.cast(), 2 * len);
+        copy.add(len).write(0);
+    }
+    let go_on = call(copy);
+    crate::heap::HeapFree(crate::heap::GetProcessHeap(), 0, copy.cast());
+    go_on
+}
+
+/// The end of an enumeration: TRUE, or FALSE with
+/// ERROR_RESOURCE_ENUM_USER_STOP when the callback ended it.
+fn enumerated(mut each: impl Iterator<Item = Bool>) -> Bool {
+    if each.any(|go_on| go_on == 0) { fail_with(ERROR_RESOURCE_ENUM_USER_STOP, 0) } else { 1 }
+}
+
+/// Where RESOURCE_ENUM_LN looks: the module's own resources, the only ones
+/// here (there are no .mui files beside gala's modules, which is what
+/// RESOURCE_ENUM_MUI adds).
+fn own_resources(module: Handle) -> Result<usize, u32> {
+    resource_root(module_base(module)).ok_or(ERROR_RESOURCE_DATA_NOT_FOUND)
+}
+
+type TypesCallback = extern "system" fn(Handle, *const u16, isize) -> Bool;
+type NamesCallback = extern "system" fn(Handle, *const u16, *const u16, isize) -> Bool;
+type LanguagesCallback = extern "system" fn(Handle, *const u16, *const u16, u16, isize) -> Bool;
+
+/// EnumResourceTypesW(module, callback, param): `callback(module, type,
+/// param)` for each type of resource the image has, in directory order
+/// (named types first), until it returns FALSE
+/// (ERROR_RESOURCE_ENUM_USER_STOP).
+#[unsafe(no_mangle)]
+pub extern "system" fn EnumResourceTypesW(
+    module: Handle,
+    callback: Option<TypesCallback>,
+    param: isize,
+) -> Bool {
+    let Some(callback) = callback else { return fail_with(ERROR_NOACCESS, 0) };
+    let root = match own_resources(module) {
+        Ok(root) => root,
+        Err(e) => return fail_with(e, 0),
+    };
+    enumerated(entries(root).map(|e| with_key(root, e, |kind| callback(module, kind, param))))
+}
+
+/// EnumResourceTypesExW: EnumResourceTypesW; the flags and the language
+/// choose among a module's .mui files, of which there are none.
+#[unsafe(no_mangle)]
+pub extern "system" fn EnumResourceTypesExW(
+    module: Handle,
+    callback: Option<TypesCallback>,
+    param: isize,
+    _flags: u32,
+    _language: u16,
+) -> Bool {
+    EnumResourceTypesW(module, callback, param)
+}
+
+/// EnumResourceNamesW(module, type, callback, param): `callback(module,
+/// type, name, param)` for each resource of a type, in directory order
+/// (names first, upper-case as the resource compiler wrote them, then
+/// ids), the type as the caller gave it, until it returns FALSE
+/// (ERROR_RESOURCE_ENUM_USER_STOP). No such type:
+/// ERROR_RESOURCE_TYPE_NOT_FOUND. Chromium's mini_installer.exe finds its
+/// archive and setup.exe so.
+#[unsafe(no_mangle)]
+pub extern "system" fn EnumResourceNamesW(
+    module: Handle,
+    kind: *const u16,
+    callback: Option<NamesCallback>,
+    param: isize,
+) -> Bool {
+    let Some(callback) = callback else { return fail_with(ERROR_NOACCESS, 0) };
+    let root = match own_resources(module) {
+        Ok(root) => root,
+        Err(e) => return fail_with(e, 0),
+    };
+    let Some(names) = find(root, root, Key::from_wide(kind)) else {
+        return fail_with(ERROR_RESOURCE_TYPE_NOT_FOUND, 0);
+    };
+    let names = root + (names & 0x7fff_ffff) as usize;
+    enumerated(
+        entries(names).map(|e| with_key(root, e, |name| callback(module, kind, name, param))),
+    )
+}
+
+/// EnumResourceNamesExW: EnumResourceNamesW (see EnumResourceTypesExW).
+#[unsafe(no_mangle)]
+pub extern "system" fn EnumResourceNamesExW(
+    module: Handle,
+    kind: *const u16,
+    callback: Option<NamesCallback>,
+    param: isize,
+    _flags: u32,
+    _language: u16,
+) -> Bool {
+    EnumResourceNamesW(module, kind, callback, param)
+}
+
 /// EnumResourceLanguagesW(module, type, name, callback, param): calls
 /// `callback(module, type, name, language, param)` for each language of
-/// the resource, in directory order, until it returns FALSE. No such type
-/// or name: FALSE with ERROR_RESOURCE_TYPE_NOT_FOUND or
-/// ERROR_RESOURCE_NAME_NOT_FOUND (an image without resources:
-/// ERROR_RESOURCE_DATA_NOT_FOUND).
+/// the resource, in directory order, until it returns FALSE
+/// (ERROR_RESOURCE_ENUM_USER_STOP). No such type or name: FALSE with
+/// ERROR_RESOURCE_TYPE_NOT_FOUND or ERROR_RESOURCE_NAME_NOT_FOUND (an image
+/// without resources: ERROR_RESOURCE_DATA_NOT_FOUND).
 #[unsafe(no_mangle)]
 pub extern "system" fn EnumResourceLanguagesW(
     module: Handle,
     kind: *const u16,
     name: *const u16,
-    callback: Option<extern "system" fn(Handle, *const u16, *const u16, u16, isize) -> Bool>,
+    callback: Option<LanguagesCallback>,
     param: isize,
 ) -> Bool {
     let Some(callback) = callback else { return fail_with(87, 0) }; // ERROR_INVALID_PARAMETER
-    let base = module_base(module);
-    let Some(root) = resource_root(base) else {
-        return fail_with(ERROR_RESOURCE_DATA_NOT_FOUND, 0);
+    let root = match own_resources(module) {
+        Ok(root) => root,
+        Err(e) => return fail_with(e, 0),
     };
     let sub = |offset: u32| root + (offset & 0x7fff_ffff) as usize;
     let Some(types) = find(root, root, Key::from_wide(kind)) else {
@@ -275,13 +400,5 @@ pub extern "system" fn EnumResourceLanguagesW(
     let Some(names) = find(root, sub(types), Key::from_wide(name)) else {
         return fail_with(ERROR_RESOURCE_NAME_NOT_FOUND, 0);
     };
-    let langs = sub(names);
-    let n = usize::from(rd16(langs + 12)) + usize::from(rd16(langs + 14));
-    for i in 0..n {
-        let lang = rd32(langs + 16 + 8 * i) as u16;
-        if callback(module, kind, name, lang, param) == 0 {
-            break;
-        }
-    }
-    1
+    enumerated(entries(sub(names)).map(|e| callback(module, kind, name, rd32(e) as u16, param)))
 }

@@ -56,6 +56,9 @@ pub struct Assembly {
     pub manifest: Str,
     /// The assembly's directory name (dependencies only).
     pub directory: Str,
+    /// One of Microsoft's that gala stands in for: its files are gala's
+    /// DLLs in System32.
+    pub provided: bool,
     pub first_file: u32,
     pub files: u32,
     /// ACTCTX_REQUESTED_RUN_LEVEL and uiAccess (the root's trustInfo).
@@ -127,6 +130,11 @@ const SYSTEM_FILES: [(&[u8], &[&[u8]]); 2] = [
     (b"Microsoft.Windows.GdiPlus", &[b"GdiPlus.dll"]),
 ];
 
+/// The files of Microsoft's assembly `name`, if the table has it.
+fn system_files(name: &[u16]) -> Option<&'static [&'static [u8]]> {
+    SYSTEM_FILES.iter().find(|(n, _)| eq_ascii_ci(name, n)).map(|&(_, files)| files)
+}
+
 /// Manifest content gala reads but does not build sections for yet.
 pub const SKIPPED_TYPELIB: u32 = 1;
 pub const SKIPPED_PROXY_STUB: u32 = 2;
@@ -145,6 +153,8 @@ pub struct Model {
     pub compat: Buf<Compat>,
     /// The application directory (with its final backslash).
     pub appdir: Str,
+    /// What `processorArchitecture="*"` means: the program's.
+    pub arch: &'static [u8],
     /// SKIPPED_* bits.
     pub skipped: u32,
     deps: Buf<Dependency>,
@@ -168,11 +178,16 @@ const WINRT_NS: &[u8] = b"urn:schemas-microsoft-com:winrt.v1";
 const MICROSOFT_KEY: &[u8] = b"6595b64144ccf1df";
 
 #[cfg(target_arch = "x86_64")]
-const CURRENT_ARCH: &[u8] = b"amd64";
+pub const CURRENT_ARCH: &[u8] = b"amd64";
 #[cfg(target_arch = "x86")]
-const CURRENT_ARCH: &[u8] = b"x86";
+pub const CURRENT_ARCH: &[u8] = b"x86";
 #[cfg(target_arch = "aarch64")]
-const CURRENT_ARCH: &[u8] = b"arm64";
+pub const CURRENT_ARCH: &[u8] = b"arm64";
+/// The system's own, for a 32-bit process too.
+#[cfg(not(target_arch = "x86"))]
+pub const NATIVE_ARCH: &[u8] = CURRENT_ARCH;
+#[cfg(target_arch = "x86")]
+pub const NATIVE_ARCH: &[u8] = b"amd64";
 
 fn eq_ascii(s: &[u16], a: &[u8]) -> bool {
     s.len() == a.len() && s.iter().zip(a).all(|(&c, &b)| c == u16::from(b))
@@ -630,6 +645,7 @@ impl Model {
             progids: Buf::new(),
             compat: Buf::new(),
             appdir: Str::default(),
+            arch: CURRENT_ARCH,
             skipped: 0,
             deps: Buf::new(),
         }
@@ -864,7 +880,7 @@ impl Model {
                 let mut id = self.identity_elem(r, &sub)?;
                 if eq_ascii(self.str(id.arch), b"*") {
                     id.arch = self
-                        .keep_ascii(CURRENT_ARCH)
+                        .keep_ascii(self.arch)
                         .ok_or(Refused { reason: b"no memory", at: 0 })?;
                 }
                 if !self.deps.push(Dependency { id, optional: optional || delayed }) {
@@ -1163,10 +1179,12 @@ impl Model {
     }
 
     /// Finds the dependencies (and theirs) in order: one already in the
-    /// context, a system assembly (Microsoft's key: gala provides its
-    /// DLLs itself), or a private assembly beside the application or
-    /// the root manifest (`<dir>\<name>.dll` with a manifest resource,
-    /// `<dir>\<name>.manifest`, then the same in `<dir>\<name>\`).
+    /// context; a system assembly whose files gala has (Microsoft's key
+    /// and a row in `SYSTEM_FILES`: Windows looks in its side-by-side
+    /// store first); a private assembly beside the application or the
+    /// root manifest (`<dir>\<name>.dll` with a manifest resource,
+    /// `<dir>\<name>.manifest`, then the same in `<dir>\<name>\`); any
+    /// other system assembly.
     pub fn resolve(&mut self, root_dir: &[u16]) -> Res<()> {
         let mut i = 0;
         while i < self.deps.len() {
@@ -1177,10 +1195,15 @@ impl Model {
             if loaded {
                 continue;
             }
+            let system = eq_ascii_ci(self.str(dep.id.key), MICROSOFT_KEY);
+            if system && system_files(self.str(dep.id.name)).is_some() {
+                self.add_system(&dep.id)?;
+                continue;
+            }
             if self.load_private(&dep.id, root_dir)? {
                 continue;
             }
-            if eq_ascii_ci(self.str(dep.id.key), MICROSOFT_KEY) {
+            if system {
                 self.add_system(&dep.id)?;
                 continue;
             }
@@ -1223,6 +1246,7 @@ impl Model {
             id: *id,
             manifest,
             directory,
+            provided: true,
             first_file: self.files.len() as u32,
             ..Default::default()
         };
@@ -1230,8 +1254,7 @@ impl Model {
             return Err(Refused { reason: b"no memory", at: 0 });
         }
         let name = self.str(id.name);
-        let files =
-            SYSTEM_FILES.iter().find(|(n, _)| eq_ascii_ci(name, n)).map_or(&[][..], |&(_, f)| f);
+        let files = system_files(name).unwrap_or(&[]);
         if files.is_empty() {
             // No row for it in the table, so its sections hold nothing
             // and every lookup against it finds nothing. Named: this is

@@ -366,6 +366,42 @@ impl Host for Fake {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../pk_install_test/source").join(path);
             return std::fs::read(file).map_err(|_| HostError { code: HTTP_STATUS_ERROR | 404 });
         }
+        // A repository like it whose GalaTest.PkMany has 100 versions, one of
+        // them (`beta`) another package's directory, on a server that has had
+        // enough after four listings, as GitHub has after 60 an hour.
+        if let Some(path) = url.strip_prefix("https://api.github.com/repos/gala/many/contents/") {
+            let asked = self.fetches.iter().filter(|u| u.contains("/repos/gala/many/")).count();
+            if asked > 4 {
+                return Err(HostError { code: HTTP_STATUS_ERROR | 403 });
+            }
+            let path = path.strip_suffix("?ref=master").ok_or(HostError { code: 12 })?;
+            let entry =
+                |name: &str, kind: &str| format!("{{\"name\": \"{name}\", \"type\": \"{kind}\"}}");
+            let entries: Vec<String> = match path.strip_prefix("manifests/g/GalaTest/PkMany") {
+                Some("") => (0..100)
+                    .map(|i| entry(&format!("{i}.0.7"), "dir"))
+                    .chain([entry("100.0.beta", "dir")])
+                    .collect(),
+                Some("/100.0.beta") => vec![entry("1.0", "dir")],
+                Some(_) => vec![entry("GalaTest.PkMany.yaml", "file")],
+                None => return Err(HostError { code: HTTP_STATUS_ERROR | 404 }),
+            };
+            return Ok(format!("[{}]", entries.join(",")).into_bytes());
+        }
+        if let Some(path) = url.strip_prefix(
+            "https://raw.githubusercontent.com/gala/many/master/manifests/g/GalaTest/PkMany/",
+        ) {
+            let version = path.split('/').next().unwrap();
+            return Ok(format!(
+                "PackageIdentifier: GalaTest.PkMany\nPackageVersion: {version}\n\
+                 PackageLocale: en-US\nPublisher: Gala\nPackageName: Many\nLicense: MIT\n\
+                 ShortDescription: Many versions\nInstallers:\n- Architecture: x64\n  \
+                 InstallerType: portable\n  InstallerUrl: https://packages.gala.invalid/many.exe\n  \
+                 InstallerSha256: {}\nManifestType: singleton\nManifestVersion: 1.10.0\n",
+                "0".repeat(64)
+            )
+            .into_bytes());
+        }
         // Nginx's winget-pkgs tree (autoindex_format json) and a listing
         // that is not JSON.
         if let Some(path) = url.strip_prefix("https://localhost:8443/winget-pkgs/") {
@@ -1680,6 +1716,29 @@ fn a_github_source_reads_through_the_contents_api_and_raw_files() {
     // is fetched, which this host cannot.
     let req = Request { id: "GalaTest.PkLib", ..req };
     assert_eq!(install(&mut f, &s, &req).unwrap_err().kind, Kind::Unsupported);
+}
+
+/// The latest of many versions costs a listing of the package, one of each
+/// directory passed over, and its own: GitHub answers 60 an hour.
+#[test]
+fn the_latest_of_many_versions_is_few_requests() {
+    let mut f = Fake::new();
+    let s = Source::open("https://github.com/gala/many").unwrap();
+    assert_eq!(s.find(&mut f, "GalaTest.PkMany", None).unwrap().version, "99.0.7");
+    assert_eq!(f.fetches.len(), 4, "{:#?}", f.fetches);
+    f.fetches.clear();
+    assert_eq!(s.find(&mut f, "GalaTest.PkMany", Some("42.0.7.0")).unwrap().version, "42.0.7");
+    assert_eq!(f.fetches.len(), 3, "{:#?}", f.fetches);
+    f.fetches.clear();
+    assert_eq!(s.latest(&mut f, "GalaTest.PkMany").unwrap(), "99.0.7");
+    // The fourth listing is the last one answered: what follows says so, and
+    // is neither "no such package" nor an empty manifest.
+    f.fetches.clear();
+    let e = s.versions(&mut f, "GalaTest.PkMany").unwrap_err();
+    assert_eq!(e.kind, Kind::Failed);
+    assert!(e.message.contains("HTTP 403") && e.message.contains("60"), "{}", e.message);
+    let e = s.find(&mut f, "GalaTest.PkMany", None).unwrap_err();
+    assert!(e.kind == Kind::Failed && e.message.contains("HTTP 403"), "{}", e.message);
 }
 
 #[test]

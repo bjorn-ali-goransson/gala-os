@@ -2,11 +2,14 @@
 //! the architecture's `pci_config`: the MCFG's ECAM window where the
 //! firmware gave one, with PCI Express's extended space; x86-64's legacy
 //! I/O ports otherwise), BARs (32- and 64-bit, sized), capabilities and
-//! extended capabilities (resizable BAR read, MSI-X's layout: `msix`), a
-//! brute-force enumeration of bus 0-255 and the boot log's inventory of
-//! what it found.
+//! extended capabilities (resizable BAR read, MSI-X's layout: `msix`),
+//! the enumeration of the buses, done once, and the boot log's inventory
+//! of what it found.
+
+use alloc::vec::Vec;
 
 use super::pci_config::{read_u32, write_u16};
+use crate::mm::heap::TryVec;
 
 /// A PCI function: bus, device, function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,18 +657,83 @@ pub fn claimed(at: Address) -> Option<&'static str> {
     CLAIMS.lock().iter().flatten().find(|c| c.0 == at).map(|c| c.1)
 }
 
+/// The functions the machine has, as the first enumeration found them
+/// (None: no memory to keep them). A dozen drivers look for their device
+/// at boot, and a virtual machine leaves its hypervisor for every read of
+/// configuration space: finding the devices again for each took 0.8 s of
+/// a 1 s boot. A device plugged in later is not seen.
+static FOUND: spin::Once<Option<Vec<Address>>> = spin::Once::new();
+
 /// Calls `f` for every function on every bus.
 pub fn for_each(mut f: impl FnMut(&Function)) {
-    for bus in 0..=255u8 {
-        for device in 0..32u8 {
-            let Some(first) = probe(Address { bus, device, function: 0 }) else { continue };
-            f(&first);
-            let multifunction = read_u32(first.address, 0x0c) >> 16 & 0x80 != 0;
-            if multifunction {
-                for function in 1..8 {
-                    if let Some(func) = probe(Address { bus, device, function }) {
-                        f(&func);
+    let mut visit = |at| {
+        if let Some(func) = probe(at) {
+            f(&func);
+        }
+    };
+    let found = FOUND.call_once(|| {
+        let (mut found, mut fits) = (Vec::new(), true);
+        walk(super::pci_config::buses(), read_u32, |at| fits &= found.try_push(at).is_ok());
+        fits.then_some(found)
+    });
+    match found {
+        // A plain loop, and `visit` itself: the alloc-audit takes an
+        // iterator's fold and `&mut F`'s FnMut, both the library's, for
+        // code that allocates when `f` does.
+        Some(found) => {
+            for &at in found {
+                visit(at);
+            }
+        }
+        None => walk(super::pci_config::buses(), read_u32, visit),
+    }
+}
+
+/// Finds the functions that `read` (a dword of configuration space)
+/// answers for, by bus: on every bus of `window`, those an ECAM window
+/// covers, as a machine may have several root bridges, which only ACPI's
+/// namespace names. Without one configuration space is behind two ports,
+/// and only the buses there can be are looked at: bus 0, a bus for each
+/// host bridge among the functions of 00:00, and the bus behind each
+/// bridge found (its number the firmware's).
+fn walk(
+    window: Option<(u8, u8)>,
+    read: impl Fn(Address, u16) -> u32,
+    mut found: impl FnMut(Address),
+) {
+    const HOST_BRIDGE: u32 = 0x0600;
+    const BRIDGE: u32 = 1;
+    let (first, last) = window.unwrap_or((0, 0));
+    let mut wanted = [false; 256];
+    wanted[usize::from(first)..=usize::from(last)].fill(true);
+    while let Some(at) = wanted.iter().position(|&w| w) {
+        // Bus 0 again, as a bridge without a bus behind it says: it is
+        // looked at already, as is every bus before the bridge's.
+        wanted[at] = false;
+        let bus = at as u8;
+        for device in 0..32 {
+            for function in 0..8 {
+                let at = Address { bus, device, function };
+                if read(at, 0) as u16 == 0xffff {
+                    if function == 0 {
+                        break;
                     }
+                    continue;
+                }
+                found(at);
+                let header = read(at, 0x0c) >> 16;
+                if header & 0x7f == BRIDGE {
+                    let behind = (read(at, 0x18) >> 8) as u8;
+                    if behind > bus {
+                        wanted[usize::from(behind)] = true;
+                    }
+                }
+                let host = window.is_none() && bus == 0 && device == 0 && function != 0;
+                if host && read(at, 8) >> 16 == HOST_BRIDGE {
+                    wanted[usize::from(function)] = true;
+                }
+                if function == 0 && header & 0x80 == 0 {
+                    break;
                 }
             }
         }
@@ -677,9 +745,82 @@ mod tests {
     use super::{
         Address, Bar, BarKind, MsixCapability, ResizableBar, Size, Sizes, bar_len, capabilities,
         decode_bar, ecam_offset, extended_capabilities, memory_bar, parse_msix, resizable_bars,
+        walk,
     };
     use crate::boot::acpi::Ecam;
     use core::cell::RefCell;
+
+    /// Configuration space with `functions`: (bus, device, function,
+    /// dword 0x08, dword 0x0c, dword 0x18). What `walk` finds of them and
+    /// how many reads that took.
+    fn walked(
+        window: Option<(u8, u8)>,
+        functions: &[(u8, u8, u8, u32, u32, u32)],
+    ) -> (Vec<String>, usize) {
+        let reads = core::cell::Cell::new(0);
+        let mut found = Vec::new();
+        let read = |at: Address, offset: u16| {
+            reads.set(reads.get() + 1);
+            let f = functions.iter().find(|f| (f.0, f.1, f.2) == (at.bus, at.device, at.function));
+            f.map_or(u32::MAX, |f| match offset {
+                0 => 0x1041_1af4,
+                0x08 => f.3,
+                0x0c => f.4,
+                0x18 => f.5,
+                _ => panic!("offset {offset:#x}"),
+            })
+        };
+        walk(window, read, |at| found.push(at.to_string()));
+        (found, reads.get())
+    }
+
+    const HOST: u32 = 0x0600_0000;
+    const SEVERAL: u32 = 0x80 << 16;
+    const BRIDGE: u32 = 1 << 16;
+
+    #[test]
+    fn buses_are_followed_through_bridges() {
+        // A host bridge; a device of functions 0 and 2; a bridge to bus 2,
+        // behind it a device and a bridge to bus 5; and one the firmware
+        // gave no bus (its secondary bus still 0).
+        let machine = [
+            (0, 0, 0, HOST, 0, 0),
+            (0, 4, 0, 0, SEVERAL, 0),
+            (0, 4, 2, 0, 0, 0),
+            (0, 5, 0, 0x0604_0000, BRIDGE, 0x0005_0200),
+            (0, 6, 0, 0x0604_0000, BRIDGE, 0),
+            (2, 0, 0, 0, 0, 0),
+            (2, 1, 0, 0x0604_0000, BRIDGE, 0x0005_0502),
+            (5, 31, 0, 0, 0, 0),
+            // Behind no bridge: nothing says that it is there.
+            (9, 0, 0, 0, 0, 0),
+        ];
+        let behind = ["00:00.0", "00:04.0", "00:04.2", "00:05.0", "00:06.0"];
+        let mut expect = behind.to_vec();
+        expect.extend(["02:00.0", "02:01.0", "05:1f.0"]);
+        let (found, reads) = walked(None, &machine);
+        assert_eq!(found, expect);
+        assert!(reads < 3 * 32 + 32, "{reads} reads for three buses");
+        // Through a window every bus of it is looked at.
+        expect.push("09:00.0");
+        assert_eq!(walked(Some((0, 255)), &machine).0, expect);
+        assert_eq!(walked(Some((2, 4)), &machine).0, ["02:00.0", "02:01.0", "05:1f.0"]);
+        let (found, reads) = walked(None, &[]);
+        assert_eq!((found.len(), reads), (0, 32));
+    }
+
+    #[test]
+    fn each_host_bridge_has_its_bus() {
+        // 00:00.1 is a second host bridge (bus 1's), 00:00.2 is not one.
+        let machine = [
+            (0, 0, 0, HOST, SEVERAL, 0),
+            (0, 0, 1, HOST, 0, 0),
+            (0, 0, 2, 0x0880_0000, 0, 0),
+            (1, 3, 0, 0, 0, 0),
+            (2, 3, 0, 0, 0, 0),
+        ];
+        assert_eq!(walked(None, &machine).0, ["00:00.0", "00:00.1", "00:00.2", "01:03.0"]);
+    }
 
     #[test]
     fn ecam_offsets() {

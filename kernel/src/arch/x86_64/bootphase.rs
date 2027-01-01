@@ -8,9 +8,10 @@
 //!
 //! Lock-free (a spin flag, interrupts masked) and allocation-free, so it
 //! works from the first instruction of `kernel_main` and from fault
-//! handlers. Written only under QEMU (CPUID's hypervisor leaf says TCG or
-//! KVM): on a real PC an I/O port in this range may belong to the
-//! chipset (ACPI's power-management block often sits at 0x400).
+//! handlers. Written only under a hypervisor that has the port (CPUID's
+//! hypervisor leaf says TCG, KVM or galavm): on a real PC an I/O port in
+//! this range may belong to the chipset (ACPI's power-management block
+//! often sits at 0x400).
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -23,11 +24,15 @@ pub const PHASE_PORT: u16 = 0x403;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// 0: not known yet, 1: under QEMU, 2: not.
-static UNDER_QEMU: AtomicU8 = AtomicU8::new(0);
+/// The hypervisors that take the phases (QEMU's two, and galavm on
+/// Windows; on Linux galavm is KVM).
+const WITH_PORT: [&[u8; 12]; 3] = [b"TCGTCGTCGTCG", b"KVMKVMKVM\0\0\0", b"galavmgalavm"];
 
-fn under_qemu() -> bool {
-    match UNDER_QEMU.load(Ordering::Relaxed) {
+/// 0: not known yet, 1: the port is there, 2: not.
+static HAS_PORT: AtomicU8 = AtomicU8::new(0);
+
+fn has_port() -> bool {
+    match HAS_PORT.load(Ordering::Relaxed) {
         1 => true,
         2 => false,
         _ => {
@@ -37,8 +42,8 @@ fn under_qemu() -> bool {
             name[..4].copy_from_slice(&v.ebx.to_le_bytes());
             name[4..8].copy_from_slice(&v.ecx.to_le_bytes());
             name[8..].copy_from_slice(&v.edx.to_le_bytes());
-            let yes = hypervisor && (&name == b"TCGTCGTCGTCG" || &name == b"KVMKVMKVM\0\0\0");
-            UNDER_QEMU.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+            let yes = hypervisor && WITH_PORT.contains(&&name);
+            HAS_PORT.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
             yes
         }
     }
@@ -61,7 +66,7 @@ fn apic_id() -> u32 {
 }
 
 fn write_line(args: core::fmt::Arguments) {
-    if !under_qemu() {
+    if !has_port() {
         return;
     }
     let restore = cpu::disable_interrupts();

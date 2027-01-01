@@ -48,7 +48,7 @@ pub struct GlyphRun {
 /// The fontdue fonts of the system's faces, parsed on first use.
 struct Fonts {
     lock: AtomicBool,
-    fonts: core::cell::UnsafeCell<[Option<fontdue::Font>; 4]>,
+    fonts: core::cell::UnsafeCell<[Option<fontdue::Font>; crate::font::FONTS]>,
 }
 
 // SAFETY: the cell is only touched under `lock`.
@@ -56,7 +56,7 @@ unsafe impl Sync for Fonts {}
 
 static FONTS: Fonts = Fonts {
     lock: AtomicBool::new(false),
-    fonts: core::cell::UnsafeCell::new([None, None, None, None]),
+    fonts: core::cell::UnsafeCell::new([const { None }; crate::font::FONTS]),
 };
 
 fn with_font<R>(i: usize, f: impl FnOnce(&fontdue::Font) -> R) -> Option<R> {
@@ -245,6 +245,45 @@ pub extern "system" fn create_glyph_run_analysis(
     out: *mut *const c_void,
 ) -> HResult {
     reached!(b"IDWriteFactory::CreateGlyphRunAnalysis");
+    analysis(run, pixels_per_dip, transform, mode, false, (x, y), out)
+}
+
+/// IDWriteFactory2::CreateGlyphRunAnalysis(glyphRun, transform,
+/// renderingMode, measuringMode, gridFitMode, antialiasMode,
+/// baselineOriginX, baselineOriginY, **analysis): DWRITE_TEXT_ANTIALIAS_
+/// MODE_GRAYSCALE's coverage is in the 1x1 texture (measured). No grid
+/// fitting: nothing here hints.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn factory2_CreateGlyphRunAnalysis(
+    _this: *const c_void,
+    run: *const GlyphRun,
+    transform: *const [f32; 6],
+    mode: u32,
+    _measuring: u32,
+    grid_fit: u32,
+    antialias: u32,
+    x: f32,
+    y: f32,
+    out: *mut *const c_void,
+) -> HResult {
+    reached!(b"IDWriteFactory2::CreateGlyphRunAnalysis");
+    if grid_fit > 2 || antialias > 1 {
+        return E_INVALIDARG;
+    }
+    analysis(run, 1.0, transform, mode, antialias == 1, (x, y), out)
+}
+
+/// The analysis of `run`, its coverage in the ClearType texture, or in the
+/// other one for `grayscale` and the aliased mode.
+fn analysis(
+    run: *const GlyphRun,
+    pixels_per_dip: f32,
+    transform: *const [f32; 6],
+    mode: u32,
+    grayscale: bool,
+    (x, y): (f32, f32),
+    out: *mut *const c_void,
+) -> HResult {
     if out.is_null() || run.is_null() {
         return E_INVALIDARG;
     }
@@ -353,7 +392,7 @@ pub extern "system" fn create_glyph_run_analysis(
     let analysis = Box::new(Analysis {
         vtbl: ANALYSIS_VTBL.0.as_ptr().cast(),
         refs: AtomicU32::new(1),
-        texture: if aliased { 0 } else { 1 },
+        texture: if aliased || grayscale { 0 } else { 1 },
         rect,
         coverage,
     });

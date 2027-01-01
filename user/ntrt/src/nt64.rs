@@ -1627,6 +1627,16 @@ pub fn query_process(h: Handle, class: u32, buf: &mut [u8]) -> (NtStatus, u32) {
     (st, ret)
 }
 
+/// A copy of `h` that grants `access`.
+pub fn duplicate_with(h: Handle, access: u32) -> (NtStatus, Handle) {
+    let mut out = Handle(0);
+    // SAFETY: valid output pointer; both processes are the current one.
+    let st = unsafe {
+        ntrt_nt_duplicate_object(CURRENT_PROCESS, h, CURRENT_PROCESS, &mut out, access, 0, 0)
+    };
+    (st, out)
+}
+
 pub fn duplicate(h: Handle) -> (NtStatus, Handle) {
     let mut out = Handle(0);
     // SAFETY: valid output pointer; both processes are the current one.

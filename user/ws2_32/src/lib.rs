@@ -63,6 +63,7 @@ unsafe extern "system" {
         attributes: *const ObjectAttributes,
         client_id: *const [usize; 2],
     ) -> u32;
+    fn NtQueryObject(h: usize, class: u32, info: *mut u8, len: u32, returned: *mut u32) -> u32;
     fn NtDuplicateObject(
         source_process: isize,
         source: usize,
@@ -589,12 +590,12 @@ fn min_len_of(s: Socket) -> i32 {
 /// AFD_CREATE_PACKET, transport `\Device\Tcp` or `\Device\Udp`) as the
 /// extended attribute `AfdOpenPacketXX`.
 fn open_endpoint_of(udp: bool) -> Result<Socket, u32> {
-    open_endpoint_family(udp, AF_INET)
+    open_endpoint_family(udp, AF_INET, false)
 }
 
 /// The same for `family` (AF_INET6: Windows' `\Device\Tcp6` and
-/// `\Device\Udp6`).
-fn open_endpoint_family(udp: bool, family: i32) -> Result<Socket, u32> {
+/// `\Device\Udp6`), its handle one that child processes inherit or not.
+fn open_endpoint_family(udp: bool, family: i32, inherit: bool) -> Result<Socket, u32> {
     const NAME: &[u8] = b"AfdOpenPacketXX";
     let transport = match (udp, family == AF_INET6) {
         (false, false) => "\\Device\\Tcp",
@@ -626,7 +627,8 @@ fn open_endpoint_family(udp: bool, family: i32) -> Result<Socket, u32> {
         length: size_of::<ObjectAttributes>() as u32,
         root_directory: 0,
         object_name: &name,
-        attributes: 0x40, // OBJ_CASE_INSENSITIVE
+        // OBJ_CASE_INSENSITIVE, OBJ_INHERIT.
+        attributes: if inherit { 0x42 } else { 0x40 },
         security_descriptor: 0,
         security_quality_of_service: 0,
     };
@@ -703,6 +705,12 @@ pub extern "system" fn WSASetLastError(error: i32) {
 /// socket(af, type, protocol): IPv4 TCP and UDP.
 #[unsafe(no_mangle)]
 pub extern "system" fn socket(af: i32, kind: i32, protocol: i32) -> Socket {
+    new_socket(af, kind, protocol, true)
+}
+
+/// socket, its handle inherited by child processes (as socket makes it) or
+/// not (WSASocketW's WSA_FLAG_NO_HANDLE_INHERIT).
+fn new_socket(af: i32, kind: i32, protocol: i32, inherit: bool) -> Socket {
     if !started() {
         fail(WSANOTINITIALISED);
         return INVALID_SOCKET;
@@ -725,7 +733,7 @@ pub extern "system" fn socket(af: i32, kind: i32, protocol: i32) -> Socket {
             return INVALID_SOCKET;
         }
     };
-    let s = match open_endpoint_family(udp, af) {
+    let s = match open_endpoint_family(udp, af, inherit) {
         Ok(s) => s,
         Err(status) => {
             fail(wsa_error(status));
@@ -771,9 +779,36 @@ pub extern "system" fn listen(s: Socket, backlog: i32) -> i32 {
     let mut input = [0u8; 12];
     input[4..8].copy_from_slice(&backlog.clamp(1, 0x7fff_ffff).to_le_bytes());
     match afd_call(s, IOCTL_AFD_LISTEN, &input, &mut []) {
-        Ok(_) => 0,
+        Ok(_) => {
+            // The sockets it accepts are inherited if it was made to be,
+            // whatever its handle becomes later. Kept from here on, not
+            // from its making: only a listener needs it, and Go makes
+            // every socket without inheritance.
+            if !is_inherited(s) {
+                options::set(s, options::NO_INHERIT, 1);
+            }
+            0
+        }
         Err(e) => e,
     }
+}
+
+/// Whether child processes inherit the handle (HANDLE_FLAG_INHERIT).
+fn is_inherited(s: Socket) -> bool {
+    const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
+    // {BOOLEAN Inherit; BOOLEAN ProtectFromClose}.
+    let mut flags = [0u8; 2];
+    // SAFETY: our buffer of the size given.
+    let status = unsafe {
+        NtQueryObject(
+            s,
+            OBJECT_HANDLE_FLAG_INFORMATION,
+            flags.as_mut_ptr(),
+            2,
+            core::ptr::null_mut(),
+        )
+    };
+    status == 0 && flags[0] != 0
 }
 
 /// accept: wait for a connection on the listener, open a new endpoint and
@@ -786,7 +821,8 @@ pub extern "system" fn accept(s: Socket, addr: *mut u8, len: *mut i32) -> Socket
     }
     // A connection takes the listener's family.
     let family = family_of(s);
-    let new = match open_endpoint_family(false, family) {
+    let inherit = options::get(s, options::NO_INHERIT) == 0;
+    let new = match open_endpoint_family(false, family, inherit) {
         Ok(h) => h,
         Err(status) => {
             fail(wsa_error(status));
@@ -931,7 +967,9 @@ pub extern "system" fn closesocket(s: Socket) -> i32 {
 }
 
 /// WSASocketW(af, type, protocol, lpProtocolInfo, g, dwFlags): AFD
-/// endpoints always allow overlapped I/O, so the flags change nothing.
+/// endpoints always allow overlapped I/O; WSA_FLAG_NO_HANDLE_INHERIT keeps
+/// the handle from child processes, but not one WSADuplicateSocketW made
+/// (which is always inherited, `winsock_test`).
 #[unsafe(no_mangle)]
 pub extern "system" fn WSASocketW(
     af: i32,
@@ -939,8 +977,10 @@ pub extern "system" fn WSASocketW(
     protocol: i32,
     info: *const u8,
     group: u32,
-    _flags: u32,
+    flags: u32,
 ) -> Socket {
+    const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+    let inherit = flags & WSA_FLAG_NO_HANDLE_INHERIT == 0;
     if group != 0 {
         missing(b"ws2_32.dll!WSASocketW(group)", group.into());
     }
@@ -957,9 +997,10 @@ pub extern "system" fn WSASocketW(
         }
         let pick =
             |given: i32, at: usize| if given == FROM_PROTOCOL_INFO { field(at) } else { given };
-        return socket(pick(af, INFO_FAMILY), pick(kind, INFO_TYPE), pick(protocol, INFO_PROTOCOL));
+        let (af, kind) = (pick(af, INFO_FAMILY), pick(kind, INFO_TYPE));
+        return new_socket(af, kind, pick(protocol, INFO_PROTOCOL), inherit);
     }
-    socket(af, kind, protocol)
+    new_socket(af, kind, protocol, inherit)
 }
 
 /// WSAPROTOCOL_INFOW's iAddressFamily, iSocketType, iProtocol,
@@ -973,7 +1014,8 @@ const FROM_PROTOCOL_INFO: i32 = -1;
 
 /// WSADuplicateSocketW(s, dwProcessId, lpProtocolInfo): the socket's
 /// handle duplicated into the process (dwProviderReserved, as the base
-/// provider keeps it) for that process's WSASocketW(FROM_PROTOCOL_INFO).
+/// provider keeps it) for that process's WSASocketW(FROM_PROTOCOL_INFO):
+/// a handle its children inherit, whatever this one is.
 #[unsafe(no_mangle)]
 pub extern "system" fn WSADuplicateSocketW(s: Socket, process: u32, info: *mut u8) -> i32 {
     duplicate_socket(s, process, info, INFO_SIZE)
@@ -992,6 +1034,7 @@ const INFO_SIZE_A: usize = 372;
 fn duplicate_socket(s: Socket, process: u32, info: *mut u8, info_size: usize) -> i32 {
     const PROCESS_DUP_HANDLE: u32 = 0x40;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
+    const OBJ_INHERIT: u32 = 2;
     if !started() {
         return fail(WSANOTINITIALISED);
     }
@@ -1014,7 +1057,8 @@ fn duplicate_socket(s: Socket, process: u32, info: *mut u8, info_size: usize) ->
     }
     // SAFETY: plain handle calls; our output.
     let status = unsafe {
-        let status = NtDuplicateObject(-1, s, target, &mut h, 0, 0, DUPLICATE_SAME_ACCESS);
+        let status =
+            NtDuplicateObject(-1, s, target, &mut h, 0, OBJ_INHERIT, DUPLICATE_SAME_ACCESS);
         NtClose(target);
         status
     };
@@ -1440,7 +1484,7 @@ mod options {
     /// IP_DONTFRAGMENT and IP_RECVECN (kept only: ephemeral ports are
     /// chosen and datagrams sent as without them, and receives carry no
     /// ECN control data).
-    const OPTIONS: [(i32, i32, i32); 16] = [
+    const OPTIONS: [(i32, i32, i32); 17] = [
         (SOL_SOCKET, 0x4, 0),
         (SOL_SOCKET, 0x8, 0),
         (SOL_SOCKET, 0x1001, 65536),
@@ -1457,10 +1501,13 @@ mod options {
         (super::IPPROTO_IP, 50, 0),
         (FAMILY_LEVEL, 0, super::AF_INET),
         (super::IPPROTO_IPV6, 27, 1),
+        (FAMILY_LEVEL, 1, 0),
     ];
-    /// The family's slot: a level no option uses.
+    /// The family's slot and NO_INHERIT's: a level no option uses.
     const FAMILY_LEVEL: i32 = 0x7fff_0000;
     pub const FAMILY: usize = 14;
+    /// A listener that was not inherited when it began to listen.
+    pub const NO_INHERIT: usize = 16;
     /// SO_TYPE's slot.
     pub const TYPE: usize = 10;
     const SOCKETS: usize = 256;

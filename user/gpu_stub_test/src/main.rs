@@ -12,15 +12,19 @@
 //!    another interface with E_NOINTERFACE; the last Release returns 0.
 //!    Another interface asked of CreateDXGIFactory1 is E_NOINTERFACE with
 //!    the factory NULL; a NULL output is E_INVALIDARG. CreateDXGIFactory2
-//!    gives the same factory (IDXGIFactory2 and later, which presenting
-//!    needs, are E_NOINTERFACE);
-//! 2. d3d11.dll: D3D11CreateDevice (hardware) returns
+//!    gives the same factory (IDXGIFactory2 too, which presenting needs:
+//!    user/dcomp_test; IDXGIFactory3 and later are E_NOINTERFACE);
+//! 2. d3d11.dll: D3D11CreateDevice (hardware; the software one is
+//!    user/dcomp_test's) returns
 //!    DXGI_ERROR_UNSUPPORTED, device and context NULL, feature level 0;
 //! 3. d3d12.dll: ordinal 101 is D3D12CreateDevice (chrome.dll imports it
 //!    so), which returns DXGI_ERROR_UNSUPPORTED and a NULL device;
 //!    D3D12GetDebugInterface is ordinal 102;
-//! 4. dcomp.dll: DCompositionCreateDevice, DCompositionCreateDevice2 and
-//!    DCompositionCreateDevice3 return DXGI_ERROR_UNSUPPORTED, device NULL;
+//! 4. dcomp.dll: DCompositionCreateDevice gives an IDCompositionDevice
+//!    (user/dcomp_test), so another interface asked of it is
+//!    E_NOINTERFACE; DCompositionCreateDevice2 and
+//!    DCompositionCreateDevice3 return DXGI_ERROR_UNSUPPORTED; the device
+//!    is NULL each time;
 //! 5. d3d10_1.dll and d3d10.dll, which Word's shared code
 //!    (Mso40UIwin32client.dll) and Office's image modules (OIMG.DLL,
 //!    VVIEWER.DLL) delay-load: D3D10CreateDevice1 with
@@ -244,20 +248,17 @@ fn tests() {
         check(device.is_null(), 13);
 
         // 4.
-        for (i, name) in [
-            &b"DCompositionCreateDevice\0"[..],
-            b"DCompositionCreateDevice2\0",
-            b"DCompositionCreateDevice3\0",
+        for (i, (name, want)) in [
+            (&b"DCompositionCreateDevice\0"[..], E_NOINTERFACE),
+            (b"DCompositionCreateDevice2\0", UNSUPPORTED),
+            (b"DCompositionCreateDevice3\0", UNSUPPORTED),
         ]
         .iter()
         .enumerate()
         {
             let f: Dcomp = core::mem::transmute(proc(b"dcomp.dll\0", name.as_ptr(), 14));
             let mut device = JUNK;
-            check(
-                f(core::ptr::null_mut(), IID.as_ptr(), &mut device) == UNSUPPORTED,
-                15 + i as u32,
-            );
+            check(f(core::ptr::null_mut(), IID.as_ptr(), &mut device) == *want, 15 + i as u32);
             check(device.is_null(), 18);
         }
 

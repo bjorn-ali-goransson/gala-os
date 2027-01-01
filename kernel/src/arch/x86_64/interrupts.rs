@@ -305,6 +305,15 @@ fn nmi(frame: &TrapFrame) {
 
 /// Runs the user-return hook on an interrupt frame from user mode.
 fn user_return(frame: &mut TrapFrame) {
+    // Nearly every return: nothing is asked of the thread, and the frame
+    // goes back as it is.
+    if !crate::sched::asked()
+        && frame.rip < crate::mm::paging::USER_END
+        && frame.rsp < crate::mm::paging::USER_END
+        && !crate::sched::CHECK_USER_RETURN.load(Ordering::Relaxed)
+    {
+        return;
+    }
     let mut regs = crate::arch::x64_frames::trap_regs(frame);
     let compat = frame.cs == u64::from(super::gdt::USER32_CS);
     let changed = super::syscall::run_user_return_hook(&mut regs, compat);

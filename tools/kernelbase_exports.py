@@ -45,7 +45,21 @@ def arch(flags):
     raise SystemExit(f"unknown arch {a}")
 
 kernelbase = entries("kernelbase")
-MEASURED = ["CheckTokenMembershipEx", "FlsGetValue2", "SetFileIoOverlappedRange", "TlsGetValue2"]
+MEASURED = [
+    "AppContainerDeriveSidFromMoniker",
+    "AppContainerFreeMemory",
+    "AppContainerLookupMoniker",
+    "AppContainerRegisterSid",
+    "AppContainerUnregisterSid",
+    "CheckTokenCapability",
+    "CheckTokenMembershipEx",
+    "CreateAppContainerToken",
+    "FlsGetValue2",
+    "GetAppContainerNamedObjectPath",
+    "GetThreadInformation",
+    "SetFileIoOverlappedRange",
+    "TlsGetValue2",
+]
 for name in MEASURED:
     kernelbase.setdefault(name, ("", ""))
 homes = [(d, set(entries(d))) for d in ("advapi32", "version", "shlwapi", "user32")]

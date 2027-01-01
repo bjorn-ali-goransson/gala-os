@@ -23,6 +23,9 @@
 //!     Global -> \BaseNamedObjects   Local -> \Sessions\<n>\BaseNamedObjects
 //!     Session -> \Sessions\BNOLINKS
 //! \Sessions\BNOLINKS\<n>            -> session n's BaseNamedObjects
+//! \Sessions\<n>\AppContainerNamedObjects   its app containers' directories,
+//!     one for each package, by its SID (made by CreateAppContainerToken)
+//! ...\BaseNamedObjects\AppContainerNamedObjects -> it
 //! ```
 //!
 //! Sessions 0 and 1 exist from boot; a process created with a token of
@@ -171,6 +174,48 @@ pub fn bno_path(id: u32) -> Result<Vec<u16>, NtStatus> {
     }
 }
 
+/// Session `id`'s directory of the app containers' directories.
+fn containers_path(id: u32) -> Result<Vec<u16>, NtStatus> {
+    session_path(id, "\\AppContainerNamedObjects")
+}
+
+/// The NT path, with `\` at its end, of what package `sid` names in session
+/// `id`: its objects, and below `\Device\NamedPipe` its pipes.
+pub fn package_path(id: u32, sid: &super::token::Sid) -> Result<Vec<u16>, NtStatus> {
+    struct Append<'a>(&'a mut Vec<u16>);
+    impl core::fmt::Write for Append<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            push_str(self.0, s).map_err(|_| core::fmt::Error)
+        }
+    }
+    let mut p = containers_path(id)?;
+    core::fmt::write(&mut Append(&mut p), format_args!("\\{sid}\\"))
+        .map_err(|_| NtStatus::NO_MEMORY)?;
+    Ok(p)
+}
+
+/// The descriptor of the directory of the containers' directories, as on
+/// Windows 11: who is logged on to the session (nt::winsta's group for
+/// them) makes a package's; a container finds its own through it.
+fn containers_descriptor() -> Result<Vec<u8>, NtStatus> {
+    use super::token::{LOCAL_SYSTEM, Sid};
+    const QUERY_TRAVERSE: u32 = 0x3;
+    const ALL: u32 = 0x000f_000f;
+    super::security::of_system(
+        &[
+            (ALL, LOCAL_SYSTEM, 0),
+            (ALL, Sid::new(5, &[4]), 0),
+            (0x0002_000f, Sid::new(5, &[32, 544]), 0),
+            (QUERY_TRAVERSE, Sid::new(1, &[0]), 0),
+            (0x2, Sid::new(5, &[12]), 0),
+            (QUERY_TRAVERSE, super::container::ALL_RESTRICTED_PACKAGES, 0),
+            (QUERY_TRAVERSE, super::container::ALL_PACKAGES, 0),
+        ],
+        None,
+    )?
+    .to_bytes(u32::MAX)
+}
+
 /// `\Sessions\BNOLINKS\<id>`.
 fn bnolink_path(id: u32) -> Result<Vec<u16>, NtStatus> {
     let mut p = Vec::new();
@@ -241,6 +286,9 @@ fn make(id: u32) -> Result<Session, NtStatus> {
     link(&child(&bno_path, "Local")?, &bno_path)?;
     link(&child(&bno_path, "Session")?, &bnolinks)?;
     link(&bnolink_path(id)?, &bno_path)?;
+    let containers = containers_path(id)?;
+    *directory(&containers)?.security.lock() = Some(containers_descriptor()?);
+    link(&child(&bno_path, "AppContainerNamedObjects")?, &containers)?;
     let desk = KArc::try_new(Desk::new(id)).map_err(|_| NtStatus::NO_MEMORY)?;
     Ok(Session { id, bno, desk })
 }
@@ -593,7 +641,9 @@ struct InputFate<'a>(&'a crate::nt::winstate::InputNote);
 impl core::fmt::Display for InputFate<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let b = self.0;
-        if b.dropped {
+        if b.window == 0 {
+            f.write_str("lost: no window is active")
+        } else if b.dropped {
             f.write_str("dropped (queue full)")
         } else if b.taken == 0 {
             f.write_str("not taken by its program")
@@ -633,6 +683,11 @@ mod tests {
         assert_eq!(bno_path(1).unwrap(), w("\\Sessions\\1\\BaseNamedObjects"));
         assert_eq!(bno_path(4_000_000_000).unwrap(), w("\\Sessions\\4000000000\\BaseNamedObjects"));
         assert_eq!(bnolink_path(12).unwrap(), w("\\Sessions\\BNOLINKS\\12"));
+        let package = crate::nt::token::Sid::new(15, &[2, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            package_path(1, &package).unwrap(),
+            w("\\Sessions\\1\\AppContainerNamedObjects\\S-1-15-2-1-2-3-4-5-6-7\\")
+        );
     }
 
     #[test]
@@ -734,7 +789,7 @@ mod tests {
         assert!(a.windows.query(ha).is_some() && a.windows.query(hb).is_none());
         assert!(b.windows.query(hb).is_some() && b.windows.query(ha).is_none());
         let mut top = [0u64; 8];
-        let n = a.windows.children(0, &mut top);
+        let n = a.windows.children(0, 0, &mut top);
         assert!(top[..n.min(8)].contains(&ha) && !top[..n.min(8)].contains(&hb));
         let from = crate::nt::window::Sender { pid: 1101, level: 0x2000 };
         assert!(matches!(

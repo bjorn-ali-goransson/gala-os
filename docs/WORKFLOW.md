@@ -377,7 +377,7 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala", "Remote desktop into a running gala") |
 | `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
-| `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no disk or network yet: ARCHITECTURE "galavm"; a screen check's steps run, input included); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
+| `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; `--list` names those it takes, and why not the others: ARCHITECTURE "galavm"; a screen check's steps run, input included; disks and the network as the scenario has them under QEMU); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux, with `--window` its desktop in a window (a tree with a desktop and programs to start: `target/galavm/cmd_prompt-tree`, which `galavm-test --release cmd_prompt` leaves; `desktop_at_boot-tree` has the desktop alone, its tiles start nothing; without `--release` the kernel is a test build, whose drawing is slow); `--rdp 127.0.0.1:3390` serves it to Remote Desktop clients (on Linux too; user `gala`, the password printed, or GALAVM_RDP_PASSWORD's, or `--rdp-password-file`'s first line; `0.0.0.0:3390` for other computers) (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
@@ -3693,6 +3693,14 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   runner may route or hold; on QEMU's user network an address of its
   own subnet nobody holds, since QEMU answers every address off the
   subnet itself with a reset, `restrict=on` included.
+- **A call that Windows does not survive is not made there.** Build 26100
+  goes down, the whole machine, when `NtCreateLowBoxToken` is told of a
+  capability and given no list; `appcontainer_test` asks that of gala
+  alone. CI shows it as "The hosted runner lost communication with the
+  server", and there is no log. To find such a call: a workflow on a
+  scratch branch with each program a step of its own (the step that stays
+  `in_progress` is the one), then the program cut short at several points,
+  each on a runner of its own.
 - **A test must hold on an ordinary user's machine too** (run-all.ps1
   runs as a non-admin user in session 1, with many CPUs, a battery, its
   own UI language): files and directories go in `%TEMP%` (GetTempPathW),
@@ -3855,8 +3863,9 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   `as=system` is on `Service-0x0-3e7$\Default` (not visible: OpenSSL
   calls that a service), the boot user's on `WinSta0\Default`; a child
   inherits its parent's unless STARTUPINFO.lpDesktop names one, and a
-  name its session lacks leaves it with none (`winsta:` warning; on
-  Windows user32 fails to start). On Windows such a test runs as SYSTEM
+  name its session lacks ends it with 0xc0000142 (`winsta:` warning).
+  Windows on any desktop but the session's `WinSta0\Default` are never
+  on the screen, a service's among them. On Windows such a test runs as SYSTEM
   through `psexec -s` (winsta_test's `service` argument).
 - **Window station and desktop handles block a kernel handover**: once a
   program asked user32 for its window station or thread desktop it
@@ -4472,6 +4481,13 @@ check:
   the job installs) and commit what it writes. Another release's
   mingw-w64 links other CRT imports (24.04's imports `_onexit` and
   `_stat64` where 26.04's does not) and so other bytes.
+- What the job calls changed though it has "0 bytes differ" has lost its
+  executable bit: a commit from Windows makes a new file 100644. Give it
+  back with `git update-index --chmod=+x <file>`.
+- A `build.sh` must write the same bytes in any folder and at any time.
+  ld makes a DLL's base address of the name after `-o`, so a DLL linked
+  in a folder of `mktemp`'s goes by its name alone, from inside the folder
+  (`dllpath_test`, `sxs_test`); `--no-insert-timestamp` is for the rest.
 - A program rebuilt with a newer toolchain can import a function gala
   does not export yet (26.04's nginx.exe imports msvcrt's `_stat`;
   wow64_gui_test the 32-bit msvcrt's `__p___winitenv`): run the
@@ -6108,6 +6124,11 @@ its time (`uia_chromium_test: link found (147659 ms)`); when the link
 is not found it prints the window's element tree four levels deep
 (`uia_chromium_test: tree <control type> "<name>"`) before failing.
 
+`cargo xtask galavm-test --release chromium_site` opens a real site in
+Chromium's window, `https://example.com/` or the one `XTASK_SITE` names,
+over the host's internet. It is there to be looked at and for its ledger
+rows: nothing ends it but `XTASK_TIMEOUT`, so its verdict says nothing.
+
 `cargo xtask boot-test chromium_version` (PENDING; PREBUILT `chromium`:
 370 MB download, ~430 MB unpacked, a 430 MB ISO per run: delete
 `target/debug/test-chromium_*.iso` after a failed run). A run takes
@@ -6115,7 +6136,7 @@ about a minute under TCG. Read, in order:
 
 - Chromium's own log lines in the serial log: `[pid:tid:date:LEVEL:file:line]`
   (`--enable-logging=stderr`; the scenario's `dump=` adds
-  `C:\chromium\debug.log` and the profile's `chrome_debug.log` when they
+  `debug.log` beside `chrome.exe` and the profile's `chrome_debug.log` when they
   exist). Exit status 0xffff7001/7002 follows a FATAL; 21 is
   CHROME_RESULT_CODE_PROFILE_IN_USE (the process singleton: its mutex and
   lock file).
@@ -6179,8 +6200,8 @@ about a minute under TCG. Read, in order:
 - **The test packages** are made by `python3 -I
   user/pk_install_test/make_source.py` (zips of `user/bin/hello.exe`,
   SHA-256s written into the manifests; `export-tests` reruns it).
-  `manifests/b` and `manifests/j` are real winget-pkgs manifests (leave
-  them; THIRD_PARTY.md).
+  `manifests/b`, `manifests/h` and `manifests/j` are real winget-pkgs
+  manifests (leave them; THIRD_PARTY.md).
 - **Installer packages (Inno, NSIS, exe; `install::exe`)**: the NSIS
   test installers are built from `user/pk_install_test/nsis/pknsis.nsi`
   by make_source.py with `makensis` (`apt install nsis`; Debian's package
@@ -6622,7 +6643,8 @@ command line).
   `gui_test_headless`); each step reads the frame with the monitor's
   `memsave` at the address of the serial log's `presenter: test frame
   for session 1:` line instead of a screendump (kept the same way as
-  `screen<n>.png`). Input is the same (PS/2 through the monitor). A
+  `screen<n>.png`), under QEMU and galavm alike. Input is the same
+  (PS/2 through the monitor). A
   failed read quotes the monitor's reply (`memsave`'s file name must be
   quoted: unquoted, its slashes are read as part of the size).
 - **Each desktop keeps its own pointer** (a session's, across console
@@ -7000,7 +7022,8 @@ Prometheus or Grafana.
   and the last lines. `cargo xtask triage <log> [events.jsonl]` prints it
   for any log (a kept serial log, a CI artifact); the event stream next
   to the log is found by name.
-- **A timeout comes with a state dump**: before killing a timed-out VM,
+- **A timeout comes with a state dump**, and so does a failed screen check
+  (it ends the run at once: it cannot pass any more): before killing the VM,
   xtask injects an NMI and the kernel prints `statedump:` lines: per CPU
   the rip (user or kernel) and a kernel backtrace (symbolized below the
   log as `statedump: cpu N backtrace (symbolized)`), the thread each CPU
@@ -7960,7 +7983,10 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   value and its temporary): never copy a fixed table onto the stack to
   print it or snapshot it: move what is printed to the heap, as the
   ledger's dump does (`Ledger::take_rows`; its 512 rows copied by value
-  made a 72 KiB frame). A double fault whose rsp sits at the
+  made a 72 KiB frame). A record made by value (`KArc::try_new(Process
+  { .. })`) goes over the stack too: keep its large parts in boxes, as a
+  process's crash notes are (`crashreport::NoteSlot`). The deepest path
+  is a program started by one the ARM64 kernel emulates. A double fault whose rsp sits at the
   bottom of a kernel stack is this: find the function's frame with
   `objdump -d` (the `sub ...,%rsp` or the stack-probe loop's
   `sub $0x...,%r11`).
@@ -8330,6 +8356,15 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   files. Look at them: a tile that started nothing gives numbers too.
   `GALAVM_CAPTION=300,76` is where to take cmd.exe's window. galavm's
   tests run on Windows but for those that read with the kernel's parsers.
+- **Sharing with a browser is tested with real ones**:
+  `tools/share_test/share_test.py` (its first lines say how to run it; in
+  WSL too) plays both people on a private internet of its own, with a
+  Chrome or Firefox it is given. After a change to `web/public/share` or
+  `galavm/src/p2p` run it with both browsers, once with 200 seconds before
+  the reply is pasted: that is what routers and browsers forget in.
+  `visit.mjs` beside it runs on Windows too, over the public STUN servers,
+  and takes a speed and a delay for the line: use it to see what a change
+  does to a slow one.
 - **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its
   file, and cargo's "Access is denied" leaves the old program there; build
   with another `--target-dir`.

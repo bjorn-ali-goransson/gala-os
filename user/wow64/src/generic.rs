@@ -130,7 +130,7 @@ fn sd_in(at: u64, sd: &mut Sd64) -> Res<u64> {
 
 /// The x86 OBJECT_ATTRIBUTES at `at` converted into `slot` (its name and
 /// absolute security descriptor too); the 64-bit pointer.
-fn oa_in(at: u64, slot: &mut Slot) -> Res<u64> {
+pub fn oa_in(at: u64, slot: &mut Slot) -> Res<u64> {
     if at == 0 {
         return Ok(0);
     }
@@ -286,6 +286,7 @@ const GALA_CREATE_PROCESS: u32 = 0x7f02;
 /// argument). The x64 numbers, as `kernel/src/nt/syscalls.rs`.
 pub static TABLE: &[(u32, &[K])] = &[
     (0x0004, &[H, U, U]),                            // NtWaitForSingleObject
+    (0x7f67, &[H, H, U, U]),                         // NtSignalAndWaitForSingleObject
     (0x0006, &[H, H, Apc, U, U, U, U, U, U]),        // NtReadFile
     (0x0007, &[H, H, Apc, U, U, U, U, U, U, U]),     // NtDeviceIoControlFile
     (0x0008, &[H, H, Apc, U, U, U, U, U, U]),        // NtWriteFile
@@ -315,6 +316,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x003a, &[H, U, U, U, Osz]),                    // NtWriteVirtualMemory
     (0x003c, &[H, H, H, Oh, U, U, U]),               // NtDuplicateObject
     (0x003d, &[Oa, U]),                              // NtQueryAttributesFile
+    (0x7f5f, &[Oa, U]),                              // NtQueryFullAttributesFile
     (0x003e, &[H]),                                  // NtClearEvent
     (0x003f, &[H, U, U, U, Osz]),                    // NtReadVirtualMemory
     (0x0040, &[Oh, U, Oa]),                          // NtOpenEvent
@@ -378,6 +380,8 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f0a, &[Oh, U, Oa]),                             // NtCreateJobObject
     (0x7f0b, &[H, H]),                                  // NtAssignProcessToJobObject
     (0x7f0e, &[H, H]),                                  // NtIsProcessInJob
+    (0x7f64, &[Oh, U, Oa]),                             // NtOpenJobObject
+    (0x7f65, &[H, U]),                                  // NtTerminateJobObject
     (0x7f0f, &[Oh, U, Oa, U]),                          // NtCreateKeyedEvent
     (0x7f10, &[Oh, U, Oa]),                             // NtOpenKeyedEvent
     (0x7f11, &[H, U, U, U]),                            // NtWaitForKeyedEvent
@@ -391,9 +395,11 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f18, &[H, U, U, Oh]),                 // NtOpenThreadToken
     (0x7f19, &[H, U, U, U, Oh]),              // NtOpenThreadTokenEx
     // TOKEN_PRIVILEGES and PRIVILEGE_SET hold no pointers.
-    (0x7f1b, &[H, U, U, U, U, U]),   // NtAdjustPrivilegesToken
-    (0x7f1c, &[H, U, Oa, U, U, Oh]), // NtDuplicateToken
-    (0x7f1e, &[H, U, U]),            // NtPrivilegeCheck
+    (0x7f1b, &[H, U, U, U, U, U]),        // NtAdjustPrivilegesToken
+    (0x7f1c, &[H, U, Oa, U, U, Oh]),      // NtDuplicateToken
+    (0x7f1e, &[H, U, U]),                 // NtPrivilegeCheck
+    (0x7f59, &[Sd, H, U, U, U, U, U, U]), // NtAccessCheck
+    (0x7f66, &[H]),                       // NtImpersonateAnonymousToken
     // Self-relative descriptors hold offsets, alike in both layouts.
     (0x7f1f, &[H, U, U, U, U]),       // NtQuerySecurityObject
     (0x7f20, &[H, U, Sd]),            // NtSetSecurityObject
@@ -421,57 +427,60 @@ pub static TABLE: &[(u32, &[K])] = &[
     // gala's window, console and desktop services (user32, gdi32): their
     // records are fixed-width little-endian bytes, alike for both
     // bitnesses; a u64 by value (an HWND, a WPARAM) takes two words.
-    (0x7f30, &[U, U, U, U, U, U, U, U]), // GalaWindowCreate
-    (0x7f31, &[U, U]),                   // GalaWindowShow
-    (0x7f32, &[U, U, U, U, U, U, U]),    // GalaWindowPresent
-    (0x7f33, &[U]),                      // GalaWindowDestroy
-    (0x7f34, &[H]),                      // GalaWindowListen
-    (0x7f35, &[U, U, U]),                // GalaWindowInput
-    (0x7f36, &[U]),                      // GalaScreenInfo
-    (0x7f37, &[U, U, U, U, U]),          // GalaWindowPlace
-    (0x7f38, &[U, U, U]),                // GalaWindowSetTitle
-    (0x7f39, &[U]),                      // GalaWindowCapture
-    (0x7f3a, &[U, H]),                   // GalaConsoleHost
-    (0x7f3b, &[U, U, U, U]),             // GalaConsoleRead
-    (0x7f3c, &[U, U, U]),                // GalaConsoleInput
-    (0x7f3d, &[U, U, U, U]),             // GalaConsoleInputEvents
-    (0x7f3e, &[U, U, U]),                // GalaWindowSetIcon
-    (0x7f41, &[U, U]),                   // GalaWindowRegister
-    (0x7f42, &[U]),                      // GalaWindowUpdate
-    (0x7f43, &[U, Hi]),                  // GalaWindowUnregister
-    (0x7f44, &[U, Hi, U]),               // GalaWindowQuery
-    (0x7f45, &[U, Hi, U, U, U]),         // GalaWindowChildren
-    (0x7f46, &[U, Hi, U, U, Hi, U, Hi]), // GalaWindowPost
-    (0x7f47, &[U, U, U]),                // GalaWindowPosted
-    (0x7f48, &[U, U]),                   // GalaWindowSend
-    (0x7f49, &[U, Hi, U, U, U, U]),      // GalaWindowSendWait
-    (0x7f4a, &[U, U, U, U]),             // GalaWindowReceive
-    (0x7f4b, &[U, Hi, U, Hi, U, U]),     // GalaWindowReply
-    (0x7f50, &[U, U, U, Hi, U, Hi]),     // GalaWindowPostThread
-    (0x7f51, &[U, Hi]),                  // GalaWindowSendAbandon
-    (0x7f52, &[U, Hi, H, U, Hi, U, U]),  // GalaWindowSurface
-    (0x7f53, &[U, Hi, Oh, U]),           // GalaWindowSurfaceOpen
-    (0x7f54, &[U]),                      // GalaWindowDrag
-    (0x7f55, &[U, U]),                   // GalaWindowResize
-    (0x7f58, &[U, U, U, U, U]),          // GalaDesktopAction
-    (0x7f6a, &[U, Hi, U, U, U]),         // GalaWindowFilter
-    (0x7f6b, &[]),                       // GalaWindowIdle
-    (0x7f6c, &[H, U]),                   // GalaWindowWaitIdle
-    (0x7f6d, &[U, U, U, U, Oh]),         // GalaElevate
-    (0x7f70, &[U, U, U, U, U, U]),       // GalaWinEventHook
-    (0x7f71, &[U]),                      // GalaWinEventUnhook
-    (0x7f72, &[U, U, Hi, U, U]),         // GalaWinEventNotify
-    (0x7f73, &[U, U, U]),                // GalaWinEventTake
-    (0x7f74, &[U, U, U, U]),             // GalaTrayIcon
-    (0x7f75, &[U]),                      // GalaPointerDevices
-    (0x7f78, &[U, U, U, U]),             // GalaKeyedMutex
+    (0x7f30, &[U, U, U, U, U, U, U, U]),  // GalaWindowCreate
+    (0x7f31, &[U, U]),                    // GalaWindowShow
+    (0x7f32, &[U, U, U, U, U, U, U]),     // GalaWindowPresent
+    (0x7f33, &[U]),                       // GalaWindowDestroy
+    (0x7f34, &[H]),                       // GalaWindowListen
+    (0x7f35, &[U, U, U]),                 // GalaWindowInput
+    (0x7f36, &[U]),                       // GalaScreenInfo
+    (0x7f37, &[U, U, U, U, U]),           // GalaWindowPlace
+    (0x7f38, &[U, U, U]),                 // GalaWindowSetTitle
+    (0x7f39, &[U]),                       // GalaWindowCapture
+    (0x7f3a, &[U, H]),                    // GalaConsoleHost
+    (0x7f3b, &[U, U, U, U]),              // GalaConsoleRead
+    (0x7f3c, &[U, U, U]),                 // GalaConsoleInput
+    (0x7f3d, &[U, U, U, U]),              // GalaConsoleInputEvents
+    (0x7f3e, &[U, U, U]),                 // GalaWindowSetIcon
+    (0x7f41, &[U, U]),                    // GalaWindowRegister
+    (0x7f42, &[U]),                       // GalaWindowUpdate
+    (0x7f43, &[U, Hi]),                   // GalaWindowUnregister
+    (0x7f44, &[U, Hi, U]),                // GalaWindowQuery
+    (0x7f45, &[U, Hi, U, U, U]),          // GalaWindowChildren
+    (0x7f46, &[U, Hi, U, U, Hi, U, Hi]),  // GalaWindowPost
+    (0x7f47, &[U, U, U]),                 // GalaWindowPosted
+    (0x7f48, &[U, U]),                    // GalaWindowSend
+    (0x7f49, &[U, Hi, U, U, U, U]),       // GalaWindowSendWait
+    (0x7f4a, &[U, U, U, U]),              // GalaWindowReceive
+    (0x7f4b, &[U, Hi, U, Hi, U, U]),      // GalaWindowReply
+    (0x7f50, &[U, U, U, Hi, U, Hi]),      // GalaWindowPostThread
+    (0x7f51, &[U, Hi]),                   // GalaWindowSendAbandon
+    (0x7f52, &[U, Hi, H, U, Hi, U, U]),   // GalaWindowSurface
+    (0x7f68, &[U, Hi, U, U, U]),          // GalaWindowCompose
+    (0x7f53, &[U, Hi, Oh, U]),            // GalaWindowSurfaceOpen
+    (0x7f54, &[U]),                       // GalaWindowDrag
+    (0x7f55, &[U, U]),                    // GalaWindowResize
+    (0x7f56, &[U, Hi, U, Hi, Us, Us, U]), // GalaWindowFind
+    (0x7f58, &[U, U, U, U, U]),           // GalaDesktopAction
+    (0x7f6a, &[U, Hi, U, U, U]),          // GalaWindowFilter
+    (0x7f6b, &[]),                        // GalaWindowIdle
+    (0x7f6c, &[H, U]),                    // GalaWindowWaitIdle
+    (0x7f6d, &[U, U, U, U, Oh]),          // GalaElevate
+    (0x7f70, &[U, U, U, U, U, U]),        // GalaWinEventHook
+    (0x7f71, &[U]),                       // GalaWinEventUnhook
+    (0x7f72, &[U, U, Hi, U, U]),          // GalaWinEventNotify
+    (0x7f73, &[U, U, U]),                 // GalaWinEventTake
+    (0x7f74, &[U, U, U, U]),              // GalaTrayIcon
+    (0x7f75, &[U]),                       // GalaPointerDevices
+    (0x7f78, &[U, U, U, U]),              // GalaKeyedMutex
     // Window stations and desktops: their handles are kernel handles.
-    (0x7fa0, &[U, U, U, U, U, Oh]), // GalaUserObjectOpen
-    (0x7fa1, &[U, U, Oh]),          // GalaUserObjectConnection
-    (0x7fa2, &[U, H]),              // GalaUserObjectSet
-    (0x7fa3, &[U, H]),              // GalaUserObjectClose
-    (0x7fa4, &[H, U, U, U, U]),     // GalaUserObjectInformation
-    (0x7fa5, &[H, U, U, U]),        // GalaUserObjectEnum
+    (0x7fa0, &[U, U, U, U, U, Oh]),  // GalaUserObjectOpen
+    (0x7fa1, &[U, U, Oh]),           // GalaUserObjectConnection
+    (0x7fa2, &[U, H]),               // GalaUserObjectSet
+    (0x7fa3, &[U, H]),               // GalaUserObjectClose
+    (0x7fa4, &[H, U, U, U, U]),      // GalaUserObjectInformation
+    (0x7fa5, &[H, U, U, U]),         // GalaUserObjectEnum
+    (0x7fa6, &[U, Oa, U, U, U, Oh]), // GalaUserObjectCreate
     // The clipboard: hwnds are 64-bit values.
     (0x7fc0, &[U, Hi]),            // GalaClipboardOpen
     (0x7fc1, &[U]),                // GalaClipboardClose

@@ -115,6 +115,32 @@ pub fn share_path(sid: &[u8], rest: &[u16]) -> Result<FilePath, NtStatus> {
     Ok(FilePath { start: root, name, linux: Some(root) })
 }
 
+/// Whether file `node` is in a distribution's tree, any user's: Windows
+/// has it from a server, by `\\wsl.localhost`.
+pub fn holds(node: NodeId) -> bool {
+    // A directory there has a Linux mode, and few others do.
+    let parent = |fs: &crate::fs::ramfs::RamFs, at: NodeId| {
+        fs.node(at).filter(|n| n.parent() != at && n.volume() != at).map(|n| n.parent())
+    };
+    let linux = super::file::with_fs(|fs| {
+        parent(fs, node).and_then(|p| fs.node(p)).is_some_and(|p| p.mode.is_some())
+    });
+    if !linux {
+        return false;
+    }
+    let roots = super::desktop::every_distro_root();
+    super::file::with_fs(|fs| {
+        let mut at = Some(node);
+        while let Some(id) = at {
+            if roots.iter().any(|(_, root)| *root == id) {
+                return true;
+            }
+            at = parent(fs, id);
+        }
+        false
+    })
+}
+
 /// Walks a path made by `share_path` inside its distribution (Linux
 /// links followed there; the last one if `follow_final`): the directory
 /// that holds what it names and that name (empty: the directory itself).

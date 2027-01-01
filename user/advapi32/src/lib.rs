@@ -68,6 +68,7 @@ unsafe extern "system" {
     fn SetLastError(code: u32);
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn GetFileAttributesW(name: *const u16) -> u32;
+    fn CheckTokenMembershipEx(token: usize, sid: *const u8, flags: u32, member: *mut i32) -> i32;
 }
 
 mod cred;
@@ -78,6 +79,7 @@ mod perf;
 mod policy;
 mod private;
 mod registry;
+mod sddl;
 mod security;
 mod service;
 mod service_run;
@@ -529,23 +531,6 @@ pub extern "system" fn EqualSid(a: *const u8, b: *const u8) -> i32 {
         }
         i32::from((0..len).all(|i| *a.add(i) == *b.add(i)))
     }
-}
-
-/// Setting token information and access checks: not yet (docs/SECURITY.md S2, S3);
-/// each fails with ERROR_NOT_SUPPORTED and is recorded.
-macro_rules! no_security {
-    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {$(
-        #[unsafe(no_mangle)]
-        pub extern "system" fn $name($($arg: $ty),*) -> i32 {
-            $(let _ = $arg;)*
-            missing(concat!("advapi32.dll!", stringify!($name)).as_bytes());
-            fail(ERROR_NOT_SUPPORTED, 0)
-        }
-    )*};
-}
-
-no_security! {
-    AccessCheck(descriptor: *const u8, token: usize, access: u32, mapping: *const u8, privileges: *mut u8, length: *mut u32, granted: *mut u32, status: *mut i32);
 }
 
 /// DllMain (the entry point our link flags name).
