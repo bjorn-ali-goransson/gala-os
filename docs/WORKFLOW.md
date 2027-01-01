@@ -570,7 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 50 and 49 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 51 and 50 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -7763,9 +7763,12 @@ handover"):
   windows on the screen and in the registry, the messages and the input
   carried; a count that differs between them is the place to look
   (`collect_desktops`, `restore_desktops`). A refusal names the
-  desktop's state (`a mouse button held down on the desktop`, `a
-  program's composition layers on its window`, ...):
-  `desktop::carry_refusal`.
+  desktop's state (`a mouse button held down on the desktop`, `the
+  Wi-Fi agent's state on the taskbar`, ...): `desktop::carry_refusal`.
+  Composition layers have lines of their own (`carrying session N's
+  composition layers: ...`, `... composition layers resumed: ...`); a
+  rebuild that fails at LAYERS is a picture that does not fit its
+  window (`State::adopt_layers`).
 - A program's window station or desktop that OpenWindowStation or
   OpenDesktop does not find after the handover: `handover: 1 window
   station(s) and 2 desktop(s) a program made, made again` counts what

@@ -161,9 +161,11 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 /// - ASSIST 1 (RS B5): remote assistance under way (the helper, the
 ///   frame's size and its count of frames shown); written only when one
 ///   is.
+/// - LAYERS 1 (R9 "Next" 2): the windows' composition layers and the
+///   painted pictures under them; written only when a window has one.
 /// - SCANOUT 1 (R9 "Next" 2): a virtio-gpu left running and the memory
 ///   it was given; written only when the device is left running.
-pub const KINDS: [Kind; 50] = [
+pub const KINDS: [Kind; 51] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -220,6 +222,7 @@ pub const KINDS: [Kind; 50] = [
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),
     present(tag::CONSOLE_SESSIONS, "CONSOLE_SESSIONS", 1, 0),
     present(tag::ASSIST, "ASSIST", 1, 0),
+    present(tag::LAYERS, "LAYERS", 1, 0),
     present(tag::SCANOUT, "SCANOUT", 1, 0),
 ];
 

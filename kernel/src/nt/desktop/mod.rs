@@ -4759,10 +4759,6 @@ pub fn handover_refusal() -> Option<&'static str> {
     None
 }
 
-/// Why a desktop whose windows have composition layers is not carried.
-const LAYERS: &str = "a program's composition layers on its window (DirectComposition: Chromium's \
-                      GPU process; not carried yet)";
-
 pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.buttons != 0 || d.drag.is_some() || d.resize.is_some() {
         return Some("a mouse button held down on the desktop");
@@ -4781,9 +4777,6 @@ pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     }
     if d.wifi.agent.is_some() {
         return Some("the Wi-Fi agent's state on the taskbar (not carried yet)");
-    }
-    if d.s.has_layers() {
-        return Some(LAYERS);
     }
     // An assistance under way is carried (`carry_assist`, ASSIST); one
     // that ended and whose end is not logged yet is not: its line would
@@ -4881,7 +4874,6 @@ impl Shell {
             super::winstate::NotCarried::Served(_) => {
                 "a Linux program's windows (served by the Wayland server)"
             }
-            super::winstate::NotCarried::Layers => LAYERS,
             super::winstate::NotCarried::NoMemory => nomem,
         })?;
         let mut recent = Vec::new();
@@ -4934,9 +4926,15 @@ pub fn adopt(shell: &Shell, c: CarriedShell<ObjectRef>) -> Result<usize, NtStatu
     let nomem = |_| NtStatus::NO_MEMORY;
     let (kind, fw, fh) = c.presenter;
     let windows = c.state.windows.len();
+    let layers = c.state.layers.layers.len();
     let wakes = {
         let mut d = shell.d.lock();
         d.s.adopt(c.state)?;
+        if layers > 0 {
+            // What GalaWindowCompose and the window calls look at before
+            // taking the desktop's lock.
+            shell.layered.store(true, Ordering::Release);
+        }
         // Made live here, at its presenter's size; the windows keep
         // their places (set_screen keeps them).
         d.s.live = false;

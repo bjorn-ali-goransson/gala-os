@@ -1637,21 +1637,33 @@ fn a_handover_carries_remote_assistance_under_way() {
 }
 
 /// A window's composition layers (DirectComposition: Chromium's GPU
-/// process) are not carried: the handover refuses while one is there,
-/// and goes ahead once it has gone.
+/// process) are carried: nothing on the desktop refuses them, and the
+/// carried state holds the layer and the painted picture under it.
 #[test]
-fn a_handover_refuses_a_windows_composition_layers() {
+fn a_handover_carries_a_windows_composition_layers() {
     use crate::nt::winstate::layers::{Level, Part};
-    let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    let (one, id) = shell_with_window(1, 9, 0x00ff_ff00);
     let px = [0xffu8; 4 * 4];
     let part = Part { w: 2, h: 2, r: Rect { x: 0, y: 0, w: 2, h: 2 }, bytes: &px, stride: 8 };
     one.d.lock().s.compose(0x10010, 9, Level::Above, &part).unwrap();
-    let why = carry_refusal(&one.d.lock());
-    assert!(why.is_some_and(|w| w.starts_with("a program's composition layers")), "{why:?}");
-    assert_eq!(one.carry().err(), why);
-    one.d.lock().s.drop_layers(|_, _, _| true);
+    let clip = Rect { x: 0, y: 0, w: 640, h: 480 };
+    let place = crate::nt::winstate::layers::Place { window: id, x: 10, y: 40, clip };
+    one.d.lock().s.place_layers(0x10010, Some(place)).unwrap();
     assert_eq!(carry_refusal(&one.d.lock()), None);
-    assert!(one.carry().unwrap().is_some());
+    let c = one.carry().unwrap().unwrap();
+    let l = &c.state.layers;
+    assert_eq!(l.layers.len(), 1);
+    assert_eq!((l.layers[0].hwnd, l.layers[0].owner, l.layers[0].place), (0x10010, 9, Some(place)));
+    assert_eq!(l.bases.len(), 1);
+    assert_eq!(l.bases[0].0, id);
+    // Under the layer, the painted picture; in the client, the blend.
+    let w = c.state.windows.iter().find(|w| w.id == id).unwrap();
+    use crate::nt::winstate::{BORDER, CAPTION, client_dims};
+    let (b, top) = (BORDER, BORDER + CAPTION);
+    let cw = client_dims(300, 200, b, top).0 as usize;
+    let at = (40 - top) as usize * cw + (10 - b) as usize;
+    assert_eq!(w.client[at] & 0x00ff_ffff, 0x00ff_ffff);
+    assert_eq!(l.bases[0].1[at] & 0x00ff_ffff, 0x00ff_ff00);
 }
 
 /// A bare desktop (nothing can show it: the server profile, no screen and

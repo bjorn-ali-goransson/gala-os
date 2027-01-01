@@ -29194,6 +29194,8 @@ window goes, shown or not.
 - **Limits**: "over" and "under" are of the whole painted tree of the
   top-level window, not of one child in it. A painted child of another
   process's window has no picture of its own (a ledger row says so).
+- **Across a kernel handover** the layers and the painted pictures
+  under them are carried (LAYERS, "Desktops across a handover").
 
 ### Software 3D (G2)
 
@@ -32389,6 +32391,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 43 | REGISTRY_KEYS | REQUIRED, written only when a program holds a key: the key objects by their keys' full names, with their change notifications |
 | 44 | CLIPBOARDS | REQUIRED, written only when a clipboard was used: each window station's clipboard by the station's name, formats and bytes, owner, opener, listeners and sequence numbers ("The clipboard across a handover") |
 | 45 | ASSIST | remote assistance under way: the helper, the frame's size, the frames shown (REQUIRED, written only when one is; "Desktops across a handover") |
+| 46 | LAYERS | the windows' composition layers, per session whose windows have any: each layered window's painted picture (under the blend DESKTOPS carries) and each layer's HWND, owner, level, size, place and pixels (REQUIRED, written only when a window has one; "Desktops across a handover") |
 | 47 | SCANOUT | a virtio-gpu left running through the jump: its PCI location, scanout, size, and the memory it was given (the screen's backing, adopted; the rest, freed once the next kernel resets it), which the next kernel's `mm::init` claims (REQUIRED, written only when the device is left running; "Desktops across a handover") |
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
@@ -32716,9 +32719,8 @@ older entries).
 - on a desktop ("Desktops across a handover"): a mouse button held, a
   finger on a touch screen, UAC's consent prompt up, an install or a
   launch from the start menu under way, the Wi-Fi agent's state, a Linux
-  program's windows (the Wayland server's), a window's composition
-  layers, a remote assistance that has just ended whose end is not
-  logged yet;
+  program's windows (the Wayland server's), a remote assistance that
+  has just ended whose end is not logged yet;
 - a synchronous registry change notification waiting (its thread is in
   NtNotifyChangeKey, which is not made again; asynchronous ones are
   carried: "Registry keys across a handover");
@@ -32873,8 +32875,10 @@ the device left running, the screen's picture shown again at once),
 `handover_desk_assist` (remote assistance carried: xtask's RDP client,
 bridged to rdpsrv as galaremote bridges a browser, still gets frames and
 its click reaches the window after it), `handover_desk_altdesk` (a
-program's window station and desktops, a window on one, carried), on
-`user/handover_desk_test`.
+program's window station and desktops, a window on one, carried),
+`handover_desk_layers` (a window's composition layer carried: the same
+blend after it, a new picture taken, the painting back once it goes),
+on `user/handover_desk_test`.
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
   each, after a header: the next HWND's index, so HWNDs are never handed
@@ -32990,15 +32994,32 @@ program's window station and desktops, a window on one, carried), on
   touch screen, UAC's consent prompt up, an install or a launch from the
   start menu under way, the Wi-Fi agent's state on the taskbar (not
   carried yet), a Linux program's windows (served by the Wayland server,
-  whose connections are kernel state), a window's composition
-  layers (DirectComposition's pictures, Chromium's GPU process: not
-  carried yet), a remote assistance that has just ended and whose end
-  is not logged yet (its line would be lost; the next poll logs it), and
-  what programs hold that the
-  programs' rules refuse (a console window still being made: "Console
-  windows across a handover"). The registry keys programs hold and the
-  window stations' clipboards are carried ("Registry keys across a
-  handover", "The clipboard across a handover").
+  whose connections are kernel state), a remote assistance that has
+  just ended and whose end is not logged yet (its line would be lost;
+  the next poll logs it), and what programs hold that the programs'
+  rules refuse (a console window still being made: "Console windows
+  across a handover"). The registry keys programs hold and the window
+  stations' clipboards are carried ("Registry keys across a handover",
+  "The clipboard across a handover").
+- **Composition layers** (LAYERS, a section of its own beside DESKTOPS,
+  per session whose windows have any; "Composition layers"): the kernel
+  holds only pictures (GalaWindowCompose's; dcomp.dll's visuals and
+  surfaces are its process's memory, carried with it), so each layer is
+  carried whole (its HWND, owner, level, size, pixels and place: the
+  top-level window's id, its origin and clip) with each layered
+  window's painted picture (`base`) beside the blended `client` DESKTOPS
+  carries. `State::adopt` puts both back as they were, so the next
+  kernel shows the same blend at once and goes on blending: a part
+  given after it lands in the same picture, painting under it changes
+  nothing it covers, and a layer that goes gives the painting back.
+  DESKTOPS' format is unchanged (a desktop without layers still goes to
+  a kernel that predates LAYERS; one with them is refused there before
+  the point of no return, LAYERS being REQUIRED). A picture of another
+  size than its window's client area, or a layer of another size than
+  its pixels, fails the rebuild at LAYERS. Logs: `handover: carrying
+  session N's composition layers: L layer(s) over W window(s) (B bytes
+  of pictures)` before, `handover: session N's composition layers
+  resumed: ...` after (`handover_desk_layers`).
 - **Window stations and desktops** (WINDOW_STATIONS, by session and
   name, objects the handles, connections and windows name by id): the
   system's are found or made as a session makes them; a program's
@@ -33019,8 +33040,8 @@ program's window station and desktops, a window on one, carried), on
   carries the marks; a record with a program's needs a version-2 reader
   (`desktop::stations_must_read`), so a kernel that reads only version 1
   refuses it before the point of no return.
-- **Versions**: DESKTOPS, WINDOW_STATIONS, WINSTA_CONNECTIONS, ASSIST
-  and SCANOUT are REQUIRED and written only when there is such state
+- **Versions**: DESKTOPS, WINDOW_STATIONS, WINSTA_CONNECTIONS, ASSIST,
+  LAYERS and SCANOUT are REQUIRED and written only when there is such state
   (`version::present`),
   so programs without a desktop still go to a kernel that predates them,
   and one with a desktop is refused there before the point of no return
@@ -33230,7 +33251,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 50 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 51 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -33796,10 +33817,9 @@ x86_64's).
   carried ("Desktops across a handover", `update_desktop`). A boot that
   cannot take one (`wait_reason`: `handover=0`, or the desktops hold
   what a handover cannot carry yet, `nt::desktop::handover_refusal`: a
-  mouse button held, UAC's prompt up, a console window being opened, a
-  window's composition layers, ... R9
-  "Next" 2; `update_waits_desktop`,
-  the clipboard) leaves the
+  mouse button held, UAC's prompt up, a console window being opened,
+  the Wi-Fi agent's state, ... R9 "Next" 2; `update_waits_desktop`,
+  the Wi-Fi agent's) leaves the
   release staged and its files on the disk, and nothing is switched: a
   cold boot runs the installed release, which a later `apply` with a
   handover replaces (the files already written are kept). Said in

@@ -970,6 +970,15 @@ fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
         }
         let on_screen = shell.as_ref().map_or(0, |s| s.state.windows.len());
         let released = shell.as_ref().map_or(0, |s| s.state.swallowed.len());
+        if let Some((layers, windows, bytes)) =
+            shell.as_ref().map(|s| layer_counts(&s.state.layers)).filter(|&(n, ..)| n > 0)
+        {
+            crate::info!(
+                "handover: carrying session {}'s composition layers: {layers} layer(s) over \
+                 {windows} window(s) ({bytes} bytes of pictures)",
+                desk.session
+            );
+        }
         crate::info!(
             "handover: carrying session {}'s desktop: {on_screen} window(s) on the screen, {} in \
              the registry, {} posted and {} sent message(s), {} input message(s) waiting, {} \
@@ -1160,6 +1169,14 @@ impl fmt::Display for ShownPath<'_> {
         }
         Ok(())
     }
+}
+
+/// A desktop's layers for the log: how many, over how many windows
+/// (painted pictures kept under them), the bytes of both.
+fn layer_counts(l: &crate::nt::winstate::layers::CarriedLayers) -> (usize, usize, usize) {
+    let pixels = l.bases.iter().map(|(_, b)| b.len()).sum::<usize>()
+        + l.layers.iter().map(|x| x.pixels.len()).sum::<usize>();
+    (l.layers.len(), l.bases.len(), 4 * pixels)
 }
 
 /// The process whose handle reaches `object` (for a refusal's message).
@@ -1538,6 +1555,12 @@ impl Programs {
         let id = |o: &ObjectRef| self.id(o);
         if let Some(d) = &self.desktops {
             desktop::write(w, d, id)?;
+            // Only when a window has a layer (a kernel that does not know
+            // LAYERS may take a desktop without).
+            if desktop::any_layers(d) {
+                programs::section(w, tag::LAYERS)?;
+                desktop::write_layers(w, d)?;
+            }
         }
         let mut named = Vec::new();
         for (i, o) in self.objects.iter().enumerate() {
@@ -2550,11 +2573,8 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
     // The desktops, before any thread runs: their windows, messages and
     // input, shown again.
     if let Some(r) = rec.section(tag::DESKTOPS) {
-        restore_desktops(r, &objects).map_err(|status| Failed {
-            section: tag::DESKTOPS,
-            index: 0,
-            status,
-        })?;
+        restore_desktops(r, rec.section(tag::LAYERS), &objects)
+            .map_err(|(section, status)| Failed { section, index: 0, status })?;
     }
     // The clipboards, over the stations and windows now there.
     if let Some(r) = rec.section(tag::CLIPBOARDS) {
@@ -2798,8 +2818,21 @@ fn restore_clipboards(
     Ok(())
 }
 
-fn restore_desktops(r: Reader<'_>, objects: &Objects) -> Result<(), NtStatus> {
-    let d = desktop::read(r)?;
+/// DESKTOPS with LAYERS (the windows' composition layers) when there is
+/// one; a failure names the section it came from.
+fn restore_desktops(
+    r: Reader<'_>,
+    layers: Option<Reader<'_>>,
+    objects: &Objects,
+) -> Result<(), (u32, NtStatus)> {
+    let mut d = desktop::read(r).map_err(|s| (tag::DESKTOPS, s))?;
+    if let Some(l) = layers {
+        desktop::read_layers(l, &mut d).map_err(|s| (tag::LAYERS, s))?;
+    }
+    restore_desks(d, objects).map_err(|s| (tag::DESKTOPS, s))
+}
+
+fn restore_desks(d: desktop::Desktops<u32>, objects: &Objects) -> Result<(), NtStatus> {
     crate::nt::window::continue_hwnds_from(d.next_hwnd);
     let wallpaper = core::str::from_utf8(&d.wallpaper).unwrap_or("");
     if !wallpaper.is_empty() && wallpaper != crate::nt::desktop::wallpaper_name() {
@@ -2824,10 +2857,18 @@ fn restore_desktops(r: Reader<'_>, objects: &Objects) -> Result<(), NtStatus> {
         at.windows.adopt(windows)?;
         at.hooks.adopt(desk.hooks)?;
         crate::nt::desktop::note_handovers(desk.handovers);
+        let layered = desk.shell.as_ref().map(|s| layer_counts(&s.state.layers));
         let on_screen = match desk.shell {
             Some(s) => crate::nt::desktop::adopt(&at.shell, s.map(get)?)?,
             None => 0,
         };
+        if let Some((layers, windows, bytes)) = layered.filter(|&(n, ..)| n > 0) {
+            crate::info!(
+                "handover: session {}'s composition layers resumed: {layers} layer(s) over \
+                 {windows} window(s) ({bytes} bytes of pictures)",
+                desk.session
+            );
+        }
         crate::info!(
             "handover: session {}'s desktop resumed: {on_screen} window(s) on the screen, \
              {registered} in the registry, {posted} posted and {sent} sent message(s)",

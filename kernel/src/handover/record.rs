@@ -187,6 +187,11 @@ pub mod tag {
     /// Remote assistance under way (the helper, the frame's size;
     /// `handover::assist`). REQUIRED, written only when one is.
     pub const ASSIST: u32 = 45;
+    /// The windows' composition layers (DirectComposition's pictures and
+    /// where they show) and the painted pictures under them, per session
+    /// (`handover::desktop`). REQUIRED, written only when a window has
+    /// one.
+    pub const LAYERS: u32 = 46;
     /// A virtio-gpu left running, showing the last picture, and the
     /// memory it was given (`handover::scanout`). REQUIRED, written only
     /// when the device is left running.

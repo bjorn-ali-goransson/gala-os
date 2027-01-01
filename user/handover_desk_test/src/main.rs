@@ -93,6 +93,16 @@
 //! is the first child's window; it then puts text of its own there, and
 //! the listener gets WM_CLIPBOARDUPDATE, the sequence number grown.
 //!
+//! With `layers` the window has a composition layer across the handover
+//! (`handover_desk_layers`), given as dcomp.dll gives one
+//! (GalaWindowCompose, gala's own service): a 200 x 150 picture over its
+//! client area, transparent but for a green 40 x 30 square at (120, 20).
+//! The frame shows the square over the red window before the handover
+//! and the same after it; then the window's program gives the square
+//! blue (a part of the same picture), which shows, and once its click
+//! came takes the layer away: the red it painted under it shows again
+//! (what it painted was carried beside the blend).
+//!
 //! With `screen` (the desktop on the machine's framebuffer, the Console
 //! presenter) the frame is not read here: xtask's screen check reads the
 //! screen before and during the handover (`handover_desk_screen`). No
@@ -362,6 +372,11 @@ unsafe extern "system" {
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GalaWindowCompose(hwnd: u64, request: *const u32, pixels: *const u8, stride: usize) -> u32;
+}
+
 #[link(name = "gdi32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn CreateSolidBrush(color: u32) -> Handle;
@@ -406,6 +421,13 @@ const HELPER_MS: u32 = 900_000;
 /// (101, 133) (a 1-pixel outline, a 32-pixel caption).
 const CLIENT: (u32, u32) = (101, 133);
 const RED: (u32, u32) = (0x0000_00ff, 0x00ff_0000);
+/// `layers`: the layer's picture (width, height) over the client area,
+/// its square (x, y, width, height) and the square's colours before and
+/// after the handover (premultiplied 0xAARRGGBB, opaque).
+const LAYER: (u32, u32) = (200, 150);
+const SQUARE: (u32, u32, u32, u32) = (120, 20, 40, 30);
+const GREEN: u32 = 0xff00_ff00;
+const BLUE: u32 = 0xff00_00ff;
 /// A click's mark: a 12 x 12 magenta square centred on it.
 const MARK: u32 = 0x00ff_00ff;
 /// Where the click goes: client (200, 100).
@@ -596,6 +618,20 @@ fn mark_rect(at: u32) -> Rect {
     Rect { left: x - 6, top: y - 6, right: x + 6, bottom: y + 6 }
 }
 
+/// `layers`: the square of `hwnd`'s layer in `colour` (flags 1: the
+/// layer above the window's children), or, with None, the layer gone
+/// (flags 1 | 2). GalaWindowCompose's status.
+fn compose_square(hwnd: Hwnd, colour: Option<u32>) -> u32 {
+    let (x, y, w, h) = SQUARE;
+    let flags = if colour.is_some() { 1 } else { 3 };
+    let request = [40, flags, LAYER.0, LAYER.1, x, y, w, h, 0, 0];
+    let pixels = [colour.unwrap_or(0); (SQUARE.2 * SQUARE.3) as usize];
+    // SAFETY: our request and pixels, rows 4 * w bytes apart.
+    unsafe {
+        GalaWindowCompose(hwnd as u64, request.as_ptr(), pixels.as_ptr().cast(), 4 * w as usize)
+    }
+}
+
 extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
     match msg {
         WM_TIMER if wparam == 1 => {
@@ -744,16 +780,25 @@ fn child_window([ready, go, pumped, clicked, quit, screen]: [usize; 6]) -> u32 {
             UpdateWindow(hwnd);
             c.ok(SetTimer(hwnd, 1, 50, core::ptr::null()) == 1, last_error())?;
             c.ok(pump_until(10_000, || TICKS.load(Ordering::Relaxed) >= 3), 0)?;
+            // `layers` (mode 3): the layer's green square over the red.
+            let layered = screen == 3;
+            if layered {
+                c.eq(compose_square(hwnd, Some(GREEN)).into(), 0)?;
+            }
             c.ok(SetEvent(ready as Handle) != 0, last_error())?;
             // Nothing is read until the parent says so (after the
             // handover): what comes meanwhile waits in the kernel.
             let span = if screen == 2 { HELPER_MS } else { 120_000 };
             c.eq(WaitForSingleObject(go as Handle, span).into(), 0)?;
+            // After the handover: the same layer takes a new part.
+            if layered {
+                c.eq(compose_square(hwnd, Some(BLUE)).into(), 0)?;
+            }
             let before = TICKS.load(Ordering::Relaxed);
             let arrived = || {
                 SENT.load(Ordering::Relaxed) == 1
                     && POSTED.load(Ordering::Relaxed) == 1
-                    && (screen != 0 || KEY_COUNT.load(Ordering::Relaxed) >= 2)
+                    && (matches!(screen, 1 | 2) || KEY_COUNT.load(Ordering::Relaxed) >= 2)
                     && TICKS.load(Ordering::Relaxed) >= before + 3
             };
             c.ok(pump_until(10_000, arrived), u64::from(SENT.load(Ordering::Relaxed)))?;
@@ -795,9 +840,13 @@ fn child_window([ready, go, pumped, clicked, quit, screen]: [usize; 6]) -> u32 {
             c.eq(k[2].into(), (WM_KEYDOWN << 8 | VK_A).into())?;
             c.eq(k[3].into(), (WM_KEYUP << 8 | VK_A).into())?;
             c.eq(CLICKED_AT.load(Ordering::Relaxed).into(), (CLICK.1 << 16 | CLICK.0).into())?;
-            // The mark painted and shown before the parent looks.
+            // The mark painted and shown before the parent looks; the
+            // layer gone (`layers`).
             UpdateWindow(hwnd);
             pump();
+            if layered {
+                c.eq(compose_square(hwnd, None).into(), 0)?;
+            }
             c.eq(POSTED.load(Ordering::Relaxed).into(), 1)?;
             c.ok(SetEvent(clicked as Handle) != 0, last_error())?;
             loop {
@@ -906,6 +955,20 @@ fn pixel(c: &Checks, x: u32, y: u32) -> Result<u32, u32> {
     c.eq(st.into(), STATUS_SUCCESS.into())?;
     c.eq(u64::from(fw) << 32 | u64::from(fh), u64::from(WIDTH) << 32 | 800)?;
     Ok(p[0])
+}
+
+/// `layers`: waits until the layer's square shows `colour` (opaque
+/// 0xAARRGGBB) over the window in the frame.
+fn shows(c: &Checks, colour: u32) -> Result<(), u32> {
+    let at = (CLIENT.0 + SQUARE.0 + SQUARE.2 / 2, CLIENT.1 + SQUARE.1 + SQUARE.3 / 2);
+    for _ in 0..100 {
+        if pixel(c, at.0, at.1)? == colour & 0x00ff_ffff {
+            return Ok(());
+        }
+        // SAFETY: a plain call.
+        unsafe { Sleep(50) };
+    }
+    c.eq(pixel(c, at.0, at.1)?.into(), (colour & 0x00ff_ffff).into())
 }
 
 /// FNV-1a over the frame's rows above the taskbar.
@@ -1147,8 +1210,16 @@ fn run() -> Result<bool, u32> {
     let assist = asked("assist");
     let screen = asked("screen") || console || assist;
     let mut numbers = handles;
-    // The window child's mode: 1 on the screen, 2 with a helper's click.
-    numbers[5] = if assist { 2 } else { usize::from(screen) };
+    let layers = asked("layers");
+    // The window child's mode: 1 on the screen, 2 with a helper's click,
+    // 3 with a composition layer.
+    numbers[5] = if assist {
+        2
+    } else if layers {
+        3
+    } else {
+        usize::from(screen)
+    };
     let window = spawn(&c, "win", numbers)?;
     wait_for(&c, ready, window, 30_000)?;
     out(b"handover_desk_test: window shown\r\n");
@@ -1168,6 +1239,10 @@ fn run() -> Result<bool, u32> {
             unsafe { Sleep(50) };
         }
         c.ok(shown, u64::from(pixel(&c, red_at.0, red_at.1)?))?;
+        if layers {
+            shows(&c, GREEN)?;
+            out(b"handover_desk_test: the composition layer shows over the window\r\n");
+        }
         frame_sum(&c)?
     };
     if console {
@@ -1251,6 +1326,10 @@ fn run() -> Result<bool, u32> {
     c.ok(unsafe { SetEvent(go) } != 0, last_error())?;
     wait_for(&c, pumped, window, 30_000)?;
     out(b"handover_desk_test: messages, timer and held key came across\r\n");
+    if layers {
+        shows(&c, BLUE)?;
+        out(b"handover_desk_test: the layer came across and takes new pictures\r\n");
+    }
     ends_well(&c, poster)?;
     if let Some(r) = relay {
         assisted_after(&c, r, clicked, window)?;
@@ -1286,6 +1365,10 @@ fn run() -> Result<bool, u32> {
     }
     c.ok(marked, u64::from(pixel(&c, mark_at.0, mark_at.1)?))?;
     out(b"handover_desk_test: input after the handover reached the window\r\n");
+    if layers {
+        shows(&c, RED.1 | 0xff00_0000)?;
+        out(b"handover_desk_test: the layer gone, the window's own picture shows again\r\n");
+    }
     // SAFETY: our event.
     c.ok(unsafe { SetEvent(quit) } != 0, last_error())?;
     ends_well(&c, window)?;

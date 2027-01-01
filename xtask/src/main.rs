@@ -2229,6 +2229,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // update_waits_desktop's windc_test, whose windows make a desktop live.
     ("update", "user32.dll", "Windows/System32"),
     ("update", "gdi32.dll", "Windows/System32"),
+    // update_waits_desktop's Wi-Fi agent (`gala wifi agent`, `wlan=sim`),
+    // whose state on the taskbar keeps the release waiting.
+    ("update_wifi", "wlanapi.dll", "Windows/System32"),
     // The image as a feed's release (update_release_image): the release
     // of the scenario's own local feed, which brings the whole system,
     // the updater's root and the feed's URL (ReleaseImage).
@@ -17094,6 +17097,39 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "Desktops across a handover":
+        // handover_desk with a composition layer on the window (given as
+        // dcomp.dll gives one: GalaWindowCompose): LAYERS carries the
+        // layer's picture and place and the red the program painted
+        // under it; after the handover the frame is the same, the layer
+        // takes a new picture (blue) and, once it goes, the painted red
+        // shows again.
+        name: "handover_desk_layers",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=layers",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: window shown",
+            "desktop: session 1: composition layers in use",
+            "handover_desk_test: the composition layer shows over the window",
+            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover: carrying session 1's composition layers: 1 layer(s) over 1 window(s) \
+             (543472 bytes of pictures)",
+            "handover: generation 1 (from generation 0)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover: session 1's composition layers resumed: 1 layer(s) over 1 window(s) \
+             (543472 bytes of pictures)",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: the layer came across and takes new pictures",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: the layer gone, the window's own picture shows again",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
         // handover_desk to the `handover_next` build (kernel-next), whose
         // DESKTOPS is version 2 (a new field a reader must understand):
         // it reads gala's version 1 with the field's default, and the
@@ -17369,7 +17405,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 50 section kinds; with programs)",
+             extended state 0xe7, 51 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17420,14 +17456,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 49 section kinds; with programs)",
+             extended state 0xe7, 50 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 49 section kinds)",
+             extended state 0xe7, 50 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17765,12 +17801,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // ROADMAP R8 and R9 "Next" 2: on an installed disk whose boot takes
         // handover requests, a desktop made live (windc_test's windows) is
         // carried; what keeps the release waiting is what the desktop
-        // holds that a handover cannot carry yet: here the clipboard's
-        // contents (update_test puts text there first). The whole release
-        // is staged on the disk; nothing switched.
+        // holds that a handover cannot carry yet: here the Wi-Fi agent's
+        // state on the taskbar (the machine has a wireless adapter,
+        // `wlan=sim`, whose agent the desktop runs). The whole release is
+        // staged on the disk; nothing switched.
         name: "update_waits_desktop",
-        cmdline: "qemu_exit persist handover=1 as=admin run=windc_test.exe,update_test.exe \
-                  args=,waits_desktop",
+        cmdline: "qemu_exit persist handover=1 as=admin wlan=sim \
+                  run=windc_test.exe,update_test.exe args=,waits_desktop",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "manifest: release 3 verified",
@@ -17778,9 +17815,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "update: release 4 staged by pid ",
             "update: release 4 is staged on the boot volume (/gala/4, its ",
             "files written and checked) and waits for a live handover: the desktop holds what a \
-             handover cannot carry yet: a program's composition layers on its window \
-             (DirectComposition: Chromium's GPU process; not carried yet) (ROADMAP R9 \"Next\" \
-             2); nothing is switched: a cold boot runs release 3, the installed one",
+             handover cannot carry yet: the Wi-Fi agent's state on the taskbar (not carried \
+             yet) (ROADMAP R9 \"Next\" 2); nothing is switched: a cold boot runs release 3, \
+             the installed one",
             "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
             "update_test: ok",
         ],
@@ -23599,6 +23636,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_installed", "update"),
     ("update_waits", "update"),
     ("update_waits_desktop", "update"),
+    ("update_waits_desktop", "update_wifi"),
     ("update_badfile", "update"),
     ("update_cut_1", "update"),
     ("update_cut_2", "update"),
@@ -23757,6 +23795,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_console", "handover_desk"),
     ("handover_desk_registry", "handover_desk"),
     ("handover_desk_clipboard", "handover_desk"),
+    ("handover_desk_layers", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),

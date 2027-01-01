@@ -80,12 +80,12 @@
 //! - `waits` (`handover=0`): the whole release is written beside
 //!   release 3 and waits for a live handover (`gala` exits 3, saying
 //!   why); nothing is switched: the loader boots release 3.
-//! - `waits_desktop` (`handover=1`, after windc_test made the console
-//!   session's desktop live): a window of its own given a composition
-//!   layer first (GalaWindowCompose, as dcomp.dll gives one), the same,
-//!   the reason what the desktop holds that a handover cannot carry yet
-//!   (composition layers, ROADMAP R9 "Next" 2; a live desktop alone is
-//!   carried: scenario update_desktop).
+//! - `waits_desktop` (`handover=1`, `wlan=sim`, after windc_test made
+//!   the console session's desktop live): the same, the reason what the
+//!   desktop holds that a handover cannot carry yet (the Wi-Fi agent's
+//!   state on the taskbar, which a wireless adapter gives the desktop,
+//!   ROADMAP R9 "Next" 2; a live desktop alone is carried: scenario
+//!   update_desktop).
 //! - `badfile`: a DLL of the release changed after it was signed: the
 //!   kernel refuses it, the release is dropped (`gala` exits 4), its
 //!   directory removed, nothing switched.
@@ -159,113 +159,11 @@ unsafe extern "system" {
     fn GetFileAttributesW(name: *const u16) -> u32;
     fn FindNextFileW(h: Handle, data: *mut u32) -> Bool;
     fn FindClose(h: Handle) -> Bool;
-    fn LoadLibraryA(name: *const u8) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
-}
-
-/// WNDCLASSEXW.
-#[repr(C)]
-struct WndClassExW {
-    size: u32,
-    style: u32,
-    proc_: *const c_void,
-    class_extra: i32,
-    window_extra: i32,
-    instance: Handle,
-    icon: Handle,
-    cursor: Handle,
-    background: Handle,
-    menu_name: *const u16,
-    class_name: *const u16,
-    icon_small: Handle,
-}
-
-/// A window of its own with a composition layer (GalaWindowCompose, as
-/// dcomp.dll gives one: a 4 x 4 opaque picture over its client area),
-/// through user32 loaded here (the other cases do not need it): what a
-/// desktop holds that a handover does not carry yet. It lasts as long as
-/// the process. Whether it is there.
-fn compose_layer() -> bool {
-    type Register = unsafe extern "system" fn(*const WndClassExW) -> u16;
-    type Create = unsafe extern "system" fn(
-        u32,
-        *const u16,
-        *const u16,
-        u32,
-        i32,
-        i32,
-        i32,
-        i32,
-        Handle,
-        Handle,
-        Handle,
-        *mut c_void,
-    ) -> usize;
-    // SAFETY: NUL-terminated names; each function's type is user32's; our
-    // structures, request and pixels.
-    unsafe {
-        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
-        if user32.is_null() {
-            return false;
-        }
-        let f = |name: &core::ffi::CStr| GetProcAddress(user32, name.as_ptr().cast());
-        let (default, register, create) =
-            (f(c"DefWindowProcW"), f(c"RegisterClassExW"), f(c"CreateWindowExW"));
-        if [default, register, create].iter().any(|p| p.is_null()) {
-            return false;
-        }
-        let register: Register = core::mem::transmute(register);
-        let create: Create = core::mem::transmute(create);
-        let mut class = [0u16; 16];
-        for (c, b) in class.iter_mut().zip(b"UpdateTestLayer") {
-            *c = u16::from(*b);
-        }
-        let null = core::ptr::null_mut();
-        let wc = WndClassExW {
-            size: core::mem::size_of::<WndClassExW>() as u32,
-            style: 0,
-            proc_: default,
-            class_extra: 0,
-            window_extra: 0,
-            instance: null,
-            icon: null,
-            cursor: null,
-            background: null,
-            menu_name: core::ptr::null(),
-            class_name: class.as_ptr(),
-            icon_small: null,
-        };
-        if register(&wc) == 0 {
-            return false;
-        }
-        // WS_OVERLAPPEDWINDOW, not shown.
-        let hwnd = create(
-            0,
-            class.as_ptr(),
-            class.as_ptr(),
-            0x00cf_0000,
-            10,
-            10,
-            120,
-            90,
-            null,
-            null,
-            null,
-            null,
-        );
-        if hwnd == 0 {
-            return false;
-        }
-        let pixels = [0xff20_4080u32; 16];
-        let request = [40u32, 1, 4, 4, 0, 0, 4, 4, 0, 0];
-        GalaWindowCompose(hwnd as u64, request.as_ptr(), pixels.as_ptr().cast(), 16) == 0
-    }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GalaUpdate(op: u64, a: u64, b: u64, c: u64, d: u64) -> u32;
-    fn GalaWindowCompose(hwnd: u64, request: *const u32, pixels: *const u8, stride: usize) -> u32;
 }
 
 #[allow(dead_code)]
@@ -633,12 +531,9 @@ fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
         })(),
         b"waits" | b"waits_desktop" => (|| {
             // Why it waits: `handover=0`, or (`waits_desktop`, a boot that
-            // takes handovers) a window's composition layer on the
-            // desktop, which a handover cannot carry yet.
+            // takes handovers) the Wi-Fi agent's state on the desktop,
+            // which a handover cannot carry yet.
             let desktop = case == b"waits_desktop";
-            if desktop {
-                c.ok(compose_layer(), b"a window of its own has a composition layer")?;
-            }
             let (why, reason): (&[u8], u64) = if desktop {
                 (b"waits for a live handover: the desktop holds what a handover cannot carry yet", 2)
             } else {
