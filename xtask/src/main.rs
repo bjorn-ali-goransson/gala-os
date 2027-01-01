@@ -2231,7 +2231,6 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("update", "gdi32.dll", "Windows/System32"),
     // update_waits_desktop's Wi-Fi agent (`gala wifi agent`, `wlan=sim`),
     // whose state on the taskbar keeps the release waiting.
-    ("update_wifi", "wlanapi.dll", "Windows/System32"),
     // The image as a feed's release (update_release_image): the release
     // of the scenario's own local feed, which brings the whole system,
     // the updater's root and the feed's URL (ReleaseImage).
@@ -12238,6 +12237,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "The Wi-Fi agent across a
+        // handover": a kernel handover under the taskbar's network icon.
+        // WIFI carries wifi_test's wlanapi session and the agent's, the
+        // connection to gala-wpa2 (the next kernel joins it again, telling
+        // no one) and the icon; the agent is not started again, and a
+        // disconnection after the handover reaches wifi_test's session,
+        // whose wlanapi thread waited in the kernel across the handover
+        // as the agent's does. (The agent's redraw of the icon after it
+        // is not expected: it runs beside wifi_test's exit, which ends
+        // the boot.)
+        name: "wifi_handover",
+        cmdline: "qemu_exit presenter=test wallpaper=night handover=1 wlan=sim \
+                  run=wifi_test.exe args=handover",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "desktop: wifi icon: connected to gala-wpa2 (4 bars)",
+            "handover: carrying session 1's network icon: agent pid ",
+            "connected to gala-wpa2 (4 bars)",
+            "handover: carrying the wireless interface: connected with profile gala-wpa2",
+            "handover: generation 1 (from generation 0)",
+            "the connection the handover carried made again",
+            "wlan: connected to \"gala-wpa2\" (carried by the handover)",
+            "handover: session 1's network icon resumed: agent pid ",
+            "came across the handover: not started again",
+            "wifi_test: handed over",
+            "notified: source 0x8 code 21",
+            "wifi_test: disconnected after the handover",
+            "wifi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // WF layer 1: the card's address from DHCP. QEMU's user network
         // is moved to 10.0.3.0/24 (`DHCP_SCENARIOS`), so an address in it
         // can only have come from the DHCP server.
@@ -17405,7 +17436,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 51 section kinds; with programs)",
+             extended state 0xe7, 52 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17456,14 +17487,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 50 section kinds; with programs)",
+             extended state 0xe7, 51 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 50 section kinds)",
+             extended state 0xe7, 51 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -17798,15 +17829,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // ROADMAP R8 and R9 "Next" 2: on an installed disk whose boot takes
+        // ROADMAP R8 and R9 "Next" 1: on an installed disk whose boot takes
         // handover requests, a desktop made live (windc_test's windows) is
-        // carried; what keeps the release waiting is what the desktop
-        // holds that a handover cannot carry yet: here the Wi-Fi agent's
-        // state on the taskbar (the machine has a wireless adapter,
-        // `wlan=sim`, whose agent the desktop runs). The whole release is
-        // staged on the disk; nothing switched.
+        // carried; what keeps the release waiting is what a program holds
+        // that a handover cannot carry yet: here a job object update_test
+        // holds. The whole release is staged on the disk; nothing
+        // switched.
         name: "update_waits_desktop",
-        cmdline: "qemu_exit persist handover=1 as=admin wlan=sim \
+        cmdline: "qemu_exit persist handover=1 as=admin \
                   run=windc_test.exe,update_test.exe args=,waits_desktop",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
@@ -17814,10 +17844,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "windc_test: ok",
             "update: release 4 staged by pid ",
             "update: release 4 is staged on the boot volume (/gala/4, its ",
-            "files written and checked) and waits for a live handover: the desktop holds what a \
-             handover cannot carry yet: the Wi-Fi agent's state on the taskbar (not carried \
-             yet) (ROADMAP R9 \"Next\" 2); nothing is switched: a cold boot runs release 3, \
-             the installed one",
+            "files written and checked) and waits for a live handover: a program holds what a \
+             handover cannot carry yet: a job object (ROADMAP R9 \"Next\" 1); nothing is \
+             switched: a cold boot runs release 3, the installed one",
             "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
             "update_test: ok",
         ],
@@ -23636,7 +23665,6 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_installed", "update"),
     ("update_waits", "update"),
     ("update_waits_desktop", "update"),
-    ("update_waits_desktop", "update_wifi"),
     ("update_badfile", "update"),
     ("update_cut_1", "update"),
     ("update_cut_2", "update"),
@@ -23748,6 +23776,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("wifi_none", "wifi_cli"),
     ("wifi_trial", "wifi_cli"),
     ("wifi_ui", "wifi_cli"),
+    ("wifi_handover", "wifi_cli"),
+    ("wifi_handover", "wifi_ui"),
     ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),
     ("fwenv_bios", "fwenv_test"),

@@ -165,7 +165,10 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   painted pictures under them; written only when a window has one.
 /// - SCANOUT 1 (R9 "Next" 2): a virtio-gpu left running and the memory
 ///   it was given; written only when the device is left running.
-pub const KINDS: [Kind; 51] = [
+/// - WIFI 1 (R9 "Next" 2): the wlanapi sessions, the interface's
+///   connection and the desktops' network icons with their agents;
+///   written only when the device was opened or a desktop has an agent.
+pub const KINDS: [Kind; 52] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -224,6 +227,7 @@ pub const KINDS: [Kind; 51] = [
     present(tag::ASSIST, "ASSIST", 1, 0),
     present(tag::LAYERS, "LAYERS", 1, 0),
     present(tag::SCANOUT, "SCANOUT", 1, 0),
+    present(tag::WIFI, "WIFI", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

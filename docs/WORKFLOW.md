@@ -570,7 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 51 and 50 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 52 and 51 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -7764,7 +7764,17 @@ handover"):
   carried; a count that differs between them is the place to look
   (`collect_desktops`, `restore_desktops`). A refusal names the
   desktop's state (`a mouse button held down on the desktop`, `the
-  Wi-Fi agent's state on the taskbar`, ...): `desktop::carry_refusal`.
+  network flyout open on the taskbar`, ...): `desktop::carry_refusal`.
+  The network icon and the wlanapi sessions have lines of their own
+  (`carrying wlanapi session N of process P`, `carrying session N's
+  network icon`, `carrying the wireless interface`, and after it `wlan:
+  session N (pid P) carried by the handover`, `wlan: connected to "X"
+  (carried by the handover)`); a program whose wlanapi thread does not
+  wake after it is a restart refused (`restart_as` takes only
+  IOCTL_WAIT), one whose interface is disconnected after it is a join
+  that failed (`the connection ... could not be made again`, with the
+  `wifi: association ... failed` line before it). `wlan=` must be on
+  the next kernel's command line too.
   Composition layers have lines of their own (`carrying session N's
   composition layers: ...`, `... composition layers resumed: ...`); a
   rebuild that fails at LAYERS is a picture that does not fit its

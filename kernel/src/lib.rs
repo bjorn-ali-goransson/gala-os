@@ -468,6 +468,15 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         nt::desktop::set_server_profile();
         info!("profile: server (no desktop, no console windows)");
     }
+    // `wlan=sim`: a simulated wireless adapter with scripted networks
+    // behind wlanapi.dll (nt::wlan); `wlan=off`, the default: none.
+    // Before the programs a handover carried: their wlanapi sessions
+    // and the connection come back onto it (`handover::wifi`).
+    if let Some(mode) = cmdline.value("wlan")
+        && !nt::wlan::configure(mode)
+    {
+        error!("wlan: {mode:?}: not a mode (sim, off)");
+    }
     // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
     handover::resume_programs(&info);
     // Handover requests: the updater's (`gala system update apply`, for
@@ -724,13 +733,6 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // from the programs' start on.
     configure_clock(&cmdline);
     time::arm_clock_control();
-    // `wlan=sim`: a simulated wireless adapter with scripted networks
-    // behind wlanapi.dll (nt::wlan); `wlan=off`, the default: none.
-    if let Some(mode) = cmdline.value("wlan")
-        && !nt::wlan::configure(mode)
-    {
-        error!("wlan: {mode:?}: not a mode (sim, off)");
-    }
     // `image_trim=always`: every fault trims image pages as if memory were
     // short (nt::section; the forward-progress test).
     nt::section::configure_trim_from(&cmdline);

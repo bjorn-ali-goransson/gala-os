@@ -196,6 +196,11 @@ pub mod tag {
     /// memory it was given (`handover::scanout`). REQUIRED, written only
     /// when the device is left running.
     pub const SCANOUT: u32 = 47;
+    /// The wireless interfaces' sessions (wlanapi's handles), the
+    /// connection and each desktop's network icon with its agent
+    /// (`handover::wifi`). REQUIRED, written only when the device was
+    /// opened or a desktop has an agent.
+    pub const WIFI: u32 = 53;
 }
 
 /// What a kept physical range is (KEPT section).

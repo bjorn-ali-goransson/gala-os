@@ -1721,8 +1721,16 @@ fn nonce() -> [u8; 16] {
 /// boot). Without a registry (none to keep them in) the scripted ones
 /// are used and nothing is kept.
 fn ensure_loaded() -> Result<(), NtStatus> {
+    load(None).map(|_| ())
+}
+
+/// `ensure_loaded`, or (`carried`, a kernel handover) the same with the
+/// connection the previous kernel had instead of autoconfig's: that
+/// profile joins that BSS again over the air. Whether a carried
+/// connection could not be made again.
+fn load(carried: Option<Option<&CarriedLink>>) -> Result<bool, NtStatus> {
     if adapters().is_empty() || WLAN.lock().loaded {
-        return Ok(());
+        return Ok(false);
     }
     let now = super::platform::system_time();
     let mut fresh = [0u8; 32];
@@ -1778,15 +1786,26 @@ fn ensure_loaded() -> Result<(), NtStatus> {
     // The first scan, then autoconfig's join over the air (outside the
     // lock: PBKDF2 or SAE).
     let heard = air::scan(&SIM)?;
-    let link = match SIM.autoconnect(&heard, &profiles, &machine) {
-        Some(at) => Link::Connected(at),
-        None => Link::Disconnected,
+    let mut lost = false;
+    let link = match carried {
+        None => match SIM.autoconnect(&heard, &profiles, &machine) {
+            Some(at) => Link::Connected(at),
+            None => Link::Disconnected,
+        },
+        Some(None) => Link::Disconnected,
+        Some(Some(l)) => match rejoin(&heard, &profiles, &machine, l)? {
+            Some(at) => Link::Connected(at),
+            None => {
+                lost = true;
+                Link::Disconnected
+            }
+        },
     };
     let mut w = WLAN.lock();
     if w.loaded {
         // Another thread loaded it first; this join's association is
         // dropped with its simulated access point.
-        return Ok(());
+        return Ok(false);
     }
     if seeded
         && kept_ok
@@ -1808,13 +1827,16 @@ fn ensure_loaded() -> Result<(), NtStatus> {
         "wlan: {} {n} profiles{}{}",
         if seeded { "a fresh machine: stored the adapter's" } else { "loaded" },
         if dropped > 0 { " (some unreadable, dropped)" } else { "" },
-        match connected {
-            Some(_) => ", autoconfig connected",
-            None => ", autoconfig found nothing to connect",
+        match (carried, connected) {
+            (None, Some(_)) => ", autoconfig connected",
+            (None, None) => ", autoconfig found nothing to connect",
+            (Some(_), Some(_)) => ", the connection the handover carried made again",
+            (Some(_), None) => ", no connection carried",
         }
     );
     if let Some(b) = connected {
-        log!(info, "wlan: connected to {} (autoconfig)", SsidText(SIM.bsses[b].ssid));
+        let how = if carried.is_some() { "carried by the handover" } else { "autoconfig" };
+        log!(info, "wlan: connected to {} ({how})", SsidText(SIM.bsses[b].ssid));
     }
     event(
         "load",
@@ -1825,7 +1847,7 @@ fn ensure_loaded() -> Result<(), NtStatus> {
             connected.is_some()
         ),
     );
-    Ok(())
+    Ok(lost)
 }
 
 /// Ends the interface's connection or attempt: a connection is notified
@@ -2354,6 +2376,7 @@ pub fn set_profile_list(file: &File, input: &[u8]) -> Result<(), NtStatus> {
 /// profile is connected again. Run by a kernel thread (`trial_thread`),
 /// so the program that asked can be gone (its SSH session cut by the
 /// change) and the rollback still happens.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Trial {
     pub id: u32,
     pub guid: [u8; 16],
@@ -2374,6 +2397,21 @@ pub struct Trial {
 }
 
 impl Trial {
+    /// A copy (a handover carries the last one).
+    pub fn try_clone(&self) -> Result<Trial, crate::mm::heap::AllocError> {
+        let mut profile = Vec::new();
+        profile.try_extend_from_slice(&self.profile)?;
+        let previous = match &self.previous {
+            Some(p) => {
+                let mut v = Vec::new();
+                v.try_extend_from_slice(p)?;
+                Some(v)
+            }
+            None => None,
+        };
+        Ok(Trial { profile, previous, ..*self })
+    }
+
     fn encode(&self, now: u64) -> [u8; TRIAL_STATUS] {
         let mut out = [0u8; TRIAL_STATUS];
         let end = if self.state == TRIAL_PENDING { now } else { self.ended };
@@ -3261,4 +3299,214 @@ mod tests {
         let taken = q.cancel(|n| n.code == ACM_CONNECTION_COMPLETE && n.due > 10);
         assert_eq!((taken, q.queued()), (1, 1));
     }
+}
+
+// ---------------------------------------------------------------- across a kernel handover
+
+/// The interface's connection as a kernel handover carries it
+/// (`handover::wifi`): a saved profile's, by name, on the BSS it joined
+/// (its index in the adapter's and its phy). The association is not
+/// carried: both of its ends are this kernel's (the simulated air), so
+/// the next kernel joins again, a new 4-way handshake, and tells no one
+/// (its sessions saw no disconnection).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedLink {
+    pub mode: u32,
+    pub profile: Vec<u16>,
+    pub bss: u32,
+    pub phy: u32,
+}
+
+/// A session as a handover carries it: who opened it, what it is
+/// registered for and what is queued (due ticks: the tick count goes on
+/// across the handover).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedSession {
+    pub id: u32,
+    pub pid: u64,
+    pub sources: u32,
+    pub dropped: u64,
+    pub notes: Vec<Note>,
+}
+
+/// The wireless state a handover carries beside the sessions.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CarriedWlan {
+    /// The profiles were loaded (the device was opened): the next kernel
+    /// loads them at once, with `link` instead of autoconfig's join.
+    pub loaded: bool,
+    /// Sessions opened so far (ids go on counting from there).
+    pub opened: u32,
+    pub link: Option<CarriedLink>,
+    /// The last trial connection (ended), and how many there were.
+    pub trial: Option<Trial>,
+    pub trials: u32,
+}
+
+/// What the wireless interfaces hold that a handover cannot carry now:
+/// a connection being made (its end is due on the air's clock), a trial
+/// under way (its probes), a connection on a temporary profile (its XML
+/// is not kept). Each is short-lived; None when there is none.
+pub fn handover_refusal() -> Option<&'static str> {
+    let mut w = WLAN.lock();
+    w.iface.settle(super::platform::ticks());
+    if w.trial.as_ref().is_some_and(|t| t.state == TRIAL_PENDING) {
+        return Some("a trial Wi-Fi connection under way (gala wifi connect --trial)");
+    }
+    match &w.iface.link {
+        Link::Connecting { .. } => Some("a Wi-Fi connection being made"),
+        Link::Connected(at) if at.mode == CONNECTION_MODE_TEMPORARY_PROFILE => {
+            Some("a Wi-Fi connection on a temporary profile (not carried yet)")
+        }
+        Link::Connected(at) if w.iface.profile(&at.profile).is_none() || at.bss.is_none() => {
+            Some("a Wi-Fi connection whose profile is gone")
+        }
+        _ => None,
+    }
+}
+
+/// The interfaces' state for a handover (every program stopped); None
+/// when the device was never opened.
+pub fn carry() -> Result<Option<CarriedWlan>, NtStatus> {
+    let opened = TABLE.lock().opened;
+    let w = WLAN.lock();
+    if !w.loaded && opened == 0 {
+        return Ok(None);
+    }
+    let link = match &w.iface.link {
+        Link::Connected(at) => {
+            let (bss, phy) = at.bss.ok_or(NtStatus::INVALID_DEVICE_STATE)?;
+            let mut profile = Vec::new();
+            profile.try_extend_from_slice(&at.profile).map_err(|_| NtStatus::NO_MEMORY)?;
+            Some(CarriedLink { mode: at.mode, profile, bss: bss as u32, phy })
+        }
+        Link::Disconnected => None,
+        Link::Connecting { .. } => return Err(NtStatus::INVALID_DEVICE_STATE),
+    };
+    let trial = match &w.trial {
+        Some(t) => Some(t.try_clone().map_err(|_| NtStatus::NO_MEMORY)?),
+        None => None,
+    };
+    Ok(Some(CarriedWlan { loaded: w.loaded, opened, link, trial, trials: w.trials }))
+}
+
+/// Session `file` for a handover.
+pub fn carry_session(file: &File) -> Result<CarriedSession, NtStatus> {
+    let mut table = TABLE.lock();
+    let s = table.find(file.id)?;
+    let mut notes = Vec::new();
+    notes.try_extend_from_slice(&s.queue.notes).map_err(|_| NtStatus::NO_MEMORY)?;
+    Ok(CarriedSession {
+        id: s.id,
+        pid: s.pid,
+        sources: s.queue.sources,
+        dropped: s.queue.dropped,
+        notes,
+    })
+}
+
+/// A carried session as a file object again (the next kernel, before the
+/// programs' threads start): its registration and queue as they were; a
+/// thread that was in IOCTL_WAIT makes the call again
+/// (`syscalls::restart_as`).
+pub fn adopt_session(c: CarriedSession) -> Result<ObjectRef, NtStatus> {
+    let notify = Event { kind: EventType::Notification, dispatcher: Dispatcher::new(0) };
+    let wake = KObject::new(ObjectBody::Event(notify)).map_err(|_| NtStatus::NO_MEMORY)?;
+    let mut queue = Queue::with_room()?;
+    if c.notes.len() > QUEUE_MAX {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    queue.sources = c.sources & WLAN_NOTIFICATION_SOURCE_ALL;
+    queue.dropped = c.dropped;
+    queue.notes.try_extend_from_slice(&c.notes).map_err(|_| NtStatus::NO_MEMORY)?;
+    let queued = queue.queued();
+    {
+        let mut table = TABLE.lock();
+        if table.sessions.len() >= SESSION_MAX || table.sessions.iter().any(|s| s.id == c.id) {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        table.opened = table.opened.max(c.id);
+        let session = Session { id: c.id, pid: c.pid, queue, wake, waiting: false };
+        table.sessions.try_push(session).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
+    let file = File { id: c.id, dispatcher: Dispatcher::new(1) };
+    let object = KObject::new(ObjectBody::WlanFile(file)).map_err(|_| NtStatus::NO_MEMORY)?;
+    log!(
+        info,
+        "wlan: session {} (pid {}) carried by the handover: sources {:#x}, {queued} queued",
+        c.id,
+        c.pid,
+        c.sources
+    );
+    event("adopt", c.id, c.pid, format_args!(r#","queued":{queued}"#));
+    Ok(object)
+}
+
+/// Takes the carried state, after the sessions (`adopt_session`): the
+/// profiles loaded and the carried connection joined again. One that
+/// cannot be joined again is told to the sessions as a disconnection
+/// (REASON_NETWORK_NOT_AVAILABLE), as it would be at the network's loss.
+pub fn adopt(c: CarriedWlan) -> Result<(), NtStatus> {
+    if c.loaded && adapters().is_empty() {
+        log!(warn, "wlan: the handover carried a wireless interface this boot does not have");
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    {
+        let mut table = TABLE.lock();
+        table.opened = table.opened.max(c.opened);
+    }
+    {
+        let mut w = WLAN.lock();
+        w.trials = c.trials;
+        w.trial = c.trial;
+    }
+    if !c.loaded {
+        return Ok(());
+    }
+    let lost = load(Some(c.link.as_ref()))?;
+    if lost && let Some(l) = &c.link {
+        let a = &SIM;
+        let b = a.bsses.get(l.bss as usize).ok_or(NtStatus::INVALID_PARAMETER)?;
+        log!(
+            warn,
+            "wlan: the connection to {} (profile {}) the handover carried could not be made \
+             again: disconnected",
+            SsidText(b.ssid),
+            Wide(&l.profile)
+        );
+        let mut at = Attempt {
+            mode: l.mode,
+            profile: Vec::new(),
+            ssid: [0; 32],
+            ssid_len: b.ssid.len().min(32),
+            secured: false,
+            bss: Some((l.bss as usize, l.phy)),
+            assoc: None,
+        };
+        at.profile.try_extend_from_slice(&l.profile).map_err(|_| NtStatus::NO_MEMORY)?;
+        at.ssid[..at.ssid_len].copy_from_slice(&b.ssid[..at.ssid_len]);
+        let now = super::platform::ticks();
+        notify(&conn_note(now, ACM_DISCONNECTED, a.guid, &at, REASON_NETWORK_NOT_AVAILABLE));
+    }
+    Ok(())
+}
+
+/// The carried connection joined again: its profile on its BSS; None
+/// when either is gone or the join fails (the reason is logged by
+/// `try_join`).
+fn rejoin(
+    heard: &[mlme::Bss],
+    profiles: &[Profile],
+    machine: &[u8; 32],
+    l: &CarriedLink,
+) -> Result<Option<Attempt>, NtStatus> {
+    let Some(p) = profiles.iter().find(|p| p.name == l.profile) else { return Ok(None) };
+    let b = l.bss as usize;
+    let Some(bss) = SIM.bsses.get(b) else { return Ok(None) };
+    let Some(h) = heard.iter().find(|h| h.bssid == bss.bssid) else { return Ok(None) };
+    let joined = try_join(&SIM, Some((b, l.phy, h.clone())), p, machine, 0, 0)?;
+    let Some(assoc) = joined.assoc else { return Ok(None) };
+    let mut at = attempt(l.mode, p, Some((b, l.phy)))?;
+    at.assoc = Some(assoc);
+    Ok(Some(at))
 }

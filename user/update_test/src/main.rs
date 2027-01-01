@@ -80,11 +80,10 @@
 //! - `waits` (`handover=0`): the whole release is written beside
 //!   release 3 and waits for a live handover (`gala` exits 3, saying
 //!   why); nothing is switched: the loader boots release 3.
-//! - `waits_desktop` (`handover=1`, `wlan=sim`, after windc_test made
-//!   the console session's desktop live): the same, the reason what the
-//!   desktop holds that a handover cannot carry yet (the Wi-Fi agent's
-//!   state on the taskbar, which a wireless adapter gives the desktop,
-//!   ROADMAP R9 "Next" 2; a live desktop alone is carried: scenario
+//! - `waits_desktop` (`handover=1`, after windc_test made the console
+//!   session's desktop live): the same, the reason what a program holds
+//!   that a handover cannot carry yet: this program holds a job object
+//!   (ROADMAP R9 "Next" 1; a live desktop alone is carried: scenario
 //!   update_desktop).
 //! - `badfile`: a DLL of the release changed after it was signed: the
 //!   kernel refuses it, the release is dropped (`gala` exits 4), its
@@ -121,6 +120,7 @@ unsafe extern "system" {
     fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> Bool;
     fn ExitProcess(code: u32) -> !;
     fn CloseHandle(h: Handle) -> Bool;
+    fn CreateJobObjectW(security: *const c_void, name: *const u16) -> Handle;
     fn GetCommandLineW() -> *const u16;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
@@ -531,11 +531,17 @@ fn installed_modes(c: &mut Checks, case: &[u8]) -> Option<Result<(), u32>> {
         })(),
         b"waits" | b"waits_desktop" => (|| {
             // Why it waits: `handover=0`, or (`waits_desktop`, a boot that
-            // takes handovers) the Wi-Fi agent's state on the desktop,
-            // which a handover cannot carry yet.
+            // takes handovers) a job object this program holds, which a
+            // handover cannot carry yet (kept open until the process
+            // ends).
             let desktop = case == b"waits_desktop";
+            if desktop {
+                // SAFETY: a plain call; the handle is kept.
+                let job = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
+                c.ok(!job.is_null(), b"a job object made")?;
+            }
             let (why, reason): (&[u8], u64) = if desktop {
-                (b"waits for a live handover: the desktop holds what a handover cannot carry yet", 2)
+                (b"waits for a live handover: a program holds what a handover cannot carry yet", 3)
             } else {
                 (b"waits for a live handover: this boot takes no handover requests", 1)
             };

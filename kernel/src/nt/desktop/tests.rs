@@ -1636,6 +1636,31 @@ fn a_handover_carries_remote_assistance_under_way() {
     assert!(one.carry().unwrap().is_some());
 }
 
+/// The network icon's agent and what it last showed are carried
+/// (`carry_wifi`, `adopt_wifi`: the next kernel shows the same icon and
+/// does not start another agent); an agent that has not shown its first
+/// state yet refuses, and so does the flyout open.
+#[test]
+fn a_handover_carries_the_wifi_agent_and_its_icon() {
+    let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    assert_eq!(carry_wifi(&one), None);
+    set_wifi_agent(&one, 40);
+    let starting = Some("the Wi-Fi agent starting (its first state not shown yet)");
+    assert_eq!(carry_refusal(&one.d.lock()), starting);
+    let text: Vec<u16> = "wifi\t1\t1\t4\t90\tgala-wpa2\n".encode_utf16().collect();
+    let state = wifi::State::parse(&text).unwrap();
+    one.d.lock().set_wifi_state(state);
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert_eq!(carry_wifi(&one), Some((40, Some(state))));
+    let (two, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    adopt_wifi(&two, 40, Some(state));
+    assert_eq!(wifi_agent_of(&two), Some(40));
+    assert_eq!(carry_wifi(&two), Some((40, Some(state))));
+    let mut words = [0u8; 160];
+    let n = wifi_words(Some(&state), &mut words);
+    assert_eq!(&words[..n], b"connected to gala-wpa2 (4 bars)");
+}
+
 /// A window's composition layers (DirectComposition: Chromium's GPU
 /// process) are carried: nothing on the desktop refuses them, and the
 /// carried state holds the layer and the painted picture under it.

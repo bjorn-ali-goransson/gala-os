@@ -47,6 +47,7 @@ pub mod registry;
 pub mod scanout;
 pub mod sockets;
 pub mod version;
+pub mod wifi;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};

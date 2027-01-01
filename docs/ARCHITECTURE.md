@@ -15477,7 +15477,7 @@ TRIAL_STATUS answers the last one's state, which `gala wifi` polls.
 "Reachable" is, for now, an echo reply carried by the simulated air;
 on a real card it is the IP stack's. Each step is a `wifi: trial <n>:`
 line and a `trial` event; a pending trial is in the state dump and
-refuses a kernel handover (as an open session does).
+refuses a kernel handover ("The Wi-Fi agent across a handover").
 
 **Profiles.** A profile is the WLANProfile schema's XML, parsed by the
 kernel's own small UTF-16 XML reader (`wlan/xml.rs`: elements, text,
@@ -15539,8 +15539,8 @@ modes, per-user profiles' own store, an all-user profile's own security
 descriptor (strAllUserProfileSecurity is recorded, the store's
 descriptor kept), 802.1X profiles, WlanSetInterface and the
 auto-configuration parameters, WlanRenameProfile, the x86 build
-(SysWOW64), a session carried across a kernel handover (refused while
-one is open, as a shared GPU resource is). Each of those that is
+(SysWOW64). Sessions and the connection come across a kernel handover
+("The Wi-Fi agent across a handover"). Each of those that is
 exported is a stub that records itself
 (`user/wlanapi/src/unimplemented.rs`).
 
@@ -32397,6 +32397,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
+| 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
 
 #### Memory
 
@@ -32718,8 +32719,9 @@ older entries).
   windows across a handover");
 - on a desktop ("Desktops across a handover"): a mouse button held, a
   finger on a touch screen, UAC's consent prompt up, an install or a
-  launch from the start menu under way, the Wi-Fi agent's state, a Linux
-  program's windows (the Wayland server's), a remote assistance that
+  launch from the start menu under way, the network flyout open or the
+  Wi-Fi agent still starting, a Linux program's windows (the Wayland
+  server's), a remote assistance that
   has just ended whose end is not logged yet;
 - a synchronous registry change notification waiting (its thread is in
   NtNotifyChangeKey, which is not made again; asynchronous ones are
@@ -32878,7 +32880,8 @@ its click reaches the window after it), `handover_desk_altdesk` (a
 program's window station and desktops, a window on one, carried),
 `handover_desk_layers` (a window's composition layer carried: the same
 blend after it, a new picture taken, the painting back once it goes),
-on `user/handover_desk_test`.
+on `user/handover_desk_test`; `wifi_handover` (the network icon and
+its agent, `user/wifi_test`: "The Wi-Fi agent across a handover").
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
   each, after a header: the next HWND's index, so HWNDs are never handed
@@ -32992,15 +32995,18 @@ on `user/handover_desk_test`.
   changes; each is short-lived, so an updater tries again): a mouse
   button held or a window being dragged or resized, a finger on the
   touch screen, UAC's consent prompt up, an install or a launch from the
-  start menu under way, the Wi-Fi agent's state on the taskbar (not
-  carried yet), a Linux program's windows (served by the Wayland server,
-  whose connections are kernel state), a remote assistance that has
+  start menu under way, the network flyout open (or the password it
+  holds for `gala wifi connect`) and a Wi-Fi agent that has not shown
+  its first state yet, a Linux program's windows (served by the Wayland
+  server, whose connections are kernel state, and a Linux program is not
+  carried: ROADMAP LX), a remote assistance that has
   just ended and whose end is not logged yet (its line would be lost;
   the next poll logs it), and what programs hold that the programs'
   rules refuse (a console window still being made: "Console windows
   across a handover"). The registry keys programs hold and the window
   stations' clipboards are carried ("Registry keys across a handover",
-  "The clipboard across a handover").
+  "The clipboard across a handover"), and so are the network icon and
+  its agent ("The Wi-Fi agent across a handover").
 - **Composition layers** (LAYERS, a section of its own beside DESKTOPS,
   per session whose windows have any; "Composition layers"): the kernel
   holds only pictures (GalaWindowCompose's; dcomp.dll's visuals and
@@ -33098,6 +33104,65 @@ Scenario `handover_desk_clipboard` (`user/handover_desk_test`
   at CLIPBOARDS.
 - **Versions**: CLIPBOARDS 1, REQUIRED and written only when a
   clipboard was used (`version::present`).
+
+#### The Wi-Fi agent across a handover
+
+The taskbar's network icon is drawn by the kernel from what its agent
+(`gala wifi agent`, a program the kernel starts when the machine has a
+wireless adapter) last said; the agent watches wlanapi's notifications
+with a thread waiting in the kernel (IOCTL_WAIT on its session). All of
+it comes across: the agent is a program carried as any other, its
+session and the icon are carried in WIFI (tag 53), and the next kernel
+does not start another agent (`desktop: the network icon's agent (pid
+N) came across the handover: not started again`). Code:
+`handover::wifi` (the format; host tests: everything comes back the
+same, an unknown kind or too many networks is damage), `nt::wlan`
+(`carry`, `carry_session`, `adopt_session`, `adopt`,
+`handover_refusal`), `nt::desktop` (`carry_wifi`, `adopt_wifi`),
+`handover::carry` (`collect_wifi`). Scenario `wifi_handover`
+(`user/wifi_test` `handover`).
+
+- **Sessions** (one entry each, by the file object's id the handles
+  name): the session's id, pid, the sources it is registered for, its
+  queued notifications (due ticks: the tick count goes on across the
+  handover) and its count of dropped ones. A thread in IOCTL_WAIT makes
+  the call again (`syscalls::restart_as` lets NtDeviceIoControlFile be
+  made again only for IOCTL_WAIT on a wlanapi session: a notification
+  is taken from the queue only as the call returns, so none is lost or
+  told twice). Session ids go on from the count opened.
+- **The interface**: whether the profiles were loaded, the connection
+  (a saved profile's, by name, on the BSS it joined), the last trial
+  and the count of trials. The association is not carried: both of its
+  ends are this kernel's (the simulated air), so the next kernel loads
+  the profiles from the registry (carried or persistent) and joins the
+  same BSS with the same profile again, a new 4-way handshake, telling
+  no session (they saw no disconnection: `wlan: connected to "X"
+  (carried by the handover)`). One it cannot join again (the profile or
+  the network gone, the join failing) is told to every session as a
+  disconnection with WLAN_REASON_CODE_NETWORK_NOT_AVAILABLE, logged
+  (`wlan: the connection to "X" (profile P) the handover carried could
+  not be made again: disconnected`). `wlan=` must be the same on the
+  next kernel's command line; a record with a loaded interface on a
+  kernel without one fails the rebuild at WIFI.
+- **The icon**: per desktop, the agent's pid and the state it last
+  gave (present, bars, quality, the connected SSID, the status line and
+  the networks listed); the next kernel shows the same icon at once and
+  takes the same agent's next WifiState.
+- **Refused** (short-lived: an updater tries again): a connection
+  being made (`Link::Connecting`), a trial under way (its probes are a
+  kernel thread's), a connection on a temporary profile (its XML is not
+  kept), the network flyout open or its password held, an agent that
+  has not shown its first state yet (`the Wi-Fi agent starting`), and
+  an agent that is not among the programs carried.
+- **Logs**: `handover: carrying wlanapi session N of process P: sources
+  0x8, Q queued, D dropped`, `handover: carrying session 1's network
+  icon: agent pid P, connected to gala-wpa2 (4 bars)`, `handover:
+  carrying the wireless interface: connected with profile gala-wpa2
+  (BSS 0), ...` before; `wlan: session N (pid P) carried by the
+  handover: ...` (and an `adopt` event), `handover: session 1's network
+  icon resumed: ...` after.
+- **Versions**: WIFI 1, REQUIRED and written only when the device was
+  opened or a desktop has an agent (`version::present`).
 
 #### Console windows across a handover
 
@@ -33251,7 +33316,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 51 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 52 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -33818,8 +33883,9 @@ x86_64's).
   cannot take one (`wait_reason`: `handover=0`, or the desktops hold
   what a handover cannot carry yet, `nt::desktop::handover_refusal`: a
   mouse button held, UAC's prompt up, a console window being opened,
-  the Wi-Fi agent's state, ... R9 "Next" 2; `update_waits_desktop`,
-  the Wi-Fi agent's) leaves the
+  the network flyout open, ... R9 "Next" 2; or a running program holds
+  what every handover refuses, `handover::carry::held_refusal`: a job
+  object, R9 "Next" 1; `update_waits_desktop`, update_test's job) leaves the
   release staged and its files on the disk, and nothing is switched: a
   cold boot runs the installed release, which a later `apply` with a
   handover replaces (the files already written are kept). Said in
@@ -33827,7 +33893,8 @@ x86_64's).
   boot volume (/gala/4, its 26 files written and checked) and waits for
   a live handover: <why>; nothing is switched: a cold boot runs release
   3, the installed one`, exit 3), and in `status` (code 2, "the desktop
-  holds what a handover cannot carry yet": the log names what). What
+  holds what a handover cannot carry yet", or 3, "a program holds what
+  a handover cannot carry yet": the log names what). What
   only the stopped programs tell (a registry key open without a volume) is found by the
   handover itself, which refuses with the reason; the release stays
   staged and the updater, seeing no new generation, says it waits.

@@ -4775,8 +4775,16 @@ pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.launch.is_some() || d.linux_launch.is_some() || d.wifi.launch.is_some() {
         return Some("a program the start menu is starting");
     }
-    if d.wifi.agent.is_some() {
-        return Some("the Wi-Fi agent's state on the taskbar (not carried yet)");
+    // The Wi-Fi agent and its icon are carried (`carry_wifi`); the
+    // flyout open, or a password it holds for `gala wifi connect`, are
+    // not (each is short-lived).
+    if d.wifi.flyout.is_some() || d.wifi.secret.is_some() {
+        return Some("the network flyout open on the taskbar");
+    }
+    // An agent that has not said what to show is still starting (its
+    // first state comes within moments of its start).
+    if d.wifi.agent.is_some() && d.wifi.state.is_none() {
+        return Some("the Wi-Fi agent starting (its first state not shown yet)");
     }
     // An assistance under way is carried (`carry_assist`, ASSIST); one
     // that ended and whose end is not logged yet is not: its line would
@@ -5232,6 +5240,18 @@ pub fn read_frame(shell: &Shell, r: Rect, out: &mut [u32]) -> Result<((u32, u32)
 pub fn process_ended(shell: &Shell, owner: u64) {
     let mut d = shell.d.lock();
     if !d.s.live {
+        // No windows yet; an agent that ended is still no agent (a
+        // handover would look for it among the programs).
+        if d.wifi.agent == Some(owner) {
+            d.wifi.agent = None;
+            d.wifi.state = None;
+            drop(d);
+            crate::warn!(
+                "desktop: session {}: the wifi agent (pid {owner}) ended before the desktop \
+                 showed",
+                shell.session
+            );
+        }
         return;
     }
     d.destroy_owned(owner);
@@ -6485,6 +6505,36 @@ fn wifi_icon_words(state: Option<&wifi::State>, buf: &mut [u8]) -> usize {
 /// kernel started): its WifiState is taken, no one else's.
 pub fn set_wifi_agent(shell: &Shell, pid: u64) {
     shell.d.lock().wifi.agent = Some(pid);
+}
+
+/// The desktop's Wi-Fi agent and what its icon shows, as a kernel
+/// handover carries them (`handover::wifi`): None when it has none.
+pub fn carry_wifi(shell: &Shell) -> Option<(u64, Option<wifi::State>)> {
+    let d = shell.d.lock();
+    d.wifi.agent.map(|pid| (pid, d.wifi.state))
+}
+
+/// Takes a carried Wi-Fi agent and its icon (the next kernel, before the
+/// programs' threads start): the icon shows what it showed, and the
+/// agent is not started again (`wifi_agent_of`).
+pub fn adopt_wifi(shell: &Shell, pid: u64, state: Option<wifi::State>) {
+    let mut d = shell.d.lock();
+    d.wifi.agent = Some(pid);
+    d.wifi.state = state;
+    d.taskbar_dirty = true;
+    d.card_dirty = true;
+    d.refresh();
+}
+
+/// The desktop's Wi-Fi agent, if it has one (after a handover, the one
+/// that came across).
+pub fn wifi_agent_of(shell: &Shell) -> Option<u64> {
+    shell.d.lock().wifi.agent
+}
+
+/// What the icon shows, for the log.
+pub fn wifi_words(state: Option<&wifi::State>, buf: &mut [u8]) -> usize {
+    wifi_icon_words(state.filter(|s| s.present), buf)
 }
 
 /// GalaDesktopAction's WifiState from process `pid`: what the network
