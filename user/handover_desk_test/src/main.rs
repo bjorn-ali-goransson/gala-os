@@ -798,7 +798,7 @@ fn child_window([ready, go, pumped, clicked, quit, screen]: [usize; 6]) -> u32 {
             let arrived = || {
                 SENT.load(Ordering::Relaxed) == 1
                     && POSTED.load(Ordering::Relaxed) == 1
-                    && (matches!(screen, 1 | 2) || KEY_COUNT.load(Ordering::Relaxed) >= 2)
+                    && (matches!(screen, 1 | 2 | 4) || KEY_COUNT.load(Ordering::Relaxed) >= 2)
                     && TICKS.load(Ordering::Relaxed) >= before + 3
             };
             c.ok(pump_until(10_000, arrived), u64::from(SENT.load(Ordering::Relaxed)))?;
@@ -818,9 +818,17 @@ fn child_window([ready, go, pumped, clicked, quit, screen]: [usize; 6]) -> u32 {
                 c.ok(DestroyWindow(hwnd) != 0, last_error())?;
                 return Ok(());
             }
-            if screen == 1 {
+            if matches!(screen, 1 | 4) {
                 c.eq(KEY_COUNT.load(Ordering::Relaxed) as u64, 0)?;
                 c.ok(SetEvent(pumped as Handle) != 0, last_error())?;
+                if screen == 4 {
+                    // The host reads the screen after the handover too:
+                    // the window stays until the host's key says it has,
+                    // or the program, and QEMU with it, could end before
+                    // the host's last picture is taken.
+                    out(b"handover_desk_test: the window stays until the host's key\r\n");
+                    c.ok(pump_until(60_000, || KEY_COUNT.load(Ordering::Relaxed) >= 1), 0)?;
+                }
                 c.eq(WaitForSingleObject(quit as Handle, 60_000).into(), 0)?;
                 c.ok(DestroyWindow(hwnd) != 0, last_error())?;
                 return Ok(());
@@ -1212,11 +1220,14 @@ fn run() -> Result<bool, u32> {
     let mut numbers = handles;
     let layers = asked("layers");
     // The window child's mode: 1 on the screen, 2 with a helper's click,
-    // 3 with a composition layer.
+    // 3 with a composition layer, 4 on the screen the host reads after
+    // the handover too (`screen`: kept until the host's key).
     numbers[5] = if assist {
         2
     } else if layers {
         3
+    } else if asked("screen") {
+        4
     } else {
         usize::from(screen)
     };

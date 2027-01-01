@@ -31530,8 +31530,9 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         // handover_desk_test's red window, its client area from (101,
         // 133) (user/handover_desk_test): shown before the handover, still
         // there once the next kernel has its console (the screen kept, no
-        // splash). The click after it is the window's to see (the program
-        // ends right after, and QEMU with it).
+        // splash). Then a key: the program keeps its window until
+        // then, so it cannot end, and QEMU with it, before the last
+        // picture is taken.
         "handover_desk_screen",
         ScreenCheck {
             marker: "handover_desk_test: window shown",
@@ -31541,6 +31542,11 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     after: "console: the screen keeps the desktop's last frame",
                     input: &[],
                     pixels: &[PixelCheck::At(121, 153, 0xff0000)],
+                },
+                ScreenStep {
+                    after: "handover_desk_test: the window stays until the host's key",
+                    input: &["sendkey a"],
+                    pixels: &[],
                 },
             ],
         },
@@ -31564,6 +31570,11 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     after: "taken over from the previous kernel: the screen was dark",
                     input: &[],
                     pixels: &[PixelCheck::At(121, 153, 0xff0000)],
+                },
+                ScreenStep {
+                    after: "handover_desk_test: the window stays until the host's key",
+                    input: &["sendkey a"],
+                    pixels: &[],
                 },
             ],
         },
