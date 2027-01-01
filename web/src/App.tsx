@@ -283,6 +283,7 @@ function LangSwitch() {
 
 function Page() {
   const lang = useLang();
+  const microPublished = useContext(MicroPublished);
   const t = useT();
   const L = <T,>(v: T) => localize(lang, v);
   return (
@@ -352,6 +353,11 @@ function Page() {
             <a className="btn btn-quiet" href={tryPath[lang]}>
               {t(browser.link)}
             </a>
+            {microPublished && (
+              <a className="btn btn-quiet" href={microPath[lang]}>
+                {t(microPage.link)}
+              </a>
+            )}
             <a className="btn btn-quiet" href="#runs">
               {t("What runs on it")}
             </a>

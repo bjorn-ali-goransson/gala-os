@@ -23,6 +23,8 @@ export function microTexts(lang: Lang) {
     keys: Object.fromEntries(Object.entries(microPage.keys).map(([k, v]) => [k, t(v)])) as Record<string, string>,
     showKeys: t(microPage.showKeys),
     hideKeys: t(microPage.hideKeys),
+    fullScreen: t(microPage.fullScreen),
+    leaveFull: t(microPage.leaveFull),
     showLog: t(microPage.showLog),
     hideLog: t(microPage.hideLog),
     copyLog: t(microPage.copyLog),
@@ -122,6 +124,9 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
             <button type="button" id="keystoggle" aria-controls="keyboard" hidden>
               {t(microPage.showKeys)}
             </button>
+            <button type="button" id="fulltoggle" hidden>
+              {t(microPage.fullScreen)}
+            </button>
           </p>
           <p className="micro-help" id="keys-help">
             <ByHand {...microPage.keysHelp} />
@@ -132,6 +137,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
         <section>
           <h2>{t(microPage.howTitle)}</h2>
           <ul>
+            <li>{t(microPage.fullHow)}</li>
             {(["mouse", "touch"] as const).map((by) =>
               microPage.how[by].map((h) => (
                 <li key={h} className={`by-${by}`}>

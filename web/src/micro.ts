@@ -62,6 +62,7 @@ const status = $("status");
 const canvas = $<HTMLCanvasElement>("screen");
 const stage = $("whole");
 const keyboardPlace = $("keyboard");
+const fullToggle = $<HTMLButtonElement>("fulltoggle");
 const keysToggle = $<HTMLButtonElement>("keystoggle");
 const restart = $<HTMLButtonElement>("restart");
 const logPane = $("log");
@@ -87,6 +88,7 @@ function note(text: string) {
 
 function cannot(why: string) {
   startButton.hidden = progress.hidden = true;
+  setFull(false);
   status.textContent = `${m.cannot} ${why}`;
   status.classList.add("bad");
   note(`cannot run: ${why}`);
@@ -110,6 +112,7 @@ async function start() {
   if (isolated === false) return;
   if (isolated !== true) return cannot(isolated);
   forget("micro");
+  setFull(true);
   try {
     const loader = (await import(/* @vite-ignore */ LOADER)) as Loader;
     const missing = loader.missingFeatures();
@@ -143,6 +146,8 @@ async function start() {
           text: (screen) => ($("text").textContent = screen),
           running: show,
           died(why) {
+            // The log and its button are on the page.
+            setFull(false);
             status.textContent = fill(m.died, { why });
             status.classList.add("bad");
             log(`web: it stopped: ${why}\n`);
@@ -161,13 +166,12 @@ async function start() {
     keysToggle.hidden = false;
     const fingers = matchMedia("(hover: none) and (pointer: coarse)").matches;
     showKeyboard((session(KEYBOARD) ?? (fingers ? "1" : "0")) === "1");
-    // On a phone, the screen and the keyboard are the page now.
-    if (fingers) stage.scrollIntoView({ block: "start", behavior: "instant" });
     for (const b of [...choices, restart]) b.disabled = false;
     again(DEMONSTRATION);
     canvas.focus({ preventScroll: true });
   } catch (e) {
     const why = (e as Error).message;
+    setFull(false);
     progress.hidden = true;
     startButton.disabled = false;
     status.textContent = fill(m.failed, { why });
@@ -229,6 +233,54 @@ logCopy.addEventListener("click", async () => {
   }
 });
 
-startButton.addEventListener("click", () => void start());
-if (resumed("micro")) void start();
+// Full screen: the stage over the whole page (`full` in styles.css), which
+// every browser can, and the browser's own full screen on top where it has
+// one. That needs a press of the visitor's: Start's own, or the next one
+// when the page was reloaded for its isolation in between.
+function setFull(on: boolean) {
+  stage.classList.toggle("full", on);
+  document.documentElement.classList.toggle("micro-full", on);
+  for (const e of stage.parentElement?.children ?? []) if (e !== stage) (e as HTMLElement).inert = on;
+  fullToggle.hidden = !on && !machine;
+  fullToggle.textContent = on ? texts.leaveFull : texts.fullScreen;
+  if (!on && document.fullscreenElement) void document.exitFullscreen();
+}
+type Locks = { keyboard?: { lock?(codes: string[]): Promise<void> } };
+async function wholeScreen() {
+  // Escape is vi's and Edit's, and a browser leaves its full screen by it:
+  // only where the page can keep it, or where fingers are all there is.
+  const { keyboard: lock } = navigator as Locks;
+  const fingers = matchMedia("(hover: none) and (pointer: coarse)").matches;
+  if (!document.fullscreenEnabled || document.fullscreenElement || !(fingers || lock?.lock)) return;
+  try {
+    await stage.requestFullscreen({ navigationUI: "hide" });
+    await lock?.lock?.(["Escape"]);
+  } catch (e) {
+    note(`full screen: ${(e as Error).message}: ${document.fullscreenElement ? "Escape leaves it" : "the window only"}`);
+  }
+}
+// Left by the browser's own way (a phone's Back, Escape held down).
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement) setFull(false);
+});
+fullToggle.addEventListener("click", () => {
+  const on = !stage.classList.contains("full");
+  setFull(on);
+  if (on) void wholeScreen();
+  if (machine) canvas.focus({ preventScroll: true });
+});
+
+startButton.addEventListener("click", () => {
+  if (globalThis.crossOriginIsolated) void wholeScreen();
+  void start();
+});
+if (resumed("micro")) {
+  const press = (e: Event) => {
+    if (e.target === fullToggle) return;
+    stage.removeEventListener("pointerup", press);
+    if (stage.classList.contains("full")) void wholeScreen();
+  };
+  stage.addEventListener("pointerup", press);
+  void start();
+}
 else if (!("serviceWorker" in navigator) && !globalThis.crossOriginIsolated) cannot(m.noWorker);

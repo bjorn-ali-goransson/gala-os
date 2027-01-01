@@ -3261,7 +3261,7 @@ where the site learns it.
 
   `GALA_PAGE_DIR=none` leaves `/try/` without its bundle; such a build is
   not published. `check-micro` plays the page in Chromium as a visitor: keys,
-  mouse, a phone's fingers and keyboard, Arabic, and that it uses no
+  mouse, a phone's fingers and keyboard, full screen, Arabic, and that it uses no
   processor time while a program waits. ci.yml's `micro` job runs it on a
   change to the system, website.yml on the published bundle. The page's
   scripts are copied beside each language's page: a Worker is under the

@@ -1405,6 +1405,12 @@ export const ar: Record<string, string> = {
     "أظهر لوحة المفاتيح على الشاشة",
   "Hide the on-screen keyboard":
     "أخفِ لوحة المفاتيح على الشاشة",
+  "Full screen":
+    "ملء الشاشة",
+  "Leave full screen":
+    "اخرج من ملء الشاشة",
+  "It starts full screen where the browser allows it, and fills the window elsewhere. The button under the programs leaves it.":
+    "يبدأ بملء الشاشة حيث يسمح المتصفح، ويملأ النافذة حيث لا يسمح. والزر الذي تحت البرامج يخرجك من ذلك.",
   "Escape":
     "مفتاح Escape",
   "Tab":
