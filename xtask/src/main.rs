@@ -23636,6 +23636,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),
     ("watchdog", "busybox"),
+    ("server_profile_screen", "busybox"),
     ("failpoint_heap", "kernel32_test"),
     ("failpoint_frame", "kernel32_test"),
     ("failpoint_random", "kernel32_test"),
@@ -28254,8 +28255,8 @@ const SERVER_SCREEN: ScreenCheck = ScreenCheck {
         pixels: &[
             PixelCheck::Size(1280, 800),
             PixelCheck::At(4, 4, 0x006c35),               // the header
-            PixelCheck::AnyIn(493, 48, 7, 176, 0xffffff), // the walls
-            PixelCheck::AnyIn(780, 48, 7, 176, 0xffffff),
+            PixelCheck::AnyIn(493, 48, 7, 176, 0xb8bdc6), // the walls (thin: grey)
+            PixelCheck::AnyIn(780, 48, 7, 176, 0xb8bdc6),
             PixelCheck::AnyIn(514, 80, 150, 80, 0xffffff), // the name
             PixelCheck::Most(0, 32, 480, 192, 0x102040, 100), // no log there
             PixelCheck::AnyIn(8, 240, 400, 552, 0xd8dee9), // but here
