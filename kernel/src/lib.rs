@@ -316,7 +316,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     if let Some(n) = cmdline.value("gpureset").and_then(|v| v.parse().ok()) {
         display::RESET_AT.store(n, Ordering::Relaxed);
     }
-    display::init(display::Choice::parse(cmdline.value("display")), cmdline.flag("gputrace"));
+    // After a handover from a virtio-gpu left running: taken over with its
+    // last picture (SCANOUT), or reset and its memory freed.
+    display::init(
+        display::Choice::parse(cmdline.value("display")),
+        cmdline.flag("gputrace"),
+        handover::kept_scanout(&info),
+    );
     // A GPU for amdgpu's interface (ROADMAP AMD): `amdgpu=sim` is the
     // simulated gfx1201; nothing without it.
     gpu::init(cmdline.value("amdgpu"));
@@ -487,6 +493,15 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     if let Some(size) = cmdline.value("presenter_size") {
         nt::desktop::set_local_presenter_size(size);
+    }
+    // `wlan=sim`: a simulated wireless adapter with scripted networks
+    // behind wlanapi.dll (nt::wlan); `wlan=off`, the default: none.
+    // Before the programs a handover carried: their wlanapi sessions
+    // and the connection come back onto it (`handover::wifi`).
+    if let Some(mode) = cmdline.value("wlan")
+        && !nt::wlan::configure(mode)
+    {
+        error!("wlan: {mode:?}: not a mode (sim, off)");
     }
     // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
     handover::resume_programs(&info);
@@ -747,13 +762,6 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // from the programs' start on.
     configure_clock(&cmdline);
     time::arm_clock_control();
-    // `wlan=sim`: a simulated wireless adapter with scripted networks
-    // behind wlanapi.dll (nt::wlan); `wlan=off`, the default: none.
-    if let Some(mode) = cmdline.value("wlan")
-        && !nt::wlan::configure(mode)
-    {
-        error!("wlan: {mode:?}: not a mode (sim, off)");
-    }
     // `image_trim=always`: every fault trims image pages as if memory were
     // short (nt::section; the forward-progress test).
     nt::section::configure_trim_from(&cmdline);

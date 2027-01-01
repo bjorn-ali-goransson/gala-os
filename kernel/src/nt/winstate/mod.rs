@@ -1902,6 +1902,10 @@ pub struct Carried<O> {
     /// Keys whose WM_KEYUP is in `input` (sent by the handover) and whose
     /// device release is to go nowhere.
     pub swallowed: Vec<u8>,
+    /// The windows' composition layers and the painted pictures under
+    /// them (LAYERS, a section of its own: DESKTOPS' windows carry the
+    /// blended client).
+    pub layers: layers::CarriedLayers,
 }
 
 impl<O> Carried<O> {
@@ -1929,6 +1933,7 @@ impl<O> Carried<O> {
             waiting: self.waiting,
             kiosk: self.kiosk,
             swallowed: self.swallowed,
+            layers: self.layers,
         })
     }
 }
@@ -1939,9 +1944,6 @@ pub enum NotCarried {
     /// A process's windows are served by a kernel thread (the Wayland
     /// server's), which a handover does not carry.
     Served(u64),
-    /// A window has composition layers (`layers`: a program's pictures
-    /// over its window), which are not carried yet.
-    Layers,
     NoMemory,
 }
 
@@ -1959,9 +1961,6 @@ impl<X: Default> State<X> {
     /// is left as it is (a refused handover changes nothing).
     pub fn carry(&self) -> Result<Carried<ObjectRef>, NotCarried> {
         let nomem = |_| NotCarried::NoMemory;
-        if self.has_layers() {
-            return Err(NotCarried::Layers);
-        }
         let mut windows = Vec::new();
         for w in &self.windows {
             windows
@@ -2034,6 +2033,7 @@ impl<X: Default> State<X> {
             waiting: copy(&self.waiting)?,
             kiosk: self.kiosk,
             swallowed,
+            layers: self.carry_layers()?,
         })
     }
 
@@ -2072,8 +2072,8 @@ impl<X: Default> State<X> {
                     dpi: w.dpi,
                     lw: w.lw,
                     lh: w.lh,
-                    // No layers are carried (`carry`): the client is
-                    // the program's own picture.
+                    // Under layers, the painted picture comes with them
+                    // (`adopt_layers`, below).
                     base: None,
                     chrome: X::default(),
                 })
@@ -2106,7 +2106,8 @@ impl<X: Default> State<X> {
         self.held = Vec::new();
         self.swallowed = c.swallowed;
         self.listing_changed = true;
-        Ok(())
+        self.layers = Vec::new();
+        self.adopt_layers(c.layers)
     }
 
     /// The keys held down that went to windows (the state dump, tests).

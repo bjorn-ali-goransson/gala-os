@@ -87,6 +87,7 @@ const OTHERS: &str = "boot/limine/disk/gala.others";
 /// Why this boot cannot take a live handover (the kernel's WAIT_*).
 const WAIT_NO_HANDOVER: u64 = 1;
 const WAIT_NOT_CARRIED: u64 = 2;
+const WAIT_HELD: u64 = 3;
 
 /// How long the handover may take to come, from the request (every
 /// thread at a safe point, the next kernel loaded and started): a
@@ -162,6 +163,10 @@ fn wait_text(why: u64) -> &'static str {
         WAIT_NOT_CARRIED => {
             "the desktop holds what a handover cannot carry yet (the kernel's log names it: \
              ROADMAP R9 \"Next\" 2)"
+        }
+        WAIT_HELD => {
+            "a program holds what a handover cannot carry yet (the kernel's log names it: \
+             ROADMAP R9 \"Next\" 1)"
         }
         _ => "none",
     }

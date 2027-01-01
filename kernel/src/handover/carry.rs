@@ -160,6 +160,11 @@ pub struct Programs {
     keys: Vec<registry::Key>,
     /// The window stations' clipboards anyone used (`handover::clipboard`).
     clipboards: Vec<clipboard::Board>,
+    /// Remote assistance under way (ASSIST, `handover::assist`).
+    assists: Vec<super::assist::Assist>,
+    /// The wlanapi sessions, the interface's connection and the
+    /// desktops' network icons (`handover::wifi`).
+    wifi: super::wifi::Wifi,
 }
 
 impl Programs {
@@ -485,6 +490,8 @@ fn collect_stopped(
         registry: registry::Changes { whole: false, ops: Vec::new() },
         keys: Vec::new(),
         clipboards: Vec::new(),
+        assists: Vec::new(),
+        wifi: super::wifi::Wifi::default(),
     };
     // The network stops before anything is written down: from here no
     // frame is taken and nothing acknowledged that the record would not
@@ -515,6 +522,7 @@ fn collect_stopped(
     collect_desktops(&mut p)?;
     collect_consoles(&mut p)?;
     collect_clipboards(&mut p)?;
+    p.assists = super::assist::collect()?;
     // Every object reached: what it needs (objects it names get ids too,
     // so the list grows while it is walked), and its frames.
     let mut i = 0;
@@ -547,10 +555,76 @@ fn collect_stopped(
     }
     p.frames.sort_unstable();
     p.frames.dedup();
+    collect_wifi(&mut p)?;
     log_made_stations(&p.objects);
     collect_sockets(&mut p, stopped_ns)?;
     collect_registry(&mut p)?;
     Ok(p)
+}
+
+/// The Wi-Fi state (`handover::wifi`): every wlanapi session reached,
+/// the interface's connection, and each desktop's network icon with its
+/// agent (a program carried as any other), each logged. What cannot be
+/// carried now (a connection being made, a trial under way) refuses.
+fn collect_wifi(p: &mut Programs) -> Result<(), Refusal> {
+    use crate::nt::wlan;
+    if let Some(why) = wlan::handover_refusal() {
+        return Err(Refusal::Kernel(why));
+    }
+    for (i, object) in p.objects.iter().enumerate() {
+        let ObjectBody::WlanFile(f) = &object.body else { continue };
+        let owner = owner_of(p, object);
+        let s = wlan::carry_session(f).map_err(|status| match status {
+            NtStatus::NO_MEMORY => Refusal::NoMemory,
+            _ => Refusal::Process { pid: owner, what: "a wlanapi session that is closing" },
+        })?;
+        crate::info!(
+            "handover: carrying wlanapi session {} of process {}: sources {:#x}, {} queued, {} \
+             dropped",
+            s.id,
+            s.pid,
+            s.sources,
+            s.notes.len(),
+            s.dropped
+        );
+        p.wifi.sessions.try_push((i as u32 + 1, s))?;
+    }
+    let desks = crate::nt::session::desks().map_err(|_| Refusal::NoMemory)?;
+    for desk in &desks {
+        let Some((agent, state)) = crate::nt::desktop::carry_wifi(&desk.shell) else { continue };
+        if !p.processes.iter().any(|s| s.process.id == agent) {
+            return Err(Refusal::Kernel("the Wi-Fi agent is not among the programs carried"));
+        }
+        let mut words = [0u8; 160];
+        let n = crate::nt::desktop::wifi_words(state.as_ref(), &mut words);
+        crate::info!(
+            "handover: carrying session {}'s network icon: agent pid {agent}, {}",
+            desk.session,
+            core::str::from_utf8(&words[..n]).unwrap_or("?")
+        );
+        p.wifi.icons.try_push(super::wifi::Icon { session: desk.session, agent, state })?;
+    }
+    p.wifi.wlan = wlan::carry().map_err(|status| match status {
+        NtStatus::NO_MEMORY => Refusal::NoMemory,
+        _ => Refusal::Kernel("a Wi-Fi connection being made"),
+    })?;
+    if let Some(c) = &p.wifi.wlan {
+        match &c.link {
+            Some(l) => crate::info!(
+                "handover: carrying the wireless interface: connected with profile {} (BSS {}), \
+                 {} session(s) opened so far; the next kernel joins again",
+                ShownPath(&l.profile),
+                l.bss,
+                c.opened
+            ),
+            None => crate::info!(
+                "handover: carrying the wireless interface: not connected, {} session(s) opened \
+                 so far",
+                c.opened
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// The key objects reached (by their keys' full names, with their
@@ -985,6 +1059,15 @@ fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
         }
         let on_screen = shell.as_ref().map_or(0, |s| s.state.windows.len());
         let released = shell.as_ref().map_or(0, |s| s.state.swallowed.len());
+        if let Some((layers, windows, bytes)) =
+            shell.as_ref().map(|s| layer_counts(&s.state.layers)).filter(|&(n, ..)| n > 0)
+        {
+            crate::info!(
+                "handover: carrying session {}'s composition layers: {layers} layer(s) over \
+                 {windows} window(s) ({bytes} bytes of pictures)",
+                desk.session
+            );
+        }
         crate::info!(
             "handover: carrying session {}'s desktop: {on_screen} window(s) on the screen, {} in \
              the registry, {} posted and {} sent message(s), {} input message(s) waiting, {} \
@@ -1164,6 +1247,27 @@ fn collect_consoles(p: &mut Programs) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// A UTF-16 path in a log line.
+struct ShownPath<'a>(&'a [u16]);
+
+impl fmt::Display for ShownPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use core::fmt::Write;
+        for c in char::decode_utf16(self.0.iter().copied()) {
+            f.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER))?;
+        }
+        Ok(())
+    }
+}
+
+/// A desktop's layers for the log: how many, over how many windows
+/// (painted pictures kept under them), the bytes of both.
+fn layer_counts(l: &crate::nt::winstate::layers::CarriedLayers) -> (usize, usize, usize) {
+    let pixels = l.bases.iter().map(|(_, b)| b.len()).sum::<usize>()
+        + l.layers.iter().map(|x| x.pixels.len()).sum::<usize>();
+    (l.layers.len(), l.bases.len(), 4 * pixels)
+}
+
 /// The process whose handle reaches `object` (for a refusal's message).
 fn owner_of(p: &Programs, object: &ObjectRef) -> u64 {
     let id = p.id(object);
@@ -1237,6 +1341,15 @@ fn check_object(
                 return Err(refuse("a file to delete on close"));
             }
             if !file::survives_handover(f.node) {
+                // Which one: the refusal's line names the process alone.
+                if let Ok(path) = file::volume_path(f.node) {
+                    crate::warn!(
+                        "handover: process {} holds {}, made or written since boot: without a \
+                         volume (`persist`) the next kernel's files are the boot's",
+                        owner_of(p, object),
+                        ShownPath(&path)
+                    );
+                }
                 return Err(refuse("a file the next kernel would not find (written since boot)"));
             }
         }
@@ -1295,8 +1408,9 @@ fn check_object(
         ObjectBody::SharedGpuFile(_) => {
             return Err(refuse("an open shared GPU resource"));
         }
-        // A wlanapi session's registrations and queue are not carried.
-        ObjectBody::WlanFile(_) => return Err(refuse("a wlanapi session")),
+        // A wlanapi session's registration and queue are carried in
+        // WIFI (`collect_wifi`).
+        ObjectBody::WlanFile(_) => {}
         // A serial port is this machine's hardware, and its line is open
         // to whatever is at the other end.
         ObjectBody::SerialFile(_) => return Err(refuse("an open serial port")),
@@ -1324,6 +1438,18 @@ fn check_object(
         ObjectBody::HostHttp(_) => return Err(refuse("an HTTP request the host carries")),
     }
     Ok(())
+}
+
+/// What a running program holds that every handover refuses, found
+/// without stopping the programs (the updater's `wait_reason`: a release
+/// staged while it is held waits instead of asking for a handover that
+/// would be refused): a handle to a job object (`check_object`).
+pub fn held_refusal() -> Option<&'static str> {
+    let Ok(running) = crate::nt::process::running() else { return None };
+    running
+        .iter()
+        .any(|p| p.handles.lock().iter().any(|(_, e)| matches!(e.object.body, ObjectBody::Job(_))))
+        .then_some("a job object")
 }
 
 /// A named object's name (empty: unnamed).
@@ -1494,6 +1620,14 @@ impl Programs {
                 clipboard::write(w, b)?;
             }
         }
+        if !self.assists.is_empty() {
+            programs::section(w, tag::ASSIST)?;
+            super::assist::write(w, &self.assists)?;
+        }
+        if !self.wifi.is_empty() {
+            programs::section(w, tag::WIFI)?;
+            super::wifi::write(w, &self.wifi)?;
+        }
         if let Some((sessions, next_id)) = &self.consoles {
             let mut mapped = Vec::new();
             for c in sessions {
@@ -1529,6 +1663,12 @@ impl Programs {
         let id = |o: &ObjectRef| self.id(o);
         if let Some(d) = &self.desktops {
             desktop::write(w, d, id)?;
+            // Only when a window has a layer (a kernel that does not know
+            // LAYERS may take a desktop without).
+            if desktop::any_layers(d) {
+                programs::section(w, tag::LAYERS)?;
+                desktop::write_layers(w, d)?;
+            }
         }
         let mut named = Vec::new();
         for (i, o) in self.objects.iter().enumerate() {
@@ -1923,10 +2063,17 @@ fn handovers_of(pid: u64) -> u32 {
 }
 
 /// Takes the carried process named `name` (an executable's file name), if
-/// any (the list then forgets it, so its memory goes when it ends).
+/// any (the list then forgets it, so its memory goes when it ends): of
+/// several, the first started (the lowest id: `run=`'s own, not the
+/// children it made of itself), whatever was taken before.
 pub fn resumed(name: &str) -> Option<KArc<Process>> {
     let mut list = RESUMED.lock();
-    let i = list.iter().position(|p| p.name.eq_ignore_ascii_case(name))?;
+    let i = list
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.name.eq_ignore_ascii_case(name))
+        .min_by_key(|(_, p)| p.id)?
+        .0;
     Some(list.swap_remove(i))
 }
 
@@ -2222,6 +2369,31 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         )?;
         objects.set(r.id, new_object(ObjectBody::Pipe(end))?)
     })?;
+    // The wlanapi sessions, as the file objects the handles name, then
+    // the interface (its profiles loaded, the connection joined again);
+    // the network icons wait for the desktops below.
+    let wifi = match rec.section(tag::WIFI) {
+        Some(r) => super::wifi::read(r).map_err(|status| Failed {
+            section: tag::WIFI,
+            index: 0,
+            status,
+        })?,
+        None => super::wifi::Wifi::default(),
+    };
+    let super::wifi::Wifi { sessions: wlan_sessions, icons: wifi_icons, wlan } = wifi;
+    for (index, (id, s)) in wlan_sessions.into_iter().enumerate() {
+        let made = crate::nt::wlan::adopt_session(s)
+            .and_then(|o| objects.set(id, o))
+            .map_err(|status| Failed { section: tag::WIFI, index: index as u32, status });
+        made?;
+    }
+    if let Some(c) = wlan {
+        crate::nt::wlan::adopt(c).map_err(|status| Failed {
+            section: tag::WIFI,
+            index: 0,
+            status,
+        })?;
+    }
     each(rec, tag::TOKENS, |mut e| {
         let (id, o) = read_token(&mut e)?;
         objects.set(id, o)
@@ -2539,17 +2711,44 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
     // The desktops, before any thread runs: their windows, messages and
     // input, shown again.
     if let Some(r) = rec.section(tag::DESKTOPS) {
-        restore_desktops(r, &objects).map_err(|status| Failed {
-            section: tag::DESKTOPS,
-            index: 0,
-            status,
-        })?;
+        restore_desktops(r, rec.section(tag::LAYERS), &objects)
+            .map_err(|(section, status)| Failed { section, index: 0, status })?;
     }
     // The clipboards, over the stations and windows now there.
     if let Some(r) = rec.section(tag::CLIPBOARDS) {
         restore_clipboards(r, &find).map_err(|(index, status)| Failed {
             section: tag::CLIPBOARDS,
             index,
+            status,
+        })?;
+    }
+
+    // The network icons and their agents, on the desktops made live
+    // above: the agent is not started again (`nt::action`).
+    for (index, i) in wifi_icons.into_iter().enumerate() {
+        let Some(desk) = crate::nt::session::desk(i.session) else {
+            return Err(Failed {
+                section: tag::WIFI,
+                index: index as u32,
+                status: NtStatus::INVALID_PARAMETER,
+            });
+        };
+        crate::nt::desktop::adopt_wifi(&desk.shell, i.agent, i.state);
+        let mut words = [0u8; 160];
+        let n = crate::nt::desktop::wifi_words(i.state.as_ref(), &mut words);
+        crate::info!(
+            "handover: session {}'s network icon resumed: agent pid {}, {}",
+            i.session,
+            i.agent,
+            core::str::from_utf8(&words[..n]).unwrap_or("?")
+        );
+    }
+
+    // Remote assistance under way, on the desktops made live above.
+    if let Some(r) = rec.section(tag::ASSIST) {
+        super::assist::restore(r).map_err(|status| Failed {
+            section: tag::ASSIST,
+            index: 0,
             status,
         })?;
     }
@@ -2778,8 +2977,21 @@ fn restore_clipboards(
     Ok(())
 }
 
-fn restore_desktops(r: Reader<'_>, objects: &Objects) -> Result<(), NtStatus> {
-    let d = desktop::read(r)?;
+/// DESKTOPS with LAYERS (the windows' composition layers) when there is
+/// one; a failure names the section it came from.
+fn restore_desktops(
+    r: Reader<'_>,
+    layers: Option<Reader<'_>>,
+    objects: &Objects,
+) -> Result<(), (u32, NtStatus)> {
+    let mut d = desktop::read(r).map_err(|s| (tag::DESKTOPS, s))?;
+    if let Some(l) = layers {
+        desktop::read_layers(l, &mut d).map_err(|s| (tag::LAYERS, s))?;
+    }
+    restore_desks(d, objects).map_err(|s| (tag::DESKTOPS, s))
+}
+
+fn restore_desks(d: desktop::Desktops<u32>, objects: &Objects) -> Result<(), NtStatus> {
     crate::nt::window::continue_hwnds_from(d.next_hwnd);
     let wallpaper = core::str::from_utf8(&d.wallpaper).unwrap_or("");
     if !wallpaper.is_empty() && wallpaper != crate::nt::desktop::wallpaper_name() {
@@ -2804,10 +3016,18 @@ fn restore_desktops(r: Reader<'_>, objects: &Objects) -> Result<(), NtStatus> {
         at.windows.adopt(windows)?;
         at.hooks.adopt(desk.hooks)?;
         crate::nt::desktop::note_handovers(desk.handovers);
+        let layered = desk.shell.as_ref().map(|s| layer_counts(&s.state.layers));
         let on_screen = match desk.shell {
             Some(s) => crate::nt::desktop::adopt(&at.shell, s.map(get)?)?,
             None => 0,
         };
+        if let Some((layers, windows, bytes)) = layered.filter(|&(n, ..)| n > 0) {
+            crate::info!(
+                "handover: session {}'s composition layers resumed: {layers} layer(s) over \
+                 {windows} window(s) ({bytes} bytes of pictures)",
+                desk.session
+            );
+        }
         crate::info!(
             "handover: session {}'s desktop resumed: {on_screen} window(s) on the screen, \
              {registered} in the registry, {posted} posted and {sent} sent message(s)",

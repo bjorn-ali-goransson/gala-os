@@ -60,6 +60,7 @@ use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
+pub use assist::Name as AssistName;
 use core::sync::atomic::{AtomicBool, Ordering};
 use paint::{Canvas, Font, Picture, Wallpaper, blend, over, round_coverage2, shadow_alpha};
 pub use present::{DEFAULT_SIZE, Frame, Kind, MAX_SIDE as MAX_FRAME_SIDE, Presenter};
@@ -4866,7 +4867,7 @@ impl<O> CarriedShell<O> {
 /// What a kernel handover would refuse now on the desktops, asked before
 /// one is (the updater's status, `update_calls::wait_reason`): a busy
 /// console window (`conhost::carry_refusal`), a desktop's state
-/// (`carry_refusal`: remote assistance under way among them). None when
+/// (`carry_refusal`: a button held, an install under way). None when
 /// nothing is; the handover checks again with everything stopped (what
 /// programs hold, such as a job or a desktop a program made, only it can
 /// tell).
@@ -4887,10 +4888,6 @@ pub fn handover_refusal() -> Option<&'static str> {
     None
 }
 
-/// Why a desktop whose windows have composition layers is not carried.
-const LAYERS: &str = "a program's composition layers on its window (DirectComposition: Chromium's \
-                      GPU process; not carried yet)";
-
 pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.buttons != 0 || d.drag.is_some() || d.resize.is_some() {
         return Some("a mouse button held down on the desktop");
@@ -4907,20 +4904,95 @@ pub fn carry_refusal(d: &Desktop) -> Option<&'static str> {
     if d.launch.is_some() || d.linux_launch.is_some() || d.wifi.launch.is_some() {
         return Some("a program the start menu is starting");
     }
-    if d.wifi.agent.is_some() {
-        return Some("the Wi-Fi agent's state on the taskbar (not carried yet)");
+    // The Wi-Fi agent and its icon are carried (`carry_wifi`); the
+    // flyout open, or a password it holds for `gala wifi connect`, are
+    // not (each is short-lived).
+    if d.wifi.flyout.is_some() || d.wifi.secret.is_some() {
+        return Some("the network flyout open on the taskbar");
     }
-    if d.s.has_layers() {
-        return Some(LAYERS);
+    // An agent that has not said what to show is still starting (its
+    // first state comes within moments of its start).
+    if d.wifi.agent.is_some() && d.wifi.state.is_none() {
+        return Some("the Wi-Fi agent starting (its first state not shown yet)");
     }
-    // The helper's frame, banner and the RDP server's use of them are not
-    // in the record: carried, the next kernel would end the assistance
-    // without a word (the RDP server finds the frame gone). Ended but not
-    // yet logged counts too: its line would be lost.
-    if d.assist.is_some() || d.assist_ended.is_some() {
-        return Some("a remote assistance session is active (not carried yet)");
+    // An assistance under way is carried (`carry_assist`, ASSIST); one
+    // that ended and whose end is not logged yet is not: its line would
+    // be lost (the next poll logs it).
+    if d.assist_ended.is_some() {
+        return Some("a remote assistance that just ended (its end not logged yet)");
     }
     None
+}
+
+/// The remote assistance under way on `shell`'s desktop, as a handover
+/// carries it (`handover::assist`): who helps, the frame's size and the
+/// frames shown so far. Its pixels are the screen's, drawn again.
+pub fn carry_assist(shell: &Shell) -> Option<(AssistName, (u32, u32), u64)> {
+    let d = shell.d.lock();
+    d.assist.as_ref().map(|a| (a.name(), a.frame.size(), a.frame.flushes()))
+}
+
+/// A carried remote assistance goes on (the next kernel, after the
+/// desktop is made live): the helper's frame made again at the same size,
+/// drawn whole with the banner, its count going on from `flushes`, so
+/// the RDP server's next SESSION_DAMAGE is the whole screen. Err says why
+/// it cannot (the assistance then ends, logged: the RDP server finds it
+/// gone and closes the connection, as after the owner's End).
+pub fn resume_assist(
+    shell: &Shell,
+    helper: &str,
+    size: (u32, u32),
+    flushes: u64,
+) -> Result<(), &'static str> {
+    {
+        let d = shell.d.lock();
+        if !d.s.live {
+            return Err("the desktop is not live in this kernel");
+        }
+        if d.presenter.kind() != Kind::Console {
+            return Err("the console's screen does not show the desktop in this kernel");
+        }
+        if (i64::from(size.0), i64::from(size.1)) != d.s.screen {
+            return Err("the screen's size changed across the handover");
+        }
+    }
+    let frame = Frame::new(size.0, size.1).ok_or("no memory for the helper's frame")?;
+    frame.continue_flushes(flushes);
+    let a = assist::Assist::new(frame, helper);
+    let mut d = shell.d.lock();
+    let begun = d.begin_assist(a);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+    match begun {
+        Ok(()) => {
+            crate::events::emit(
+                crate::events::Category::Window,
+                "assist",
+                format_args!(
+                    r#""op":"resume","session":{},"helper":"{helper}","w":{},"h":{}"#,
+                    shell.session, size.0, size.1
+                ),
+            );
+            Ok(())
+        }
+        Err((NtStatus::DEVICE_BUSY, _)) => Err("someone else is helping already"),
+        Err(_) => Err("the console moved or the screen changed meanwhile"),
+    }
+}
+
+/// Logs a carried assistance that could not go on (`resume_assist`'s
+/// reason), as an ended one is.
+pub fn note_assist_lost(session: u32, helper: &str, why: &str) {
+    crate::warn!(
+        "desktop: session {session}: remote assistance of {helper} ended: {why} (at the kernel \
+         handover); the RDP server closes its connection"
+    );
+    crate::events::emit(
+        crate::events::Category::Window,
+        "assist",
+        format_args!(r#""op":"end","session":{session},"helper":"{helper}","why":"{why}""#),
+    );
 }
 
 impl Shell {
@@ -4939,7 +5011,6 @@ impl Shell {
             super::winstate::NotCarried::Served(_) => {
                 "a Linux program's windows (served by the Wayland server)"
             }
-            super::winstate::NotCarried::Layers => LAYERS,
             super::winstate::NotCarried::NoMemory => nomem,
         })?;
         let mut recent = Vec::new();
@@ -4993,9 +5064,15 @@ pub fn adopt(shell: &Shell, c: CarriedShell<ObjectRef>) -> Result<usize, NtStatu
     let nomem = |_| NtStatus::NO_MEMORY;
     let (kind, fw, fh) = c.presenter;
     let windows = c.state.windows.len();
+    let layers = c.state.layers.layers.len();
     let wakes = {
         let mut d = shell.d.lock();
         d.s.adopt(c.state)?;
+        if layers > 0 {
+            // What GalaWindowCompose and the window calls look at before
+            // taking the desktop's lock.
+            shell.layered.store(true, Ordering::Release);
+        }
         // Made live here, at its presenter's size; the windows keep
         // their places (set_screen keeps them).
         d.s.live = false;
@@ -5053,6 +5130,10 @@ pub fn adopt(shell: &Shell, c: CarriedShell<ObjectRef>) -> Result<usize, NtStatu
         // The one it replaces (none but after a console attach) goes
         // outside the lock, as `attach`'s does.
         let _was = shell.d.lock().damage_listener.replace(listener);
+        crate::info!(
+            "desktop: session {}: the frame's reader's event (SESSION_DAMAGE) given back and set",
+            shell.session
+        );
     }
     Ok(windows)
 }
@@ -5308,6 +5389,18 @@ pub fn read_frame(shell: &Shell, r: Rect, out: &mut [u32]) -> Result<((u32, u32)
 pub fn process_ended(shell: &Shell, owner: u64) {
     let mut d = shell.d.lock();
     if !d.s.live {
+        // No windows yet; an agent that ended is still no agent (a
+        // handover would look for it among the programs).
+        if d.wifi.agent == Some(owner) {
+            d.wifi.agent = None;
+            d.wifi.state = None;
+            drop(d);
+            crate::warn!(
+                "desktop: session {}: the wifi agent (pid {owner}) ended before the desktop \
+                 showed",
+                shell.session
+            );
+        }
         return;
     }
     d.destroy_owned(owner);
@@ -6561,6 +6654,36 @@ fn wifi_icon_words(state: Option<&wifi::State>, buf: &mut [u8]) -> usize {
 /// kernel started): its WifiState is taken, no one else's.
 pub fn set_wifi_agent(shell: &Shell, pid: u64) {
     shell.d.lock().wifi.agent = Some(pid);
+}
+
+/// The desktop's Wi-Fi agent and what its icon shows, as a kernel
+/// handover carries them (`handover::wifi`): None when it has none.
+pub fn carry_wifi(shell: &Shell) -> Option<(u64, Option<wifi::State>)> {
+    let d = shell.d.lock();
+    d.wifi.agent.map(|pid| (pid, d.wifi.state))
+}
+
+/// Takes a carried Wi-Fi agent and its icon (the next kernel, before the
+/// programs' threads start): the icon shows what it showed, and the
+/// agent is not started again (`wifi_agent_of`).
+pub fn adopt_wifi(shell: &Shell, pid: u64, state: Option<wifi::State>) {
+    let mut d = shell.d.lock();
+    d.wifi.agent = Some(pid);
+    d.wifi.state = state;
+    d.taskbar_dirty = true;
+    d.card_dirty = true;
+    d.refresh();
+}
+
+/// The desktop's Wi-Fi agent, if it has one (after a handover, the one
+/// that came across).
+pub fn wifi_agent_of(shell: &Shell) -> Option<u64> {
+    shell.d.lock().wifi.agent
+}
+
+/// What the icon shows, for the log.
+pub fn wifi_words(state: Option<&wifi::State>, buf: &mut [u8]) -> usize {
+    wifi_icon_words(state.filter(|s| s.present), buf)
 }
 
 /// GalaDesktopAction's WifiState from process `pid`: what the network

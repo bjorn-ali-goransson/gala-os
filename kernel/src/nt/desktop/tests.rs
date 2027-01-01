@@ -1624,44 +1624,86 @@ fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
     assert!(d.assist.is_none());
 }
 
-/// A kernel handover refuses while remote assistance is under way on a
-/// desktop (`carry_refusal`, which the updater's wait reason asks too):
-/// the helper's frame and banner are not in the record. Once it ends
-/// and its end is logged (`take_assist_ended`), the desktop is carried.
+/// Remote assistance under way on a desktop is carried (`carry_assist`:
+/// the next kernel makes the helper's frame and banner again); one that
+/// has just ended refuses (`carry_refusal`, which the updater's wait
+/// reason asks too) until its end is logged (`take_assist_ended`).
 #[test]
-fn a_handover_refuses_while_remote_assistance_is_active() {
+fn a_handover_carries_remote_assistance_under_way() {
     let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
     one.d.lock().set_presenter(Presenter::Console).unwrap();
     assert!(one.carry().unwrap().is_some());
     let a = assist::Assist::new(Frame::new(640, 480).unwrap(), "galatest");
     assert!(one.d.lock().begin_assist(a).is_ok());
-    let why = Some("a remote assistance session is active (not carried yet)");
+    // Under way: carried (the helper, the frame's size and count).
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert!(one.carry().unwrap().is_some());
+    let (name, size, _) = carry_assist(&one).unwrap();
+    assert_eq!((name.as_str(), size), ("galatest", (640, 480)));
+    // Ended, its line not yet written: refused until it is.
+    one.d.lock().end_assist("its RDP connection closed");
+    let why = Some("a remote assistance that just ended (its end not logged yet)");
     assert_eq!(carry_refusal(&one.d.lock()), why);
     assert_eq!(one.carry().err(), why);
-    // Ended, its line not yet written: still refused.
-    one.d.lock().end_assist("its RDP connection closed");
-    assert_eq!(one.carry().err(), why);
+    assert!(carry_assist(&one).is_none());
     assert!(one.d.lock().take_assist_ended().is_some());
     assert_eq!(carry_refusal(&one.d.lock()), None);
     assert!(one.carry().unwrap().is_some());
 }
 
-/// A window's composition layers (DirectComposition: Chromium's GPU
-/// process) are not carried: the handover refuses while one is there,
-/// and goes ahead once it has gone.
+/// The network icon's agent and what it last showed are carried
+/// (`carry_wifi`, `adopt_wifi`: the next kernel shows the same icon and
+/// does not start another agent); an agent that has not shown its first
+/// state yet refuses, and so does the flyout open.
 #[test]
-fn a_handover_refuses_a_windows_composition_layers() {
-    use crate::nt::winstate::layers::{Level, Part};
+fn a_handover_carries_the_wifi_agent_and_its_icon() {
     let (one, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    assert_eq!(carry_wifi(&one), None);
+    set_wifi_agent(&one, 40);
+    let starting = Some("the Wi-Fi agent starting (its first state not shown yet)");
+    assert_eq!(carry_refusal(&one.d.lock()), starting);
+    let text: Vec<u16> = "wifi\t1\t1\t4\t90\tgala-wpa2\n".encode_utf16().collect();
+    let state = wifi::State::parse(&text).unwrap();
+    one.d.lock().set_wifi_state(state);
+    assert_eq!(carry_refusal(&one.d.lock()), None);
+    assert_eq!(carry_wifi(&one), Some((40, Some(state))));
+    let (two, _) = shell_with_window(1, 9, 0x00ff_ff00);
+    adopt_wifi(&two, 40, Some(state));
+    assert_eq!(wifi_agent_of(&two), Some(40));
+    assert_eq!(carry_wifi(&two), Some((40, Some(state))));
+    let mut words = [0u8; 160];
+    let n = wifi_words(Some(&state), &mut words);
+    assert_eq!(&words[..n], b"connected to gala-wpa2 (4 bars)");
+}
+
+/// A window's composition layers (DirectComposition: Chromium's GPU
+/// process) are carried: nothing on the desktop refuses them, and the
+/// carried state holds the layer and the painted picture under it.
+#[test]
+fn a_handover_carries_a_windows_composition_layers() {
+    use crate::nt::winstate::layers::{Level, Part};
+    let (one, id) = shell_with_window(1, 9, 0x00ff_ff00);
     let px = [0xffu8; 4 * 4];
     let part = Part { w: 2, h: 2, r: Rect { x: 0, y: 0, w: 2, h: 2 }, bytes: &px, stride: 8 };
     one.d.lock().s.compose(0x10010, 9, Level::Above, &part).unwrap();
-    let why = carry_refusal(&one.d.lock());
-    assert!(why.is_some_and(|w| w.starts_with("a program's composition layers")), "{why:?}");
-    assert_eq!(one.carry().err(), why);
-    one.d.lock().s.drop_layers(|_, _, _| true);
+    let clip = Rect { x: 0, y: 0, w: 640, h: 480 };
+    let place = crate::nt::winstate::layers::Place { window: id, x: 10, y: 40, clip };
+    one.d.lock().s.place_layers(0x10010, Some(place)).unwrap();
     assert_eq!(carry_refusal(&one.d.lock()), None);
-    assert!(one.carry().unwrap().is_some());
+    let c = one.carry().unwrap().unwrap();
+    let l = &c.state.layers;
+    assert_eq!(l.layers.len(), 1);
+    assert_eq!((l.layers[0].hwnd, l.layers[0].owner, l.layers[0].place), (0x10010, 9, Some(place)));
+    assert_eq!(l.bases.len(), 1);
+    assert_eq!(l.bases[0].0, id);
+    // Under the layer, the painted picture; in the client, the blend.
+    let w = c.state.windows.iter().find(|w| w.id == id).unwrap();
+    use crate::nt::winstate::{BORDER, CAPTION, client_dims};
+    let (b, top) = (BORDER, BORDER + CAPTION);
+    let cw = client_dims(300, 200, b, top).0 as usize;
+    let at = (40 - top) as usize * cw + (10 - b) as usize;
+    assert_eq!(w.client[at] & 0x00ff_ffff, 0x00ff_ffff);
+    assert_eq!(l.bases[0].1[at] & 0x00ff_ffff, 0x00ff_ff00);
 }
 
 /// A bare desktop (nothing can show it: the server profile, no screen and

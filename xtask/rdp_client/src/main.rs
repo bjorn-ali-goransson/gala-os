@@ -2,7 +2,9 @@
 //! <port>` is scenario `rdp_server`'s host side, against gala's RDP
 //! server through the forwarded port; it prints what it did and exits 0
 //! when every step held. `rdp_client desktop <port>` is `rdp_desktop`'s:
-//! the session's shell is on the desktop it receives.
+//! the session's shell is on the desktop it receives. `rdp_client
+//! assist <port>` is `handover_desk_assist`'s: a remote helper across a
+//! kernel handover (below).
 //!
 //! The steps of `check` (galatest's password Gala-Test-1, from
 //! user/access_test/access_test.regseed):
@@ -23,7 +25,7 @@
 //!    ticket falls back to bare NTLM (so does `/auth-pkg-list:ntlm`, and
 //!    a realm whose KDC does not answer), so SPNEGO is IronRDP's here.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -206,13 +208,68 @@ fn desktop(port: u16) -> Result<(), String> {
     c.disconnect()
 }
 
+/// handover_desk_test's window (400 x 300 at (100, 100), client area
+/// from (101, 133)): red, and the click's magenta mark at client (200,
+/// 100); the banner's amber at the screen's top.
+const RED: u32 = 0xff_0000;
+const BAND: u32 = 0xf9_c74f;
+const CLICK: (u16, u16) = (101 + 200, 133 + 100);
+
+/// `assist`: remote assistance across a kernel handover
+/// (`handover_desk_assist`). The port reaches handover_desk_test, which
+/// bridges this connection to rdpsrv as galaremote does (its ticket, the
+/// owner's yes), so galatest is shown the console's own desktop: the red
+/// window and the banner. A second connection to the port is the test's
+/// control line: `handover` asks for the kernel handover and `handed over`
+/// comes when it is done; then the click reaches the window and its mark
+/// comes back in the frames, the view going on over the same RDP
+/// connection (never reset); `bye`, and the client disconnects.
+fn assist(port: u16) -> Result<(), String> {
+    let mut o = options(port, "Gala-Test-1", true);
+    (o.width, o.height) = (1280, 800);
+    let mut c = Client::connect(&o)?;
+    step(&format!("connected: the desktop is {}x{}", c.size().0, c.size().1));
+    wait_pixel(&mut c, 121, 153, RED, "handover_desk_test's window")?;
+    wait_pixel(&mut c, 640, 2, BAND, "the banner")?;
+    step("the console's desktop: the red window and the banner");
+    let control = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    control.set_read_timeout(Some(Duration::from_secs(900))).map_err(|e| e.to_string())?;
+    let mut lines = BufReader::new(control.try_clone().map_err(|e| e.to_string())?);
+    let say = |line: &str| (&control).write_all(format!("{line}\n").as_bytes());
+    let mut hear = |want: &str| -> Result<(), String> {
+        let mut got = String::new();
+        lines.read_line(&mut got).map_err(|e| format!("waiting for {want:?}: {e}"))?;
+        if got.trim_end() == want { Ok(()) } else { Err(format!("expected {want:?}, got {got:?}")) }
+    };
+    say("handover").map_err(|e| e.to_string())?;
+    let before = c.updates;
+    hear("handed over")?;
+    step("the kernel was handed over");
+    c.click(CLICK.0, CLICK.1)?;
+    // The pointer away from the mark: gala's compositor draws it into the
+    // frame.
+    c.move_to(900, 600)?;
+    wait_pixel(&mut c, CLICK.0 - 4, CLICK.1 - 4, MAGENTA, "the click's mark after the handover")?;
+    step(&format!(
+        "after the handover: the click reached the window and its mark came back ({} updates since \
+         the handover was asked for)",
+        c.updates - before
+    ));
+    hear("clicked")?;
+    say("bye").map_err(|e| e.to_string())?;
+    c.disconnect()?;
+    step("disconnected");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let port = args.get(1).and_then(|p| p.parse().ok());
     let r = match (args.first().map(String::as_str), port) {
         (Some("check"), Some(port)) => check(port),
         (Some("desktop"), Some(port)) => desktop(port),
-        _ => Err("usage: rdp_client check|desktop <port>".into()),
+        (Some("assist"), Some(port)) => assist(port),
+        _ => Err("usage: rdp_client check|desktop|assist <port>".into()),
     };
     match r {
         Ok(()) => {

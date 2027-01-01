@@ -155,6 +155,7 @@ fn sample() -> Desktops<u32> {
         waiting: alloc::vec![(12, 555)],
         kiosk: Some(0),
         swallowed: alloc::vec![0x42],
+        layers: Default::default(),
     };
     let shell = CarriedShell {
         state,
@@ -226,6 +227,97 @@ fn desktops_round_trip() {
     let back = read(rec.section(tag::DESKTOPS).unwrap()).unwrap();
     assert_eq!(back, d);
     assert!(on_screen(rec.section(tag::DESKTOPS).unwrap()));
+}
+
+/// Layers for `sample`'s first session: window 1's painted picture and
+/// two layers, one placed in it, one nowhere.
+fn layered() -> Desktops<u32> {
+    use winstate::layers::{CarriedLayer, CarriedLayers, Level, Place};
+    let mut d = sample();
+    let shell = d.desks[0].shell.as_mut().unwrap();
+    let base = alloc::vec![0x0012_3456; shell.state.windows[0].client.len()];
+    let clip = winstate::Rect { x: 8, y: 30, w: 100, h: 60 };
+    shell.state.layers = CarriedLayers {
+        bases: alloc::vec![(1, base)],
+        layers: alloc::vec![
+            CarriedLayer {
+                hwnd: 0x10010,
+                owner: 12,
+                level: Level::Above,
+                w: 4,
+                h: 3,
+                pixels: alloc::vec![0x8040_2010; 12],
+                place: Some(Place { window: 1, x: -2, y: 40, clip }),
+            },
+            CarriedLayer {
+                hwnd: 0x10020,
+                owner: 20,
+                level: Level::Below,
+                w: 1,
+                h: 1,
+                pixels: alloc::vec![0xff00_ff00],
+                place: None,
+            },
+        ],
+    };
+    d
+}
+
+fn written_with_layers(d: &Desktops<u32>) -> Vec<u8> {
+    let mut w = Writer::new(1).unwrap();
+    write(&mut w, d, |&id| id).unwrap();
+    if any_layers(d) {
+        w.section(tag::LAYERS, version::writes(tag::LAYERS), record::REQUIRED).unwrap();
+        write_layers(&mut w, d).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+#[test]
+fn composition_layers_round_trip() {
+    let d = layered();
+    assert!(any_layers(&d) && !any_layers(&sample()));
+    let bytes = written_with_layers(&d);
+    let rec = record::parse(&bytes).unwrap();
+    let mut back = read(rec.section(tag::DESKTOPS).unwrap()).unwrap();
+    // DESKTOPS alone has no layers: they are LAYERS'.
+    assert!(!any_layers(&back));
+    read_layers(rec.section(tag::LAYERS).unwrap(), &mut back).unwrap();
+    assert_eq!(back, d);
+    // Without layers there is no LAYERS section.
+    let bytes = written_with_layers(&sample());
+    assert!(record::parse(&bytes).unwrap().section(tag::LAYERS).is_none());
+}
+
+/// A LAYERS entry for a session DESKTOPS has no window state for, or
+/// with a level that is not one, is damage.
+#[test]
+fn layers_of_no_desktop_are_refused() {
+    let bytes = written_with_layers(&layered());
+    let rec = record::parse(&bytes).unwrap();
+    let mut other = sample();
+    other.desks[0].shell = None;
+    let r = read_layers(rec.section(tag::LAYERS).unwrap(), &mut other);
+    assert_eq!(r, Err(NtStatus::INVALID_PARAMETER));
+    let mut d = layered();
+    let mut w = Writer::new(1).unwrap();
+    w.section(tag::LAYERS, 1, record::REQUIRED).unwrap();
+    let e = w.begin_entry().unwrap();
+    for v in [1, 0, 1] {
+        w.u32(v).unwrap();
+    }
+    let b = w.begin_entry().unwrap();
+    w.u64(1).unwrap();
+    w.u64(2).unwrap();
+    w.u32(7).unwrap();
+    w.end_entry(b).unwrap();
+    w.end_entry(e).unwrap();
+    let bytes = w.finish().unwrap();
+    let rec = record::parse(&bytes).unwrap();
+    assert_eq!(
+        read_layers(rec.section(tag::LAYERS).unwrap(), &mut d),
+        Err(NtStatus::INVALID_PARAMETER)
+    );
 }
 
 /// The section's header says the version this build writes and the
@@ -444,7 +536,7 @@ fn clone(n: &Named) -> Named {
 /// kernel whose note predates them still takes a record without them.
 #[test]
 fn desktop_sections_are_required_only_when_present() {
-    for t in [tag::DESKTOPS, tag::WINDOW_STATIONS, tag::WINSTA_CONNECTIONS] {
+    for t in [tag::DESKTOPS, tag::WINDOW_STATIONS, tag::WINSTA_CONNECTIONS, tag::LAYERS] {
         let k = version::kind_of(t).unwrap();
         assert!(k.required && k.programs && k.when_present, "{}", k.name);
     }
