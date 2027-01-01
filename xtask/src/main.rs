@@ -17136,6 +17136,39 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // R9 "Next" 2: a desktop whose program holds registry keys, as
+        // Task Manager and Explorer do: a key with a value, a volatile
+        // subkey, a subkey deleted while open, an asynchronous change
+        // notification waiting and a change kept for the next request.
+        // The registry's changes (REGISTRY) and the open keys with their
+        // watches (REGISTRY_KEYS) are carried: after the handover the
+        // handles read the same, the volatile key opens by name, the
+        // deleted key's handle still reads ERROR_KEY_DELETED, the waiting
+        // notification fires at a change and the kept change completes a
+        // new request at once.
+        name: "handover_desk_registry",
+        cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
+                  run=handover_desk_test.exe args=registry",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover_desk_test: registry keys open",
+            "handover: carrying the registry's changes since boot: ",
+            "handover: carrying 5 open registry key(s) (1 deleted), 2 change notification(s) \
+             (1 request(s) waiting, 1 change(s) kept)",
+            "handover: generation 1 (from generation 0)",
+            "handover: the registry's changes since boot applied: ",
+            "handover: 5 open registry key(s) resumed, 2 change notification(s)",
+            "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: the registry keys came across",
+            "handover_desk_test: the desktop looks the same",
+            "handover_desk_test: messages, timer and held key came across",
+            "handover_desk_test: input after the handover reached the window",
+            "handover_desk_test: ok",
+            "exited with status 0x00000000",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
         // handover_desk on the machine's screen (UEFI's framebuffer, the
         // Console presenter): the next kernel attaches its console without
         // drawing, so the screen keeps the desktop's last frame through
@@ -17232,7 +17265,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 45 section kinds; with programs)",
+             extended state 0xe7, 47 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17283,14 +17316,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 44 section kinds; with programs)",
+             extended state 0xe7, 46 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 44 section kinds)",
+             extended state 0xe7, 46 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -23615,6 +23648,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_desk_assist", "handover_desk"),
     ("handover_desk_altdesk", "handover_desk"),
     ("handover_desk_console", "handover_desk"),
+    ("handover_desk_registry", "handover_desk"),
     ("crash_record", "hello"),
     ("writeback_crash", "writeback_test"),
     ("writeback_lazy", "writeback_test"),

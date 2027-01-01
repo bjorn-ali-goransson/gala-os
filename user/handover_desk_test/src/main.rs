@@ -57,6 +57,19 @@
 //! refused; once it is closed the next goes ahead
 //! (`handover_desk_altdesk`).
 //!
+//! With `registry` the parent holds registry keys across the handover
+//! as Task Manager and Explorer do (`handover_desk_registry`), with
+//! Windows' results for each: `HKLM\SOFTWARE\GalaHandover` made with a
+//! value, a volatile subkey with a value, a subkey deleted while open
+//! (its handle reads ERROR_KEY_DELETED), an asynchronous
+//! RegNotifyChangeKeyValue waiting on the first (not signaled) and one
+//! on a second key that fired, whose key then changed with no request
+//! waiting (the change is kept). After the handover: the value and the
+//! volatile key's read the same through their handles, the volatile key
+//! opens by name, the deleted key's handle still reads
+//! ERROR_KEY_DELETED, the waiting notification fires at a value set, and
+//! a new request on the second key completes at once.
+//!
 //! With `screen` (the desktop on the machine's framebuffer, the Console
 //! presenter) the frame is not read here: xtask's screen check reads the
 //! screen before and during the handover (`handover_desk_screen`). No
@@ -140,6 +153,7 @@ unsafe extern "system" {
         name: *const u16,
     ) -> Handle;
     fn SetEvent(h: Handle) -> Bool;
+    fn ResetEvent(h: Handle) -> Bool;
     fn Sleep(ms: u32);
     fn CreateThread(
         sa: *const c_void,
@@ -177,6 +191,54 @@ unsafe extern "system" {
         startup: *const u8,
         info: *mut [usize; 3],
     ) -> Bool;
+}
+
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    #[allow(clippy::too_many_arguments)]
+    fn RegCreateKeyExW(
+        key: usize,
+        sub: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        access: u32,
+        sa: *const c_void,
+        result: *mut usize,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegOpenKeyExW(
+        key: usize,
+        sub: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut usize,
+    ) -> i32;
+    fn RegSetValueExW(
+        key: usize,
+        name: *const u16,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        len: u32,
+    ) -> i32;
+    fn RegQueryValueExW(
+        key: usize,
+        name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        len: *mut u32,
+    ) -> i32;
+    fn RegDeleteKeyW(key: usize, sub: *const u16) -> i32;
+    fn RegCloseKey(key: usize) -> i32;
+    fn RegNotifyChangeKeyValue(
+        key: usize,
+        subtree: Bool,
+        filter: u32,
+        event: Handle,
+        asynchronous: Bool,
+    ) -> i32;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -1024,6 +1086,7 @@ fn run() -> Result<bool, u32> {
     if asked("altdesk") {
         altdesk_handover_refused(&c)?;
     }
+    let keys = if asked("registry") { Some(open_keys(&c)?) } else { None };
     c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
     let refused = asked("refused");
     if refused {
@@ -1058,6 +1121,9 @@ fn run() -> Result<bool, u32> {
     }
     if console {
         finish_prompt(&c)?;
+    }
+    if let Some(k) = keys {
+        keys_came_across(&c, k)?;
     }
     if !screen {
         c.eq(u64::from(pixel(&c, red_at.0, red_at.1)?), RED.1.into())?;
@@ -1163,6 +1229,174 @@ fn altdesk_handover_refused(c: &Checks) -> Result<(), u32> {
     c.ok(unsafe { CloseDesktop(desk) } != 0, last_error())?;
     out(b"handover_desk_test: its desktop closed\r\n");
     Ok(())
+}
+
+/// HKEY_LOCAL_MACHINE, sign-extended as winreg.h's x64 value is.
+const HKLM: usize = 0xffff_ffff_8000_0002;
+const KEY_ALL_ACCESS: u32 = 0xf003f;
+const KEY_READ: u32 = 0x20019;
+const REG_OPTION_VOLATILE: u32 = 1;
+const REG_CREATED_NEW_KEY: u32 = 1;
+const REG_SZ: u32 = 1;
+const REG_DWORD: u32 = 4;
+const REG_NOTIFY_CHANGE_LAST_SET: u32 = 4;
+const ERROR_KEY_DELETED: u64 = 1018;
+const WAIT_TIMEOUT: u64 = 0x102;
+/// The value kept across: "before" with its NUL, in UTF-16.
+const KEPT: [u16; 7] = [98, 101, 102, 111, 114, 101, 0];
+
+/// The keys `open_keys` leaves open across the handover.
+struct Keys {
+    /// HKLM\SOFTWARE\GalaHandover.
+    key: usize,
+    /// Its volatile subkey `Volatile`.
+    volatile: usize,
+    /// Its subkey `Doomed`, deleted while open.
+    doomed: usize,
+    /// HKLM\SOFTWARE\GalaHandover2, whose notification fired and then
+    /// changed again with no request waiting.
+    second: usize,
+    /// The waiting notification's event (on `key`), and the second's.
+    waiting: Handle,
+    fired: Handle,
+}
+
+fn set_sz(key: usize, name: &str, value: &[u16]) -> i32 {
+    let name = w::<16>(name);
+    // SAFETY: our key, name and data.
+    unsafe {
+        RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), 2 * value.len() as u32)
+    }
+}
+
+fn set_dword(key: usize, name: &str, v: u32) -> i32 {
+    let name = w::<16>(name);
+    // SAFETY: our key, name and data.
+    unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_DWORD, (&raw const v).cast(), 4) }
+}
+
+/// RegQueryValueExW of `name` into `data`: (error, type, length).
+fn query(key: usize, name: &str, data: &mut [u8]) -> (i32, u32, u32) {
+    let name = w::<16>(name);
+    let (mut kind, mut len) = (0, data.len() as u32);
+    // SAFETY: our key, name and buffer.
+    let e = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            core::ptr::null_mut(),
+            &mut kind,
+            data.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    (e, kind, len)
+}
+
+fn create_key(c: &Checks, at: usize, sub: &str, options: u32) -> Result<usize, u32> {
+    let sub = w::<40>(sub);
+    let (mut key, mut disposition) = (0, 0);
+    // SAFETY: our names and out-parameters.
+    let e = unsafe {
+        RegCreateKeyExW(
+            at,
+            sub.as_ptr(),
+            0,
+            core::ptr::null(),
+            options,
+            KEY_ALL_ACCESS,
+            core::ptr::null(),
+            &mut key,
+            &mut disposition,
+        )
+    };
+    c.eq(e as u64, 0)?;
+    c.eq(disposition.into(), REG_CREATED_NEW_KEY.into())?;
+    Ok(key)
+}
+
+/// `registry`: the keys held across the handover (the module comment).
+fn open_keys(c: &Checks) -> Result<Keys, u32> {
+    let key = create_key(c, HKLM, "SOFTWARE\\GalaHandover", 0)?;
+    c.eq(set_sz(key, "Kept", &KEPT) as u64, 0)?;
+    let volatile = create_key(c, key, "Volatile", REG_OPTION_VOLATILE)?;
+    c.eq(set_dword(volatile, "V", 7) as u64, 0)?;
+    let doomed = create_key(c, key, "Doomed", 0)?;
+    let name = w::<8>("Doomed");
+    // SAFETY: our key and name.
+    c.eq(unsafe { RegDeleteKeyW(key, name.as_ptr()) } as u64, 0)?;
+    let mut b = [0u8; 16];
+    c.eq(query(doomed, "", &mut b).0 as u64, ERROR_KEY_DELETED)?;
+    let second = create_key(c, HKLM, "SOFTWARE\\GalaHandover2", 0)?;
+    // SAFETY: plain calls with our keys and events.
+    unsafe {
+        let [waiting, fired] =
+            [(); 2].map(|_| CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()));
+        c.ok(!waiting.is_null() && !fired.is_null(), last_error())?;
+        let notify = |k, e| RegNotifyChangeKeyValue(k, 0, REG_NOTIFY_CHANGE_LAST_SET, e, 1);
+        c.eq(notify(key, waiting) as u64, 0)?;
+        c.eq(notify(second, fired) as u64, 0)?;
+        c.eq(set_dword(second, "One", 1) as u64, 0)?;
+        c.eq(WaitForSingleObject(fired, 5000).into(), 0)?;
+        // A change with no request waiting: kept for the next one.
+        c.eq(set_dword(second, "Two", 2) as u64, 0)?;
+        c.eq(WaitForSingleObject(waiting, 0).into(), WAIT_TIMEOUT)?;
+        out(b"handover_desk_test: registry keys open\r\n");
+        Ok(Keys { key, volatile, doomed, second, waiting, fired })
+    }
+}
+
+/// `registry` after the handover: the keys read as before, the waiting
+/// notification fires at a change, the kept change completes a new
+/// request at once.
+fn keys_came_across(c: &Checks, k: Keys) -> Result<(), u32> {
+    let mut b = [0u8; 32];
+    let (e, kind, len) = query(k.key, "Kept", &mut b);
+    c.eq(e as u64, 0)?;
+    c.eq(kind.into(), REG_SZ.into())?;
+    c.eq(len.into(), 14)?;
+    c.ok(b[..14].chunks(2).zip(KEPT).all(|(p, u)| u16::from_le_bytes([p[0], p[1]]) == u), 0)?;
+    let (e, kind, len) = query(k.volatile, "V", &mut b);
+    c.eq(e as u64, 0)?;
+    c.eq(u64::from(kind) << 32 | u64::from(len), u64::from(REG_DWORD) << 32 | 4)?;
+    c.eq(u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(), 7)?;
+    let sub = w::<40>("SOFTWARE\\GalaHandover\\Volatile");
+    let mut by_name = 0;
+    // SAFETY: our name and out-parameter.
+    c.eq(unsafe { RegOpenKeyExW(HKLM, sub.as_ptr(), 0, KEY_READ, &mut by_name) } as u64, 0)?;
+    c.eq(query(by_name, "V", &mut b).0 as u64, 0)?;
+    c.eq(u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into(), 7)?;
+    c.eq(query(k.doomed, "", &mut b).0 as u64, ERROR_KEY_DELETED)?;
+    // SAFETY: plain calls with our keys and events.
+    unsafe {
+        c.eq(WaitForSingleObject(k.waiting, 0).into(), WAIT_TIMEOUT)?;
+        c.eq(set_dword(k.key, "After", 1) as u64, 0)?;
+        c.eq(WaitForSingleObject(k.waiting, 5000).into(), 0)?;
+        c.ok(reset_event(k.fired), last_error())?;
+        let again = RegNotifyChangeKeyValue(k.second, 0, REG_NOTIFY_CHANGE_LAST_SET, k.fired, 1);
+        c.eq(again as u64, 0)?;
+        c.eq(WaitForSingleObject(k.fired, 0).into(), 0)?;
+        for key in [by_name, k.doomed, k.volatile] {
+            c.eq(RegCloseKey(key) as u64, 0)?;
+        }
+        let names = [w::<40>("Volatile")];
+        c.eq(RegDeleteKeyW(k.key, names[0].as_ptr()) as u64, 0)?;
+        c.eq(RegCloseKey(k.key) as u64, 0)?;
+        c.eq(RegCloseKey(k.second) as u64, 0)?;
+        for name in ["SOFTWARE\\GalaHandover", "SOFTWARE\\GalaHandover2"] {
+            let name = w::<40>(name);
+            c.eq(RegDeleteKeyW(HKLM, name.as_ptr()) as u64, 0)?;
+        }
+        CloseHandle(k.waiting);
+        CloseHandle(k.fired);
+    }
+    out(b"handover_desk_test: the registry keys came across\r\n");
+    Ok(())
+}
+
+fn reset_event(event: Handle) -> bool {
+    // SAFETY: our event.
+    unsafe { ResetEvent(event) != 0 }
 }
 
 fn main() -> u32 {

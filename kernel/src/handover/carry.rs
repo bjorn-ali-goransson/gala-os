@@ -19,8 +19,7 @@
 //! What cannot be carried yet makes the handover refuse, before the point
 //! of no return, with the reason (`Refusal`): threads blocked in other
 //! system calls (or that never get to a safe point), terminating threads,
-//! impersonation; console windows, jobs; registry keys, object
-//! directories, the AFD
+//! impersonation; console windows, jobs; object directories, the AFD
 //! device and the other object kinds not listed in `programs`;
 //! asynchronous pipe I/O in flight, writable views of files; files a
 //! program wrote (without `persist`) or that complete to a port.
@@ -40,6 +39,7 @@ use super::programs::{
     SectionRec, SemaphoreRec, ThreadRec, TimerRec, TokenRec, ViewRec, thread_state,
 };
 use super::record::{self, Range, Reader, Record, Wide, Writer, tag};
+use super::registry;
 use super::sockets::{self, RequestRec, SocketRec};
 use crate::mm::PAGE_SIZE;
 use crate::mm::frame::Frame;
@@ -152,6 +152,11 @@ pub struct Programs {
     /// Console sessions and the next session id (None: no session is
     /// carried).
     consoles: Option<(Vec<crate::nt::conhost::Carried<ObjectRef>>, u32)>,
+    /// What the next kernel's boot would not make again of the registry
+    /// (`handover::registry`).
+    registry: registry::Changes,
+    /// The key objects reached, with their watches (objects by id).
+    keys: Vec<registry::Key>,
 }
 
 impl Programs {
@@ -458,6 +463,8 @@ fn collect_stopped(
         sockets: Vec::new(),
         desktops: None,
         consoles: None,
+        registry: registry::Changes { whole: false, ops: Vec::new() },
+        keys: Vec::new(),
     };
     // The network stops before anything is written down: from here no
     // frame is taken and nothing acknowledged that the record would not
@@ -525,7 +532,81 @@ fn collect_stopped(
     p.frames.sort_unstable();
     p.frames.dedup();
     collect_sockets(&mut p, stopped_ns)?;
+    collect_registry(&mut p)?;
     Ok(p)
+}
+
+/// The key objects reached (by their keys' full names, with their
+/// watches) and the registry's changes the next kernel's boot would not
+/// make again: every volatile key, and without a change log (`persist`)
+/// every key made or changed since boot and the boot keys deleted.
+fn collect_registry(p: &mut Programs) -> Result<(), Refusal> {
+    let mut keys = Vec::new();
+    for i in 0..p.objects.len() {
+        let ObjectBody::Key(k) = &p.objects[i].body else { continue };
+        let owner = owner_of(p, &p.objects[i]);
+        let (deleted, path) = crate::nt::registry::with(|r| {
+            if r.is_deleted(k.id) {
+                Ok((true, Vec::new()))
+            } else {
+                Ok((false, r.full_name(k.id)?))
+            }
+        })
+        .map_err(|_| Refusal::Process { pid: owner, what: "a registry key whose name is gone" })?;
+        let watch = match crate::nt::regnotify::carry(k.owner()) {
+            Ok(w) => w,
+            Err(what) => return Err(Refusal::Process { pid: owner, what }),
+        };
+        // Reached with the key object (`needs`): its ids are there.
+        let watch = match watch {
+            Some(w) => Some(w.map(|o| Ok(p.id(&o))).map_err(|_| Refusal::NoMemory)?),
+            None => None,
+        };
+        keys.try_push(registry::Key {
+            object: i as u32 + 1,
+            deleted,
+            path,
+            opened_as: crate::mm::heap::try_to_vec(&k.name)?,
+            watch,
+        })?;
+    }
+    // Without a change log (`persist`) the next kernel's registry is its
+    // boot's: everything since boot goes with the record.
+    let mut ops = Vec::new();
+    let mut whole = false;
+    crate::nt::registry::with(|r| {
+        whole = !r.recording;
+        r.carry_each(whole, |op, volatile| {
+            ops.try_push((op, volatile)).map_err(|_| NtStatus::NO_MEMORY)
+        })
+    })
+    .map_err(|_| Refusal::NoMemory)?;
+    p.registry = registry::Changes { whole, ops };
+    let (k, v, vol, gone) = registry::counts(&p.registry);
+    if !p.registry.ops.is_empty() {
+        crate::info!(
+            "handover: carrying the registry's changes since boot: {k} key(s) ({vol} volatile) and \
+             {v} value(s), {gone} boot key(s) deleted{}",
+            if whole { "" } else { " (the volatile keys: the disk's log keeps the rest)" }
+        );
+    }
+    if !keys.is_empty() {
+        let deleted = keys.iter().filter(|k| k.deleted).count();
+        let watches = keys.iter().filter_map(|k| k.watch.as_ref());
+        let (mut n, mut waiting, mut kept) = (0, 0, 0);
+        for w in watches {
+            n += 1;
+            waiting += w.requests.len();
+            kept += usize::from(w.changed);
+        }
+        crate::info!(
+            "handover: carrying {} open registry key(s) ({deleted} deleted), {n} change \
+             notification(s) ({waiting} request(s) waiting, {kept} change(s) kept)",
+            keys.len()
+        );
+    }
+    p.keys = keys;
+    Ok(())
 }
 
 /// How long the net thread may take to stop.
@@ -646,6 +727,21 @@ fn needs(object: &ObjectRef) -> Result<Vec<ObjectRef>, AllocError> {
         }
         // Its window station (checked with it).
         ObjectBody::Desktop(d) => out.try_push(d.station.clone())?,
+        // Its watch's subordinate key, the waiting requests' events and
+        // completion routines' threads (a synchronous request refuses the
+        // handover in `collect_registry`).
+        ObjectBody::Key(k) => {
+            if let Ok(Some(w)) = crate::nt::regnotify::carry(k.owner()) {
+                if let Some(o) = w.subordinate {
+                    out.try_push(o)?;
+                }
+                for r in w.requests {
+                    for o in r.event.into_iter().chain(r.apc.map(|a| a.0)) {
+                        out.try_push(o)?;
+                    }
+                }
+            }
+        }
         // Its completion port, selected event, requests' events and
         // completion routines' threads.
         ObjectBody::Socket(e) => {
@@ -1058,7 +1154,8 @@ fn check_object(
         ObjectBody::Socket(_) => {}
         ObjectBody::AfdDevice => return Err(refuse("a handle to the AFD device")),
         ObjectBody::NamedPipeDevice => return Err(refuse("a handle to the pipe device")),
-        ObjectBody::Key(_) => return Err(refuse("an open registry key")),
+        // By its key's full name, with its watch (`collect_registry`).
+        ObjectBody::Key(_) => {}
         ObjectBody::Job(_) => return Err(refuse("a job object")),
         ObjectBody::Token(t) => {
             if t.data.lock().container.is_some() {
@@ -1273,6 +1370,18 @@ impl Programs {
             w.end_entry(e)?;
         }
         self.write_desktops(w)?;
+        // The registry: only when there is anything (a record without it
+        // goes to a kernel that predates it).
+        if !self.registry.ops.is_empty() {
+            programs::section(w, tag::REGISTRY)?;
+            registry::write_changes(w, &self.registry)?;
+        }
+        if !self.keys.is_empty() {
+            programs::section(w, tag::REGISTRY_KEYS)?;
+            for k in &self.keys {
+                registry::write_key(w, k)?;
+            }
+        }
         if let Some((sessions, next_id)) = &self.consoles {
             let mut mapped = Vec::new();
             for c in sessions {
@@ -1824,6 +1933,28 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
     if let Some(mut header) = rec.section(tag::PROCESSES).and_then(|mut r| r.entry()) {
         thread::continue_ids_from(header.u64());
     }
+    // The registry as the programs left it, then their keys in it.
+    if let Some(r) = rec.section(tag::REGISTRY) {
+        restore_registry(r)?;
+    }
+    let mut watches = Vec::new();
+    each(rec, tag::REGISTRY_KEYS, |mut e| {
+        let k = registry::read_key(&mut e).map_err(no_memory)?;
+        let id = crate::nt::registry::with(|r| r.adopt_key(&k.path, k.deleted));
+        let id = id.inspect_err(|s| {
+            warn!(
+                "handover: the open registry key {} is not in this kernel's registry: {s:?}",
+                crate::events::Utf16(&k.path)
+            )
+        })?;
+        let body = crate::nt::registry::KeyObject { id, name: k.opened_as };
+        // Made outside the registry's lock (a key object's drop takes it).
+        let o = new_object(ObjectBody::Key(body))?;
+        if let Some(w) = k.watch {
+            watches.try_push((o.clone(), w)).map_err(no_memory)?;
+        }
+        objects.set(k.object, o)
+    })?;
     // Objects that need nothing else.
     each(rec, tag::EVENTS, |mut e| {
         let ev = EventRec::read(&mut e);
@@ -2160,6 +2291,25 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         name(&o, m.head.name)?;
         objects.set(m.head.id, o)
     })?;
+    // The registry's watches, their requests' events and threads there.
+    let watch_count = watches.len();
+    for (o, w) in watches {
+        restore_watch(&o, w, &objects, &find).map_err(|status| Failed {
+            section: tag::REGISTRY_KEYS,
+            index: 0,
+            status,
+        })?;
+    }
+    if let Some(keys) = rec.section(tag::REGISTRY_KEYS) {
+        let mut keys = keys;
+        let mut n = 0;
+        while keys.entry().is_some() {
+            n += 1;
+        }
+        crate::info!(
+            "handover: {n} open registry key(s) resumed, {watch_count} change notification(s)"
+        );
+    }
     // Timers' APCs go to threads rebuilt now.
     for (timer, (thread_id, routine, context)) in &timer_apcs {
         let thread = objects.get(*thread_id).ok_or(NtStatus::INVALID_HANDLE)?.clone();
@@ -2291,6 +2441,60 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         RESUMED.lock().try_push(p.clone()).map_err(no_memory)?;
     }
     Ok((processes.len(), live.len(), pause_ms))
+}
+
+/// REGISTRY: the changes applied over this kernel's boot keys (and the
+/// disk's log), in order; a change whose key is not there is skipped, as
+/// a log's replay skips it.
+fn restore_registry(r: Reader<'_>) -> Result<(), Failed> {
+    let fail =
+        |index: usize, status| Failed { section: tag::REGISTRY, index: index as u32, status };
+    let c = registry::read_changes(r).map_err(|e| match e {
+        None => fail(0, NtStatus::NO_MEMORY),
+        Some(i) => fail(i, NtStatus::INVALID_PARAMETER),
+    })?;
+    let (k, v, vol, gone) = registry::counts(&c);
+    let mut skipped = 0;
+    crate::nt::registry::with(|reg| {
+        for (i, (op, volatile)) in c.ops.iter().enumerate() {
+            match reg.apply_as(op, *volatile) {
+                Ok(()) => {}
+                Err(NtStatus::NO_MEMORY) => return Err(NtStatus::NO_MEMORY),
+                Err(status) => {
+                    skipped += 1;
+                    warn!("handover: registry change {i} not applied: {status:?}");
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(|status| fail(0, status))?;
+    crate::info!(
+        "handover: the registry's changes since boot applied: {k} key(s) ({vol} volatile) and \
+         {v} value(s), {gone} boot key(s) deleted, {skipped} skipped{}",
+        if c.whole { "" } else { " (over the disk's log)" }
+    );
+    Ok(())
+}
+
+/// A key object's carried watch given back: its subordinate key object,
+/// the requests' events and completion routines' threads by id.
+fn restore_watch(
+    key: &ObjectRef,
+    w: crate::nt::regnotify::Carried<u32>,
+    objects: &Objects,
+    find: &dyn Fn(u64) -> Option<KArc<Process>>,
+) -> Result<(), NtStatus> {
+    let ObjectBody::Key(k) = &key.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
+    let w = w.map(|id| objects.get(id).cloned().ok_or(NtStatus::INVALID_HANDLE))?;
+    let subordinate = match &w.subordinate {
+        Some(o) => match &o.body {
+            ObjectBody::Key(s) => Some((o.clone(), s.id)),
+            _ => return Err(NtStatus::OBJECT_TYPE_MISMATCH),
+        },
+        None => None,
+    };
+    crate::nt::regnotify::adopt(k.owner(), k.id, subordinate, w, find)
 }
 
 /// CONSOLE_SESSIONS: each session made again with its state, its host's

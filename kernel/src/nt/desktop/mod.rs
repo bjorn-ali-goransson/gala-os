@@ -4740,7 +4740,8 @@ impl<O> CarriedShell<O> {
 /// (`carry_refusal`: remote assistance under way among them), a
 /// session's clipboard holding anything. None when
 /// nothing is; the handover checks again with everything stopped (what
-/// programs hold, such as open registry keys, only it can tell).
+/// programs hold, such as a job or a desktop a program made, only it can
+/// tell).
 pub fn handover_refusal() -> Option<&'static str> {
     if let Some(why) = super::conhost::carry_refusal() {
         return Some(why);

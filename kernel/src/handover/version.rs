@@ -149,7 +149,11 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   keeps of each console window); written only when one is carried.
 /// - POLICIES 1: processes' mitigation policies, written only when one has
 ///   any (a policy more is a new version that must be read).
-pub const KINDS: [Kind; 45] = [
+/// - REGISTRY 1, REGISTRY_KEYS 1 (R9 "Next" 1 and 2): the registry's
+///   changes the next kernel's boot would not make again, the key objects
+///   programs hold with their change notifications; written only when
+///   there is such state.
+pub const KINDS: [Kind; 47] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -198,6 +202,8 @@ pub const KINDS: [Kind; 45] = [
     // The release an update handed over for (optional, as above).
     kind(tag::RELEASE, "RELEASE", 1, 0, false),
     present(tag::POLICIES, "POLICIES", 1, 0),
+    present(tag::REGISTRY, "REGISTRY", 1, 0),
+    present(tag::REGISTRY_KEYS, "REGISTRY_KEYS", 1, 0),
     present(tag::DESKTOPS, "DESKTOPS", if NEXT { 2 } else { 1 }, if NEXT { 2 } else { 0 }),
     present(tag::WINDOW_STATIONS, "WINDOW_STATIONS", 1, 0),
     present(tag::WINSTA_CONNECTIONS, "WINSTA_CONNECTIONS", 1, 0),

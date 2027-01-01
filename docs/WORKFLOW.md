@@ -570,7 +570,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 45 and 44 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 47 and 46 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 Both `handover_next` builds -- that kernel and the host unit tests
@@ -7802,6 +7802,21 @@ windows across a handover"):
   (`action::menu_token`), so the prompt is on the desktop the test
   reads; a console window's output is also in the serial log, which is
   where the scenario finds `C:\users>` and `C:\windows>`.
+
+**Registry keys** (`handover_desk_registry`, ARCHITECTURE "Registry
+keys across a handover"):
+
+- `handover: carrying N open registry key(s) ...` and `handover: N open
+  registry key(s) resumed, M change notification(s)` must agree; a key
+  the next kernel does not find is named (`the open registry key
+  \REGISTRY\... is not in this kernel's registry`): its REGISTRY change
+  was skipped (`... applied: ... K skipped`) or never carried -- a key
+  made before `registry::mark_boot_done` is a boot key, which the next
+  kernel's boot must make again itself.
+- A notification that never fires after the handover: the watch's
+  owner is the new key object (`regnotify::adopt`); one that fires at
+  once: its `changed` was carried set (a change with no request
+  waiting), as on Windows.
 
 **Changing the record's format** (R9 (d)): change the section's writer
 and reader (fields at the end only), raise its version in
