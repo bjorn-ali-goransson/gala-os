@@ -2054,7 +2054,7 @@ button.btn:disabled {
     align-items: start;
   }
   .micro-stage.full.with-keys {
-    grid-template-columns: minmax(0, 1fr) 22.75rem;
+    grid-template-columns: minmax(0, 1fr) minmax(22.75rem, max-content);
   }
   .micro-stage.full .micro-screen {
     grid-area: screen;
@@ -2077,8 +2077,13 @@ button.btn:disabled {
     grid-area: status;
   }
   /* Beside the keyboard there is a row for the programs and one for the
-     way out; what runs, the screen's last row says. */
+     way out, never more: the column is as wide as their words need in the
+     device's font. What runs, the screen's last row says. */
+  .micro-stage.full.with-keys .micro-keys {
+    white-space: nowrap;
+  }
   .micro-stage.full.with-keys .micro-choose {
+    flex-wrap: nowrap;
     gap: 0.25rem;
     margin-top: 0.25rem;
   }

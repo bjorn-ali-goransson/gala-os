@@ -368,6 +368,8 @@ await part("a phone without an element's full screen, and on its side", async ()
     await page.touchscreen.tap(...(await at(page, 300, 300)));
     await page.waitForTimeout(300);
     await becomes(page, "false,true", "a tap");
+    // Another device's font is wider.
+    if (width > height) await page.addStyleTag({ content: "#choose .btn, .micro-keys button { font-size: 0.9375rem !important }" });
     await fills(page);
     await one(page);
     if (keep) await page.screenshot({ path: join(keep, `full-${viewport.width}.png`) });
