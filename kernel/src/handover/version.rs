@@ -35,7 +35,7 @@ use super::elf::KernelImage;
 use super::record::{self, tag};
 
 /// The `handover_next` build: a stand-in for the next release, with a
-/// changed state format (PROCESSES version 4, the WRITER section, the
+/// changed state format (PROCESSES version 5, the WRITER section, the
 /// CLOCK section's in-memory structure laid out differently). The boot
 /// tests hand over between it and the default build both ways.
 pub const NEXT: bool = cfg!(feature = "handover_next");
@@ -111,7 +111,10 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   must_read 2). 3 (RS B1): the process's session (a version-2 reader
 ///   takes its token's TokenSessionId, the same unless the token was moved
 ///   to another session after the process started: must_read stays 2).
-///   4 (`handover_next` only): the handovers the process came through,
+///   4 (ROADMAP LX "Next" 8): the personality (a version-3 reader would
+///   rebuild a Linux process as an NT one: must_read 4 only when a Linux
+///   process is carried, `programs::processes_must_read`). 5
+///   (`handover_next` only): the handovers the process came through,
 ///   marked must-understand to stand in for such a change.
 /// - THREADS 2: how a thread stood (USER, START: a version-1 reader would
 ///   make a USER thread's "call" again), suspend counts, APCs, the
@@ -170,7 +173,11 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   written only when the device was opened or a desktop has an agent.
 /// - SLEEP 1: a sleep's waking stub, PCI headers and display mode, written
 ///   only for a sleep (`handover::sleep`).
-pub const KINDS: [Kind; 53] = [
+/// - LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS,
+///   LX_CONNECTIONS, LX_EPOLLS 1 (ROADMAP LX "Next" 8): the Linux
+///   processes' own state (`handover::linux`); written only when a Linux
+///   process is carried (each only when it has such state).
+pub const KINDS: [Kind; 60] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -182,7 +189,7 @@ pub const KINDS: [Kind; 53] = [
     kind(tag::KEPT, "KEPT", 1, 0, false),
     kind(tag::KERNEL_FILE, "KERNEL_FILE", 1, 0, false),
     kind(tag::USER_FRAMES, "USER_FRAMES", 1, 0, true),
-    kind(tag::PROCESSES, "PROCESSES", if NEXT { 4 } else { 3 }, if NEXT { 4 } else { 2 }, true),
+    kind(tag::PROCESSES, "PROCESSES", if NEXT { 5 } else { 4 }, if NEXT { 5 } else { 2 }, true),
     kind(tag::ADDRESS_SPACES, "ADDRESS_SPACES", 1, 0, true),
     kind(tag::THREADS, "THREADS", 3, 2, true),
     kind(tag::EVENTS, "EVENTS", 1, 0, true),
@@ -231,6 +238,13 @@ pub const KINDS: [Kind; 53] = [
     present(tag::SCANOUT, "SCANOUT", 1, 0),
     present(tag::WIFI, "WIFI", 1, 0),
     present(tag::SLEEP, "SLEEP", 1, 0),
+    present(tag::LX_PROCESSES, "LX_PROCESSES", 1, 0),
+    present(tag::LX_FILES, "LX_FILES", 1, 0),
+    present(tag::LX_PIPES, "LX_PIPES", 1, 0),
+    present(tag::LX_MEMFDS, "LX_MEMFDS", 1, 0),
+    present(tag::LX_SOCKETS, "LX_SOCKETS", 1, 0),
+    present(tag::LX_CONNECTIONS, "LX_CONNECTIONS", 1, 0),
+    present(tag::LX_EPOLLS, "LX_EPOLLS", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

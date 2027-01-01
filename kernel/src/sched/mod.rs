@@ -717,6 +717,20 @@ pub fn user_bases() -> (u64, u64) {
     })
 }
 
+/// Thread `id`'s user (FS, GS) bases as its record has them (a thread
+/// off the CPU: saved at its switch, aarch64's TPIDR_EL0 with them); None
+/// for a kernel thread, one on a CPU, or one gone. A kernel handover
+/// carries a stopped Linux thread's so (`lx::carry`).
+pub fn user_bases_of(id: ThreadId) -> Option<(u64, u64)> {
+    with(|s| {
+        let t = s.threads.get(id)?;
+        if t.on_cpu {
+            return None;
+        }
+        t.user.as_ref().map(|u| (u.fs_base, u.gs_base))
+    })
+}
+
 /// The current thread's user address space; None for a kernel thread
 /// (the aarch64 kernel's x64 interpreter reaches a program's memory
 /// through it: `arch::aarch64::x64`).

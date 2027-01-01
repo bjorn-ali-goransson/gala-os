@@ -323,7 +323,7 @@ pub fn futex(
         WAIT => {
             let deadline = if timeout != 0 {
                 let ns = read_timespec(call, timeout)?;
-                Some(Deadline::Monotonic(platform::monotonic_ns().saturating_add(ns)))
+                Some(Deadline::Monotonic(call.deadline_after(ns)))
             } else {
                 None
             };

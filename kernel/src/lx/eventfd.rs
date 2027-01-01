@@ -27,7 +27,7 @@
 use super::dispatch::{Call, Result};
 use super::errno::{EAGAIN, EFAULT, EINVAL, ENOMEM};
 use super::state::{Fd, Object};
-use crate::mm::heap::KArc;
+use crate::mm::heap::{AllocError, KArc};
 use crate::nt::platform;
 use crate::sync::IrqMutex;
 use crate::unix::Waiters;
@@ -66,6 +66,24 @@ impl EventFd {
 
     pub fn changes(&self) -> u64 {
         self.state.lock().changes
+    }
+
+    /// Its state for a kernel handover (`lx::carry`): (value, semaphore
+    /// mode, changes).
+    pub fn carried(&self) -> (u64, bool, u64) {
+        let c = self.state.lock();
+        (c.value, c.semaphore, c.changes)
+    }
+
+    /// A counter carried by a kernel handover.
+    pub fn adopt(
+        value: u64,
+        semaphore: bool,
+        changes: u64,
+    ) -> core::result::Result<KArc<EventFd>, AllocError> {
+        let waiters = KArc::try_new(Waiters::default())?;
+        let counter = Counter { value: value.min(MAX), semaphore, changes };
+        KArc::try_new(EventFd { state: IrqMutex::new(counter), waiters })
     }
 
     /// The kernel's own write of 1 (a GPU sync object's point signalled:

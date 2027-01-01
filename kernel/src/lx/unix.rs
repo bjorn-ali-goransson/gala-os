@@ -132,6 +132,28 @@ impl UnixSocket {
             .map_err(|_| ENOMEM)
     }
 
+    /// Its options for a kernel handover (`lx::carry`): SO_PASSCRED,
+    /// SO_SNDBUF, SO_RCVBUF, SO_RCVTIMEO, SO_SNDTIMEO.
+    pub fn options(&self) -> (u32, Option<u32>, Option<u32>, [u8; 16], [u8; 16]) {
+        let o = *self.options.lock();
+        (o.passcred, o.sndbuf, o.rcvbuf, o.rcvtimeo, o.sndtimeo)
+    }
+
+    /// A view a kernel handover carried.
+    pub fn adopt(
+        core: KArc<Socket>,
+        (passcred, sndbuf, rcvbuf, rcvtimeo, sndtimeo): (
+            u32,
+            Option<u32>,
+            Option<u32>,
+            [u8; 16],
+            [u8; 16],
+        ),
+    ) -> core::result::Result<KArc<UnixSocket>, u16> {
+        let options = Options { passcred, sndbuf, rcvbuf, rcvtimeo, sndtimeo };
+        KArc::try_new(UnixSocket { core, options: IrqMutex::new(options) }).map_err(|_| ENOMEM)
+    }
+
     /// The description's last close (`Fd`'s drop): the core socket is
     /// released, its node's hold closed.
     pub fn release(&self) {

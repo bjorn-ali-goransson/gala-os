@@ -2197,6 +2197,13 @@ impl RamFs {
     /// another file, Sealed once SEAL_SEAL is on, WriteMapped for
     /// SEAL_WRITE while a section maps it writable (fcntl(2)'s EINVAL,
     /// EPERM, EBUSY). Unknown bits are the caller's to refuse.
+    /// Sets an anonymous file's seals as a kernel handover carried them
+    /// (after its contents were written back: `lx::carry`).
+    pub fn adopt_seals(&mut self, id: NodeId, seals: Option<u32>) -> Result<(), FsError> {
+        self.node_mut(id)?.seals = seals;
+        Ok(())
+    }
+
     pub fn add_seals(&mut self, id: NodeId, seals: u32) -> Result<(), FsError> {
         let node = self.node_mut(id)?;
         let have = node.seals.ok_or(FsError::NotSealable)?;

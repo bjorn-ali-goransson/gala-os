@@ -165,6 +165,8 @@ pub struct Programs {
     /// The wlanapi sessions, the interface's connection and the
     /// desktops' network icons (`handover::wifi`).
     wifi: super::wifi::Wifi,
+    /// The Linux processes' own state (`lx::carry`, the LX_* sections).
+    linux: super::linux::Linux,
 }
 
 impl Programs {
@@ -221,6 +223,9 @@ pub fn release() {
     crate::nt::pagefile::hold(false);
     tcp::restart();
     sched::freeze_users(false);
+    // Linux calls block again (before the held threads go: a call they
+    // make again would be stopped at once).
+    crate::lx::carry::stop(false);
     thread::hold_for_handover(false);
 }
 
@@ -308,6 +313,9 @@ fn wait_quiet() -> Result<Vec<ThreadState>, Refusal> {
     STOPPED_AT_NS
         .store(crate::time::raw_monotonic_ns().max(1), core::sync::atomic::Ordering::Relaxed);
     thread::hold_for_handover(true);
+    // Linux threads blocked in a call: woken, the call made again once
+    // they go on (`lx::carry`), held on their way to user mode.
+    crate::lx::carry::stop(true);
     let until = crate::time::SpinDeadline::after_ns(QUIET_MS * 1_000_000);
     loop {
         let mut check = check_threads().map(drop);
@@ -408,6 +416,13 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
             Resume::Syscall { number, regs, fx, deadline }
         } else if !snap.entered && snap.suspended > 0 && matches!(state, UserWait::Waiting(_)) {
             Resume::Start { regs: snap.start }
+        } else if let Some(n) = snap.lx_call
+            && matches!(state, UserWait::Waiting(_))
+        {
+            // Blocked in a Linux call outside `lx::wait` (an NT wait
+            // through lx::ntio, a vfork's parent): nothing stops it.
+            let call = Some(crate::lx::syscalls::name(n).unwrap_or("a Linux system call"));
+            return Err(refuse("is blocked in a Linux call a handover does not stop", call));
         } else {
             return Err(refuse("runs user code", None));
         };
@@ -492,6 +507,7 @@ fn collect_stopped(
         clipboards: Vec::new(),
         assists: Vec::new(),
         wifi: super::wifi::Wifi::default(),
+        linux: super::linux::Linux::default(),
     };
     // The network stops before anything is written down: from here no
     // frame is taken and nothing acknowledged that the record would not
@@ -517,6 +533,16 @@ fn collect_stopped(
         let state = collect_process(&mut p, process)?;
         p.processes.try_push(state)?;
     }
+    // The Linux processes' own state, each thread's pointers from the
+    // scheduler (where a stopped thread's are kept).
+    let sched_of =
+        |tid: u64| p.threads.iter().find(|t| t.snap.id == tid).and_then(|t| t.snap.sched);
+    p.linux =
+        crate::lx::carry::collect(processes, |tid| sched_of(tid).and_then(sched::user_bases_of))
+            .map_err(|r| match r {
+                crate::lx::carry::Refuse::NoMemory => Refusal::NoMemory,
+                crate::lx::carry::Refuse::Process(pid, what) => Refusal::Process { pid, what },
+            })?;
     // The desktops, whose events and surfaces' sections are carried with
     // the programs' objects.
     collect_desktops(&mut p)?;
@@ -880,10 +906,11 @@ fn image_file(s: &section::Section) -> Option<crate::fs::ramfs::NodeId> {
 fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessState, Refusal> {
     let pid = process.id;
     let refuse = |what| Refusal::Process { pid, what };
-    // Only NT processes are carried (the PROCESSES record has no
-    // personality yet; ROADMAP LX).
-    if process.personality != crate::personality::Personality::Nt {
-        return Err(refuse("a personality other than NT"));
+    // NT and Linux processes are carried (PROCESSES' personality; a
+    // Linux process's own state is `lx::carry`'s).
+    let linux = process.personality == crate::personality::Personality::Linux;
+    if !linux && process.personality != crate::personality::Personality::Nt {
+        return Err(refuse("a personality other than NT or Linux"));
     }
     // A WOW64 process's 32-bit side (its address limit, TEB32s, the
     // segment its threads need) is not in the record yet (ROADMAP WOW).
@@ -902,18 +929,31 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
     if crate::nt::scm_run::runs_service(pid) {
         return Err(refuse("a service the SCM started"));
     }
-    // The executable is laid out again from its file.
-    let exe = process::open_program(process.path).map_err(|_| refuse("no executable file"))?;
-    if !matches!(&exe.body, ObjectBody::File(f) if file::survives_handover(f.node)) {
-        return Err(refuse("an executable that the next kernel would not find"));
+    // The executable is laid out again from its file (a Linux process's
+    // image pages are its own: its program is checked by `lx::carry`).
+    if !linux {
+        let exe = process::open_program(process.path).map_err(|_| refuse("no executable file"))?;
+        if !matches!(&exe.body, ObjectBody::File(f) if file::survives_handover(f.node)) {
+            return Err(refuse("an executable that the next kernel would not find"));
+        }
+        drop(exe);
     }
-    drop(exe);
     // Section views (their sections are checked with the other objects).
     let mut views = Vec::new();
     let mut view_sections = Vec::new();
     for v in process.views.lock().iter() {
         view_sections.try_push(v.section.clone())?;
         views.try_push((v.base, v.size, v.offset))?;
+    }
+    // A Linux file mapping's section holds a Linux open file description,
+    // which the record does not name (its anonymous shared memory is a
+    // plain section and is carried).
+    if linux
+        && view_sections
+            .iter()
+            .any(|s| matches!(&s.body, ObjectBody::Section(s) if !s.is_anonymous()))
+    {
+        return Err(refuse("a file mapped into memory (mmap of a file)"));
     }
     let mut view_recs = Vec::new();
     for ((base, size, offset), s) in views.iter().zip(&view_sections) {
@@ -944,7 +984,8 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
         return Err(Refusal::NoMemory);
     }
     let (image_base, image_size) = process.image;
-    let layout = process.layout().ok_or(refuse("no PE image layout"))?;
+    let layout =
+        if linux { None } else { Some(process.layout().ok_or(refuse("no PE image layout"))?) };
     let mut pages = Vec::new();
     pages.try_reserve_exact(raw.len()).map_err(|_| Refusal::NoMemory)?;
     for &(va, frame, flags) in &raw {
@@ -953,7 +994,8 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
             PageRec { va, value: frame.number(), kind: PageKind::Owned, flags }
         } else if va == kuser::ADDRESS {
             PageRec { va, value: 0, kind: PageKind::SharedData, flags }
-        } else if (image_base..image_base + image_size).contains(&va)
+        } else if let Some(layout) = &layout
+            && (image_base..image_base + image_size).contains(&va)
             && layout.resident_frame(((va - image_base) / PAGE_SIZE) as usize) == Some(frame)
         {
             PageRec { va, value: (va - image_base) / PAGE_SIZE, kind: PageKind::Image, flags }
@@ -1490,7 +1532,13 @@ impl Programs {
     /// Writes the programs' sections (twice per handover: once to size
     /// the record; the programs are stopped, so both are the same).
     pub fn write(&self, w: &mut Writer) -> Result<(), AllocError> {
-        programs::section(w, tag::PROCESSES)?;
+        // A Linux process needs a reader that knows the personality.
+        w.section_needing(
+            tag::PROCESSES,
+            programs::version_of(tag::PROCESSES),
+            record::REQUIRED,
+            programs::processes_must_read(!self.linux.is_empty()),
+        )?;
         let header = w.begin_entry()?;
         w.u64(thread::peek_next_id())?;
         w.end_entry(header)?;
@@ -1513,6 +1561,10 @@ impl Programs {
                 image_digest: q.layout().map_or(0, |l| l.digest()),
                 token: self.id(&q.token.lock().clone()),
                 session: Some(q.session),
+                personality: match q.personality {
+                    crate::personality::Personality::Linux => programs::PERSONALITY_LINUX,
+                    _ => programs::PERSONALITY_NT,
+                },
                 handovers: handovers_of(q.id).saturating_add(1),
             }
             .write(w)?;
@@ -1625,6 +1677,8 @@ impl Programs {
             programs::section(w, tag::WIFI)?;
             super::wifi::write(w, &self.wifi)?;
         }
+        // The Linux processes' own state (none without one).
+        self.linux.write(w)?;
         if let Some((sessions, next_id)) = &self.consoles {
             let mut mapped = Vec::new();
             for c in sessions {
@@ -2047,7 +2101,7 @@ fn frame_ranges(frames: &[u64]) -> impl Iterator<Item = Range> + '_ {
 static RESUMED: IrqMutex<Vec<KArc<Process>>> = IrqMutex::new(Vec::new());
 
 /// (pid, handovers come through) of the processes a handover brought, for
-/// PROCESSES version 4 (`handover_next`; the default build keeps none).
+/// PROCESSES version 5 (`handover_next`; the default build keeps none).
 static HANDOVERS: IrqMutex<Vec<(u64, u32)>> = IrqMutex::named("handover.counts", Vec::new());
 
 fn note_handovers(pid: u64, count: u32) -> Result<(), AllocError> {
@@ -2436,7 +2490,7 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         }
         let p = ProcessRec::read(&mut e);
         let process = restore_process(rec, &p, &objects)?;
-        if programs::version_of(tag::PROCESSES) >= 4 {
+        if programs::version_of(tag::PROCESSES) >= 5 {
             // 0: an older writer did not count (this one is the first
             // counted).
             let count = p.handovers.max(1);
@@ -2453,6 +2507,11 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         }
         processes.try_push(process).map_err(no_memory)
     })?;
+    share_owned_frames(rec).map_err(|status| Failed {
+        section: tag::ADDRESS_SPACES,
+        index: 0,
+        status,
+    })?;
     let find = |pid: u64| processes.iter().find(|p| p.id == pid).cloned();
     each(rec, tag::WINSTA_CONNECTIONS, |mut e| {
         let (pid, c) = desktop::read_connection(&mut e)?;
@@ -2466,6 +2525,17 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let p = find(pid).ok_or(NtStatus::INVALID_CID)?;
         objects.set(id, new_object(ObjectBody::Process(p))?)
     })?;
+
+    // The Linux processes' own state (their threads' pointers for below).
+    let linux = super::linux::Linux::read(rec).map_err(|e| {
+        warn!("handover: the Linux state cannot be read: {e:?}");
+        match e {
+            super::linux::ReadError::NoMemory => NtStatus::NO_MEMORY,
+            super::linux::ReadError::Unknown(_) => NtStatus::NOT_SUPPORTED,
+        }
+    })?;
+    let bases = crate::lx::carry::restore(&linux)?;
+    drop(linux);
 
     // Threads: objects first, started last.
     let mut live = Vec::new();
@@ -2516,6 +2586,7 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             exited: None,
             suspend: t.suspend,
             apcs,
+            bases: bases.iter().find(|b| b.0 == t.tid).map(|b| b.1),
         })?;
         if t.impersonation != 0 {
             let token = objects.get(t.impersonation).ok_or(NtStatus::INVALID_HANDLE)?.clone();
@@ -2559,6 +2630,7 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             exited: Some((NtStatus(x.exit_status), x.exit_time)),
             suspend: 0,
             apcs: Vec::new(),
+            bases: None,
         })?;
         objects.set(x.id, o)
     })?;
@@ -3099,6 +3171,51 @@ fn restore_sockets(
     Ok(Some((count, stack.stopped_ns)))
 }
 
+/// Gives back the owners of the frames several carried pages hold: a
+/// Linux fork's copy-on-write pages, one frame mapped read-only in the
+/// parent and the child (`lx::fork`). The frame allocator's owner counts
+/// are not in the record, the pages are: an OWNED frame listed by n
+/// pages has n owners (NT programs never list one twice). Without this
+/// a write in one process would change the other's page, and the second
+/// free would free a frame already free.
+fn share_owned_frames(rec: &Record<'_>) -> Result<(), NtStatus> {
+    let Some(mut spaces) = rec.section(tag::ADDRESS_SPACES) else { return Ok(()) };
+    let mut owned: Vec<u64> = Vec::new();
+    while let Some(mut e) = spaces.entry() {
+        let _pid = e.u64();
+        vad::Vad::read_from(&mut e)?;
+        let _views = e.table();
+        for mut page in e.table().iter() {
+            let page = PageRec::read(&mut page).ok_or(NtStatus::INVALID_PARAMETER)?;
+            if page.kind == PageKind::Owned {
+                owned.try_push(page.value).map_err(no_memory)?;
+            }
+        }
+    }
+    owned.sort_unstable();
+    let (mut frames, mut shares) = (0u64, 0u64);
+    for run in owned.chunk_by(|a, b| a == b).filter(|r| r.len() > 1) {
+        frames += 1;
+        for _ in 1..run.len() {
+            if !crate::mm::share_frame(Frame::from_number(run[0])) {
+                warn!(
+                    "handover: frame {:#x} has {} owners, which the frame allocator cannot count",
+                    run[0],
+                    run.len()
+                );
+                return Err(NtStatus::INSUFFICIENT_RESOURCES);
+            }
+            shares += 1;
+        }
+    }
+    if frames != 0 {
+        crate::info!(
+            "handover: {frames} frame(s) shared copy-on-write again ({shares} owner(s) more than one)"
+        );
+    }
+    Ok(())
+}
+
 /// A process and its address space, from PROCESSES and ADDRESS_SPACES.
 fn restore_process(
     rec: &Record<'_>,
@@ -3114,16 +3231,28 @@ fn restore_process(
     };
     let name = process::intern(p.name).map_err(no_memory)?;
     let path = process::intern(p.path).map_err(no_memory)?;
-    let exe = process::open_program(path)?;
-    let ObjectBody::File(f) = &exe.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
-    let layout = section::image_layout(f.node)?;
-    drop(exe);
-    if layout.base != p.image_base || layout.size() != p.image_size {
-        return Err(NtStatus::INVALID_IMAGE_FORMAT);
-    }
-    if p.image_digest != 0 && layout.digest() != p.image_digest {
-        return Err(NtStatus::INVALID_IMAGE_HASH);
-    }
+    let personality = match p.personality {
+        programs::PERSONALITY_NT => crate::personality::Personality::Nt,
+        programs::PERSONALITY_LINUX => crate::personality::Personality::Linux,
+        _ => return Err(NtStatus::NOT_SUPPORTED),
+    };
+    // A Linux process's image pages are its own (Owned); an NT one's
+    // executable is laid out again.
+    let layout = if personality == crate::personality::Personality::Linux {
+        None
+    } else {
+        let exe = process::open_program(path)?;
+        let ObjectBody::File(f) = &exe.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
+        let layout = section::image_layout(f.node)?;
+        drop(exe);
+        if layout.base != p.image_base || layout.size() != p.image_size {
+            return Err(NtStatus::INVALID_IMAGE_FORMAT);
+        }
+        if p.image_digest != 0 && layout.digest() != p.image_digest {
+            return Err(NtStatus::INVALID_IMAGE_HASH);
+        }
+        Some(layout)
+    };
     let vad = vad::Vad::read_from(&mut e)?;
     let mut views = Vec::new();
     for mut v in e.table().iter() {
@@ -3175,6 +3304,7 @@ fn restore_process(
         views,
         image: (p.image_base, p.image_size),
         layout,
+        personality,
         exception_dispatcher: p.exception_dispatcher,
         apc_dispatcher: p.apc_dispatcher,
         create_time: p.create_time,

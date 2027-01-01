@@ -573,8 +573,19 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 53 and 52 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 60 and 59 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
+
+A Linux process's own state crosses a handover only through
+`lx::carry` (the LX_* sections, ARCHITECTURE "Linux programs across a
+handover"): a new field in `lx::state::LxProcess` or `LxThread`, a new
+`Object` variant or a new place a Linux call blocks needs its collect
+and restore there (and `handover::linux`'s format, host-tested), or a
+refusal that names it; otherwise a handover drops it without a word.
+`handover_lx` (user/lx/carry_test) is the scenario to extend with it. A
+Linux call that blocks does so through `lx::wait::block`, which a
+handover's stop interrupts; one that waits any other way refuses the
+handover.
 
 Both `handover_next` builds -- that kernel and the host unit tests
 `cargo xtask test` runs with the feature -- are made without the

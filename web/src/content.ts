@@ -71,12 +71,12 @@ export const componentGroups: ComponentGroup[] = [
         name: "Kernel handover",
         path: "kernel/src/handover",
         status: "works",
-        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued, open TCP and UDP connections survive, a desktop's windows stay where they were with their pixels, messages in flight and keys held, a Command Prompt keeps what it shows and what was being typed, the registry keys programs hold stay open, their change notifications pending, the clipboard keeps what was copied, a sandbox's own window stations and desktops stay with their windows, remote assistance goes on with the helper still seeing and controlling the desktop, a window's composition layers stay over what its program painted, the taskbar's network icon stays connected with the programs watching Wi-Fi still told of every change, and on a virtio-gpu the screen keeps its picture through it. Only the updater may ask for a handover, and only to the release it staged.",
+        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued, open TCP and UDP connections survive, a desktop's windows stay where they were with their pixels, messages in flight and keys held, a Command Prompt keeps what it shows and what was being typed, the registry keys programs hold stay open, their change notifications pending, the clipboard keeps what was copied, a sandbox's own window stations and desktops stay with their windows, remote assistance goes on with the helper still seeing and controlling the desktop, a window's composition layers stay over what its program painted, the taskbar's network icon stays connected with the programs watching Wi-Fi still told of every change, and on a virtio-gpu the screen keeps its picture through it. Linux programs come across too, with their open files, pipes and memfds and what is in them, unix sockets with their queued messages and the descriptors in flight, epoll sets, timers, signals and children: a call one was blocked in is made again, keeping its deadline. Only the updater may ask for a handover, and only to the release it staged.",
       },
       {
         name: "Handover of everything else",
         status: "planned",
-        what: "A Linux program's windows, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
+        what: "A Linux program's windows, its TCP sockets, inotify watches, pseudo-terminals and files mapped into memory, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
       },
       {
         name: "Signed system images",
@@ -629,7 +629,7 @@ export const liveCapabilities: Capability[] = [
     status: "works",
     what: "The running kernel hands the machine to a new kernel image, without the firmware or the bootloader, and the programs carry on: their memory stays where it is, threads blocked in waits and I/O are reissued, and open TCP and UDP connections survive.",
     how: "Every thread is stopped at a quiescent point and the kernel's state is written as a versioned record. The new kernel can be a newer build with a different state format; what it cannot carry yet makes the handover refuse with the reason, never half-happen.",
-    proof: ["handover_k32", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "handover_desk_altdesk", "handover_desk_layers", "handover_desk_virtio", "wifi_handover", "update_desktop"],
+    proof: ["handover_k32", "handover_lx", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "handover_desk_altdesk", "handover_desk_layers", "handover_desk_virtio", "wifi_handover", "update_desktop"],
   },
   {
     id: "snapshot",

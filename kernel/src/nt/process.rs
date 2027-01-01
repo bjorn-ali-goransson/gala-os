@@ -2198,7 +2198,10 @@ pub struct Adopted {
     pub vad: Vad,
     pub views: Vec<super::section::View>,
     pub image: (u64, u64),
-    pub layout: KArc<super::section::ImageLayout>,
+    /// Its executable's layout (None: a Linux process, whose image pages
+    /// are its own, ARCHITECTURE "Linux programs across a handover").
+    pub layout: Option<KArc<super::section::ImageLayout>>,
+    pub personality: Personality,
     pub exception_dispatcher: u64,
     pub apc_dispatcher: u64,
     pub create_time: u64,
@@ -2227,7 +2230,10 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
     let quota = super::quota::new_block(a.id, a.name).map_err(|_| NtStatus::NO_MEMORY)?;
     let mut handles = HandleTable::default();
     handles.attach_quota(quota.clone());
-    let guest = super::abi::Guest::of_machine(a.layout.info.machine);
+    let guest = a
+        .layout
+        .as_ref()
+        .map_or(super::abi::Guest::Native, |l| super::abi::Guest::of_machine(l.info.machine));
     let last_exception = super::crashreport::note_slot().map_err(|_| NtStatus::NO_MEMORY)?;
     let unhandled_exception = super::crashreport::note_slot().map_err(|_| NtStatus::NO_MEMORY)?;
     let process = KArc::try_new(Process {
@@ -2261,7 +2267,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         handles: IrqMutex::new(handles),
         quota,
         image: a.image,
-        _layout: Some(a.layout),
+        _layout: a.layout,
         exception_dispatcher: AtomicU64::new(a.exception_dispatcher),
         apc_dispatcher: AtomicU64::new(a.apc_dispatcher),
         job: IrqMutex::new(None),
@@ -2275,9 +2281,8 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         last_exception,
         unhandled_exception,
         ui: super::winsta::Connection::new(),
-        // The handover's PROCESSES record has no personality yet: NT is
-        // the only one with processes (a second needs a record version).
-        personality: Personality::Nt,
+        // PROCESSES' own (version 4; NT from an older record).
+        personality: a.personality,
         wow64: None,
         guest,
         #[cfg(any(emulates_x64, feature = "web"))]

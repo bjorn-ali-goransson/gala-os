@@ -41,6 +41,7 @@ pub mod clipboard;
 pub mod consoles;
 pub mod desktop;
 pub mod elf;
+pub mod linux;
 pub mod programs;
 pub mod record;
 pub mod registry;

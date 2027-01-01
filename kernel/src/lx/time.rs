@@ -152,7 +152,26 @@ pub fn clock_nanosleep(call: &Call<'_>, clock: u64, flags: u64, req: u64, rem: u
 /// relative sleep).
 fn sleep(call: &Call<'_>, clock: u64, t: Timespec, absolute: bool, rem: u64) -> Result {
     let length = t.sec as u64 * NS + t.nsec as u64;
-    let deadline = if absolute { length } else { now_ns(clock)?.saturating_add(length) };
+    if !absolute {
+        // A relative sleep counts elapsed time, whichever clock it names:
+        // on the monotonic clock (a sleep a kernel handover stopped keeps
+        // its first deadline, `Call::deadline_after`).
+        let at = call.deadline_after(length);
+        loop {
+            let now = platform::monotonic_ns();
+            if now >= at {
+                return Ok(0);
+            }
+            if let Err(e) = super::wait::sleep_until(call, Some(at)) {
+                if rem != 0 {
+                    let left = at.saturating_sub(platform::monotonic_ns());
+                    call.process.write(rem, &timespec(left)).map_err(|_| EFAULT)?;
+                }
+                return Err(e);
+            }
+        }
+    }
+    let deadline = length;
     loop {
         let now = now_ns(clock)?;
         if now >= deadline {

@@ -900,6 +900,217 @@ impl Socket {
     }
 }
 
+/// A socket as a kernel handover carries it (`lx::carry`; ARCHITECTURE
+/// "Linux programs across a handover"): its names, peer, shutdowns and
+/// where it is in its life; a connection by a handle whose `id` tells
+/// the two sides' sockets it is the same.
+pub struct Carried {
+    pub address: Option<CarriedAddress>,
+    pub peer_address: Option<CarriedAddress>,
+    pub peer_cred: Option<Cred>,
+    pub shutdown: u8,
+    pub bound: bool,
+    pub released: bool,
+    pub phase: CarriedPhase,
+}
+
+pub enum CarriedPhase {
+    Fresh,
+    Listening { backlog: usize, queue: Vec<KArc<Socket>>, cred: Cred, arrivals: u64 },
+    Connected { conn: ConnHandle, side: usize },
+}
+
+/// A connection, held for a kernel handover.
+#[derive(Clone)]
+pub struct ConnHandle(KArc<Conn>);
+
+/// A carried socket name: its bytes and, for a path name, its node.
+pub type CarriedAddress = (Vec<u8>, Option<NodeId>);
+
+/// One direction of a connection as carried: what side i reads (each
+/// message's bytes, how far a stream's is read, its rights as the
+/// personality named them), its counts and flags.
+pub struct CarriedSide<R> {
+    pub queue: Vec<(Vec<u8>, usize, Vec<R>)>,
+    pub queued: usize,
+    pub shutdown: u8,
+    pub open: bool,
+    pub arrivals: u64,
+    pub room: u64,
+}
+
+fn copy_address(a: &Option<Address>) -> Result<Option<CarriedAddress>, AllocError> {
+    match a {
+        None => Ok(None),
+        Some(a) => {
+            let mut b = Vec::new();
+            b.try_extend_from_slice(&a.bytes)?;
+            Ok(Some((b, a.node)))
+        }
+    }
+}
+
+impl ConnHandle {
+    /// Its identity while it lives.
+    pub fn id(&self) -> usize {
+        &*self.0 as *const Conn as usize
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.0.kind
+    }
+
+    /// Both directions, each right named by `right` (the personality's
+    /// id for what it passed).
+    pub fn carried<R, E: From<AllocError>>(
+        &self,
+        mut right: impl FnMut(&Right) -> Result<R, E>,
+    ) -> Result<[CarriedSide<R>; 2], E> {
+        let st = self.0.state.lock();
+        let mut side = |i: usize| -> Result<CarriedSide<R>, E> {
+            let mut queue = Vec::new();
+            queue.try_reserve_exact(st.queue[i].len()).map_err(|_| AllocError)?;
+            for r in &st.queue[i] {
+                let mut data = Vec::new();
+                data.try_extend_from_slice(&r.data)?;
+                let mut rights = Vec::new();
+                for x in &r.rights {
+                    rights.try_push(right(x)?)?;
+                }
+                queue.try_push((data, r.at, rights))?;
+            }
+            Ok(CarriedSide {
+                queue,
+                queued: st.queued[i],
+                shutdown: st.shutdown[i],
+                open: st.open[i],
+                arrivals: st.arrivals[i],
+                room: st.room[i],
+            })
+        };
+        Ok([side(0)?, side(1)?])
+    }
+
+    /// A connection a kernel handover carried between `sockets` (None: a
+    /// side whose socket is gone), its queues as they were (their bytes
+    /// charged to nobody's quota: the sender's purse is not carried).
+    pub fn adopt(
+        kind: Kind,
+        sockets: [Option<&Socket>; 2],
+        sides: [CarriedSide<Right>; 2],
+    ) -> Result<ConnHandle, AllocError> {
+        let waiters = |s: Option<&Socket>| match s {
+            Some(s) => Ok(s.waiters.clone()),
+            None => KArc::try_new(Waiters::default()),
+        };
+        let waiters = [waiters(sockets[0])?, waiters(sockets[1])?];
+        let mut st = ConnState {
+            queue: [VecDeque::new(), VecDeque::new()],
+            queued: [0; 2],
+            shutdown: [0; 2],
+            open: [true; 2],
+            arrivals: [0; 2],
+            room: [0; 2],
+        };
+        for (i, s) in sides.into_iter().enumerate() {
+            st.queue[i].try_reserve(s.queue.len()).map_err(|_| AllocError)?;
+            for (data, at, rights) in s.queue {
+                st.queue[i].push_back(Record { data, at, rights, _charge: None });
+            }
+            st.queued[i] = s.queued;
+            st.shutdown[i] = s.shutdown;
+            st.open[i] = s.open;
+            st.arrivals[i] = s.arrivals;
+            st.room[i] = s.room;
+        }
+        Ok(ConnHandle(KArc::try_new(Conn { kind, state: IrqMutex::new(st), waiters })?))
+    }
+}
+
+impl Socket {
+    /// Its state for a kernel handover.
+    pub fn carried(&self) -> Result<Carried, AllocError> {
+        let st = self.state.lock();
+        let phase = match &st.phase {
+            Phase::Fresh => CarriedPhase::Fresh,
+            Phase::Listening { backlog, queue, cred, arrivals } => {
+                let mut q = Vec::new();
+                q.try_reserve_exact(queue.len()).map_err(|_| AllocError)?;
+                for s in queue {
+                    q.try_push(s.clone())?;
+                }
+                CarriedPhase::Listening {
+                    backlog: *backlog,
+                    queue: q,
+                    cred: *cred,
+                    arrivals: *arrivals,
+                }
+            }
+            Phase::Connected { conn, side } => {
+                CarriedPhase::Connected { conn: ConnHandle(conn.clone()), side: *side }
+            }
+        };
+        Ok(Carried {
+            address: copy_address(&st.address)?,
+            peer_address: copy_address(&st.peer_address)?,
+            peer_cred: st.peer_cred,
+            shutdown: st.shutdown,
+            bound: st.bound,
+            released: st.released,
+            phase,
+        })
+    }
+
+    /// A socket a kernel handover carried, not yet connected or listening
+    /// (`adopt_phase`); a name it bound itself is bound again (an
+    /// abstract one: a path's node is not carried).
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt(
+        kind: Kind,
+        cred: Cred,
+        address: Option<CarriedAddress>,
+        peer_address: Option<CarriedAddress>,
+        peer_cred: Option<Cred>,
+        shutdown: u8,
+        bound: bool,
+        released: bool,
+    ) -> Result<KArc<Socket>, Error> {
+        let s = Socket::new(kind, cred)?;
+        {
+            let mut st = s.state.lock();
+            st.peer_address = peer_address.map(|(bytes, node)| Address { bytes, node });
+            st.peer_cred = peer_cred;
+            st.shutdown = shutdown;
+            st.released = released;
+        }
+        match address {
+            Some((bytes, node)) if bound && !released => {
+                Socket::bind(&s, Address { bytes, node })?;
+            }
+            Some((bytes, node)) => s.state.lock().address = Some(Address { bytes, node }),
+            None => {}
+        }
+        Ok(s)
+    }
+
+    /// Puts a carried socket where it was: listening with its waiting
+    /// connections, or on its side of a connection.
+    pub fn adopt_phase(&self, phase: CarriedPhase) -> Result<(), AllocError> {
+        let phase = match phase {
+            CarriedPhase::Fresh => Phase::Fresh,
+            CarriedPhase::Listening { backlog, queue, cred, arrivals } => {
+                let mut q = VecDeque::new();
+                q.try_reserve(queue.len()).map_err(|_| AllocError)?;
+                q.extend(queue);
+                Phase::Listening { backlog, queue: q, cred, arrivals }
+            }
+            CarriedPhase::Connected { conn, side } => Phase::Connected { conn: conn.0, side },
+        };
+        self.state.lock().phase = phase;
+        Ok(())
+    }
+}
+
 /// A byte of a name as the dump shows it.
 struct Byte(u8);
 

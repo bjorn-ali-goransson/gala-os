@@ -100,6 +100,16 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// Its queued siginfos, oldest first (a kernel handover's record).
+    pub fn queued(&self) -> &[Siginfo] {
+        &self.queue
+    }
+
+    /// Pending signals a kernel handover carried.
+    pub fn adopt(set: SigSet, queue: Vec<Siginfo>) -> Pending {
+        Pending { set, queue }
+    }
+
     /// Adds `info`. A standard signal already pending is not queued
     /// again. Without memory for the siginfo the signal is still pending
     /// (it is then delivered with an SI_KERNEL siginfo).
@@ -200,6 +210,30 @@ impl Signals {
     /// mask: `add_thread`).
     pub fn forked(&self) -> Signals {
         Signals { actions: self.actions, process: Pending::default(), threads: Vec::new() }
+    }
+
+    /// Every signal's action (signal n's at n - 1) and each thread's
+    /// part, for a kernel handover (`lx::carry`).
+    pub fn actions(&self) -> &[KSigaction] {
+        &self.actions
+    }
+
+    pub fn threads(&self) -> &[(u64, ThreadSignals)] {
+        &self.threads
+    }
+
+    /// The state a kernel handover carried (actions missing from an older
+    /// record are the defaults).
+    pub fn adopt(
+        actions: &[KSigaction],
+        process: Pending,
+        threads: Vec<(u64, ThreadSignals)>,
+    ) -> Signals {
+        let mut all = [KSigaction::default(); abi::NSIG as usize];
+        for (a, c) in all.iter_mut().zip(actions) {
+            *a = *c;
+        }
+        Signals { actions: all, process, threads }
     }
 
     /// A new thread `tid` with `mask` (clone(2): the creating thread's).
@@ -372,9 +406,11 @@ impl Signals {
     }
 
     /// The signal to deliver to `tid` next: the lowest pending one it does
-    /// not block.
+    /// not block. None for a thread not known: one that has exited (its
+    /// exit(2) returns through delivery) takes nothing of the process's.
     pub fn deliverable(&self, tid: u64) -> Option<u32> {
-        self.pending(tid).minus(self.mask(tid)).lowest()
+        let t = self.thread(tid)?;
+        t.pending.set.union(self.process.set).minus(t.mask).lowest()
     }
 
     /// Takes the lowest pending signal of `tid` in `set` (rt_sigtimedwait,
@@ -651,6 +687,13 @@ mod tests {
         // it (the process-directed rule).
         s.set_action(SIGUSR2, KSigaction { handler: SIG_IGN, ..Default::default() });
         assert_eq!(s.raise(kill, Target::Process), Raised::Pending);
+        // A process-directed signal the thread left blocks stays for it,
+        // whatever the exited thread's delivery asks (exit(2) returns
+        // through `deliver` after `remove_thread`).
+        let usr1 = Siginfo::from_process(SIGUSR1 as i32, abi::SI_USER, 4, 1000);
+        assert_eq!(s.raise(usr1, Target::Process), Raised::Pending);
+        assert_eq!(s.deliverable(2), None);
+        assert!(s.pending_blocked(1).contains(SIGUSR1));
     }
 
     #[test]

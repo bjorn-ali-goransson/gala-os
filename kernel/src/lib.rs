@@ -2651,7 +2651,17 @@ fn run_linux_programs(
             continue;
         }
         let (free_before, _) = mm::frame_stats();
-        let outcome = match lx::exec::spawn(path, &argv, &envp) {
+        // A program the previous kernel handed over goes on (not again):
+        // its process is named by its path's file name (`lx::exec`).
+        let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path);
+        let started = match handover::carry::resumed(name) {
+            Some(process) => {
+                info!("run: {path} goes on from the previous kernel (pid {})", process.id);
+                Ok(process)
+            }
+            None => lx::exec::spawn(path, &argv, &envp),
+        };
+        let outcome = match started {
             Ok(process) => {
                 // Which process the run is. The transcript check
                 // (xtask lx_expect) needs it to tell the program's
