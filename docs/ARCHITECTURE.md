@@ -685,16 +685,23 @@ bootloader and the machine at once (its options are listed at the top of
   is its device 0, then come the disks in the order of the options, the
   card last. A device has one 32-bit memory BAR, placed as a PC's
   firmware would, which stays there (a guest that moves it is logged),
-  and no interrupt, neither a pin nor MSI; the MADT names no I/O APIC.
-  Without either the kernel's drivers poll ("MsiError").
+  and MSI-X, no pin; the MADT names no I/O APIC. The MSI-X table (two
+  entries, one a queue) and its pending bits are in the BAR, at 0x3000
+  and 0x3800. A device that gave buffers back signals the queue's entry
+  once for the batch, unless the driver's NO_INTERRUPT asks for none; a
+  masked entry's message waits in the pending bits. The message goes to
+  the processor's own APIC through the hypervisor (`KVM_SIGNAL_MSI`,
+  `WHvRequestInterrupt`; `pci::Interrupts`).
 - **A device's registers** (`mmio.rs`): host memory mapped read-only
   into the guest (`KVM_MEM_READONLY`, `WHvMapGpaRangeFlagRead`), so a
   driver that polls reads them without an exit. A write comes out, and
   the device then changes what is read. KVM hands over the bytes
   written. WHP gives the address and the instruction's bytes (or none:
   they are then read at RIP through the guest's page tables), and
-  `mmio::store` decodes a MOV of a register or an immediate (88, 89, C6,
-  C7 and their prefixes), which is what a volatile write is compiled to.
+  `mmio::store` decodes a MOV, an OR or an AND of a register or an
+  immediate (88, 89, C6, C7; 08, 09, 20, 21, 80, 81, 83; their prefixes),
+  which is what a volatile write is compiled to: a register read, a bit
+  of it changed and written back becomes one OR or AND.
   Any other instruction that writes there ends the machine.
 - **Virtio devices** (`virtio.rs`): the modern PCI interface alone
   (virtio 1.2), which the kernel's `arch::virtio` drives: the registers
@@ -703,8 +710,8 @@ bootloader and the machine at once (its options are listed at the top of
   thread of the device's serves its queues, so the processor that asked
   goes on at once; after the last request the thread looks for another
   for 50 us (`LINGER`) before it sleeps. Meanwhile the used ring says
-  that no notification is needed, but gala's drivers do not read that:
-  each of their notifications is an exit. A driver that accepts features
+  that no notification is needed, which spares the guest an exit each
+  (`ModernDevice::notify`). A driver that accepts features
   that were not offered, or not VIRTIO_F_VERSION_1, is refused and
   logged. Invariant: once `Backend::stop` has returned (the driver reset
   the device, or the machine ended), nothing of the device touches guest
@@ -4666,8 +4673,11 @@ or a GICv2m frame, which gala has no driver for): `allocate` fails with
 virtio queues ask for no interrupts by default; `ModernDevice::route_queue`
 points a queue at an MSI-X entry (queue_msix_vector, read back: a
 device that cannot use it answers NO_VECTOR, `InitError::VectorRefused`)
-and clears the queue's NO_INTERRUPT hint. No virtio driver of gala's
-uses it yet (they still poll); `pcitest=msix` does, on a virtio-rng (the
+and clears the queue's NO_INTERRUPT hint. The virtio-net driver uses it
+("The stack": the `net` thread), the other virtio drivers still poll.
+`ModernDevice::notify` does not tell a device that says it is looking
+(the used ring's NO_NOTIFY): under a hypervisor each telling is an exit
+from the machine. `pcitest=msix` routes a virtio-rng's queue (the
 scenarios `msix_test` on q35 and `pci_ports` on i440fx). The NVMe
 driver routes its completion queues' entries through `Msix` and the
 AHCI driver its MSI through `Msi` ("Disk"); the xHCI driver takes its
@@ -14673,10 +14683,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   finishing on another card are dropped. The next kernel finds a USB
   adapter again by enumeration. Not followed: a virtio-net card's
   removal.
-- A `net` kernel thread polls them all: every millisecond while a card
-  exists (no device interrupts yet), otherwise only when smoltcp's
-  timers ask or when kicked (`net::kick`, after every socket call that
-  queued something). After each poll it compares every socket's
+- A `net` kernel thread polls them all: when kicked (`net::kick`: after
+  every socket call that queued something, and by the virtio-net card's
+  interrupt), when smoltcp's timers ask, and every 100 ms while a card
+  is there (its link, which does not interrupt). A card without an
+  interrupt (a USB adapter; a virtio-net card on aarch64 or one that was
+  refused a vector, which is logged) is polled every millisecond. The
+  interrupt is off while the thread works: **invariant** (`VirtioNet::
+  watch`): it is turned on before the thread sleeps and the used ring
+  looked at once more after that, so a frame that came in between is
+  polled for, not slept on. The transmit queue interrupts only if a
+  frame found it full. After each poll it compares every socket's
   readiness with the previous poll and calls the notify hook with the
   socket's token for each change; `nt::afd` uses it to signal the
   endpoint (so blocked callers re-check).
@@ -34032,7 +34049,7 @@ ROADMAP.
 - Registry: symbolic link keys, Vista's WOW64 reflection, hive files in
   Windows' format.
 - Files on the disk are kept in memory, not read on demand (D2).
-- Devices are polled: no interrupts for virtio-net, virtio-blk,
+- Devices are polled: no interrupts for virtio-blk,
   virtio-gpu or the serial ports' 16550 (nt::serial polls it every
   millisecond while a port is open).
 - Sockets: AcceptEx with receive data (refused, recorded in the

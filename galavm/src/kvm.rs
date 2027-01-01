@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use kvm_bindings::{
     CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES, KVM_MEM_LOG_DIRTY_PAGES,
-    KVM_MEM_READONLY, KVM_MP_STATE_RUNNABLE, Msrs, kvm_cpuid_entry2, kvm_mp_state, kvm_msr_entry,
-    kvm_segment, kvm_userspace_memory_region,
+    KVM_MEM_READONLY, KVM_MP_STATE_RUNNABLE, Msrs, kvm_cpuid_entry2, kvm_mp_state, kvm_msi,
+    kvm_msr_entry, kvm_segment, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
@@ -273,6 +273,21 @@ pub fn run(
             .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION of a device: {e}"))?;
     }
     let vm = Arc::new(vm);
+    // The devices' interrupts, as the message each is.
+    let machine = vm.clone();
+    let _connected = pci.map(|p| {
+        p.interrupts().connect(Box::new(move |address, data| {
+            let msi = kvm_msi {
+                address_lo: address as u32,
+                address_hi: (address >> 32) as u32,
+                data,
+                ..Default::default()
+            };
+            if let Err(e) = machine.signal_msi(msi) {
+                say(format_args!("galavm: KVM_SIGNAL_MSI of {data:#x} to {address:#x}: {e}"));
+            }
+        }))
+    });
     let mut _shown = None;
     if let Some(s) = screen {
         let (slot, len) = (ranges.len() as u32, s.mode().bytes());

@@ -133,30 +133,55 @@ pub fn test_key() -> Result<KeyPair> {
 /// from the system's random source the first time (the public half beside
 /// it in `<name>.pub`).
 pub fn named_key(name: &str) -> Result<KeyPair> {
-    let path = key_dir().join(format!("{name}.seed"));
+    key_in(&key_dir(), name)
+}
+
+fn key_in(dir: &Path, name: &str) -> Result<KeyPair> {
+    let path = dir.join(format!("{name}.seed"));
     let seed = match fs::read(&path) {
-        Ok(seed) => seed,
-        Err(_) => {
-            let mut seed = vec![0u8; 32];
-            fs::File::open("/dev/urandom")
-                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed))
-                .map_err(|e| format!("reading /dev/urandom: {e}"))?;
-            fs::create_dir_all(key_dir()).map_err(|e| format!("creating {:?}: {e}", key_dir()))?;
-            write_private(&path, &seed)?;
-            let pair = KeyPair::try_from_seed(Seed::from_slice(&seed).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("test key: {e}"))?;
-            let public = hex(&pair.pk[..]);
-            let _ = fs::write(key_dir().join(format!("{name}.pub")), format!("{public}\n"));
-            eprintln!(
-                "xtask: made the test key {} (id {:016x})",
-                path.display(),
-                manifest::key_id(&pair.pk)
-            );
-            seed
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            make_seed(dir, name, &path)?;
+            // Whoever's seed it became: another thread or process may have
+            // made the key meanwhile.
+            fs::read(&path)
         }
-    };
+        read => read,
+    }
+    .map_err(|e| format!("reading {path:?}: {e}"))?;
     let seed = Seed::from_slice(&seed).map_err(|e| format!("{}: {e}", path.display()))?;
     KeyPair::try_from_seed(seed).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Makes the seed `path`, unless someone else does first. It is written
+/// under a name of its own and then linked to `path`, which fails where
+/// one is already: a reader finds no seed or a whole one, and never one
+/// that another replaces.
+fn make_seed(dir: &Path, name: &str, path: &Path) -> Result {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let mut seed = vec![0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed))
+        .map_err(|e| format!("reading /dev/urandom: {e}"))?;
+    let pair = KeyPair::try_from_seed(Seed::from_slice(&seed).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("test key: {e}"))?;
+    fs::create_dir_all(dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    let own = dir.join(format!("{name}.{}-{n}.new", std::process::id()));
+    let linked = write_private(&own, &seed).map(|()| fs::hard_link(&own, path));
+    let _ = fs::remove_file(&own);
+    match linked? {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(format!("linking {own:?} to {path:?}: {e}")),
+    }
+    let _ = fs::write(dir.join(format!("{name}.pub")), format!("{}\n", hex(&pair.pk[..])));
+    eprintln!(
+        "xtask: made the test key {} (id {:016x})",
+        path.display(),
+        manifest::key_id(&pair.pk)
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -814,6 +839,30 @@ mod tests {
         for list in lists {
             assert_eq!(list.unwrap().len(), manifest::page_list_len(data.len() as u64) as usize);
         }
+    }
+
+    #[test]
+    fn a_key_made_by_several_at_once_is_one_whole_key() {
+        // A fresh checkout has no key, and the first tests to want it run
+        // at the same time.
+        let dir = std::env::temp_dir().join(format!("key-race-{}", std::process::id()));
+        for round in 0..200 {
+            let name = format!("k{round}");
+            let start = std::sync::Barrier::new(8);
+            let keys: Vec<_> = std::thread::scope(|s| {
+                let make = || {
+                    start.wait();
+                    key_in(&dir, &name)
+                };
+                let runs: Vec<_> = (0..8).map(|_| s.spawn(make)).collect();
+                runs.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            let ids: Vec<_> = keys.into_iter().map(|k| manifest::key_id(&k.unwrap().pk)).collect();
+            assert!(ids.iter().all(|id| *id == ids[0]), "round {round}: {ids:x?}");
+            let files = fs::read_dir(&dir).unwrap().count();
+            assert_eq!(files, 2 * (round + 1), "only the seeds and their public halves stay");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4897,7 +4897,12 @@ status 2) stands on standard error too.
   keeps from it (twenty of either sort at most). When the card stops:
   `galavm: net: N frames from the machine, N to it; N connections out (N
   failed), N in, datagrams from N ports; N KiB sent, N KiB received; N
-  not let through, N datagrams dropped; slept N times`.
+  not let through, N datagrams dropped; slept N times`. The kernel's side
+  of it at the end of a run (`net::log_stats`): `net: N frames received,
+  N sent, ... N polls`, `net: the card interrupted N times` (or `no card
+  interrupts: any is polled every millisecond`) and `virtio: devices told
+  of new buffers N times, spared N times`, of which the second should be
+  by far the larger while there is traffic.
 - **What the guest wanted and galavm does not have**: `galavm: port
   0x...: a read of N byte(s) to a port galavm does not model (all ones)`
   or `a write ... (ignored)`, once for each port and direction; on KVM

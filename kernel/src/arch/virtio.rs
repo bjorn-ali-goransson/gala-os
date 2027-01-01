@@ -16,7 +16,7 @@
 
 use super::dma::DmaRegion;
 use super::pci::Function;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 const STATUS_ACKNOWLEDGE: u8 = 1;
 const STATUS_DRIVER: u8 = 2;
@@ -26,6 +26,7 @@ const STATUS_FAILED: u8 = 0x80;
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 const AVAIL_F_NO_INTERRUPT: u16 = 1;
+const USED_F_NO_NOTIFY: u16 = 1;
 const PAGE: usize = 4096;
 
 /// Queues per device (a sound card has four: control, event, tx, rx).
@@ -100,10 +101,27 @@ impl Virtqueue {
 
     /// Asks the device to interrupt when it uses a buffer (`on`), or not
     /// (the default: the available ring's NO_INTERRUPT flag, a hint the
-    /// device may ignore).
-    fn set_interrupts(&mut self, on: bool) {
+    /// device may ignore). Turned on, `has_used` must be asked once more:
+    /// the device may have looked at the flag just before.
+    pub fn set_interrupts(&mut self, on: bool) {
         let n = usize::from(self.size);
         self.rings.write(16 * n, if on { 0 } else { AVAIL_F_NO_INTERRUPT });
+        fence(Ordering::SeqCst);
+    }
+
+    /// Whether the device asks to be told of new buffers (2.7.10: it looks
+    /// again after it has turned this on, so buffers already on the ring
+    /// are found either way).
+    fn wants_notify(&self) -> bool {
+        // What was made available before the device's flag.
+        fence(Ordering::SeqCst);
+        self.rings.read::<u16>(self.used_offset) & USED_F_NO_NOTIFY == 0
+    }
+
+    /// Whether the device has finished with a slot not taken back yet
+    /// (`pop_used`).
+    pub fn has_used(&self) -> bool {
+        self.rings.read::<u16>(self.used_offset + 2) != self.last_used
     }
 
     /// Whether the device holds any slot (has not used it yet).
@@ -397,6 +415,10 @@ fn find_layout(caps: &[(u8, u8)], read: impl Fn(u8) -> u32) -> Option<ModernLayo
         device,
     })
 }
+
+/// Times devices were told of new buffers, and times they asked not to be.
+pub static NOTIFIED: AtomicU64 = AtomicU64::new(0);
+pub static SPARED: AtomicU64 = AtomicU64::new(0);
 
 /// Modern devices' device_status addresses, for `reset_all` (0: free).
 static MODERN_STATUS: [core::sync::atomic::AtomicU64; 8] =
@@ -707,12 +729,17 @@ impl ModernDevice {
         self.queues.get(usize::from(index))?.as_ref()
     }
 
-    /// Tells the device that queue `index` has new buffers.
+    /// Tells the device that queue `index` has new buffers, unless it says
+    /// that it is looking (`Virtqueue::wants_notify`): under a hypervisor
+    /// each time told is an exit from the machine.
     pub fn notify(&mut self, index: u16) {
         let i = usize::from(index);
-        if i >= MAX_QUEUES || self.queues[i].is_none() {
+        let Some(queue) = self.queues.get(i).and_then(Option::as_ref) else { return };
+        if !queue.wants_notify() {
+            SPARED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        NOTIFIED.fetch_add(1, Ordering::Relaxed);
         let at = u64::from(self.queue_notify[i]) * u64::from(self.notify_multiplier);
         let addr = core::ptr::with_exposed_provenance_mut::<u16>((self.notify + at) as usize);
         // SAFETY: the queue's notify address inside the notify structure
