@@ -9273,7 +9273,9 @@ and an update's floor raised only after the updater's self-check
    stages and says the release waits for a live handover, why, and that
    nothing is switched (`gala system update status`, the hardware
    report's `release:` line, the log). Scenarios `update_installed`
-   (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
+   (applied, cold boot runs release 4 whole: kernel, DLLs, programs)
+   and its aarch64 twin `arm_update_installed` (the same on QEMU
+   `virt` from an installed aarch64 disk),
    `update_waits` (staged, waits, cold boot runs release 3),
    `update_waits_desktop` (a boot that takes handovers, its live
    desktop's clipboard holding text: staged, waits), `update_desktop`

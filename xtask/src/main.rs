@@ -9139,6 +9139,11 @@ const ARM64_TWINS: &[&str] = &[
     // aarch64's (user/update_test).
     "update_release_image",
     "update_release_image_handover",
+    // An update on an installed aarch64 disk: release 3 laid out on it
+    // (`boot_disk`, BOOTAA64.EFI), aarch64's whole release 4 taken beside
+    // it and handed over to, the loader switched, a cold boot of release
+    // 4 from the disk alone.
+    "update_installed",
     "gui_test",
     "start_menu",
     "desktop_at_boot",
@@ -33531,8 +33536,10 @@ const UPDATE_ROOT: &str = "target/update/update-root.json";
 /// Where scenario `name`'s update feeds are (those on an installed disk
 /// share theirs: a whole release is large).
 fn update_feed_dir(name: &str) -> PathBuf {
-    if INSTALLED_UPDATE_SCENARIOS.contains(&name) {
-        return root().join("target/update/installed");
+    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario_base(name)) {
+        // Each machine's release 4 (the aarch64 twins').
+        let arch = if twin_base(name).is_some() { "installed-aarch64" } else { "installed" };
+        return root().join("target/update").join(arch);
     }
     root().join("target/update").join(name)
 }
@@ -33545,33 +33552,40 @@ const RELEASE4_FILE: &str = "target/update/release4.txt";
 /// a release's tree (no test programs: a release's size, not an image's)
 /// with the update scenarios' DLLs and programs, signed release 4 (floor 4), its
 /// own command line (`run=update_test.exe args=release4`, what its cold
-/// boot runs) and file (RELEASE4_FILE).
-fn make_installed_feeds() -> Result {
-    static MADE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+/// boot runs) and file (RELEASE4_FILE). Of the machine `aarch64` says:
+/// the aarch64 twins' (`arm_update_installed`) is aarch64's, its
+/// programs and DLLs their ARM64 builds.
+fn make_installed_feeds(aarch64: bool) -> Result {
+    static MADE: std::sync::Mutex<[bool; 2]> = std::sync::Mutex::new([false; 2]);
     let mut made = MADE.lock().map_err(|_| "the installed feeds' lock")?;
-    if *made {
+    if made[usize::from(aarch64)] {
         return Ok(());
     }
-    let out = update_feed_dir("update_installed");
-    // A release directory of x86_64's tree alone (the scenarios are
-    // x86_64's): the feed lists its files under `x86_64/` (tuf::arch).
-    let release_dir = root().join("target/update/release4");
+    let (scenario, arch) =
+        if aarch64 { ("arm_update_installed", "aarch64") } else { ("update_installed", "x86_64") };
+    let out = update_feed_dir(scenario);
+    // A release directory of the machine's tree alone (the scenarios are
+    // that machine's): the feed lists its files under `<arch>/`
+    // (tuf::arch).
+    let release_dir = root().join("target/update").join(format!("release4-{arch}"));
     remove_extracted(&release_dir)?;
-    let tree = release_dir.join("x86_64");
+    let tree = release_dir.join(arch);
     fs::create_dir_all(&tree).map_err(|e| format!("creating {tree:?}: {e}"))?;
     let marker = root().join(RELEASE4_FILE);
     fs::write(&marker, "release 4\n").map_err(|e| format!("{marker:?}: {e}"))?;
     let mut extra: Vec<(&str, &str)> =
-        extra_modules("update_installed").into_iter().filter(|(f, _)| *f != UPDATE_ROOT).collect();
+        extra_modules(scenario).into_iter().filter(|(f, _)| *f != UPDATE_ROOT).collect();
     extra.push((RELEASE4_FILE, "gala"));
     // A release's tree carries no test programs: those the scenarios run.
     extra.push(("user/bin/gala.exe", "gala"));
     extra.push(("user/bin/update_test.exe", "gala"));
     let signing = trust::Signing { release: 4, floor: 4, ..trust::DEFAULT };
     let release = RELEASE.load(std::sync::atomic::Ordering::Relaxed);
+    // aarch64's by its name (`aarch64_image`).
+    let name = if aarch64 { "gala-aarch64-update_release4" } else { "test-update_release4" };
     make_iso_unchecked(
         release,
-        "test-update_release4",
+        name,
         "qemu_exit persist as=admin run=update_test.exe args=release4",
         &extra,
         &signing,
@@ -33581,8 +33595,8 @@ fn make_installed_feeds() -> Result {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs() as i64;
-    feed::installed_feeds(&out, &release_dir, now)?;
-    *made = true;
+    feed::installed_feeds(&out, &release_dir, arch, now)?;
+    made[usize::from(aarch64)] = true;
     Ok(())
 }
 
@@ -33596,8 +33610,8 @@ fn make_installed_feeds() -> Result {
 fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) -> Result {
     let scenario = image_scenario(name);
     let out = update_feed_dir(scenario);
-    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario) {
-        make_installed_feeds()?;
+    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario_base(scenario)) {
+        make_installed_feeds(aarch64)?;
     } else {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -36769,7 +36783,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         });
         made.map_err(|e| format!("cannot write {}: {e}", at.display()))?;
     }
-    if MADE_BOOT_DISKS.contains(&name) || INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+    if MADE_BOOT_DISKS.contains(&name) || INSTALLED_UPDATE_SCENARIOS.contains(&scenario_base(name))
+    {
         boot_disk(iso, &path, d.size)?;
     }
     if let Some(((_, lay_out, _), aarch64)) = file_disk(name) {
@@ -36933,7 +36948,7 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
     // R8: earlier boots of another release (its own image, signed so).
     let earlier = match trust::EARLIER_SIGNING.iter().find(|(n, _)| *n == name) {
         // Those of an update on an installed disk run from the disk too.
-        None if EARLIER_FROM_DISK.contains(&name) => None,
+        None if EARLIER_FROM_DISK.contains(&scenario_base(name)) => None,
         // A disk-boot scenario's earlier boots run from a CD: an image of
         // their own name (`earlier-<name>`), which gets one.
         None if boots_from_disk(name) => {

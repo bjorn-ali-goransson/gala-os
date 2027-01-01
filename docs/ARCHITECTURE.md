@@ -33650,14 +33650,19 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 machinery and serves from the host: `feed::update_feeds`,
 `feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
 `update_installed`, `update_waits`, `update_waits_desktop`, `update_desktop`,
-`update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
+`update_badfile` and `update_cut_1` to `_8`, with `update_installed`'s
+aarch64 twin `arm_update_installed` (release 3 laid out on an aarch64
+disk, BOOTAA64.EFI, aarch64's whole release 4 taken, handed over to and
+switched to, a cold boot of it from the disk alone), and
+`update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
 image a local feed's release, as the downloadable image is, with nothing
 given to the updater but what the image ships: "The update feed").
 Every scenario feed's release carries both machines' trees but the
-installed-disk ones', which carry x86_64's alone (the scenarios are
-x86_64's).
+installed-disk ones', which carry their own machine's alone
+(`target/update/installed/` x86_64's, `installed-aarch64/` aarch64's,
+ARM64 builds of the programs and DLLs).
 
 - **What it trusts**: the root the image ships
   (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
