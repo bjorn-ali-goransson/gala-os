@@ -17,9 +17,15 @@
  *   0x06 BVOL: the present voltage, mV
  *   0x08 BFCC: the last full charge, 10 mWh a unit
  *   0x0A BDCP: the design capacity, 10 mWh a unit
- *   0x10 BKLV: the panel's brightness level (ROADMAP HW step 5 (h))
+ *   0x10 BKLV: the panel's brightness, percent (ROADMAP HW step 5 (h))
  * Queries (_Qxx): 0x50 the AC adapter plugged in or out, 0x51 the
- * battery's status, 0x52 the lid.
+ * battery's status, 0x52 the lid, 0x53 and 0x54 the brightness-up and
+ * -down keys (Notify 0x86 and 0x87 on the panel, appendix B.7).
+ *
+ * The panel is a display output device (appendix B) of a graphics
+ * adapter of gala's own (GFX0, beside QEMU's PCI tree, which this table
+ * does not touch): its brightness levels (_BCL), its level (_BQC), and
+ * setting it (_BCM) through the EC.
  *
  * Until the OS says the EC's region works (_REG(3, 1)) the methods do
  * not touch it (ECOK), as laptops' firmware does.
@@ -81,6 +87,51 @@ DefinitionBlock ("", "SSDT", 2, "GALA", "EC", 1)
             Method (_Q52, 0, NotSerialized)
             {
                 Notify (\_SB.LID0, 0x80)
+            }
+
+            Method (_Q53, 0, NotSerialized)
+            {
+                Notify (\_SB.GFX0.DD1F, 0x86)
+            }
+
+            Method (_Q54, 0, NotSerialized)
+            {
+                Notify (\_SB.GFX0.DD1F, 0x87)
+            }
+        }
+
+        Device (GFX0)
+        {
+            Name (_ADR, 0x00020000)
+            /* The panel: _ADR's display type 4 (bits 11:8), an internal
+             * flat panel (appendix B.3.2). */
+            Device (DD1F)
+            {
+                Name (_ADR, 0x0400)
+                /* On full power 80, on battery 40; then the levels, in
+                 * no order and one twice, as firmware lists them. */
+                Name (_BCL, Package (0x0E)
+                {
+                    80, 40, 100, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 50
+                })
+                Name (LVL, 50)
+                Method (_BCM, 1, NotSerialized)
+                {
+                    LVL = Arg0
+                    If (\_SB.EC0.ECOK)
+                    {
+                        \_SB.EC0.BKLV = Arg0
+                    }
+                }
+
+                Method (_BQC, 0, NotSerialized)
+                {
+                    If (\_SB.EC0.ECOK)
+                    {
+                        Return (\_SB.EC0.BKLV)
+                    }
+                    Return (LVL)
+                }
             }
         }
 

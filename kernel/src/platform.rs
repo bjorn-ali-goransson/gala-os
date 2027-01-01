@@ -378,6 +378,25 @@ impl Firmware for Kernel {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         crate::nt::platform::PowerStatus::default()
     }
+    fn backlight() -> Option<crate::nt::platform::Backlight> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::backlight()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        None
+    }
+    fn set_backlight(policy: u8, ac: u8, dc: u8, read: bool) -> Result<(), &'static str> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::acpi::set_backlight(policy, ac, dc, read)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = (policy, ac, dc, read);
+            Err("no ACPI on this architecture")
+        }
+    }
     fn firmware_variables() -> bool {
         crate::arch::efi::available()
     }

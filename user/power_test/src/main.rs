@@ -38,6 +38,20 @@
 //! EC's query and the adapter's and battery's Notify): on AC, charging
 //! at 20000 mW, the life times unknown (-1) as Microsoft documents for a
 //! machine on AC power.
+//! `backlight` is `ec`'s machine read for its panel's brightness, as
+//! Windows offers it (ntddvdeo.h: `\\.\LCD`'s
+//! IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS, the levels in percent, one
+//! byte each, the returned length their count;
+//! IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS and
+//! IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, DISPLAY_BRIGHTNESS's policy and
+//! its levels for AC power and battery): the EC SSDT's panel lists
+//! 0, 10, ..., 100 and starts at 80 on AC power and 40 on battery; a set
+//! of both (DISPLAYPOLICY_BOTH) reads back; then it waits half a minute
+//! for the brightness-up key (the host's event: the EC's query 0x53, the
+//! panel's Notify 0x86), which moves the battery's level one step up.
+//! The structure's policy in the answer is the power source's (battery:
+//! DISPLAYPOLICY_DC) and the levels ascending: gala's reading of the
+//! documentation, not checked against Windows yet.
 //!
 //! Prints `power_test: ok` and exits with 0, or prints `power_test: check
 //! N got X (line L)` and exits with N.
@@ -57,6 +71,26 @@ type Bool = i32;
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetStdHandle(which: u32) -> Handle;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: usize,
+        disposition: u32,
+        flags: u32,
+        template: usize,
+    ) -> Handle;
+    fn DeviceIoControl(
+        h: Handle,
+        code: u32,
+        input: *const u8,
+        input_len: u32,
+        output: *mut u8,
+        output_len: u32,
+        returned: *mut u32,
+        ov: usize,
+    ) -> Bool;
+    fn CloseHandle(h: Handle) -> Bool;
     fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: usize) -> Bool;
     fn ExitProcess(code: u32) -> !;
     fn GetLastError() -> u32;
@@ -218,6 +252,7 @@ enum Ask {
     Battery,
     Button,
     Ec,
+    Backlight,
 }
 
 fn asked() -> Ask {
@@ -245,6 +280,8 @@ fn asked() -> Ask {
         Ask::Button
     } else if ends(" ec") {
         Ask::Ec
+    } else if ends(" backlight") {
+        Ask::Backlight
     } else {
         Ask::Either
     }
@@ -260,7 +297,7 @@ fn run() -> Result<(), u32> {
             c.eq(u64::from(s.ac_line_status), 1)?;
             c.eq(u64::from(s.battery_flag), u64::from(NO_BATTERY))?;
         }
-        Ask::Battery | Ask::Ec => {
+        Ask::Battery | Ask::Ec | Ask::Backlight => {
             c.eq(u64::from(s.ac_line_status), 0)?;
             c.eq(u64::from(s.battery_flag), u64::from(HIGH))?;
             c.eq(u64::from(s.battery_life_percent), 75)?;
@@ -278,6 +315,9 @@ fn run() -> Result<(), u32> {
             // The machine should have shut down meanwhile.
             c.ok(false, 0)?;
         }
+    }
+    if ask == Ask::Backlight {
+        backlight(&mut c)?;
     }
     if ask == Ask::Ec {
         Line::new().s(NAME.as_bytes()).s(b": plug in the AC adapter\r\n").print();
@@ -301,6 +341,103 @@ fn run() -> Result<(), u32> {
         c.eq(u64::from(b.discharging), 0)?;
         c.eq(u64::from(b.rate), 20000)?;
     }
+    Ok(())
+}
+
+const IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS: u32 = 0x0023_0494;
+const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049c;
+const DISPLAYPOLICY_AC: u8 = 1;
+const DISPLAYPOLICY_DC: u8 = 2;
+const DISPLAYPOLICY_BOTH: u8 = 3;
+
+/// One request on `\\.\LCD`: (it succeeded, the bytes returned).
+fn lcd(h: Handle, code: u32, input: &[u8], output: &mut [u8]) -> (bool, u32) {
+    let mut returned = 0;
+    // SAFETY: buffers of the lengths given.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            code,
+            input.as_ptr(),
+            input.len() as u32,
+            output.as_mut_ptr(),
+            output.len() as u32,
+            &mut returned,
+            0,
+        )
+    };
+    (ok != 0, returned)
+}
+
+/// The panel's brightness through `\\.\LCD`.
+fn backlight(c: &mut Checks) -> Result<(), u32> {
+    let name: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'.' as u16,
+        b'\\' as u16,
+        b'L' as u16,
+        b'C' as u16,
+        b'D' as u16,
+        0,
+    ];
+    // SAFETY: a NUL-terminated name; GENERIC_READ | GENERIC_WRITE, shared
+    // reads and writes, OPEN_EXISTING.
+    let h = unsafe { CreateFileW(name.as_ptr(), 0xc000_0000, 3, 0, 3, 0, 0) };
+    // SAFETY: plain call.
+    let e = unsafe { GetLastError() };
+    c.ok(h as isize != -1, u64::from(e))?;
+    let mut levels = [0u8; 256];
+    let (ok, n) = lcd(h, IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS, &[], &mut levels);
+    c.ok(ok, 0)?;
+    c.eq(u64::from(n), 11)?;
+    for (i, &l) in levels[..11].iter().enumerate() {
+        c.eq(u64::from(l), 10 * i as u64)?;
+    }
+    let query = |c: &mut Checks| -> Result<[u8; 3], u32> {
+        let mut b = [0u8; 3];
+        let (ok, n) = lcd(h, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, &[], &mut b);
+        c.ok(ok, 0)?;
+        c.eq(u64::from(n), 3)?;
+        info("DisplayPolicy", u64::from(b[0]));
+        info("ACBrightness", u64::from(b[1]));
+        info("DCBrightness", u64::from(b[2]));
+        Ok(b)
+    };
+    let b = query(c)?;
+    c.eq(u64::from(b[0]), u64::from(DISPLAYPOLICY_DC))?;
+    c.eq(u64::from(b[1]), 80)?;
+    c.eq(u64::from(b[2]), 40)?;
+    let (ok, _) =
+        lcd(h, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, &[DISPLAYPOLICY_BOTH, 70, 60], &mut []);
+    c.ok(ok, 0)?;
+    let b = query(c)?;
+    c.eq(u64::from(b[1]), 70)?;
+    c.eq(u64::from(b[2]), 60)?;
+    // Only the AC level: the battery's stays.
+    let (ok, _) = lcd(h, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, &[DISPLAYPOLICY_AC, 90, 0], &mut []);
+    c.ok(ok, 0)?;
+    let b = query(c)?;
+    c.eq(u64::from(b[1]), 90)?;
+    c.eq(u64::from(b[2]), 60)?;
+    Line::new().s(NAME.as_bytes()).s(b": press the brightness-up key\r\n").print();
+    let mut now = b;
+    for _ in 0..300 {
+        let mut b = [0u8; 3];
+        lcd(h, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, &[], &mut b);
+        now = b;
+        if now[2] != 60 {
+            break;
+        }
+        // SAFETY: plain call.
+        unsafe { Sleep(100) };
+    }
+    c.eq(u64::from(now[2]), 70)?;
+    c.eq(u64::from(now[1]), 90)?;
+    Line::new().s(NAME.as_bytes()).s(b": the brightness went up\r\n").print();
+    // SAFETY: the handle opened above.
+    unsafe { CloseHandle(h) };
     Ok(())
 }
 

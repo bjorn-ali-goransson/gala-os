@@ -4406,7 +4406,7 @@ waits (`LINK_STEPS`); before ACPI mode and PWRBTN_EN it does nothing,
 so a step sent too early is lost, not queued.
 
 A laptop's embedded controller (`EC_SCENARIOS`: `acpi_ec`,
-`battery_ui_ec`) is gala's EC SSDT and its ECDT
+`battery_ui_ec`, `acpi_backlight`) is gala's EC SSDT and its ECDT
 (`kernel/aml/fixtures/ec.aml`, `ecdt.aml`; the ECDT is a data table,
 `iasl ecdt.asl`) with `-acpitable`, the kernel's `ec=sim` (gala's model
 of an EC's firmware behind the ports) and QEMU's `-device pc-testdev`,

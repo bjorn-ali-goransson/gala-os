@@ -13,6 +13,7 @@
 //! routing found. The state dump's `acpi:` lines: the namespace's size,
 //! the error count and the last errors, the accesses refused.
 
+mod backlight;
 mod ec;
 mod events;
 mod platform;
@@ -126,6 +127,8 @@ pub enum Request {
     PowerOff,
     /// Read the AC adapters and batteries again (`power_status`).
     Power,
+    /// The panel's brightness (`nt::lcd`: `backlight`).
+    Brightness(backlight::Ask),
 }
 
 /// What a request came to: Err(why) for one that failed.
@@ -332,7 +335,21 @@ fn serve(it: &mut Aml, request: Request) -> Answer {
             events::notifications(it);
             Ok(())
         }
+        Request::Brightness(ask) => backlight::serve(it, ask, events::on_ac()),
     }
+}
+
+/// The panel's backlight as last read (None: no panel with `_BCL`).
+pub fn backlight() -> Option<crate::nt::platform::Backlight> {
+    backlight::known()
+}
+
+/// Sets the panel's AC and battery levels (`policy` bit 0 AC, bit 1
+/// battery) and moves the panel to the power source's; with `read`,
+/// reads its level again instead. On the acpi thread.
+pub fn set_backlight(policy: u8, ac: u8, dc: u8, read: bool) -> Answer {
+    let ask = if read { backlight::Ask::Read } else { backlight::Ask::Set { policy, ac, dc } };
+    call(Request::Brightness(ask)).unwrap_or(Err("no AML interpreter running"))
 }
 
 /// The AC adapters and batteries as the AML says now (read again on the
@@ -434,6 +451,7 @@ fn boot(it: &mut Aml) {
     log_osi(it);
     route_pci(it);
     events::arm(it, fadt(), ec);
+    backlight::find(it, events::on_ac());
     if ec::simulated() {
         ec::start_sim(ec.and_then(|e| e.gpe));
     }
@@ -658,6 +676,7 @@ pub fn dump() {
             info!("statedump: acpi: EC: the last timeout: {t}");
         }
     }
+    backlight::dump();
     for l in &s.last[..s.last_count] {
         info!("statedump: acpi: error {}", l.as_str());
     }

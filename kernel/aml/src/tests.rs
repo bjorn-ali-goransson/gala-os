@@ -640,3 +640,44 @@ fn the_limits_fit_a_kernel_stack() {
         .join()
         .unwrap();
 }
+
+/// The panel behind the EC (fixtures/ec.asl's GFX0.DD1F, appendix B):
+/// `_BCL`'s two defaults and its levels, ascending and each once though
+/// the table repeats one and lists them out of order; `_BCM` writes the
+/// EC's BKLV, `_BQC` reads it; the brightness keys' queries notify the
+/// panel 0x86 and 0x87.
+#[test]
+fn a_panel_behind_an_embedded_controller() {
+    use crate::ec::Ec;
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    let mut ec = Ec::new(crate::ec::model::Model::new(1));
+    ec.port.ram[0x10] = 50;
+    it.platform.ec = Some(ec);
+    it.load_table(&fixture("ec")).unwrap();
+    let ecdev = it.find_devices(b"PNP0C09").unwrap()[0];
+    let mut panel = None;
+    it.ns.walk(ROOT, |n, _| {
+        if it.ns.child(n, *b"_BCL").is_some() {
+            panel = Some(n);
+        }
+        true
+    });
+    let panel = panel.unwrap();
+    // Before _REG: the level the table keeps itself.
+    assert_eq!(it.brightness_now(panel).unwrap(), Some(50));
+    it.call(ecdev, *b"_REG", &mut [Value::Integer(3), Value::Integer(1)]).unwrap();
+    let b = it.brightness_levels(panel).unwrap().unwrap();
+    assert_eq!((b.full_power, b.on_battery), (80, 40));
+    assert_eq!(b.levels, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+    assert_eq!(it.brightness_now(panel).unwrap(), Some(50));
+    assert!(it.set_brightness(panel, 70).unwrap());
+    assert_eq!(it.platform.ec.as_ref().unwrap().port.ram[0x10], 70);
+    assert_eq!(it.brightness_now(panel).unwrap(), Some(70));
+    it.call(ecdev, *b"_Q53", &mut []).unwrap().unwrap();
+    it.call(ecdev, *b"_Q54", &mut []).unwrap().unwrap();
+    let n = it.take_notifications();
+    assert_eq!(
+        n.iter().map(|n| (n.node, n.value)).collect::<Vec<_>>(),
+        [(panel, 0x86), (panel, 0x87)]
+    );
+}

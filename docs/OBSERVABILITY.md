@@ -835,7 +835,14 @@ Lines that tools and agents rely on:
   the command, what it waited for and the status), its region's failed
   accesses (the first 8), and in the dump its reads, writes, queries,
   timeouts, stale bytes and longest wait (`statedump: acpi: EC: ...`)
-  with the last timeout; each Notify, `acpi: Notify(\_SB_.LID0,
+  with the last timeout; the panel (`acpi: panel \_SB_.GFX0.DD1F:
+  brightness levels [...] (on full power 80, on battery 40); now 50
+  (_BQC)`, each change with why, the `_BCM`'s time and what `_BQC`
+  says after: `acpi: panel ...: the brightness-up key: 60 -> 70 percent
+  (_BCM in N us; _BQC says 70)`), the programs' requests on `\\.\LCD`
+  (`lcd: pid P sets the brightness: ...`, the first 8 queries, each
+  refusal with its request and status) and the dump's `statedump: lcd:`
+  and `statedump: acpi: panel:` lines; each Notify, `acpi: Notify(\_SB_.LID0,
   0x80): the lid's status changed`. The power button: `power: the power
   button: shutting down (Windows' default action)`, then the `shutdown`
   event (`"by":"power button"`) and `power: the power button asks to

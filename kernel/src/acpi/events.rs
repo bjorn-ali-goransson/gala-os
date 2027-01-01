@@ -541,6 +541,8 @@ pub(super) fn notifications(it: &mut Aml) {
             Kind::PowerButton
         } else if d.sleep_buttons.contains(&n) {
             Kind::SleepButton
+        } else if super::backlight::is_panel(n) {
+            Kind::Panel
         } else {
             Kind::Other
         }
@@ -559,11 +561,13 @@ pub(super) fn notifications(it: &mut Aml) {
                     "acpi: the sleep button: gala does not sleep yet (S3, ROADMAP HW step 5): nothing done"
                 )
             }
+            Kind::Panel if n.value >= 0x85 => super::backlight::key(it, n.value, on_ac()),
             _ => {}
         }
     }
     if power {
         refresh_power(it, true);
+        super::backlight::power_source(it, on_ac());
     }
     if button {
         crate::nt::power::power_button();
@@ -577,6 +581,7 @@ enum Kind {
     Lid,
     PowerButton,
     SleepButton,
+    Panel,
     Other,
 }
 
@@ -592,6 +597,11 @@ impl Kind {
             (Kind::Lid, 0x80) => ": the lid's status changed",
             (Kind::PowerButton, 0x80) => ": the power button pressed",
             (Kind::SleepButton, 0x80) => ": the sleep button pressed",
+            (Kind::Panel, 0x85) => ": cycle the brightness",
+            (Kind::Panel, 0x86) => ": the brightness-up key",
+            (Kind::Panel, 0x87) => ": the brightness-down key",
+            (Kind::Panel, 0x88) => ": brightness to zero",
+            (Kind::Panel, 0x89) => ": the display off",
             (_, 0x00) => ": bus check",
             (_, 0x01) => ": device check",
             (_, 0x02) => ": device wake",
@@ -757,4 +767,10 @@ impl core::fmt::Display for BatteryLine<'_> {
 /// The power status last read (None before the AML was).
 pub(super) fn power() -> Option<PowerStatus> {
     *POWER.lock()
+}
+
+/// Whether the machine is on AC power as last read (AC when it does not
+/// say).
+pub(super) fn on_ac() -> bool {
+    power().and_then(|p| p.ac_online).unwrap_or(true)
 }

@@ -11159,10 +11159,13 @@ owner's laptop):
    through the protocol, `_REG`, its `_GPE` and `_Qxx` queries), which
    a laptop's battery and lid are behind, tested on gala's EC SSDT with
    `ec=sim`, gala's model of an EC's firmware behind its ports
-   (`acpi_ec`, `battery_ui_ec`; ARCHITECTURE "ACPI in the kernel").
-   Next, in this order: (h) the
-   backlight (`_BCL`/`_BCM`/`_BQC`, the display output devices under
-   the graphics adapter); (i) S3, which the lid's default needs:
+   (`acpi_ec`, `battery_ui_ec`; ARCHITECTURE "ACPI in the kernel");
+   (h) done: the backlight (`_BCL`/`_BCM`/`_BQC` of the display output
+   device) as Windows offers it, `\\.\LCD`'s IOCTL_VIDEO_*_BRIGHTNESS,
+   with a level for AC power and one for battery and the brightness
+   keys' Notify 0x86/0x87 (`acpi_backlight`; the answer's policy byte and
+   the levels' order are gala's reading of the documentation, to be
+   checked on Windows). Next: (i) S3, which the lid's default needs:
    `\_S3`'s sleep types, `_PTS(3)`, the waking vector in the FACS
    (a real-mode entry that comes back to a 64-bit kernel through
    the boot path's trampoline), every driver's state saved and its

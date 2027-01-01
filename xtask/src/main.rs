@@ -11850,6 +11850,34 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP HW step 5 (h): the panel's backlight (the EC SSDT's
+        // display output device, its _BCL, _BCM and _BQC through the EC)
+        // as Windows offers it, `\\.\LCD`'s brightness requests
+        // (power_test args=backlight), and the brightness-up key: the
+        // host's event (EC_BRIGHTNESS_UP_STEPS), the EC's query 0x53,
+        // _Q53's Notify 0x86 on the panel, one level up.
+        name: "acpi_backlight",
+        cmdline: "qemu_exit ec=sim run=power_test.exe args=backlight",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: panel \\_SB_.GFX0.DD1F: brightness levels [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] (on full power 80, on battery 40); now 50 (_BQC)",
+            "acpi: panel \\_SB_.GFX0.DD1F: on battery at boot: 50 -> 40 percent (_BCM in ",
+            "us; _BQC says 40)",
+            "lcd: pid 4 reads its brightness levels",
+            "lcd: pid 4 sets the brightness: on AC power 70 percent, on battery 60 percent",
+            "acpi: panel \\_SB_.GFX0.DD1F: a program's brightness: 40 -> 60 percent",
+            "lcd: pid 4 sets the brightness: on AC power 90 percent, on battery unchanged",
+            "power_test: press the brightness-up key",
+            "acpi: EC: ec=sim: the brightness-up key: query 0x53 raised",
+            "acpi: EC: query 0x53: \\_SB_.EC0_._Q53 evaluated in ",
+            "acpi: Notify(\\_SB_.GFX0.DD1F, 0x86): the brightness-up key",
+            "acpi: panel \\_SB_.GFX0.DD1F: the brightness-up key: 60 -> 70 percent (_BCM in ",
+            "power_test: the brightness went up",
+            "power_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The battery icon following the EC's Notify on screen
         // (BATTERY_UI_EC_SCREEN plugs the AC adapter in through the
         // monitor once the desktop shows the battery, and sees the icon
@@ -23681,6 +23709,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("acpi_power_button", "power_test"),
     ("battery_ui", "power_test"),
     ("acpi_ec", "power_test"),
+    ("acpi_backlight", "power_test"),
     ("battery_ui_ec", "power_test"),
     ("arm_power_button", "power_test"),
     ("uac_system", "uac_test"),
@@ -25154,6 +25183,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("battery_ui", "needs a screen (the battery icon is on the taskbar)"),
     ("battery_ui_ec", "needs a screen (the battery icon is on the taskbar)"),
     ("acpi_ec", "needs the firmware's ACPI tables and an embedded controller"),
+    ("acpi_backlight", "needs the firmware's ACPI tables and an embedded controller"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
@@ -33126,6 +33156,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("acpi_power_button", POWER_BUTTON_STEPS),
     ("arm_power_button", POWER_BUTTON_STEPS),
     ("acpi_ec", EC_AC_STEPS),
+    ("acpi_backlight", EC_BRIGHTNESS_UP_STEPS),
 ];
 
 /// acpi_power_button's step: the power button pressed (QEMU's ACPI power
@@ -33144,7 +33175,7 @@ const ACPI_TABLE_SCENARIOS: &[&str] = &["acpi_battery", "acpi_power_button", "ba
 /// ports (QEMU has no EC), and QEMU's pc-testdev carries the host's
 /// events to it (`o /b 0xe0 <n>` in the monitor: `EC_AC_IN` and the
 /// other bytes of kernel/src/acpi/ec.rs' `event`).
-const EC_SCENARIOS: &[&str] = &["acpi_ec", "battery_ui_ec"];
+const EC_SCENARIOS: &[&str] = &["acpi_ec", "battery_ui_ec", "acpi_backlight"];
 const EC_SSDT: &str = "kernel/aml/fixtures/ec.aml";
 const EC_ECDT: &str = "kernel/aml/fixtures/ecdt.aml";
 
@@ -33153,6 +33184,11 @@ const EC_AC_IN: &str = "o /b 0xe0 0x01";
 
 /// acpi_ec's step: the AC adapter plugged in once power_test waits.
 const EC_AC_STEPS: &[(&str, &str)] = &[("power_test: plug in the AC adapter", EC_AC_IN)];
+
+/// acpi_backlight's step: the brightness-up key (ec=sim's event 5) once
+/// power_test waits.
+const EC_BRIGHTNESS_UP_STEPS: &[(&str, &str)] =
+    &[("power_test: press the brightness-up key", "o /b 0xe0 0x05")];
 
 /// gala's SSDT for ACPI_TABLE_SCENARIOS, compiled from its ASL beside it
 /// (WORKFLOW "ACPI test tables").

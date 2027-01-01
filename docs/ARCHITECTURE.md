@@ -3727,8 +3727,8 @@ does and chapter 20 for the encoding.
   `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
   machine has), `power` (the battery, AC adapter and lid of the power
   scenarios), `ged` (a Generic Event Device's `_CRS` and `_EVT`), `ec`
-  (a laptop's EC and the battery, AC adapter and lid behind it; with
-  `ecdt`, its ECDT, a data table). QEMU's own generated tables are not stored (see
+  (a laptop's EC and the battery, AC adapter, lid and panel behind it;
+  with `ecdt`, its ECDT, a data table). QEMU's own generated tables are not stored (see
   THIRD_PARTY.md): the boot scenarios run the interpreter on them.
 
 ### ACPI in the kernel
@@ -3869,6 +3869,33 @@ routing (`acpi` boot phase).
   state); the same model tests the driver in the host tests, so the
   kernel and the tests meet one firmware. The dump: `statedump: acpi:
   EC: R reads, W writes, Q queries, T timeouts, ...`.
+- **The panel's backlight** (appendix B, "Video Extensions"; ROADMAP
+  HW step 5 (h); `acpi::backlight`): the first display output device
+  with `_BCL` (`aml::power::brightness_levels`: its level on full power
+  and on battery, then the levels in percent, kept ascending and each
+  once, as firmware lists them in any order; `acpi: panel
+  \_SB_.GFX0.DD1F: brightness levels [0, 10, ...] (on full power 80,
+  on battery 40); now 50 (_BQC)`). Two levels are kept, as Windows'
+  power plan has them, one for AC power and one for battery, starting
+  at `_BCL`'s two; the panel is set to the power source's at boot and
+  whenever the source changes (`_BCM`, read back with `_BQC`; `acpi:
+  panel ...: on battery at boot: 50 -> 40 percent (_BCM in N us; _BQC
+  says 40)`). A brightness key's Notify on the panel (0x86 up, 0x87
+  down, B.7) moves it to the next level that way and keeps it for the
+  power source now; 0x85, 0x88 and 0x89 (cycle, zero, display off) are
+  logged, not acted on. Programs see it as Windows offers it
+  (`nt::lcd`): `\\.\LCD` (gala's NT device `\Device\LCD`; an open
+  without a panel is STATUS_OBJECT_NAME_NOT_FOUND) and ntddvdeo.h's
+  IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS (the levels, a byte each, the
+  returned length their count), IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS
+  (DISPLAY_BRIGHTNESS: the power source's policy, DISPLAYPOLICY_AC or
+  _DC, and the two levels) and IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS (the
+  policy's bits say which levels change; a level goes to the nearest
+  supported, the lower of two as near), run on the acpi thread
+  (`Request::Brightness`). Each set is logged (`lcd: pid P sets the
+  brightness: on AC power 70 percent, on battery unchanged`), a boot's
+  first 8 queries, every refusal, and the dump has the counts
+  (`statedump: lcd: ...`, `statedump: acpi: panel: ...`).
 - **The Generic Event Device** (ACPI0013, 5.6.9 "Interrupt-signaled
   Events"; ROADMAP HW step 5 (f)): each one's `_CRS` read at boot
   (`aml::power::event_interrupts`: every Interrupt descriptor, in
@@ -3932,7 +3959,10 @@ routing (`acpi` boot phase).
   acpi thread only (by polling IBF/OBF); a GPE
   block 1 is not read; no sleep (S3) for the lid or the sleep button;
   a Generic Event Device's interrupts are taken on aarch64 only, at
-  most 64 of them.
+  most 64 of them; one panel (the first display output device with
+  `_BCL`), `_DOS` not called (so firmware that changes the brightness
+  itself on its keys does, besides gala's step), no WMI brightness
+  classes (WmiMonitorBrightness) and no Settings slider for it yet.
 
 ## UEFI runtime services
 
