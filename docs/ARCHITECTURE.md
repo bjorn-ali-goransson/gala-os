@@ -25211,11 +25211,10 @@ program makes; also through WOW64).
 - **Limits**: SwitchDesktop does not exist, so nothing on a made desktop
   can be seen; names have at most 256 characters; SetThreadDesktop does
   not count a thread's hooks; a console program on a made desktop has
-  its console's window on the user's; a process holding a station or
-  desktop handle, or on a desktop a program made, is refused by a kernel
-  handover (B5), and a carried process connects again from its logon
-  session; no atom table per station yet (each station has its
-  clipboard: "The clipboard").
+  its console's window on the user's; no atom table per station yet
+  (each station has its clipboard: "The clipboard"). A kernel handover
+  carries the stations and desktops, a program's included, with the
+  processes' connections to them ("Desktops across a handover").
 - **Observability**: the first call logs where the process is and why
   (`winsta: pid 4 (x.exe, session 1) is on WinSta0\Default (its logon
   session's)`, or `(STARTUPINFO.lpDesktop)`, `(the shell's: started from
@@ -32381,7 +32380,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 43 | REGISTRY_KEYS | REQUIRED, written only when a program holds a key: the key objects by their keys' full names, with their change notifications |
 | 44 | CLIPBOARDS | REQUIRED, written only when a clipboard was used: each window station's clipboard by the station's name, formats and bytes, owner, opener, listeners and sequence numbers ("The clipboard across a handover") |
 | 48 | DESKTOPS | each session's window state (REQUIRED, written only when a session has windows, hooks or a live desktop; "Desktops across a handover") |
-| 49 | WINDOW_STATIONS | window station and desktop objects by session and name (REQUIRED, written only when one is carried) |
+| 49 | WINDOW_STATIONS | window station and desktop objects by session and name, a program's marked as such with the desktop's heap size (version 2; REQUIRED, written only when one is carried; must_read 2 only with a program's: "Desktops across a handover") |
 | 50 | WINSTA_CONNECTIONS | each process's connection to its window station and desktops (REQUIRED, written only when a process has one) |
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 
@@ -32858,9 +32857,8 @@ build), `handover_desk_upgrade` (to `handover_next`, DESKTOPS 1 read as
 on), `handover_desk_screen` (on UEFI's framebuffer: the screen read
 before and during the pause), `handover_desk_assist` (refused while
 remote assistance is under way, handed over once it ends),
-`handover_desk_altdesk` (refused while a program holds a desktop of its
-own, handed over once it is closed), on
-`user/handover_desk_test`.
+`handover_desk_altdesk` (a program's window station and desktops, a
+window on one, carried), on `user/handover_desk_test`.
 
 - **What is carried**, per session with anything (DESKTOPS, an entry
   each, after a header: the next HWND's index, so HWNDs are never handed
@@ -32939,9 +32937,7 @@ own, handed over once it is closed), on
   touch screen, UAC's consent prompt up, an install or a launch from the
   start menu under way, the Wi-Fi agent's state on the taskbar (not
   carried yet), a Linux program's windows (served by the Wayland server,
-  whose connections are kernel state), a window station or desktop a
-  program made (CreateWindowStation, CreateDesktop: a sandbox's, with
-  the program's descriptor; not carried yet), a window's composition
+  whose connections are kernel state), a window's composition
   layers (DirectComposition's pictures, Chromium's GPU process: not
   carried yet), remote assistance under way (the
   helper's frame, the banner and the RDP server's use of them are not in
@@ -32951,6 +32947,26 @@ own, handed over once it is closed), on
   windows across a handover"). The registry keys programs hold and the
   window stations' clipboards are carried ("Registry keys across a
   handover", "The clipboard across a handover").
+- **Window stations and desktops** (WINDOW_STATIONS, by session and
+  name, objects the handles, connections and windows name by id): the
+  system's are found or made as a session makes them; a program's
+  (CreateWindowStation, CreateDesktop: Chromium's sandbox's) are marked
+  so (with the desktop's heap size) and made again by name
+  (`winsta::find_named`: `winsta: window station X in session N made
+  again (a program's)`), stations before their desktops, empty, their
+  descriptors the SECURITY section's. Each is pinned as by a handle
+  (`NamePin`) until the handles and connections hold it, so it keeps
+  its name; a window on one keeps its desktop through DESKTOPS' `on`
+  table, a thread set there (SetThreadDesktop) and a process on one
+  (SetProcessWindowStation) through WINSTA_CONNECTIONS. Logs: `handover:
+  carrying the desktop Service-0x0-3e7$\handover-desk in session 0 a
+  program made (1 handle(s))` per one before, `handover: 1 window station(s) and
+  2 desktop(s) a program made, made again` after; one not found or made
+  is named (`handover: window station X in session N not found or
+  made: ...`) and the rebuild fails at WINDOW_STATIONS. WINDOW_STATIONS 2
+  carries the marks; a record with a program's needs a version-2 reader
+  (`desktop::stations_must_read`), so a kernel that reads only version 1
+  refuses it before the point of no return.
 - **Versions**: DESKTOPS, WINDOW_STATIONS and WINSTA_CONNECTIONS are
   REQUIRED and written only when there is such state (`version::present`),
   so programs without a desktop still go to a kernel that predates them,
@@ -32998,8 +33014,6 @@ Scenario `handover_desk_clipboard` (`user/handover_desk_test`
   modelled, "The clipboard"); delayed rendering's and GDI handles'
   formats are carried as they are (a handle value, or nothing), valid
   in their setter as before.
-- **Refused**: a clipboard on a window station a program made (such a
-  station is refused itself: "Desktops across a handover").
 - **Logs**: `handover: carrying WinSta0's clipboard in session 1: 5
   format(s) (37 bytes), sequence number 3, owner pid 32 window 0x20010,
   1 listener(s)` (and `, open by thread T of pid P (window W)`) before,

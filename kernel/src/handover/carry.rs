@@ -477,11 +477,6 @@ fn collect_stopped(
         return Err(Refusal::Kernel("the network did not stop"));
     }
     let stopped_ns = crate::time::raw_monotonic_ns();
-    // A desktop a program made is not carried, nor who is on it (its next
-    // window station call would find them on the user's).
-    if let Some(p) = processes.iter().find(|p| p.ui.on_made_one()) {
-        return Err(Refusal::Process { pid: p.id, what: "on a desktop a program made" });
-    }
     // Live threads' objects first (handles to them name these ids).
     for t in &threads {
         if !processes.iter().any(|q| KArc::ptr_eq(q, &t.snap.process)) {
@@ -536,6 +531,7 @@ fn collect_stopped(
     }
     p.frames.sort_unstable();
     p.frames.dedup();
+    log_made_stations(&p.objects);
     collect_sockets(&mut p, stopped_ns)?;
     collect_registry(&mut p)?;
     Ok(p)
@@ -941,8 +937,8 @@ fn collect_desktops(p: &mut Programs) -> Result<(), Refusal> {
         let windows = desk.windows.carry().map_err(|_| Refusal::NoMemory)?;
         let hooks = desk.hooks.carry().map_err(|_| Refusal::NoMemory)?;
         // The desktop each window is on, as an object (the next kernel's
-        // desktops have their own numbers); `check_object` refuses one a
-        // program made.
+        // desktops have their own numbers; a program's is made again by
+        // name, WINDOW_STATIONS).
         let mut on = Vec::new();
         for w in windows.windows.iter().filter(|w| w.on != 0) {
             let Some(d) = crate::nt::winsta::desktop_by_id(desk.session, w.on) else {
@@ -1033,18 +1029,9 @@ fn collect_clipboards(p: &mut Programs) -> Result<(), Refusal> {
             let Ok(station) = winsta::station_by_name(session, &name) else { continue };
             let Some(s) = winsta::station_of(&station) else { continue };
             let Some(clip) = s.clipboard.carry().map_err(|_| Refusal::NoMemory)? else { continue };
-            if !station.permanent {
-                crate::warn!(
-                    "handover: the clipboard of window station {} in session {session} is on a \
-                     station a program made",
-                    Plain(&name)
-                );
-                return Err(Refusal::Kernel(
-                    "a clipboard on a window station a program made (not carried yet)",
-                ));
-            }
-            let owner =
-                winsta::named(&station).map_err(|_| Refusal::NoMemory)?.and_then(|n| n.owner);
+            let named = winsta::named(&station).map_err(|_| Refusal::NoMemory)?;
+            let owner = named.as_ref().and_then(|n| n.owner);
+            let made = !station.permanent;
             crate::info!(
                 "handover: carrying {}'s clipboard in session {session}: {} format(s) ({} \
                  bytes), sequence number {}, owner {}, {} listener(s){}",
@@ -1056,10 +1043,38 @@ fn collect_clipboards(p: &mut Programs) -> Result<(), Refusal> {
                 clip.listeners.len(),
                 OpenBy(clip.open)
             );
-            p.clipboards.try_push(clipboard::Board { session, station: name, owner, clip })?;
+            p.clipboards.try_push(clipboard::Board {
+                session,
+                station: name,
+                owner,
+                made,
+                clip,
+            })?;
         }
     }
     Ok(())
+}
+
+/// The window stations and desktops a program made among the objects
+/// carried, named in the log (WINDOW_STATIONS carries them by name).
+fn log_made_stations(objects: &[ObjectRef]) {
+    use crate::nt::winsta::{self, Plain};
+    for o in objects {
+        let Ok(Some(n)) = winsta::named(o) else { continue };
+        let made = if n.desktop.is_some() { n.made_desktop } else { n.made_station };
+        if !made {
+            continue;
+        }
+        let what = if n.desktop.is_some() { "desktop" } else { "window station" };
+        crate::info!(
+            "handover: carrying the {what} {}{}{} in session {} a program made ({} handle(s))",
+            Plain(&n.station),
+            if n.desktop.is_some() { "\\" } else { "" },
+            Plain(n.desktop.as_deref().unwrap_or(&[])),
+            n.session,
+            o.handle_count()
+        );
+    }
 }
 
 /// A clipboard's owner, for the log.
@@ -1243,14 +1258,10 @@ fn check_object(
         }
         // Window stations and desktops go by name (WINDOW_STATIONS): the
         // system's, which the next kernel has or makes (a session's and
-        // a logon session's, with their descriptors). One a program made
-        // (CreateWindowStation, CreateDesktop: a sandbox's) has the
-        // program's descriptor, and its desktop's windows would need it
-        // made again: not carried yet. A station's clipboard is carried
-        // by the station's name (CLIPBOARDS, `collect_clipboards`).
-        ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) if !object.permanent => {
-            return Err(refuse("a window station or desktop a program made (not carried yet)"));
-        }
+        // a logon session's, with their descriptors), and a program's
+        // (CreateWindowStation, CreateDesktop: a sandbox's), made again
+        // there with its descriptor (SECURITY). A station's clipboard is
+        // carried by the station's name (CLIPBOARDS, `collect_clipboards`).
         ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) => {}
         // The service control manager's handles are not carried yet.
         ObjectBody::ScManager(_) | ObjectBody::Service(_) => {
@@ -1505,7 +1516,13 @@ impl Programs {
             }
         }
         if !named.is_empty() {
-            programs::section(w, tag::WINDOW_STATIONS)?;
+            let made = named.iter().any(|(_, n)| n.made_station || n.made_desktop);
+            w.section_needing(
+                tag::WINDOW_STATIONS,
+                programs::version_of(tag::WINDOW_STATIONS),
+                record::REQUIRED,
+                desktop::stations_must_read(made),
+            )?;
             for (id, n) in &named {
                 desktop::write_station(w, *id, n)?;
             }
@@ -2211,11 +2228,10 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let body = if input { ObjectBody::ConsoleInput } else { ObjectBody::ConsoleOutput };
         objects.set(id, new_object(body)?)
     })?;
-    // Window stations and desktops: this kernel's, by name.
-    each(rec, tag::WINDOW_STATIONS, |mut e| {
-        let (id, named) = desktop::read_station(&mut e).map_err(no_memory)?;
-        objects.set(id, crate::nt::winsta::find_named(&named)?)
-    })?;
+    // Window stations and desktops: this kernel's, by name; a program's
+    // made again, stations before their desktops, pinned (as by a
+    // handle) until the handles and connections hold them.
+    let _winsta_pins = restore_stations(rec, &mut objects)?;
     // Sockets (milestone (e)): the stack's own state, then the endpoints
     // with their kernel sockets; their requests once the processes and
     // threads they name are there.
@@ -2619,6 +2635,60 @@ fn restore_consoles(
 /// DESKTOPS: each session's registry, hooks and desktop given back (the
 /// desktop made live and shown whole), HWNDs going on from where the
 /// writer's were, the same wallpaper.
+/// WINDOW_STATIONS: each station and desktop object, the system's found
+/// or made as a session makes them, a program's made again by name
+/// (stations first, a desktop needs its station). The pins keep the
+/// program's alive until their handles exist.
+fn restore_stations(
+    rec: &Record<'_>,
+    objects: &mut Objects,
+) -> Result<Vec<crate::nt::object::NamePin>, Failed> {
+    use crate::nt::winsta::{self, Plain};
+    let mut entries = Vec::new();
+    each(rec, tag::WINDOW_STATIONS, |mut e| {
+        let entry = desktop::read_station(&mut e).map_err(no_memory)?;
+        entries.try_push(entry).map_err(no_memory)
+    })?;
+    let mut pins = Vec::new();
+    pins.try_reserve_exact(entries.len()).map_err(|_| Failed {
+        section: tag::WINDOW_STATIONS,
+        index: 0,
+        status: NtStatus::NO_MEMORY,
+    })?;
+    let (mut stations, mut desktops) = (0, 0);
+    for desktops_now in [false, true] {
+        for (index, (id, n)) in entries.iter().enumerate() {
+            if n.desktop.is_some() != desktops_now {
+                continue;
+            }
+            let failed =
+                |status| Failed { section: tag::WINDOW_STATIONS, index: index as u32, status };
+            let pin = winsta::find_named(n).map_err(|st| {
+                crate::warn!(
+                    "handover: window station {}{}{} in session {} not found or made: {st:?}",
+                    Plain(&n.station),
+                    if n.desktop.is_some() { "\\" } else { "" },
+                    Plain(n.desktop.as_deref().unwrap_or(&[])),
+                    n.session
+                );
+                failed(st)
+            })?;
+            objects.set(*id, (*pin).clone()).map_err(failed)?;
+            stations += usize::from(n.desktop.is_none() && n.made_station);
+            desktops += usize::from(n.made_desktop);
+            // Reserved above.
+            pins.try_push(pin).map_err(|_| failed(NtStatus::NO_MEMORY))?;
+        }
+    }
+    if stations + desktops != 0 {
+        crate::info!(
+            "handover: {stations} window station(s) and {desktops} desktop(s) a program made, made \
+             again"
+        );
+    }
+    Ok(pins)
+}
+
 /// CLIPBOARDS: each clipboard onto its station (found or made by name, as
 /// WINDOW_STATIONS' are), its charged bytes charged to their setters
 /// again. A station not found is named; the index is the entry's.
@@ -2631,8 +2701,23 @@ fn restore_clipboards(
     while let Some(mut e) = r.entry() {
         let at = |status| (i, status);
         let b = clipboard::read(&mut e).map_err(|_| at(NtStatus::NO_MEMORY))?;
-        let named = Named { session: b.session, station: b.station, desktop: None, owner: b.owner };
-        let station = winsta::find_named(&named).map_err(|st| {
+        let named = Named {
+            session: b.session,
+            station: b.station,
+            desktop: None,
+            owner: b.owner,
+            made_station: b.made,
+            made_desktop: false,
+            heap: 0,
+        };
+        // A program's station is there already (WINDOW_STATIONS: its
+        // handles or a connection hold it); the system's is found or made.
+        let station = if named.made_station {
+            winsta::station_by_name(named.session, &named.station)
+        } else {
+            winsta::find_named(&named)
+        };
+        let station = station.map_err(|st| {
             crate::warn!(
                 "handover: the clipboard's window station {} in session {} is not in this \
                  kernel: {st:?}",

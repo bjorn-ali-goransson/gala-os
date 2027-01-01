@@ -17218,24 +17218,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // A handover while a program holds a desktop of its own
-        // (CreateDesktop, as Chromium's sandbox makes one): its
-        // descriptor and its windows' desktop are the program's, not
-        // carried yet, so the handover refuses and says why; once the
-        // desktop is closed (and gone) the next request hands the
-        // session's desktop over.
+        // ROADMAP R9 "Next" 2, ARCHITECTURE "Desktops across a handover":
+        // a handover while the program holds window stations and desktops
+        // of its own (CreateWindowStation, CreateDesktop, as Chromium's
+        // sandbox makes them), a window on one of them: they are made
+        // again by name with their descriptors, and after the handover
+        // OpenDesktop and OpenWindowStation find them, the window is on
+        // its desktop, the descriptor is the same.
         name: "handover_desk_altdesk",
         cmdline: "qemu_exit as=system presenter=test wallpaper=night handover=1 \
                   run=handover_desk_test.exe args=altdesk",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "handover_desk_test: message posted and sent",
-            "handover_desk_test: a desktop of its own made",
-            "has a window station or desktop a program made (not carried yet)",
-            "handover_desk_test: not handed over (a desktop of its own)",
-            "handover_desk_test: its desktop closed",
-            "handover: carrying session 1's desktop: 1 window(s)",
+            "handover_desk_test: desktops and a window station of its own made",
+            "handover: carrying session 0's desktop: ",
+            "handover: generation 1 (from generation 0)",
+            "handover: 1 window station(s) and 2 desktop(s) a program made, made again",
             "handover: session 1's desktop resumed: 1 window(s)",
+            "handover_desk_test: its desktops and window station came across",
             "handover_desk_test: the desktop looks the same",
             "handover_desk_test: messages, timer and held key came across",
             "handover_desk_test: input after the handover reached the window",

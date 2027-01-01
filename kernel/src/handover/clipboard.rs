@@ -13,7 +13,8 @@
 //!             for that user if the next kernel has not), as
 //!             WINDOW_STATIONS names a station
 //!   state     flags (u32; OPEN: a thread has it open, OWNED: it has an
-//!             owner), the sequence number, the sequence number at the
+//!             owner, MADE: the station is a program's, which
+//!             WINDOW_STATIONS makes again), the sequence number, the sequence number at the
 //!             last EmptyClipboard, the one at the opening (u32 each);
 //!             the opener (pid u32, tid u32, window u64) and the owner
 //!             (pid u32, 0 u32, window u64), zeros when none
@@ -37,6 +38,7 @@ use alloc::vec::Vec;
 /// The state's flags.
 pub const OPEN: u32 = 1;
 pub const OWNED: u32 = 2;
+pub const MADE: u32 = 4;
 /// A format's flags.
 pub const DATA: u32 = 1;
 pub const CHARGED: u32 = 2;
@@ -49,6 +51,8 @@ pub struct Board {
     pub station: Vec<u16>,
     /// A logon session's station's owner (`winsta::Named::owner`).
     pub owner: Option<Sid>,
+    /// The station is a program's (not permanent).
+    pub made: bool,
     pub clip: Carried,
 }
 
@@ -64,7 +68,9 @@ pub fn write(w: &mut Writer, b: &Board) -> Result<(), AllocError> {
         }
     }
     let c = &b.clip;
-    let flags = if c.open.is_some() { OPEN } else { 0 } | if c.owner.is_some() { OWNED } else { 0 };
+    let flags = if c.open.is_some() { OPEN } else { 0 }
+        | if c.owner.is_some() { OWNED } else { 0 }
+        | if b.made { MADE } else { 0 };
     w.u32(flags)?;
     w.u32(c.sequence)?;
     w.u32(c.emptied)?;
@@ -146,6 +152,7 @@ pub fn read(e: &mut Reader<'_>) -> Result<Board, AllocError> {
         session,
         station,
         owner,
+        made: flags & MADE != 0,
         clip: Carried {
             open: (flags & OPEN != 0).then_some(opener),
             open_sequence,
@@ -218,10 +225,14 @@ mod tests {
             session: 1,
             station: "WinSta0".encode_utf16().collect(),
             owner: None,
+            made: false,
             clip: c.carry().unwrap().unwrap(),
         };
         let back = round_trip(&board);
-        assert_eq!((back.session, &back.station, back.owner), (1, &board.station, None));
+        assert_eq!(
+            (back.session, &back.station, back.owner, back.made),
+            (1, &board.station, None, false)
+        );
         let next = Clipboard::new();
         assert_eq!(next.adopt(back.clip, |_, _| None).unwrap(), 0);
         assert_eq!(next.info(20, 44), before);
@@ -266,10 +277,11 @@ mod tests {
             session: 0,
             station: "Service-0x0-3e7$".encode_utf16().collect(),
             owner: Some(sid),
+            made: true,
             clip: carried,
         };
         let back = round_trip(&board);
-        assert_eq!(back.owner, Some(sid));
+        assert_eq!((back.owner, back.made), (Some(sid), true));
         let mut asked = Vec::new();
         let next = Clipboard::new();
         let uncharged = next

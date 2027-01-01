@@ -52,10 +52,16 @@
 //! while it lasts is refused (generation still 0); once it ends the next
 //! one goes ahead (`handover_desk_assist`).
 //!
-//! With `altdesk` a desktop of its own (CreateDesktopW, as a sandbox
-//! makes one) is open when the first handover is asked for, which is
-//! refused; once it is closed the next goes ahead
-//! (`handover_desk_altdesk`).
+//! With `altdesk` the parent holds window stations and desktops of its
+//! own across the handover, as Chromium's sandbox makes them
+//! (`handover_desk_altdesk`): a desktop `handover-desk` on its station
+//! with a window on it (made by a thread of its own, set there with
+//! SetThreadDesktop), and a window station `GalaHandoverSta` with a
+//! desktop `sandbox` on it. After the handover, with Windows' results:
+//! OpenDesktopW finds `handover-desk` and EnumDesktopWindows the window
+//! on it; the station's handle names it (UOI_NAME), OpenWindowStationW
+//! finds it with the same descriptor (GetUserObjectSecurity); on it
+//! (SetProcessWindowStation) OpenDesktopW finds `sandbox`.
 //!
 //! With `registry` the parent holds registry keys across the handover
 //! as Task Manager and Explorer do (`handover_desk_registry`), with
@@ -163,6 +169,7 @@ unsafe extern "system" {
     fn GlobalSize(mem: Handle) -> usize;
     fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
+    fn GetExitCodeThread(h: Handle, code: *mut u32) -> Bool;
     fn CreateEventW(
         sa: *const SecurityAttributes,
         manual: Bool,
@@ -269,6 +276,37 @@ unsafe extern "system" {
         security: *const SecurityAttributes,
     ) -> Handle;
     fn CloseDesktop(desktop: Handle) -> Bool;
+    fn OpenDesktopW(name: *const u16, flags: u32, inherit: Bool, access: u32) -> Handle;
+    fn CreateWindowStationW(
+        name: *const u16,
+        flags: u32,
+        access: u32,
+        security: *const SecurityAttributes,
+    ) -> Handle;
+    fn OpenWindowStationW(name: *const u16, inherit: Bool, access: u32) -> Handle;
+    fn CloseWindowStation(station: Handle) -> Bool;
+    fn GetProcessWindowStation() -> Handle;
+    fn SetProcessWindowStation(station: Handle) -> Bool;
+    fn SetThreadDesktop(desktop: Handle) -> Bool;
+    fn EnumDesktopWindows(
+        desktop: Handle,
+        callback: extern "system" fn(Hwnd, isize) -> Bool,
+        param: isize,
+    ) -> Bool;
+    fn GetUserObjectInformationW(
+        object: Handle,
+        index: i32,
+        info: *mut u8,
+        length: u32,
+        needed: *mut u32,
+    ) -> Bool;
+    fn GetUserObjectSecurity(
+        object: Handle,
+        asked: *const u32,
+        descriptor: *mut u8,
+        length: u32,
+        needed: *mut u32,
+    ) -> Bool;
     fn RegisterClassExW(class: *const WndClassExW) -> u16;
     #[allow(clippy::too_many_arguments)]
     fn CreateWindowExW(
@@ -1124,9 +1162,7 @@ fn run() -> Result<bool, u32> {
     if assist {
         assisted_handover_refused(&c)?;
     }
-    if asked("altdesk") {
-        altdesk_handover_refused(&c)?;
-    }
+    let alt = if asked("altdesk") { Some(altdesk_made(&c)?) } else { None };
     let keys = if asked("registry") { Some(open_keys(&c)?) } else { None };
     let clip = if asked("clipboard") { Some(clipboard_set(&c)?) } else { None };
     c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
@@ -1170,7 +1206,9 @@ fn run() -> Result<bool, u32> {
     if let Some(clip) = clip {
         clipboard_came_across(&c, clip)?;
     }
-
+    if let Some(alt) = alt {
+        altdesk_came_across(&c, alt)?;
+    }
     if !screen {
         c.eq(u64::from(pixel(&c, red_at.0, red_at.1)?), RED.1.into())?;
         let after = frame_sum(&c)?;
@@ -1245,35 +1283,203 @@ fn assisted_handover_refused(c: &Checks) -> Result<(), u32> {
     Ok(())
 }
 
-/// `altdesk`: a desktop of its own (CreateDesktopW, as Chromium's
-/// sandbox makes one) and a handover asked for while its handle is open
-/// is refused; once it is closed (and so gone) the next one goes ahead.
-fn altdesk_handover_refused(c: &Checks) -> Result<(), u32> {
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    let name = w::<16>("handover-desk");
-    // SAFETY: a NUL-terminated name; no device, mode or attributes.
-    let desk = unsafe {
-        CreateDesktopW(
-            name.as_ptr(),
-            core::ptr::null(),
-            core::ptr::null(),
+/// GENERIC_ALL: every right, READ_CONTROL (GetUserObjectSecurity) included
+/// (a maker gets what it asks for).
+const GENERIC_ALL: u32 = 0x1000_0000;
+/// What opening them again asks for: what their descriptors (inherited
+/// from the stations', a logon session's) grant their maker's user.
+const DESKTOP_LOOK: u32 = 0x0041; // DESKTOP_ENUMERATE | DESKTOP_READOBJECTS
+const WINSTA_LOOK: u32 = 0x0002_0103; // READ_CONTROL | ENUMDESKTOPS | READATTRIBUTES | ENUMERATE
+const UOI_NAME: i32 = 2;
+/// OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+const OWNER_AND_DACL: u32 = 5;
+const ALT_DESKTOP: &str = "handover-desk";
+const ALT_STATION: &str = "GalaHandoverSta";
+const SANDBOX: &str = "sandbox";
+const ALT_CLASS: &str = "GalaHandoverAlt";
+
+/// The window on `handover-desk`, and whether EnumDesktopWindows met it.
+static ALT_HWND: AtomicUsize = AtomicUsize::new(0);
+static ALT_FOUND: AtomicU32 = AtomicU32::new(0);
+
+/// What `altdesk` holds across the handover.
+struct Alt {
+    /// The process's own station (the system's, its logon session's).
+    own: Handle,
+    desk: Handle,
+    station: Handle,
+    sandbox: Handle,
+    /// The thread whose window is on `desk`, and what ends it.
+    thread: Handle,
+    quit: Handle,
+    descriptor: [u8; 512],
+    descriptor_len: usize,
+}
+
+/// The thread on `handover-desk` (its parameter: the desktop handle, the
+/// ready and quit events): a window there, kept until quit.
+extern "system" fn alt_window(param: *mut c_void) -> u32 {
+    // SAFETY: the parent's array, alive while this thread runs.
+    let [desk, ready, quit] = unsafe { *param.cast::<[usize; 3]>() };
+    let class = w::<32>(ALT_CLASS);
+    let null = core::ptr::null_mut();
+    // SAFETY: plain calls with our structures and handles.
+    unsafe {
+        if SetThreadDesktop(desk as Handle) == 0 {
+            return 1;
+        }
+        let instance = GetModuleHandleW(core::ptr::null());
+        let wc = WndClassExW {
+            size: core::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            proc_: clip_proc,
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: null,
+            cursor: null,
+            background: null,
+            menu_name: core::ptr::null(),
+            class_name: class.as_ptr(),
+            icon_small: null,
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return 2;
+        }
+        let hwnd = CreateWindowExW(
             0,
-            GENERIC_ALL,
-            core::ptr::null(),
-        )
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            200,
+            100,
+            null,
+            null,
+            instance,
+            null,
+        );
+        if hwnd.is_null() {
+            return 3;
+        }
+        ALT_HWND.store(hwnd as usize, Ordering::Relaxed);
+        SetEvent(ready as Handle);
+        WaitForSingleObject(quit as Handle, 180_000);
+        DestroyWindow(hwnd);
+    }
+    0
+}
+
+extern "system" fn alt_seen(hwnd: Hwnd, _: isize) -> Bool {
+    if hwnd as usize == ALT_HWND.load(Ordering::Relaxed) {
+        ALT_FOUND.store(1, Ordering::Relaxed);
+    }
+    1
+}
+
+/// `station`'s owner and DACL (GetUserObjectSecurity) into `out`: its
+/// length.
+fn descriptor_of(c: &Checks, station: Handle, out: &mut [u8; 512]) -> Result<usize, u32> {
+    let mut needed = 0;
+    // SAFETY: our buffer of its size and output.
+    let ok = unsafe {
+        GetUserObjectSecurity(station, &OWNER_AND_DACL, out.as_mut_ptr(), 512, &mut needed)
     };
-    c.ok(!desk.is_null(), last_error())?;
-    out(b"handover_desk_test: a desktop of its own made\r\n");
-    c.eq(request_handover().into(), STATUS_SUCCESS.into())?;
-    // SAFETY: a plain call (the attempt is over within it).
-    unsafe { Sleep(5000) };
-    let (st, generation, _) = handover_pause();
-    c.eq(st.into(), STATUS_SUCCESS.into())?;
-    c.eq(generation, 0)?;
-    out(b"handover_desk_test: not handed over (a desktop of its own)\r\n");
-    // SAFETY: our handle.
-    c.ok(unsafe { CloseDesktop(desk) } != 0, last_error())?;
-    out(b"handover_desk_test: its desktop closed\r\n");
+    c.ok(ok != 0, last_error())?;
+    c.ok(needed > 0 && needed <= 512, u64::from(needed))?;
+    Ok(needed as usize)
+}
+
+/// `altdesk`, before the handover: its desktops, window station and the
+/// window on `handover-desk` (see the module comment).
+fn altdesk_made(c: &Checks) -> Result<Alt, u32> {
+    use core::ptr::null;
+    let (desk_name, station_name, sandbox_name) =
+        (w::<16>(ALT_DESKTOP), w::<16>(ALT_STATION), w::<16>(SANDBOX));
+    // SAFETY: plain calls with NUL-terminated names and our handles.
+    unsafe {
+        let own = GetProcessWindowStation();
+        c.ok(!own.is_null(), last_error())?;
+        let desk = CreateDesktopW(desk_name.as_ptr(), null(), null(), 0, GENERIC_ALL, null());
+        c.ok(!desk.is_null(), last_error())?;
+        let station = CreateWindowStationW(station_name.as_ptr(), 0, GENERIC_ALL, null());
+        c.ok(!station.is_null(), last_error())?;
+        // A desktop of the new station: made while it is the process's.
+        c.ok(SetProcessWindowStation(station) != 0, last_error())?;
+        let sandbox = CreateDesktopW(sandbox_name.as_ptr(), null(), null(), 0, GENERIC_ALL, null());
+        c.ok(!sandbox.is_null(), last_error())?;
+        c.ok(SetProcessWindowStation(own) != 0, last_error())?;
+        let mut descriptor = [0u8; 512];
+        let descriptor_len = descriptor_of(c, station, &mut descriptor)?;
+        let inherit =
+            SecurityAttributes { length: 24, descriptor: core::ptr::null_mut(), inherit: 0 };
+        let [ready, quit] = [(); 2].map(|_| CreateEventW(&inherit, 1, 0, null()));
+        c.ok(!ready.is_null() && !quit.is_null(), last_error())?;
+        static PARAM: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+        for (slot, v) in PARAM.iter().zip([desk as usize, ready as usize, quit as usize]) {
+            slot.store(v, Ordering::Relaxed);
+        }
+        let mut id = 0;
+        let thread = CreateThread(null(), 0, alt_window, PARAM.as_ptr() as *mut c_void, 0, &mut id);
+        c.ok(!thread.is_null(), last_error())?;
+        wait_for(c, ready, thread, 30_000)?;
+        CloseHandle(ready);
+        out(b"handover_desk_test: desktops and a window station of its own made\r\n");
+        Ok(Alt { own, desk, station, sandbox, thread, quit, descriptor, descriptor_len })
+    }
+}
+
+/// `altdesk`, after the handover: they are all there (see the module
+/// comment); then closed.
+fn altdesk_came_across(c: &Checks, a: Alt) -> Result<(), u32> {
+    let (desk_name, station_name, sandbox_name) =
+        (w::<16>(ALT_DESKTOP), w::<16>(ALT_STATION), w::<16>(SANDBOX));
+    // SAFETY: plain calls with NUL-terminated names, our buffers and
+    // handles.
+    unsafe {
+        let desk = OpenDesktopW(desk_name.as_ptr(), 0, 0, DESKTOP_LOOK);
+        c.ok(!desk.is_null(), last_error())?;
+        EnumDesktopWindows(desk, alt_seen, 0);
+        c.eq(ALT_FOUND.load(Ordering::Relaxed).into(), 1)?;
+        c.ok(CloseDesktop(desk) != 0, last_error())?;
+        let mut name = [0u16; 32];
+        let mut needed = 0;
+        c.ok(
+            GetUserObjectInformationW(
+                a.station,
+                UOI_NAME,
+                name.as_mut_ptr().cast(),
+                64,
+                &mut needed,
+            ) != 0,
+            last_error(),
+        )?;
+        c.ok(name[..ALT_STATION.len() + 1] == station_name[..ALT_STATION.len() + 1], 1)?;
+        let station = OpenWindowStationW(station_name.as_ptr(), 0, WINSTA_LOOK);
+        c.ok(!station.is_null(), last_error())?;
+        let mut descriptor = [0u8; 512];
+        let len = descriptor_of(c, station, &mut descriptor)?;
+        c.eq(len as u64, a.descriptor_len as u64)?;
+        c.ok(descriptor[..len] == a.descriptor[..len], 2)?;
+        c.ok(SetProcessWindowStation(station) != 0, last_error())?;
+        let sandbox = OpenDesktopW(sandbox_name.as_ptr(), 0, 0, DESKTOP_LOOK);
+        c.ok(!sandbox.is_null(), last_error())?;
+        c.ok(CloseDesktop(sandbox) != 0, last_error())?;
+        c.ok(SetProcessWindowStation(a.own) != 0, last_error())?;
+        out(b"handover_desk_test: its desktops and window station came across\r\n");
+        c.ok(SetEvent(a.quit) != 0, last_error())?;
+        c.eq(WaitForSingleObject(a.thread, 30_000).into(), 0)?;
+        let mut code = 0;
+        c.ok(GetExitCodeThread(a.thread, &mut code) != 0, last_error())?;
+        c.eq(code.into(), 0)?;
+        CloseHandle(a.thread);
+        CloseHandle(a.quit);
+        c.ok(CloseDesktop(a.desk) != 0, last_error())?;
+        c.ok(CloseDesktop(a.sandbox) != 0, last_error())?;
+        c.ok(CloseWindowStation(station) != 0, last_error())?;
+        c.ok(CloseWindowStation(a.station) != 0, last_error())?;
+    }
     Ok(())
 }
 

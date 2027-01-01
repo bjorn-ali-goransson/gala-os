@@ -71,12 +71,12 @@ export const componentGroups: ComponentGroup[] = [
         name: "Kernel handover",
         path: "kernel/src/handover",
         status: "works",
-        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued, open TCP and UDP connections survive, a desktop's windows stay where they were with their pixels, messages in flight and keys held, a Command Prompt keeps what it shows and what was being typed, the registry keys programs hold stay open, their change notifications pending, and the clipboard keeps what was copied. Only the updater may ask for a handover, and only to the release it staged.",
+        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued, open TCP and UDP connections survive, a desktop's windows stay where they were with their pixels, messages in flight and keys held, a Command Prompt keeps what it shows and what was being typed, the registry keys programs hold stay open, their change notifications pending, the clipboard keeps what was copied, and a sandbox's own window stations and desktops stay with their windows. Only the updater may ask for a handover, and only to the release it staged.",
       },
       {
         name: "Handover of everything else",
         status: "planned",
-        what: "Remote assistance under way, a sandbox's own desktop, composition layers, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
+        what: "Remote assistance under way, composition layers, jobs, pipe and completion-port requests in flight, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
       },
       {
         name: "Signed system images",

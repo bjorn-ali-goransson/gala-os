@@ -7766,6 +7766,13 @@ handover"):
   desktop's state (`a mouse button held down on the desktop`, `a
   program's composition layers on its window`, ...):
   `desktop::carry_refusal`.
+- A program's window station or desktop that OpenWindowStation or
+  OpenDesktop does not find after the handover: `handover: 1 window
+  station(s) and 2 desktop(s) a program made, made again` counts what
+  `restore_stations` made; each is pinned (`NamePin`) until the handles
+  and connections hold it, and loses its name if the pin goes first
+  (its last "handle" closed). One made with the wrong descriptor: its
+  SECURITY entry (the made object starts without one).
 - A window that comes back blank or at the wrong place: its pixels are
   winstate's `client` in DESKTOPS (checked against its client size on
   reading: `INVALID_PARAMETER` in `cannot resume the programs` with

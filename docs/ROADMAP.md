@@ -303,7 +303,7 @@ has a section under "Open items".
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
 | R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); each release carries x86_64's and aarch64's trees, each machine takes its own; the downloads are the feed's latest release; a periodic run and Secure Boot next |
-| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold and the clipboard too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (program-made desktops) |
+| R9 | Live update, kernel included | in progress | handover milestones (a)-(f) done ((f): a desktop and its windows, messages and input across it, console windows, the registry keys programs hold, the clipboard and program-made desktops too); real machines take the updater's handover request (only the updater's); next the rest a desktop's programs hold (composition layers, a Linux program's windows) |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
 | SU | Security updates: where fixes come from and how they reach machines | planned | gala's dependencies, its own code, Windows' advisories, vendors' security releases for installed applications; delivery through R8 |
@@ -9355,7 +9355,10 @@ without `persist`, its changes since boot, open keys by name (deleted
 ones as deleted), their change notifications with the requests waiting
 and the changes kept (`handover_desk_registry`); every window station's
 clipboard with its formats and bytes, owner, listeners and sequence
-numbers (`handover_desk_clipboard`). What cannot be carried
+numbers (`handover_desk_clipboard`); window stations and desktops a
+program made, as Chromium's sandbox makes them, with their descriptors,
+the windows on them and the processes and threads set there
+(`handover_desk_altdesk`). What cannot be carried
 makes the handover refuse cleanly with the reason.
 
 **Next** (what is left for live update):
@@ -9369,9 +9372,7 @@ makes the handover refuse cleanly with the reason.
    handle to the AFD device.
 2. The desktop's rest (ARCHITECTURE "Desktops across a handover",
    "Refused"), in this order: a Linux program's windows (the
-   Wayland server's connections); the Wi-Fi agent's state; window
-   stations and desktops a program made (a sandbox's: Chromium's;
-   `handover_desk_altdesk`) and a
+   Wayland server's connections); the Wi-Fi agent's state; a
    window's composition layers (DirectComposition); remote
    assistance under way (`handover_desk_assist`: the helper's frame and
    banner; galaremote's UDP socket and rdpsrv's TCP connection already
