@@ -24328,7 +24328,8 @@ the families of `font.rs`'s `OWN_FONTS`, read from `C:\Windows\Fonts`
 (ttf-parser): Selawik in four faces first, as which Segoe UI, Arial,
 Times New Roman, ... are found, as in gdi32; then, because Selawik is
 Latin alone, Noto Sans (Greek, Cyrillic and more), Noto Sans Arabic,
-Hebrew and Thai, Regular and Bold each. A family beyond Selawik whose
+Hebrew and Thai, Regular and Bold each, and Twemoji Mozilla, found as
+Segoe UI Emoji too ("Coloured glyphs" below). A family beyond Selawik whose
 file the image leaves out is not in the collection. The files come from
 `system_modules` (the release tree above), so every full image has them
 and a scenario that is not one ships them itself (`EXTRA_MODULES`).
@@ -24392,6 +24393,21 @@ takes either answer for a revision -- Windows' object or gala's refusal
 -- because that program runs on Windows too (`user/windows/ci-passing.txt`);
 the refusal itself is pinned by the `dwrite_test` scenario, which expects
 the ledger row with the IID in it.
+
+**Coloured glyphs** (`color.rs`): an emoji font's glyph is a stack of
+other glyphs, each in a colour of the font's palette (OpenType's COLR
+version 0 and CPAL; the newer COLR version 1 draws with gradients and is
+not read, its version 0 glyphs are). A face answers IDWriteFontFace1 and
+IDWriteFontFace2, whose IsColorFont and palette a program asks first;
+IDWriteFactory2::TranslateColorGlyphRun then takes a run apart: the glyphs
+without colours in one run, blanks in the coloured ones' places, then each
+coloured glyph's layers, lowest first, a run each at its own origin, which
+the program draws with GetGlyphRunOutline (Skia does, so Chromium shows
+emoji with no GPU). DWRITE_E_NOCOLOR says that no glyph of the run is
+coloured. Every number is measured on Windows over these same font files
+(`dwrite_test` step 74). Of a font's vertical glyphs (GSUB's `vert`)
+nothing is known: a font that has them leaves a ledger row. gdi32 draws no
+emoji, and neither does Direct2D's ENABLE_COLOR_FONT.
 
 A font file a program references by its path
 (CreateFontFileReference, which a Word startup makes 484 of -- one per
@@ -34440,7 +34456,7 @@ updater checks them with the same `Client` ("The updater").
   xtask): `boot/kernel` (stripped), every DLL of USER_DLLS but the test
   DLLs (`boot/<dll>`, module string `Windows/System32`), the root store
   (`public-roots.pem`), the font files (`FONT_FILES`: Selawik's four and
-  Noto's eight, 2.1 MB; module string `Windows/Fonts`, which is where DirectWrite reads them), Limine
+  Noto's eight, 2.1 MB, and the emoji's 1.5 MB; module string `Windows/Fonts`, which is where DirectWrite reads them), Limine
   (`EFI/BOOT/BOOTX64.EFI`, `boot/limine/*`), the sealed
   `boot/limine/limine.conf` (the kernel command line `net=dhcp`,
   RELEASE_CMDLINE) and `boot/gala.manifest`; about 80 files, 14 MB.
