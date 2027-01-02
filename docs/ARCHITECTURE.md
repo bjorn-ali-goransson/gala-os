@@ -919,7 +919,8 @@ bootloader and the machine at once (its options are listed at the top of
   inside gala: "Plan: sessions and remote desktops".)
   - **What a client gets**: changed rectangles as 64x64 lossless tiles,
     32 bits a pixel, coded on several threads when they are many
-    (`together.rs`), in fast-path updates. The screen is looked at again
+    (`together.rs`) and sent in order while later ones are still being
+    coded, in fast-path updates. The screen is looked at again
     only when the last tiles are written, so a slow line drops pictures,
     never falls behind; tiles leave together, about 16 KiB at a time.
     The client draws the pointer itself while its is what moves the
@@ -991,7 +992,9 @@ bootloader and the machine at once (its options are listed at the top of
     up long before). After the reply it takes well under a second, or
     after 45 s both ends say that there is no direct way, and which side's
     network is the strict one.
-  - **Pictures** are what changed as PNGs (`picture.rs`), looked for again
+  - **Pictures** are what changed as PNGs (`picture.rs`), sent as the
+    client's tiles are, a message (32 KiB) as soon as it is full, and
+    drawn by the page once all of them are there; looked for again
     only when the line has room: `flow.rs` measures the line's speed and
     its trip from the page's word on what it has drawn, and keeps two
     trips' worth on its way, so a slow line drops pictures and never
