@@ -959,6 +959,16 @@ bootloader and the machine at once (its options are listed at the top of
     its trip from the page's word on what it has drawn, and keeps two
     trips' worth on its way, so a slow line drops pictures and never
     falls behind.
+  - **The view** is the page's own business; galavm sends the whole screen
+    and hears of pixels of it. 1 shows all of it, 8 times is the closest.
+    One finger is the mouse: it presses where it came down, once it is
+    known to be alone (it left, went 8 pixels away or rested 0.2 s). Two
+    fingers are the view's, and press nothing: zoom and place are worked
+    out from where they took hold, never added up, as the view stops at
+    its edges. A trackpad's pinch is a wheel with a Ctrl that no key
+    pressed; Ctrl and the wheel together stay the machine's. With a mouse
+    the zoomed view goes where the mouse is, edge to edge. The buttons go
+    away after 3 s unused, leaving a tab that brings them back.
   - **Observability**: `galavm: share:` lines: the addresses found, the
     reply, each stage, which way the sides reached each other, codes
     wrong or right, why it ended, and the pictures' number, size and time.
@@ -26360,8 +26370,8 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    - **Testing**: an xtask client (IronRDP's client crates on the host)
      through a forwarded port (built: `rdp_server`, with FreeRDP's
      `/auth-only` too; IronRDP with NTLM's own tokens and with SPNEGO);
-     real Windows' mstsc as the reference client in the Windows test
-     lab (WORKFLOW "Remote desktop into a running gala").
+     real Windows' mstsc as the reference client, which connects and
+     works (WORKFLOW "Remote desktop into a running gala").
 4. **Remote shasha** (later, only for what RDP cannot carry): gala's
    own protocol, in which the server owns window state and the client
    owns presentation (composition, chrome, hover; only input inside

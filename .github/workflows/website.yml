@@ -37,6 +37,8 @@ on:
       # The page's check (web/check-try.mjs) imports the system's desktop
       # checks; a change to them is the system's too (ci.yml runs it).
       - wasm/js/desktop-check.mjs
+      # /share/'s check.
+      - tools/share_test/zoom.mjs
   pull_request:
     paths:
       - web/**
@@ -47,6 +49,8 @@ on:
       # The page's check (web/check-try.mjs) imports the system's desktop
       # checks; a change to them is the system's too (ci.yml runs it).
       - wasm/js/desktop-check.mjs
+      # /share/'s check.
+      - tools/share_test/zoom.mjs
   # Nightly, after images.yml (02:23 UTC) has published main's page
   # bundle: the site is rebuilt only when that bundle is newer than the
   # live page's (the `newer` job).
@@ -329,6 +333,11 @@ jobs:
       - name: The page isolates itself, goes live and starts File Explorer
         working-directory: web
         run: NODE_PATH="$(npm root -g)" npm run check-try -- "$RUNNER_TEMP/check-try.png"
+      # The shared machine's page (/share/): pinch, drag, the buttons that go
+      # away, and what each sends the machine (tools/share_test/zoom.mjs).
+      - name: The shared screen zooms under fingers and mouse
+        run: |
+          node tools/share_test/zoom.mjs "$(NODE_PATH="$(npm root -g)" node -p 'require("playwright").chromium.executablePath()')" "$RUNNER_TEMP"
       # A visitor's keys, mouse and fingers in Edit, vi and Mines
       # (web/check-micro.mjs).
       - name: gala micro runs in its page
