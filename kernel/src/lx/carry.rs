@@ -208,6 +208,77 @@ fn carried_path(node: NodeId) -> Option<Vec<u16>> {
     })
 }
 
+/// A bound unix socket's file: its path and mode, for the next kernel to
+/// make it again; None when it was unlinked (no one reaches the socket by
+/// its path, as on Linux). Refused: a file on a mounted volume, or in a
+/// directory the next kernel would not find.
+fn socket_file(node: NodeId) -> core::result::Result<Option<(Vec<u16>, u16)>, &'static str> {
+    let found = crate::nt::file::with_fs(|fs| {
+        let Some(n) = fs.node(node) else { return Ok(None) };
+        if n.detached() {
+            return Ok(None);
+        }
+        if n.volume() != ramfs::ROOT {
+            return Err("a unix socket named on a mounted volume (its file is not carried)");
+        }
+        let (mode, parent) = (n.mode.unwrap_or(0o777), n.parent());
+        let path = fs.path_of(node).map_err(|_| "a unix socket whose file has no path")?;
+        Ok(Some((path, mode, parent)))
+    })?;
+    let Some((path, mode, parent)) = found else { return Ok(None) };
+    if !crate::nt::file::survives_handover(parent) {
+        return Err("a unix socket in a directory the next kernel would not find");
+    }
+    Ok(Some((path, mode)))
+}
+
+/// A carried bound socket's file, at `path` with permission bits `mode`,
+/// opened for the socket: made anew, or the one there already when it is
+/// a socket file (the file system kept it: `persist`). Its directory must
+/// be there (the collector checked the previous kernel's survives).
+fn make_socket_file(path: &[u16], mode: u16) -> core::result::Result<NodeId, NtStatus> {
+    let parts = crate::nt::file::components(path, false)?;
+    let (name, dirs) = parts.split_last().ok_or(NtStatus::OBJECT_NAME_INVALID)?;
+    let now = crate::nt::platform::system_time();
+    crate::nt::file::with_fs(|fs| {
+        let dir = fs.resolve(ramfs::ROOT, dirs)?;
+        let node = match fs.create_socket(dir, name, mode, now) {
+            Ok(node) => node,
+            Err(crate::fs::ramfs::FsError::Exists) => {
+                let node = fs.resolve(dir, &[name])?;
+                if !fs.node(node).is_some_and(|n| n.is_socket()) {
+                    return Err(crate::fs::ramfs::FsError::Exists);
+                }
+                node
+            }
+            Err(e) => return Err(e),
+        };
+        fs.open(node, Default::default(), Default::default())?;
+        Ok(node)
+    })
+    .map_err(|e| {
+        crate::warn!(
+            "handover: a Linux socket's file {} cannot be made again: {e:?}",
+            alloc::string::String::from_utf16_lossy(path)
+        );
+        crate::nt::file::fs_status(e)
+    })
+}
+
+/// Undoes `make_socket_file` for a socket that could not be made.
+fn drop_socket_file(node: NodeId) {
+    crate::nt::file::with_fs(|fs| {
+        fs.close(node, Default::default(), Default::default());
+        let (parent, name) = match fs.node(node) {
+            Some(n) => (n.parent(), copy(n.name()).ok()),
+            None => return,
+        };
+        if let Some(name) = name {
+            let _ = fs.unlink(parent, &name);
+        }
+    });
+}
+
 /// The node at a carried path.
 fn node_at(path: &[u16]) -> core::result::Result<NodeId, NtStatus> {
     let parts = crate::nt::file::components(path, false)?;
@@ -441,21 +512,30 @@ impl Collector {
         }
         let pid = self.pid;
         let c = s.carried()?;
-        let path_named =
-            |a: &Option<unix::CarriedAddress>| a.as_ref().is_some_and(|a| a.1.is_some());
-        if path_named(&c.address) || path_named(&c.peer_address) {
-            return refuse(pid, "a unix socket with a path name (its file is not carried)");
-        }
+        // A bound socket's path name: its socket file, made again by the
+        // next kernel where it was. Another socket showing a path (an
+        // accepted one its listener's, a peer's) holds no file: its bytes.
+        let own = match &c.address {
+            Some((_, Some(node))) if c.bound && !c.released => {
+                socket_file(*node).map_err(|what| Refuse::Process(pid, what))?
+            }
+            _ => None,
+        };
         self.sockets.try_push(s.clone())?;
         let id = self.sockets.len() as u32;
         let addr = |a: Option<unix::CarriedAddress>| {
-            a.map(|(bytes, _)| rec::AddressRec { bytes, node: None })
+            a.map(|(bytes, _)| rec::AddressRec { bytes, node: None, mode: 0 })
         };
+        let mut address = addr(c.address);
+        if let (Some(a), Some((path, mode))) = (address.as_mut(), own) {
+            a.node = Some(path);
+            a.mode = mode;
+        }
         self.out.sockets.try_push(rec::SocketRec {
             id,
             kind: s.kind as u32,
             cred: cred_rec(s.cred),
-            address: addr(c.address),
+            address,
             peer_address: addr(c.peer_address),
             peer_cred: c.peer_cred.map(cred_rec),
             shutdown: u32::from(c.shutdown),
@@ -1155,6 +1235,7 @@ fn restore_with(
         pipes.try_push((p.id, pipe)).map_err(no_memory)?;
     }
     let mut sockets: Vec<(u32, KArc<Socket>)> = Vec::new();
+    let mut files = 0;
     for s in &l.sockets {
         let kind = match s.kind {
             1 => unix::Kind::Stream,
@@ -1168,10 +1249,24 @@ fn restore_with(
                 Some(a) => Ok(Some((copy(&a.bytes).map_err(no_memory)?, None))),
             }
         };
+        let mut address = addr(&s.address)?;
+        // A bound socket's file, made again where it was (held open while
+        // bound, as `lx::unix::bind_path` holds it).
+        let file = match (&s.address, address.as_mut()) {
+            (Some(rec::AddressRec { node: Some(path), mode, .. }), Some(a))
+                if s.bound && !s.released =>
+            {
+                let node = make_socket_file(path, *mode)?;
+                a.1 = Some(node);
+                files += 1;
+                Some(node)
+            }
+            _ => None,
+        };
         let socket = Socket::adopt(
             kind,
             cred_of(s.cred),
-            addr(&s.address)?,
+            address,
             addr(&s.peer_address)?,
             s.peer_cred.map(cred_of),
             s.shutdown as u8,
@@ -1180,9 +1275,15 @@ fn restore_with(
         )
         .map_err(|e| {
             crate::warn!("handover: Linux socket {} cannot be made again: {e:?}", s.id);
+            if let Some(node) = file {
+                drop_socket_file(node);
+            }
             NtStatus::ADDRESS_ALREADY_EXISTS
         })?;
         sockets.try_push((s.id, socket)).map_err(no_memory)?;
+    }
+    if files > 0 {
+        crate::info!("handover: {files} unix socket file(s) made again at their paths");
     }
     let socket = |id: u32| {
         sockets.iter().find(|s| s.0 == id).map(|s| s.1.clone()).ok_or(NtStatus::INVALID_PARAMETER)

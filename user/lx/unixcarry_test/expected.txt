@@ -1,0 +1,35 @@
+-- before the handover
+bind listener = yes
+chmod = 0
+listen = 0
+connect and accept = yes
+send to server = 13
+send to client = 13
+connect waiting = yes
+send waiting = 6
+datagram socket = yes
+listen gone = 0
+unlink gone = 0
+-- after the handover
+carry.sock: socket yes, mode 640
+dgram.sock: socket yes, mode 755
+gone.sock: ENOENT
+listener's name = carry.sock
+server's name = carry.sock
+client's peer = carry.sock
+client's name = (unnamed)
+gone's name = gone.sock
+datagram's name = dgram.sock
+server reads = 13 "to the server"
+client reads = 13 "to the client"
+accept waiting = yes
+waiting's bytes = 6 "waited"
+new connection by the path = yes
+send new = 3
+new's bytes = 3 "new"
+connect to gone = ENOENT
+bind again where gone was = yes
+bind carry.sock again = EADDRINUSE
+unlink = 0 0 0
+unixcarry_test: ok
+-- exit status 0

@@ -39,6 +39,9 @@
 //! - **Waiting**: on the core socket's waiters (`wait_on`); poll and
 //!   epoll wait on them too (`poll::Watch`).
 //!
+//! Across a kernel handover (`lx::carry`) a bound socket's file goes with
+//! it as its path and mode, made again by the next kernel.
+//!
 //! Not yet (ledgered `linux option missing`): a datagram socket's
 //! connect or sendto by name (only pairs carry datagrams), SCM_CREDENTIALS,
 //! rights on a peek (the bytes are peeked, the rights stay queued).

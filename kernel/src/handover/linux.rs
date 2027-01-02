@@ -332,12 +332,14 @@ pub struct MemfdRec {
 /// Credentials (pid, uid, gid).
 pub type Cred = (u64, u32, u32);
 
-/// A socket's name: `sun_path`'s bytes, and the path of the node a path
-/// name is (None: an abstract name).
+/// A socket's name: `sun_path`'s bytes, and the path of the socket file a
+/// bound socket's path name made (None: an abstract name, or a name whose
+/// file is gone or is not this socket's) with the file's permission bits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddressRec {
     pub bytes: Vec<u8>,
     pub node: Option<Vec<u16>>,
+    pub mode: u16,
 }
 
 /// Where a socket is in its life.
@@ -495,7 +497,9 @@ fn put_address(w: &mut Writer, a: &Option<AddressRec>) -> Result<(), AllocError>
         Some(a) => {
             w.u32(if a.node.is_some() { 2 } else { 1 })?;
             w.blob(&a.bytes)?;
-            w.wide(a.node.as_deref().unwrap_or(&[]))
+            w.wide(a.node.as_deref().unwrap_or(&[]))?;
+            // Version 2: a socket file's mode.
+            if a.node.is_some() { w.u32(u32::from(a.mode)) } else { Ok(()) }
         }
     }
 }
@@ -507,7 +511,9 @@ fn get_address(r: &mut Reader<'_>) -> Result<Option<AddressRec>, AllocError> {
     }
     let bytes = copy(r.blob())?;
     let node = r.wide().to_vec()?;
-    Ok(Some(AddressRec { bytes, node: (present == 2).then_some(node) }))
+    // A version-1 writer never wrote a socket file (it refused them).
+    let mode = if present == 2 && r.version >= 2 { r.u32() as u16 } else { 0 };
+    Ok(Some(AddressRec { bytes, node: (present == 2).then_some(node), mode }))
 }
 
 /// A nested list: its count, then each item as an entry.
@@ -1197,7 +1203,27 @@ impl Linux {
             w.wide(&m.name)?;
             w.blob(&m.data)
         })?;
-        each(w, tag::LX_SOCKETS, &self.sockets, write_socket)?;
+        // LX_SOCKETS: a version-1 reader misreads a socket file's entry
+        // (the mode after its path).
+        if !self.sockets.is_empty() {
+            let named = self.sockets.iter().any(|s| {
+                [&s.address, &s.peer_address]
+                    .iter()
+                    .any(|a| a.as_ref().is_some_and(|a| a.node.is_some()))
+            });
+            let must_read = super::version::kind_of(tag::LX_SOCKETS).map_or(0, |k| k.must_read);
+            w.section_needing(
+                tag::LX_SOCKETS,
+                super::programs::version_of(tag::LX_SOCKETS),
+                REQUIRED,
+                if named { must_read.max(2) } else { must_read },
+            )?;
+            for s in &self.sockets {
+                let e = w.begin_entry()?;
+                write_socket(w, s)?;
+                w.end_entry(e)?;
+            }
+        }
         each(w, tag::LX_CONNECTIONS, &self.conns, write_conn)?;
         each(w, tag::LX_EPOLLS, &self.epolls, write_epoll)?;
         each(w, tag::LX_MAPS, &self.maps, write_map)?;
@@ -1409,7 +1435,7 @@ mod tests {
                     id: 1,
                     kind: 1,
                     cred: (40, 1000, 1000),
-                    address: Some(AddressRec { bytes: b"\0gala".to_vec(), node: None }),
+                    address: Some(AddressRec { bytes: b"\0gala".to_vec(), node: None, mode: 0 }),
                     bound: true,
                     phase: PhaseRec::Listening {
                         backlog: 4,
@@ -1426,6 +1452,7 @@ mod tests {
                     peer_address: Some(AddressRec {
                         bytes: b"/tmp/s\0".to_vec(),
                         node: Some(wide("\\tmp\\s")),
+                        mode: 0o755,
                     }),
                     peer_cred: Some((40, 0, 0)),
                     shutdown: 1,

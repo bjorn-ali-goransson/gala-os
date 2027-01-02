@@ -32801,7 +32801,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 | 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 | 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
-| 54-63 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS, LX_INET, LX_PTYS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared); TCP sockets (options, state, the stack socket as SOCKETS writes one); ptys (termios, size, controlling session and foreground group, the line discipline's queues) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
+| 54-63 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS, LX_INET, LX_PTYS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets (a bound one's file by path and mode), their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared); TCP sockets (options, state, the stack socket as SOCKETS writes one); ptys (termios, size, controlling session and foreground group, the line discipline's queues) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
 
 #### Memory
 
@@ -33220,6 +33220,15 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   themselves on it (`End::new`). /dev/tty opens the same terminal after
   it, TIOCSWINSZ raises SIGWINCH in the same group, and the last
   master's close hangs up as before.
+- **Unix sockets with a path name** (`lx::unix`): a bound socket's
+  file is carried as its path and mode with the socket's name
+  (LX_SOCKETS 2), and the next kernel makes the socket file again where
+  it was (or takes the one there: `persist`), held open while the
+  socket is bound, so a connect by the path reaches it as before
+  (`handover: N unix socket file(s) made again at their paths`). A
+  socket whose file was unlinked keeps its name and no file, as on
+  Linux; an accepted socket and a peer show the listener's name and hold
+  no file. The file's directory must be one the next kernel finds.
 - **pidfds** (`lx::pidfd`): a description names its process by pid and
   whether it had ended (LX_FILES, What::PidFd). The next kernel gives
   each carried process a `Life` before the descriptions, so a running
@@ -33289,8 +33298,9 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   segment table is not carried), a file mapped shared and writable (its
   writes are not carried; a memfd's are), a file or directory the
   next kernel would not find (written since boot without `persist`, or
-  on a mounted volume; mapped or open alike), a unix socket with a path name (its socket file
-  is not carried), a process rooted in a WSL distribution (its volume
+  on a mounted volume; mapped or open alike), a unix socket whose file is
+  on a mounted volume or in a directory the next kernel would not find,
+  a process rooted in a WSL distribution (its volume
   is not carried), a Linux program's windows (the Wayland server's
   per-client state: layer 2, ROADMAP LX "Next" 8).
 - **Observability**: each process carried is logged with its counts
@@ -33351,7 +33361,14 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   (glibc) holds pidfds of a running child, a zombie and a reaped one,
   and polls, signals and reaps through them after it:
   `handover_lx_pid` and `handover_lx_pid_pie` (and twins),
-  `lx_pidcarry` and `lx_pidcarry_pie` without one.
+  `lx_pidcarry` and `lx_pidcarry_pie` without one. user/lx/unixcarry_test
+  (glibc) binds a listener and a datagram socket to paths in its
+  working directory (a mode changed), connects by the path with bytes
+  queued and one waiting in the backlog, and unlinks a third's file;
+  after it the files and names are as they were and a new connection
+  reaches the listener by its path: `handover_lx_unix` and
+  `handover_lx_unix_pie` (and twins), `lx_unixcarry` and
+  `lx_unixcarry_pie` without one.
 
 #### Sockets across a handover
 
@@ -33929,7 +33946,8 @@ format differs; every format change follows these rules. Code
   THREADS 3 needs a version-3 reader only when a thread's
   extended-state blob is not empty (`programs::threads_must_read`);
   SOCKETS 2 only when a UDP socket is carried, SOCKETS 3 only when a
-  shutdown's FIN waits for pending sends.
+  shutdown's FIN waits for pending sends, LX_SOCKETS 2 only when a unix
+  socket's file (its path and mode) is carried.
 - **The note**: each kernel image carries its read facts in an ELF note
   (name "GALA", type 0x47410001, section `.gala_note` in a PT_NOTE
   segment, `boot::HANDOVER_NOTE`, built at compile time from `KINDS`):

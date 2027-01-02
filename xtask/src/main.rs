@@ -2088,6 +2088,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_tcpcarry_pie", "user/lx/bin/tcpcarry_test-pie", "lx"),
     ("lx_ptycarry", "user/lx/bin/ptycarry_test", "lx"),
     ("lx_pidcarry", "user/lx/bin/pidcarry_test", "lx"),
+    ("lx_unixcarry", "user/lx/bin/unixcarry_test", "lx"),
+    ("lx_unixcarry_pie", "user/lx/bin/unixcarry_test-pie", "lx"),
     ("lx_pidcarry_pie", "user/lx/bin/pidcarry_test-pie", "lx"),
     ("lx_ptycarry_pie", "user/lx/bin/ptycarry_test-pie", "lx"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib64"),
@@ -9235,6 +9237,8 @@ const ARM64_TWINS: &[&str] = &[
     "lx_ptycarry_pie",
     "lx_pidcarry",
     "lx_pidcarry_pie",
+    "lx_unixcarry",
+    "lx_unixcarry_pie",
     "lx_gtk",
     "lx_gtk_x11",
     "lx_xterm",
@@ -9264,6 +9268,8 @@ const ARM64_TWINS: &[&str] = &[
     "handover_lx_pty_pie",
     "handover_lx_pid",
     "handover_lx_pid_pie",
+    "handover_lx_unix",
+    "handover_lx_unix_pie",
     "handover_upgrade",
     "handover_downgrade_refused",
     "handover_net",
@@ -17728,6 +17734,41 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's unix sockets with path
+        // names across a handover (user/lx/unixcarry_test, glibc, recorded
+        // on Linux): a stream listener with its file's mode changed, a
+        // connection by the path with bytes queued and one waiting in the
+        // backlog, a datagram socket with a datagram from a named sender,
+        // a listener whose file was unlinked. After it the files are there
+        // with their modes and the sockets are reached by their paths.
+        name: "handover_lx_unix",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/unixcarry_test lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 1 Linux process(es)",
+            "handover: generation 1 (from generation 0)",
+            "handover: 2 unix socket file(s) made again at their paths",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/unixcarry_test goes on from the previous kernel",
+            "run: end /lx/unixcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_unix as a PIE.
+        name: "handover_lx_unix_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/unixcarry_test-pie lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: 2 unix socket file(s) made again at their paths",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/unixcarry_test-pie goes on from the previous kernel",
+            "run: end /lx/unixcarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // handover_lx_pid as a PIE.
         name: "handover_lx_pid_pie",
         cmdline: "qemu_exit handover=1 lxrun=/lx/pidcarry_test-pie lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
@@ -22544,6 +22585,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/mapcarry_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/unixcarry_test without a handover, so a difference from
+        // `handover_lx_unix` is the handover's.
+        name: "lx_unixcarry",
+        cmdline: "qemu_exit lxrun=/lx/unixcarry_test lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/unixcarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/unixcarry_test as a PIE, without a handover.
+        name: "lx_unixcarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/unixcarry_test-pie lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/unixcarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/pidcarry_test without a handover, so a difference from
         // `handover_lx_pid` is the handover's.
         name: "lx_pidcarry",
@@ -24800,6 +24856,14 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_lx_tcp_host", "glibc"),
     ("handover_lx_httpd", "handover_lx_httpd"),
     ("handover_lx_httpd", "glibc"),
+    ("lx_unixcarry", "lx_unixcarry"),
+    ("lx_unixcarry", "glibc"),
+    ("lx_unixcarry_pie", "lx_unixcarry_pie"),
+    ("lx_unixcarry_pie", "glibc"),
+    ("handover_lx_unix", "lx_unixcarry"),
+    ("handover_lx_unix", "glibc"),
+    ("handover_lx_unix_pie", "lx_unixcarry_pie"),
+    ("handover_lx_unix_pie", "glibc"),
     ("lx_pidcarry", "lx_pidcarry"),
     ("lx_pidcarry", "glibc"),
     ("lx_pidcarry_pie", "lx_pidcarry_pie"),
