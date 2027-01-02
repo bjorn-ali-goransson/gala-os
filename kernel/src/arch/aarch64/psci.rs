@@ -13,6 +13,12 @@ pub const CPU_OFF: u32 = 0x8400_0002;
 pub const CPU_ON: u32 = 0xc400_0003;
 pub const AFFINITY_INFO: u32 = 0xc400_0004;
 
+/// PSCI_FEATURES (PSCI 1.0: whether a function is offered, its answer
+/// 0 or more) and SYSTEM_SUSPEND (SMC64, PSCI 1.0: the system's
+/// suspend to RAM, DEN0022 5.20).
+pub const FEATURES: u32 = 0x8400_000a;
+pub const SYSTEM_SUSPEND: u32 = 0xc400_000e;
+
 /// AFFINITY_INFO's answer for a CPU that is off.
 pub const AFFINITY_OFF: i64 = 1;
 
@@ -55,6 +61,42 @@ pub fn init(psci: Option<crate::boot::acpi::Psci>) {
         v & 0xffff,
         if p.hvc { "HVC" } else { "SMC" }
     );
+}
+
+/// Whether the firmware offers SYSTEM_SUSPEND, as PSCI_FEATURES answers
+/// (asked once, logged with the answer): Err(why not). gala does not use
+/// it yet: a sleep is refused either way, with this reason.
+pub fn system_suspend() -> Result<(), &'static str> {
+    use core::sync::atomic::AtomicI64;
+    /// PSCI_FEATURES(SYSTEM_SUSPEND)'s answer; i64::MIN before it is asked.
+    static ANSWER: AtomicI64 = AtomicI64::new(i64::MIN);
+    if !available() {
+        return Err("no PSCI (the FADT names no conduit): no SYSTEM_SUSPEND");
+    }
+    let mut answer = ANSWER.load(Ordering::Acquire);
+    if answer == i64::MIN {
+        let v = call(VERSION, 0, 0, 0);
+        answer = if (v >> 16) & 0x7fff == 0 {
+            // PSCI 0.x has no PSCI_FEATURES (and no SYSTEM_SUSPEND).
+            -1
+        } else {
+            call(FEATURES, u64::from(SYSTEM_SUSPEND), 0, 0)
+        };
+        ANSWER.store(answer, Ordering::Release);
+        crate::info!(
+            "psci: PSCI_FEATURES({SYSTEM_SUSPEND:#x}) (SYSTEM_SUSPEND): {} (version {}.{})",
+            if answer >= 0 { "offered" } else { error_name(answer) },
+            (v >> 16) & 0x7fff,
+            v & 0xffff
+        );
+    }
+    match answer {
+        a if a >= 0 => Err(
+            "PSCI offers SYSTEM_SUSPEND (PSCI_FEATURES(0xc400000e): offered), which gala does not use yet",
+        ),
+        -1 => Err("PSCI offers no SYSTEM_SUSPEND (PSCI_FEATURES(0xc400000e): NOT_SUPPORTED)"),
+        _ => Err("PSCI offers no SYSTEM_SUSPEND (PSCI_FEATURES(0xc400000e) answers an error)"),
+    }
 }
 
 pub fn available() -> bool {

@@ -854,7 +854,9 @@ Lines that tools and agents rely on:
   (<why>)`; a boot after a wake that did not finish warns `sleep:
   record: the last sleep's wake did not finish (...)` with the record's
   two lines (when the sleep was entered and why; how far the wake got),
-  and the hardware report's [sleep] section repeats them.
+  and the hardware report's [sleep] section repeats them. On aarch64,
+  `psci: PSCI_FEATURES(0xc400000e) (SYSTEM_SUSPEND): NOT_SUPPORTED
+  (version 1.1)` at the first sleep or wake timer asked.
   The wake: the waking entry's own lines on COM1 (`gala: wake: real
   mode`, `protected mode`, `long mode, into the kernel`: a wake that
   fails leaves on the serial port how far it got), then the woken

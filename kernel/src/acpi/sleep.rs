@@ -207,11 +207,12 @@ pub fn request(cause: &'static str, wakes_disabled: bool) -> Result<(), &'static
     let n = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
     WAKES_DISABLED.store(wakes_disabled, Ordering::Relaxed);
     info!("acpi: sleep (S3) asked by {cause} (asked {n} time(s) this boot)");
+    #[cfg(target_arch = "aarch64")]
+    if let Err(why) = crate::arch::psci::system_suspend() {
+        return Err(refused(cause, why));
+    }
     if !cfg!(target_arch = "x86_64") {
-        return Err(refused(
-            cause,
-            "this architecture has no sleep yet (aarch64: PSCI SYSTEM_SUSPEND is not used)",
-        ));
+        return Err(refused(cause, "this architecture has no sleep yet"));
     }
     *PENDING.lock() = Some(cause);
     if !crate::nt::syscalls::request_sleep() {
@@ -251,6 +252,8 @@ pub(super) fn note_offered(
 /// and its RTC wakes it through PM1 (not hardware-reduced, FIX_RTC
 /// clear). Err(why not).
 pub fn wake_timers() -> Result<(), &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::psci::system_suspend()?;
     if !cfg!(target_arch = "x86_64") {
         return Err("this architecture has no sleep yet");
     }

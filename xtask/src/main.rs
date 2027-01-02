@@ -9004,6 +9004,9 @@ const ARM64_TWINS: &[&str] = &[
     "shutdown_test",
     "shutdown_poweroff",
     "shutdown_reboot",
+    // No sleep on virt: PSCI without SYSTEM_SUSPEND, so no wake timer
+    // either.
+    "sleep_refused_timer",
     // No AC adapter and no battery in virt's DSDT either.
     "power_test",
     // The PCI pieces under ROADMAP AMD (MSI-X has no target on aarch64
@@ -9659,6 +9662,12 @@ const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[
     (
         "0 lids, 0 power button devices, 0 sleep button devices",
         "0 lids, 1 power button devices (\\_SB_.PWRB), 0 sleep button devices",
+    ),
+    // A sleep: q35 without \_S3 against virt, whose PSCI (QEMU's, 1.1)
+    // offers no SYSTEM_SUSPEND.
+    (
+        "acpi: S3 refused: the firmware has no \\_S3 (sleep); the machine stays on",
+        "acpi: S3 refused: PSCI offers no SYSTEM_SUSPEND (PSCI_FEATURES(0xc400000e): NOT_SUPPORTED); the machine stays on",
     ),
     (
         "power: the FADT's reset register: port 0xcf9 <- 0xf",

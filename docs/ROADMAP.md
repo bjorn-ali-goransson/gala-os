@@ -11264,8 +11264,11 @@ owner's laptop):
    (xHCI's remote wake resumes a port, not the machine), so those two
    are first met on the owner's laptop. A wake that does not finish is
    told by the next boot from the disk's sleep record, with how far it
-   got (`sleep_wake_unfinished`). Next: aarch64's PSCI SYSTEM_SUSPEND
-   (refused today, logged), and the owner's laptop (step 6), whose
+   got (`sleep_wake_unfinished`). aarch64 asks PSCI for SYSTEM_SUSPEND
+   and refuses with its answer: QEMU's virt (TCG's PSCI 1.1) answers
+   PSCI_FEATURES(SYSTEM_SUSPEND) NOT_SUPPORTED and has no handler for
+   it (`arm_sleep_refused_timer`), so aarch64's sleep waits for a
+   machine that offers it. Next: the owner's laptop (step 6), whose
    firmware and devices QEMU's do not stand for.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.

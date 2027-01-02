@@ -4129,8 +4129,10 @@ routing (`acpi` boot phase).
   I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
   its burst mode not used, and its region's accesses answered from the
   acpi thread only (by polling IBF/OBF); a GPE
-  block 1 is not read; sleep (S3) is x86-64's only (aarch64's PSCI
-  SYSTEM_SUSPEND is not used: refused, logged), a wake
+  block 1 is not read; sleep (S3) is x86-64's only (aarch64 asks
+  PSCI_FEATURES for SYSTEM_SUSPEND, logs the answer and refuses with it:
+  QEMU's virt, PSCI 1.1, answers NOT_SUPPORTED, `arm_sleep_refused_timer`;
+  a firmware that offers it is refused too until gala uses it), a wake
   device's GPE in a GPE block device is not armed, a wake timer more
   than a day ahead is not armed (the RTC alarm's day-of-month register
   is not used), and a wake that fails before the woken kernel mounts
