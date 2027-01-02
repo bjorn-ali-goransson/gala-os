@@ -3676,6 +3676,12 @@ Test programs are freestanding Windows executables on `user/ntrt` (or
 kernel32 through `raw-dylib`), run under gala and under Windows
 (`user/bin/run-all.ps1`).
 
+- **A completion port's test takes every packet it caused.** Each
+  request on a handle tied to a port queues a packet, even one done at
+  once, in an order the test doesn't choose; a loop that stops at the
+  packet it wanted leaves the other for the next
+  GetQueuedCompletionStatus, which then answers the wrong question only
+  when the order changes (`serial_test`'s read and write).
 - **System call numbers.** Long-stable x64 numbers are used directly
   (list in `kernel/src/nt/syscalls.rs`). Numbers that change between
   builds are gala's own choices, unverified: tests must call those
