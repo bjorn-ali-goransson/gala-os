@@ -255,7 +255,7 @@ has a section under "Open items".
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`), busybox-w32's commands at its Command Prompt, Nginx as a package the page fetches when its start menu tile is clicked |
 | HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2 done: `galavm.exe` (CI artifact) boots the same kernel on a Windows PC through the Windows Hypervisor Platform, `hello.exe` run and exit 33; step 3 begun: the desktop in a window (`galavm.exe --window`), repainted only where it changed, with the keyboard and mouse, and served over RDP (`--rdp`); then a disk and the network ("HV") |
-| MI | gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W | in progress | a kernel of its own for 520 KB of RAM (`micro/`): Microsoft Edit, BusyBox's vi and Mines, a Windows program with a window, run unmodified in the chip's emulator, with a monitor and a Bluetooth keyboard, and in a browser tab; next: a real board |
+| MI | gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W | in progress | a kernel of its own for 520 KB of RAM (`micro/`): Microsoft Edit, BusyBox's vi and Mines, a Windows program with a window, run unmodified in the chip's emulator, with a monitor and a Bluetooth keyboard, and in a browser tab, and on a real Pico 2 W; next: the real board's measurements, then a business card to hand out |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -8295,8 +8295,9 @@ Next, in this order:
    paired again: `Ble::bond` and `remember` are there, but the kernel runs
    from the flash it would have to write, with the monitor's picture going
    on.
-2. **A real board.** None has run it: the boot ROM's judgement of the
-   image, the true speed, USB with a PC and a monitor's picture are open.
+2. **A real board.** It runs on the owner's Pico 2 W; what it showed
+   there is not written down yet: the true speed (GALA_MICRO's times are
+   the emulator's), USB with a PC and a monitor's picture.
    So is the radio: whether its firmware runs as it is loaded, without the
    regulatory file (CLM), whether 25 MHz suits the wire, whether the
    controller has the P-256 commands (the log's `ble: the controller is`
@@ -8328,6 +8329,39 @@ Next, in this order:
    for WebAssembly and a screen for its text (`micro/src/vt.rs` has one).
 8. **Who may use the image**: gala's licence grants nothing, so an image
    given to others needs a permission of its own (the owner's decision).
+   The business card (9) needs it first.
+9. **A business card to hand out** (the owner: at LEAP and the like, a
+   few hundred of them). A card-sized PCB (85 x 54 mm, 0.8 mm) that runs
+   the demonstration by itself when plugged into a phone, a laptop or a
+   charger, and hands Mines to whoever presses a button. The owner's
+   choices: a 2" colour IPS screen of 320x240 (ST7789 over SPI), and
+   buttons plus the USB serial port for typing, with no radio (no
+   wireless certification; no Bluetooth). Parts, as planned: the RP2354A
+   (an RP2350 with 2 MB of flash in the package: the image with Edit, vi
+   and Mines is 1,953,881 bytes; the RP2350A with a QSPI flash chip if
+   the assembler has none), a 12 MHz crystal, a 3.3 V regulator, USB-C
+   with ESD protection, 6 to 8 buttons (a pad of four, click, flag,
+   program), no battery; about $6 to $8 a card assembled in the hundreds
+   (not yet quoted). On the back: a QR code to gala-os.com/micro, in
+   Arabic and English, and a URL for BusyBox's source. What gala micro
+   needs, test first in the chip's emulator:
+   - a driver for the screen (SPI and its DMA from the second core, as
+     the monitor's lines are now), and the demonstration's scenes at
+     320x240: Edit's 80 columns in Spleen's smallest font, Mines' window
+     as it is;
+   - the buttons as keys and a pointer (the pad moves the arrow or the
+     cursor), and the demonstration giving way to them, back to itself
+     after a minute untouched;
+   - the card's board file (its pins; the RP2354's flash is the same
+     QSPI interface to the kernel);
+   - the licences in the image (Edit's and Mines' MIT, BusyBox's GPL-2.0
+     with its source's URL: `micro/package.sh` has them), shown from a
+     button;
+   - flashing many at once (the boot ROM's USB drive, `picotool` through
+     a powered hub), and a check each card runs after assembly.
+   Open: LEAP's dates and the order's lead time (prototypes first, then
+   the batch), SASO/SABER conformity for the import, who lays out the
+   PCB.
 
 ### XT. 64-bit Windows programs on ARM64
 
