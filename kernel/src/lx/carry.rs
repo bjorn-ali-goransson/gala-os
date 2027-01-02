@@ -260,7 +260,7 @@ fn make_socket_file(path: &[u16], mode: u16) -> core::result::Result<NodeId, NtS
     .map_err(|e| {
         crate::warn!(
             "handover: a Linux socket's file {} cannot be made again: {e:?}",
-            alloc::string::String::from_utf16_lossy(path)
+            crate::events::Utf16(path)
         );
         crate::nt::file::fs_status(e)
     })
@@ -706,7 +706,8 @@ impl Collector {
             // are carried whole.
             if let Ok(path) = super::file::path_of(ramfs::ROOT, node) {
                 crate::warn!(
-                    "handover: Linux process {pid} maps {} shared and writable: what it wrote                      through the mapping would not be in the next kernel's file",
+                    "handover: Linux process {pid} maps {} shared and writable: what it wrote \
+                     through the mapping would not be in the next kernel's file",
                     crate::events::Str(core::str::from_utf8(&path).unwrap_or("?"))
                 );
             }
