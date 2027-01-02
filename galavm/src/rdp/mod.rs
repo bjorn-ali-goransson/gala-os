@@ -37,6 +37,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 
 use crate::input::{self, Input};
+use crate::pointer::Shape;
 use crate::screen::{Mode, Pace, Rect, Screen, Viewer};
 use crate::times::{Answers, Times};
 use identity::Identity;
@@ -277,11 +278,12 @@ impl Server {
         let tls = Arc::new(Mutex::new(conn));
         let (tell, news) = mpsc::channel();
         let answers = Arc::new(Mutex::new(Answers::default()));
+        let hand = self.input.somebody();
         let reading = {
             let (server, tls, answers) = (self.clone(), tls.clone(), answers.clone());
             let mut stream = stream.try_clone().map_err(text)?;
             std::thread::spawn(move || {
-                let end = server.listen(&mut stream, &tls, &tell, &answers);
+                let end = server.listen(&mut stream, &tls, &tell, &answers, hand);
                 // Whatever this client still held is let go.
                 server.input.release_all();
                 let _ = tell.send(News::End(end));
@@ -293,6 +295,9 @@ impl Server {
             mode: self.screen.mode(),
             sent: 0,
             answers,
+            input: self.input.clone(),
+            hand,
+            pointer: None,
             read: Times::default(),
             coded: Times::default(),
             written: Times::default(),
@@ -372,9 +377,10 @@ impl Server {
         tls: &Tls,
         tell: &mpsc::Sender<News>,
         answers: &Mutex<Answers>,
+        hand: u32,
     ) -> String {
         let mut plain = Vec::new();
-        let mut wheel = 0;
+        let mut person = Person { hand, wheel: 0, answers };
         // TLS may have read past the last message of the start.
         let mut have = 0;
         let mut buffer = vec![0; 16 << 10];
@@ -410,7 +416,7 @@ impl Server {
                     Some(Err(())) => return "it sent something that is not RDP".into(),
                     _ => break,
                 };
-                if let Some(end) = self.hear(&plain[at..at + len], &mut wheel, tell, answers) {
+                if let Some(end) = self.hear(&plain[at..at + len], &mut person, tell) {
                     return end;
                 }
                 at += len;
@@ -426,17 +432,11 @@ impl Server {
     }
 
     /// One message; Some: it was the last, and why.
-    fn hear(
-        &self,
-        m: &[u8],
-        wheel: &mut i32,
-        tell: &mpsc::Sender<News>,
-        answers: &Mutex<Answers>,
-    ) -> Option<String> {
+    fn hear(&self, m: &[u8], person: &mut Person, tell: &mpsc::Sender<News>) -> Option<String> {
         let unreadable = || Some("it sent a message that cannot be read".into());
         if m[0] != 3 {
             let Some(events) = pdu::fast_input(m) else { return unreadable() };
-            self.put(events, wheel, answers);
+            self.put(events, person);
             return None;
         }
         let body = match pdu::mcs(m) {
@@ -458,7 +458,7 @@ impl Server {
                 news(News::Send(pdu::no_pointer()));
                 news(News::All);
             }
-            Some(Said::Input(events)) => self.put(events, wheel, answers),
+            Some(Said::Input(events)) => self.put(events, person),
             Some(Said::Refresh) => news(News::All),
             Some(Said::Wanted(yes)) => news(News::Wanted(yes)),
             Some(Said::Shutdown) => news(News::Send(pdu::shutdown_denied())),
@@ -469,21 +469,21 @@ impl Server {
     }
 
     /// Hands a message's events to the machine.
-    fn put(&self, events: Vec<pdu::Input>, wheel: &mut i32, answers: &Mutex<Answers>) {
+    fn put(&self, events: Vec<pdu::Input>, person: &mut Person) {
         let now = Instant::now();
         // A client keeps its moves and sends many in one message: how often
         // the messages come is how often the guest's pointer moves.
         let moves = events.iter().any(|e| matches!(e, pdu::Input::Mouse { flags: 0x0800, .. }));
         if moves {
-            lock(answers).moved(now);
+            lock(person.answers).moved(now);
         } else if !events.is_empty() {
-            lock(answers).asked(now);
+            lock(person.answers).asked(now);
         }
-        events.into_iter().for_each(|e| self.put_one(e, wheel));
+        events.into_iter().for_each(|e| self.put_one(e, person));
     }
 
     /// Hands an event to the machine's keyboard and mouse.
-    fn put_one(&self, e: pdu::Input, wheel: &mut i32) {
+    fn put_one(&self, e: pdu::Input, person: &mut Person) {
         match e {
             pdu::Input::Key { scan, extended, down } => {
                 if scan != 0 {
@@ -500,9 +500,9 @@ impl Server {
                 if flags & 0x0200 != 0 {
                     // Nine bits, signed; 120 a notch.
                     let turn = i32::from(flags & 0xff) - if flags & 0x100 != 0 { 256 } else { 0 };
-                    *wheel += turn;
-                    let notches = *wheel / 120;
-                    *wheel -= notches * 120;
+                    person.wheel += turn;
+                    let notches = person.wheel / 120;
+                    person.wheel -= notches * 120;
                     if notches != 0 {
                         self.input.mouse(0, 0, notches);
                     }
@@ -511,7 +511,7 @@ impl Server {
                 if flags & 0x0400 != 0 {
                     return; // the wheel's sideways turn: no PS/2 mouse has it
                 }
-                self.input.point_at(x.into(), y.into());
+                self.input.point_at(person.hand, x.into(), y.into());
                 let buttons =
                     [(0x1000, input::LEFT), (0x2000, input::RIGHT), (0x4000, input::MIDDLE)];
                 for (bit, button) in buttons {
@@ -524,6 +524,15 @@ impl Server {
     }
 }
 
+/// Whoever is at a client.
+struct Person<'a> {
+    /// Who moves the pointer, as `Input` knows them.
+    hand: u32,
+    /// Parts of a wheel's notch not sent yet.
+    wheel: i32,
+    answers: &'a Mutex<Answers>,
+}
+
 /// The sending half of a connection.
 struct Show {
     tls: Tls,
@@ -531,6 +540,12 @@ struct Show {
     mode: Mode,
     sent: u64,
     answers: Arc<Mutex<Answers>>,
+    input: Arc<Input>,
+    hand: u32,
+    /// The pointer the client draws itself, while the guest's is where the
+    /// client's is; else the guest's is in the picture and the client has
+    /// none.
+    pointer: Option<Arc<Shape>>,
     /// What each picture took: to find in the guest's memory, to code, and
     /// to be taken by the line (long on a slow one).
     read: Times,
@@ -593,6 +608,16 @@ impl Show {
             }
             if !(ready && wanted) {
                 continue;
+            }
+            let own = self.input.holds(self.hand).then(|| screen.pointer()).flatten();
+            let own = own.map(|(shape, ..)| shape);
+            if own != self.pointer {
+                let m = own.as_ref().map_or_else(pdu::no_pointer, |s| pdu::pointer(s));
+                if let Err(e) = self.send(&m) {
+                    return format!("the connection broke: {e}");
+                }
+                viewer.own_pointer = own.is_some();
+                self.pointer = own;
             }
             let looked = Instant::now();
             let mut rects = match screen.update(viewer) {

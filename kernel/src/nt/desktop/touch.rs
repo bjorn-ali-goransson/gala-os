@@ -227,11 +227,8 @@ impl Desktop {
     fn move_cursor(&mut self, x: i64, y: i64) {
         let old = self.cursor_rect();
         self.pointer = (x, y);
-        if old != self.cursor_rect() {
-            self.s.add_damage(old);
-            let c = self.cursor_rect();
-            self.s.add_damage(c);
-        }
+        self.pointer_by_mouse = false;
+        self.pointer_moved(old);
     }
 }
 

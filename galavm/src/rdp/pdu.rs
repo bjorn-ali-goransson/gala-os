@@ -5,6 +5,7 @@
 //! endian but the T.120 layers.
 
 use super::der::{self, OCTETS, SEQUENCE, element};
+use crate::pointer::Shape;
 use crate::screen::Mode;
 
 /// The MCS channels: the server's own user, the one everything of the
@@ -508,6 +509,29 @@ fn update(code: u8, body: &[u8]) -> Vec<u8> {
 /// The client draws no pointer of its own: the guest's is in the picture.
 pub fn no_pointer() -> Vec<u8> {
     update(5, &[])
+}
+
+/// The side of a pointer every client takes.
+const POINTER: u32 = 32;
+
+/// The client's own pointer looks like `shape` from now on: 32 bits a
+/// pixel with alpha, and the mask of what is not there; both bottom-up.
+pub fn pointer(shape: &Shape) -> Vec<u8> {
+    let pixels = shape.square(POINTER);
+    let rows = || pixels.chunks(POINTER as usize).rev();
+    let colours: Vec<u8> = rows().flatten().flat_map(|p| p.to_le_bytes()).collect();
+    let gone = |bits: &[u32]| bits.iter().fold(0, |m, p| m << 1 | u8::from(p >> 24 == 0));
+    let mask: Vec<u8> = rows().flat_map(|r| r.chunks(8).map(gone)).collect();
+    let mut m = Vec::new();
+    for v in [32, 0, shape.hot.0, shape.hot.1, POINTER, POINTER] {
+        m.extend((v as u16).to_le_bytes());
+    }
+    m.extend((mask.len() as u16).to_le_bytes());
+    m.extend((colours.len() as u16).to_le_bytes());
+    m.extend(colours);
+    m.extend(mask);
+    m.push(0);
+    update(0xb, &m)
 }
 
 /// One tile of the screen, compressed (`planar.rs`).

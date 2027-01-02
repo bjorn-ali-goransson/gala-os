@@ -31,7 +31,7 @@ const WITH_PORT: [&[u8; 12]; 3] = [b"TCGTCGTCGTCG", b"KVMKVMKVM\0\0\0", b"galavm
 /// 0: not known yet, 1: the port is there, 2: not.
 static HAS_PORT: AtomicU8 = AtomicU8::new(0);
 
-fn has_port() -> bool {
+pub(super) fn has_port() -> bool {
     match HAS_PORT.load(Ordering::Relaxed) {
         1 => true,
         2 => false,

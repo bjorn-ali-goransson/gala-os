@@ -490,6 +490,24 @@ impl Display for Kernel {
     fn screen_flush(x: u32, y: u32, w: u32, h: u32) {
         crate::display::flush(x, y, w, h);
     }
+    /// galavm's, for the framebuffer; virtio-gpu has a pointer of its own,
+    /// not used yet (ROADMAP GPU).
+    #[cfg(target_arch = "x86_64")]
+    fn pointer_taken() -> bool {
+        crate::arch::hostpointer::taken() && !crate::display::present()
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn pointer_shape(
+        size: (u32, u32),
+        hot: (u32, u32),
+        pixels: impl ExactSizeIterator<Item = u32>,
+    ) {
+        crate::arch::hostpointer::shape(size, hot, pixels);
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn pointer_place(at: Option<(u32, u32)>, by_mouse: bool) {
+        crate::arch::hostpointer::place(at, by_mouse);
+    }
     fn screen_changed() -> Option<(u32, u32)> {
         crate::display::poll()
     }

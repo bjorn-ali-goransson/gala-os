@@ -298,8 +298,10 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
         let input = Arc::new(Input::new(s.mode()));
         (s, input)
     });
-    if let Some((_, input)) = &console {
-        ports = ports.with_input(input.clone());
+    if let Some((screen, input)) = &console {
+        ports = ports
+            .with_input(input.clone())
+            .with_pointer(galavm::pointer::Port::new(screen.clone(), input.clone()));
     }
     let ram = Arc::new(ram);
     let mut backends: Vec<Arc<dyn Backend>> = Vec::new();

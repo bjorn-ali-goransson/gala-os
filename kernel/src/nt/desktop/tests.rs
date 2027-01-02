@@ -2698,3 +2698,34 @@ fn a_remote_frames_reader_is_carried_with_its_desktop() {
     );
     assert_eq!(carried.presenter.0, Kind::Remote as u32);
 }
+
+/// A pointer the screen's host draws (`tell_pointer`) is in no row, and
+/// moving it changes no picture.
+#[test]
+fn a_pointer_the_host_draws_is_not_in_the_picture() {
+    let mut d = Desktop::new();
+    d.set_screen(200, 100).unwrap();
+    d.s.damage.clear();
+    let (x, y) = d.pointer;
+    let (tip, fill) = (d.pixel(x, y), d.pixel(x + 1, y + 3));
+    assert_eq!((tip, fill), (0x0010_1010, 0x00ff_ffff));
+    assert_eq!(d.pointer(5, 0, 0).len(), 2);
+    assert!(d.pointer_by_mouse);
+    d.pointer_told = Some(d.pointer);
+    assert!(d.pointer(-5, 0, 0).is_empty());
+    assert_eq!(d.pointer, (x, y));
+    let bare = d.pixel(x, y);
+    assert_ne!(bare, tip);
+    // Its shape is what was drawn: over the same picture, the same pixels.
+    for (i, j) in (0..CURSOR_SIZE.1).flat_map(|j| (0..CURSOR_SIZE.0).map(move |i| (i, j))) {
+        d.pointer_told = Some(d.pointer);
+        let under = d.pixel(x + i, y + j);
+        d.pointer_told = None;
+        let p = cursor_pixel(i, j);
+        let over = blend(under, p & 0x00ff_ffff, (p >> 24) as u8);
+        assert_eq!(d.pixel(x + i, y + j), over);
+    }
+    // A program, a touch or a helper moving it is no mouse.
+    d.pointer_at(3, 3, 0);
+    assert!(!d.pointer_by_mouse);
+}

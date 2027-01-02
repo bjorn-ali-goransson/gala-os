@@ -581,7 +581,8 @@ bootloader and the machine at once (its options are listed at the top of
   with `(code << 1) | 1`, as QEMU, so a scenario is judged the same way
   on both), the debug console (0xe9, the event stream, to a file with
   `--events`), the boot phase port (0x403, OBSERVABILITY "Early boot",
-  to a file with `--phases`), the PM timer (the host's monotonic clock
+  to a file with `--phases`), the pointer's (0x404, "The pointer"
+  below), the PM timer (the host's monotonic clock
   at 3.579545 MHz), the CMOS clock (UTC, BCD), POST codes (0x80,
   ignored), the i8042 on a machine with a screen ("Input" below; its
   reset command ends the machine with status 0) and PCI configuration
@@ -847,6 +848,20 @@ bootloader and the machine at once (its options are listed at the top of
   viewer; it is cleared before the pixels are read, so a write during
   the read is in the next update; the record is detached before the
   machine is deleted.
+- **The pointer** (`pointer.rs`; the kernel's `arch/x86_64/hostpointer.rs`
+  behind `platform::Display`'s `pointer_*`): drawn into the picture it
+  trails the hand by the whole way through the guest and back, so the
+  guest leaves it to galavm. At port 0x404 it says the pointer's shape
+  once and its place at every move, and no longer draws it; a move then
+  changes no pixel. Whoever moves the pointer sees their own computer's
+  in that shape, at the hand; for everybody else (`Viewer::own_pointer`)
+  `Screen::update` puts it into their picture, `screendump`'s too.
+  Invariants: one pointer is seen, never two: the guest's pointer is at
+  one hand at a time, the last that moved it (`Input::holds`), and at
+  nobody's once a program, a touch or the monitor moves it. The guest
+  draws it itself, and says so, while a helper sees the same picture
+  (remote assistance), and where the port does not answer: an older
+  galavm, QEMU, a real PC. A browser's visitor has it in the picture.
 - **The window** (`window.rs`, Windows, `--window`): a thread that
   paints the rectangles that changed, at most 60 times a second; closing
   it ends the machine (status 0) and logs how many looks it took in how
@@ -896,8 +911,14 @@ bootloader and the machine at once (its options are listed at the top of
     32 bits a pixel, in fast-path updates. The screen is looked at again
     only when the last tiles are written, so a slow line drops pictures,
     never falls behind; tiles leave together, about 16 KiB at a time.
-    The client's own pointer is off: the guest's is
-    in the picture.
+    The client draws the pointer itself while its is what moves the
+    guest's ("The pointer"), and has none while another's is.
+    mstsc sends the pointer's moves together, every 100 ms (the client
+    control's `MinInputSendInterval`, whatever the server says it can
+    do), so a pointer in the picture would move ten times a second; what
+    a move does in the guest (a window dragged, a button lit) still
+    does. A person can have it send more often: WORKFLOW "Building
+    galavm.exe".
   - **Security**: TLS 1.2 or 1.3 with network level authentication, and
     no way without; the password proves itself by NTLMv2 and is bound to
     the TLS key (CredSSP 5 or 6; older ones are refused), all before

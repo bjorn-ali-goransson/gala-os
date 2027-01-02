@@ -214,6 +214,9 @@ struct Client {
     s: Stream,
     picture: Vec<u32>,
     width: usize,
+    /// Its own pointer, drawn at the hand: where it points and what it
+    /// looks like, 32 x 32 from the top. None: hidden.
+    pointer: Option<((u16, u16), Vec<u32>)>,
 }
 
 impl Client {
@@ -274,7 +277,7 @@ impl Client {
             assert_eq!(body(message(&mut s).unwrap())[14], kind);
         }
         assert_eq!(message(&mut s).unwrap(), [0, 0x80, 6, 5, 0, 0]);
-        Client { s, picture: vec![0xdead; width * height], width }
+        Client { s, picture: vec![0xdead; width * height], width, pointer: None }
     }
 
     /// Takes tiles until the picture is `want`; how many it took.
@@ -287,9 +290,41 @@ impl Client {
         tiles
     }
 
-    /// Takes one tile; its bytes.
-    fn tile(&mut self) -> usize {
+    /// Takes a pointer.
+    fn take_pointer(&mut self, m: &[u8]) {
+        let mut r = Reader(&m[4..]);
+        assert_eq!(r.u16().map(usize::from), Some(r.0.len()));
+        if m[3] == 5 {
+            assert_eq!(r.0, []);
+            self.pointer = None;
+            return;
+        }
+        let v: [u16; 8] = std::array::from_fn(|_| r.u16().unwrap());
+        let [32, 0, x, y, 32, 32, 128, 4096] = v else { panic!("{v:x?}") };
+        let colours = r.take(4096).unwrap();
+        let mask = r.take(128).unwrap();
+        assert_eq!(r.0.len(), 1);
+        let pixel = |i: usize| {
+            let at = (31 - i / 32) * 32 + i % 32;
+            let p = u32::from_le_bytes(colours[at * 4..][..4].try_into().unwrap());
+            assert_eq!(mask[at / 8] >> (7 - at % 8) & 1 != 0, p >> 24 == 0);
+            p
+        };
+        self.pointer = Some(((x, y), (0..1024).map(pixel).collect()));
+    }
+
+    /// Takes one tile, and the pointers before it.
+    fn tile(&mut self) {
+        while self.part().is_none() {}
+    }
+
+    /// Takes a tile, and says its bytes, or a pointer.
+    fn part(&mut self) -> Option<usize> {
         let m = message(&mut self.s).expect("the picture comes");
+        if matches!(m[3], 5 | 0xb) {
+            self.take_pointer(&m);
+            return None;
+        }
         let mut r = Reader(&m);
         r.take(3);
         assert_eq!(r.u8(), Some(1));
@@ -302,7 +337,7 @@ impl Client {
         for (j, row) in tile.chunks(w).enumerate() {
             self.picture[(y + j) * self.width + x..][..w].copy_from_slice(row);
         }
-        m.len()
+        Some(m.len())
     }
 }
 
@@ -353,6 +388,50 @@ fn a_client_sees_and_drives_the_machine() {
     assert_eq!(m.read(3), [8, 0, 0]);
     // And another may come.
     Client::new(m.at, "right").see(&now);
+}
+
+#[test]
+fn the_pointer_is_drawn_by_whoever_moves_it() {
+    let m = Machine::new("pointer");
+    let shape = crate::pointer::Shape {
+        width: 2,
+        height: 1,
+        hot: (1, 0),
+        pixels: vec![0xffaa_bbcc, 0x4600_0000],
+    };
+    let shape = Arc::new(shape);
+    let point = |x, y| m.screen.set_pointer(Some((shape.clone(), x, y)));
+    point(100, 50);
+    let empty = vec![0; 200 * 100];
+    let with = |x: usize, y: usize| {
+        let mut p = empty.clone();
+        p[y * 200 + x - 1] = 0xaa_bbcc;
+        p
+    };
+    let (mut a, mut b) = (Client::new(m.at, "right"), Client::new(m.at, "right"));
+    a.see(&with(100, 50));
+    b.see(&with(100, 50));
+    assert!(a.pointer.is_none() && b.pointer.is_none());
+    let go = |c: &mut Client, x: u8, y: u8| {
+        c.s.write_all(&[1 << 2, 9, 1 << 5, 0, 8, x, 0, y, 0]).unwrap();
+    };
+    // Whoever moves it has it at the hand and no more in the picture,
+    // before the guest has said a word: the machine here never does.
+    go(&mut a, 20, 30);
+    a.see(&empty);
+    let (hot, pixels) = a.pointer.clone().unwrap();
+    assert_eq!((hot, pixels[..3].to_vec()), ((1, 0), vec![0xffaa_bbcc, 0x4600_0000, 0]));
+    assert!(pixels[2..].iter().all(|p| *p == 0));
+    // The other sees it go.
+    point(20, 30);
+    b.see(&with(20, 30));
+    assert!(b.pointer.is_none());
+    // And takes it over: the first has it in the picture again.
+    go(&mut b, 60, 60);
+    b.see(&empty);
+    assert!(b.pointer.is_some());
+    a.see(&with(20, 30));
+    assert!(a.pointer.is_none());
 }
 
 #[test]
@@ -427,7 +506,8 @@ fn a_person() {
                 return (first.unwrap_or_default(), last, tiles, bytes);
             }
             c.s.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            bytes += c.tile();
+            let Some(n) = c.part() else { continue };
+            bytes += n;
             tiles += 1;
             last = began.elapsed();
             first.get_or_insert(last);
@@ -529,7 +609,10 @@ fn a_person() {
                 || at.peek(&mut [0]).is_ok();
             if there {
                 c.s.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                bytes += c.tile();
+                let part = c.part();
+                at.set_read_timeout(Some(Duration::from_micros(1))).unwrap();
+                let Some(n) = part else { continue };
+                bytes += n;
                 let now = Instant::now();
                 // Tiles that come together are one picture.
                 if now - before > Duration::from_millis(4) {
@@ -537,7 +620,6 @@ fn a_person() {
                 }
                 longest = longest.max(now - before);
                 before = now;
-                at.set_read_timeout(Some(Duration::from_micros(1))).unwrap();
             }
         }
         let after = settle(&mut c, 250);

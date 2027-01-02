@@ -906,7 +906,7 @@ impl Session {
             }
             said::POINTER => {
                 if let (Some(x), Some(y)) = (two(0), two(2)) {
-                    self.input.point_at(x.into(), y.into());
+                    self.input.point_at(input::NOBODY, x.into(), y.into());
                 }
             }
             said::BUTTON => {

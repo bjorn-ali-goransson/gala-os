@@ -8521,6 +8521,12 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   files. Look at them: a tile that started nothing gives numbers too.
   `GALAVM_CAPTION=300,76` is where to take cmd.exe's window. galavm's
   tests run on Windows but for those that read with the kernel's parsers.
+- **mstsc drags windows at ten pictures a second** because it sends the
+  mouse's moves every 100 ms. The DWORD `Min Send Interval` (10, in
+  milliseconds) in `HKCU\Software\Microsoft\Terminal Server Client` is
+  said to change it (xrdp's issue 933); the client control's
+  `MinInputSendInterval` does, measured. galavm's log says what a client
+  does: `moves of the pointer, one every`.
 - **Sharing with a browser is tested with real ones**:
   `tools/share_test/share_test.py` (its first lines say how to run it; in
   WSL too) plays both people on a private internet of its own, with a

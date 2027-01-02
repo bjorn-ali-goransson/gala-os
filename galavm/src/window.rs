@@ -9,8 +9,10 @@
 //!
 //! While the window has the focus its keys are the guest's, Alt+F4 and
 //! F10 too; what Windows keeps for itself (Alt+Tab, Ctrl+Alt+Del) stays
-//! Windows'. The guest's pointer follows the host's, which is hidden over
-//! the picture: nothing is captured but while a button is held.
+//! Windows'. The guest's pointer follows the host's, which looks like the
+//! guest's over the picture while it is what moves it, and is hidden while
+//! somebody else does and the guest's is in the picture (`pointer`).
+//! Nothing is captured but while a button is held.
 
 // SAFETY (every block below): Win32 calls of Microsoft's documentation, on
 // the thread that made the window, with structures that outlive the call.
@@ -35,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::input::{self, Input};
 use crate::output;
+use crate::pointer::Shape;
 use crate::screen::{Pace, Screen, Viewer};
 use crate::times::{Answers, Times};
 
@@ -55,6 +58,10 @@ struct Look {
     pace: Pace,
     /// The host's pointer is over the picture.
     inside: bool,
+    /// Who the host's pointer is, as `Input` knows it.
+    hand: u32,
+    /// The guest's pointer as Windows' own, and the shape it was made of.
+    cursor: Option<(Arc<Shape>, HCURSOR)>,
     /// Parts of a wheel notch not sent yet (WHEEL_DELTA a notch).
     wheel: i32,
     looks: u64,
@@ -72,6 +79,8 @@ pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
         let viewer = screen.viewer();
         let look = Look {
             viewer,
+            hand: input.somebody(),
+            cursor: None,
             pace: Pace::default(),
             inside: false,
             wheel: 0,
@@ -186,6 +195,68 @@ fn create(shown: &Shown) -> Result<(), String> {
     Ok(())
 }
 
+/// `shape` as a pointer of Windows'; 0: it cannot be made.
+fn cursor_of(shape: &Shape) -> HCURSOR {
+    let (w, h) = (shape.width as i32, shape.height as i32);
+    // Rows of whole 16-bit words, 1 where there is nothing.
+    let mask: Vec<u8> = shape
+        .pixels
+        .chunks(shape.width as usize)
+        .flat_map(|row| {
+            let mut bits = vec![0xffu8; row.len().div_ceil(16) * 2];
+            for (x, _) in row.iter().enumerate().filter(|(_, p)| **p >> 24 != 0) {
+                bits[x / 8] &= !(0x80 >> (x % 8));
+            }
+            bits
+        })
+        .collect();
+    // SAFETY: as the module says; CreateBitmap copies the pixels, and the
+    // cursor has copies of the bitmaps.
+    unsafe {
+        let info = ICONINFO {
+            fIcon: 0,
+            xHotspot: shape.hot.0,
+            yHotspot: shape.hot.1,
+            hbmMask: CreateBitmap(w, h, 1, 1, mask.as_ptr().cast()),
+            hbmColor: CreateBitmap(w, h, 1, 32, shape.pixels.as_ptr().cast()),
+        };
+        let cursor = CreateIconIndirect(&raw const info);
+        if cursor == 0 {
+            output::say(format_args!("galavm: window: {}", last_error("CreateIconIndirect")));
+        }
+        DeleteObject(info.hbmMask);
+        DeleteObject(info.hbmColor);
+        cursor
+    }
+}
+
+impl Look {
+    /// The pointer to show over the picture: the guest's, as Windows' own,
+    /// while the guest's is where the host's is; else none (0).
+    fn cursor(&mut self, screen: &Screen, input: &Input) -> HCURSOR {
+        let Some((shape, ..)) = input.holds(self.hand).then(|| screen.pointer()).flatten() else {
+            return 0;
+        };
+        match &self.cursor {
+            Some((of, cursor)) if *of == shape => *cursor,
+            _ => {
+                let cursor = cursor_of(&shape);
+                if let Some((_, old)) = self.cursor.replace((shape, cursor)) {
+                    // SAFETY: as the module says; made by `cursor_of`, and
+                    // shown no more.
+                    unsafe {
+                        if GetCursor() == old {
+                            SetCursor(cursor);
+                        }
+                        DestroyCursor(old);
+                    }
+                }
+                cursor
+            }
+        }
+    }
+}
+
 impl Shown {
     /// Brings the picture up to date and has what changed painted.
     fn look(&self, hwnd: HWND) {
@@ -193,6 +264,15 @@ impl Shown {
         if !l.pace.due() {
             self.asked.store(false, Ordering::Release);
             return;
+        }
+        // Somebody else may have moved the pointer, or the guest itself.
+        let own = l.cursor(&self.screen, &self.input);
+        if (own != 0) != l.viewer.own_pointer {
+            l.viewer.own_pointer = own != 0;
+            if l.inside {
+                // SAFETY: as the module says.
+                unsafe { SetCursor(own) };
+            }
         }
         let looked = Instant::now();
         let update = match self.screen.update(&mut l.viewer) {
@@ -310,7 +390,14 @@ impl Shown {
                 TrackMouseEvent(&raw mut t);
             }
         }
-        self.input.point_at(i32::from(lp as i16), i32::from((lp >> 16) as i16));
+        let hand = self.look.borrow().hand;
+        self.input.point_at(hand, i32::from(lp as i16), i32::from((lp >> 16) as i16));
+        if entered {
+            // WM_SETCURSOR came before the guest's pointer was here.
+            let cursor = self.look.borrow_mut().cursor(&self.screen, &self.input);
+            // SAFETY: as the module says.
+            unsafe { SetCursor(cursor) };
+        }
         let (button, down) = match msg {
             WM_LBUTTONDOWN => (input::LEFT, true),
             WM_LBUTTONUP => (input::LEFT, false),
@@ -359,10 +446,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         (WM_MOUSEWHEEL, Some(s)) => s.wheel(wp),
         (WM_MOUSELEAVE, Some(s)) => s.look.borrow_mut().inside = false,
         (WM_KILLFOCUS, Some(s)) => s.input.release_all(),
-        // Over the picture the guest's pointer is the pointer.
-        (WM_SETCURSOR, Some(_)) if lp as u32 & 0xffff == HTCLIENT => {
+        (WM_SETCURSOR, Some(s)) if lp as u32 & 0xffff == HTCLIENT => {
+            let cursor = s.look.borrow_mut().cursor(&s.screen, &s.input);
             // SAFETY: as the module says.
-            unsafe { SetCursor(0) };
+            unsafe { SetCursor(cursor) };
             return 1;
         }
         // Every pixel is the picture's: nothing to erase.
@@ -373,4 +460,56 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shape as Windows draws it: over white, the same pixels as in a
+    /// picture (`pointer::over`).
+    #[test]
+    fn a_shape_becomes_windows_pointer() {
+        let (width, height) = (14u32, 21u32);
+        let pixel = |i: u32| match i % 5 {
+            0 => 0xff10_1010,
+            1 => 0xff12_3456,
+            2 => 70 << 24,
+            _ => 0,
+        };
+        let pixels = (0..width * height).map(pixel).collect();
+        let shape = Shape { width, height, hot: (3, 4), pixels };
+        let cursor = cursor_of(&shape);
+        assert_ne!(cursor, 0);
+        // SAFETY: as the module says; a memory bitmap of this test's own.
+        unsafe {
+            let mut info: ICONINFO = std::mem::zeroed();
+            assert_ne!(GetIconInfo(cursor, &raw mut info), 0);
+            assert_eq!((info.fIcon, info.xHotspot, info.yHotspot), (0, 3, 4));
+            DeleteObject(info.hbmMask);
+            DeleteObject(info.hbmColor);
+            let dc = CreateCompatibleDC(0);
+            let mut head: BITMAPINFO = std::mem::zeroed();
+            head.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            (head.bmiHeader.biWidth, head.bmiHeader.biHeight) = (width as i32, -(height as i32));
+            (head.bmiHeader.biPlanes, head.bmiHeader.biBitCount) = (1, 32);
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &raw const head, DIB_RGB_COLORS, &raw mut bits, 0, 0);
+            assert!(bitmap != 0 && !bits.is_null());
+            let old = SelectObject(dc, bitmap);
+            let drawn = std::slice::from_raw_parts_mut(bits.cast::<u32>(), shape.pixels.len());
+            drawn.fill(0x00ff_ffff);
+            assert_ne!(DrawIconEx(dc, 0, 0, cursor, 0, 0, 0, 0, DI_NORMAL), 0);
+            GdiFlush();
+            for (i, (got, p)) in drawn.iter().zip(&shape.pixels).enumerate() {
+                let want = crate::pointer::over(0xff_ffff, *p);
+                let near = |shift: u32| (got >> shift & 0xff).abs_diff(want >> shift & 0xff) <= 1;
+                assert!(near(0) && near(8) && near(16), "{i}: {got:#x}, not {want:#x}");
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            DestroyCursor(cursor);
+        }
+    }
 }

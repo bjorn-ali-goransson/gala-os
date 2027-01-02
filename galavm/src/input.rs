@@ -14,6 +14,7 @@
 //! controller's translation on (configuration bit 6), as gala does.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -36,6 +37,9 @@ const QUEUE: usize = 4096;
 pub const LEFT: u8 = 1;
 pub const RIGHT: u8 = 2;
 pub const MIDDLE: u8 = 4;
+
+/// Who moves the pointer when it is at nobody's hand.
+pub const NOBODY: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -80,8 +84,10 @@ struct State {
     mouse_argument: bool,
     keys: Vec<(u8, bool)>,
     buttons: u8,
-    /// Where the guest's pointer is, once put somewhere known.
+    /// Where the guest's pointer is, once put somewhere known, and who put
+    /// it there, if anybody the pointer follows.
     pointer: Option<(i32, i32)>,
+    holder: Option<u32>,
     notes: Vec<String>,
     counts: [u64; 3],
     /// How long events waited for the guest to read them.
@@ -91,6 +97,8 @@ struct State {
 pub struct Input {
     mode: Mode,
     state: Mutex<State>,
+    /// The next of `somebody`.
+    people: AtomicU32,
 }
 
 impl Input {
@@ -109,11 +117,12 @@ impl Input {
             keys: Vec::new(),
             buttons: 0,
             pointer: None,
+            holder: None,
             notes: Vec::new(),
             counts: [0; 3],
             waits: Times::default(),
         };
-        Input { mode, state: Mutex::new(state) }
+        Input { mode, state: Mutex::new(state), people: AtomicU32::new(NOBODY + 1) }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -225,6 +234,9 @@ impl Input {
         let mut s = self.lock();
         let buttons = s.buttons;
         s.pointer = s.pointer.map(|(x, y)| self.inside(x + dx, y + dy));
+        if (dx, dy) != (0, 0) {
+            s.holder = None;
+        }
         s.push(Event::Mouse { dx, dy, dz, buttons });
     }
 
@@ -243,11 +255,12 @@ impl Input {
         self.buttons(if down { held | button } else { held & !button });
     }
 
-    /// Puts the guest's pointer at (x, y). A PS/2 mouse only says how far
+    /// Puts the guest's pointer at (x, y), where the pointer of `who` is
+    /// (`NOBODY`: of somebody who is shown the guest's). A PS/2 mouse only says how far
     /// it moved; gala moves its pointer by just that and stops it at the
     /// screen's edges, so a pointer whose place is not known goes to the
     /// top left corner first, and is followed from there.
-    pub fn point_at(&self, x: i32, y: i32) {
+    pub fn point_at(&self, who: u32, x: i32, y: i32) {
         let mut s = self.lock();
         if !s.reporting {
             return;
@@ -263,12 +276,25 @@ impl Input {
             s.push(Event::Mouse { dx: x - from.0, dy: y - from.1, dz: 0, buttons });
         }
         s.pointer = Some((x, y));
+        s.holder = (who != NOBODY).then_some(who);
+    }
+
+    /// A number for somebody who moves the pointer.
+    pub fn somebody(&self) -> u32 {
+        self.people.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether the guest's pointer is where `who` last had theirs: then
+    /// theirs is the one to show.
+    pub fn holds(&self, who: u32) -> bool {
+        self.lock().holder == Some(who)
     }
 
     /// The guest may have moved its pointer itself (SetCursorPos): the
     /// next `point_at` finds it again.
     pub fn lose_pointer(&self) {
-        self.lock().pointer = None;
+        let mut s = self.lock();
+        (s.pointer, s.holder) = (None, None);
     }
 
     /// Lets go of everything held: whoever pressed it is not looking any
@@ -408,7 +434,7 @@ impl State {
                     answer.push(if self.wheel { 3 } else { 0 });
                 }
                 0xf6 | 0xff => {
-                    (self.reporting, self.pointer) = (false, None);
+                    (self.reporting, self.pointer, self.holder) = (false, None, None);
                     if byte == 0xff {
                         self.wheel = false;
                         answer.extend([0xaa, 0]);
@@ -573,7 +599,7 @@ mod tests {
         let i = Input::new(MODE);
         i.key(0x23, false, true);
         i.mouse(5, 5, 0);
-        i.point_at(5, 5);
+        i.point_at(NOBODY, 5, 5);
         assert!(i.idle());
     }
 
@@ -617,7 +643,7 @@ mod tests {
         let i = on();
         let mut at = (640, 400);
         for (x, y) in [(100, 50), (1279, 799), (0, 0), (5, 700), (2000, -5)] {
-            i.point_at(x, y);
+            i.point_at(NOBODY, x, y);
             follow(&i, &mut at);
             assert_eq!(at, (x.clamp(0, 1279), y.clamp(0, 799)));
         }
@@ -625,10 +651,32 @@ mod tests {
         i.lose_pointer();
         at = (900, 10);
         for n in 0..50 {
-            i.point_at(n * 7, n * 3);
+            i.point_at(NOBODY, n * 7, n * 3);
         }
         follow(&i, &mut at);
         assert_eq!(at, (343, 147));
+    }
+
+    #[test]
+    fn the_pointer_is_at_the_hand_that_moved_it_last() {
+        let i = on();
+        let (a, b) = (i.somebody(), i.somebody());
+        assert!(a != b && !i.holds(a));
+        i.point_at(a, 5, 5);
+        assert!(i.holds(a) && !i.holds(b));
+        // The wheel moves nothing; the keyboard neither.
+        i.mouse(0, 0, 1);
+        i.key(0x1e, false, true);
+        assert!(i.holds(a));
+        i.point_at(b, 9, 9);
+        assert!(i.holds(b) && !i.holds(a));
+        let moved: [fn(&Input); 3] =
+            [|i| i.mouse(1, 0, 0), |i| i.lose_pointer(), |i| i.point_at(NOBODY, 1, 1)];
+        for lost in moved {
+            i.point_at(a, 5, 5);
+            lost(&i);
+            assert!(!i.holds(a) && !i.holds(NOBODY));
+        }
     }
 
     #[test]

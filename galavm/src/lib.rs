@@ -11,7 +11,8 @@
 //! (`pci`) has virtio devices (`virtio`): disks (`disk`), a network card
 //! (`net`). The screen is a framebuffer
 //! (`screen`), shown in a window on Windows (`window`) and saved for
-//! tests through `monitor`; the keyboard and mouse are a PS/2
+//! tests through `monitor`; the mouse's pointer is the host's to draw
+//! (`pointer`); the keyboard and mouse are a PS/2
 //! controller's (`input`), fed by the window and the monitor. The kernel's
 //! event stream goes to a file (`events`), with a profiler's samples among
 //! its events if asked (`samples`).
@@ -34,6 +35,7 @@ pub mod net;
 pub mod output;
 pub mod p2p;
 pub mod pci;
+pub mod pointer;
 pub mod portio;
 pub mod processors;
 pub mod rdp;

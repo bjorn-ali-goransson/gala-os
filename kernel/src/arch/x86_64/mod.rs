@@ -13,6 +13,7 @@ pub mod fwcfg;
 pub mod gdt;
 pub mod handover;
 pub mod hotpatch;
+pub mod hostpointer;
 pub mod interrupts;
 pub mod ioapic;
 pub mod msi;

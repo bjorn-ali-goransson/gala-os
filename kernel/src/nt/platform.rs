@@ -365,6 +365,22 @@ pub trait Display {
     /// Shows the rows written in the area (x, y, w, h): a GPU copies them
     /// to the host and flushes; a framebuffer shows them already.
     fn screen_flush(_x: u32, _y: u32, _w: u32, _h: u32) {}
+    /// Whether the screen's host draws the mouse pointer (it has been given
+    /// its shape with `pointer_shape`): then it is not to be in the rows.
+    fn pointer_taken() -> bool {
+        false
+    }
+    /// The pointer's shape, `size.0` pixels a row from the top, 0xAARRGGBB,
+    /// pointing at `hot`. Nothing unless `pointer_taken`, as the next.
+    fn pointer_shape(
+        _size: (u32, u32),
+        _hot: (u32, u32),
+        _pixels: impl ExactSizeIterator<Item = u32>,
+    ) {
+    }
+    /// Where the pointer is, and whether the local mouse moved it there;
+    /// None: it is in the rows from now on.
+    fn pointer_place(_at: Option<(u32, u32)>, _by_mouse: bool) {}
     /// The new size if the display changed since the last call (a host
     /// window resized; polled about once a second).
     fn screen_changed() -> Option<(u32, u32)> {
@@ -992,6 +1008,22 @@ pub fn screen_write_row(x: u32, y: u32, rgb: &[u32]) {
 #[inline]
 pub fn screen_flush(x: u32, y: u32, w: u32, h: u32) {
     <P as Display>::screen_flush(x, y, w, h)
+}
+#[inline]
+pub fn pointer_taken() -> bool {
+    <P as Display>::pointer_taken()
+}
+#[inline]
+pub fn pointer_shape(
+    size: (u32, u32),
+    hot: (u32, u32),
+    pixels: impl ExactSizeIterator<Item = u32>,
+) {
+    <P as Display>::pointer_shape(size, hot, pixels)
+}
+#[inline]
+pub fn pointer_place(at: Option<(u32, u32)>, by_mouse: bool) {
+    <P as Display>::pointer_place(at, by_mouse)
 }
 #[inline]
 pub fn screen_changed() -> Option<(u32, u32)> {
