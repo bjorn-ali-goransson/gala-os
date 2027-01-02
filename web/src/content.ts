@@ -65,7 +65,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "One clock",
         status: "works",
-        what: "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time.",
+        what: "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time. A Linux program's waits end when they are due, not at the next millisecond.",
       },
       {
         name: "Kernel handover",

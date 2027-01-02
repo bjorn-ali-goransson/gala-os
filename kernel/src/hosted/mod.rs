@@ -422,6 +422,9 @@ impl Threads for Um {
     fn prepare_wait(deadline: Option<u64>) {
         threads::prepare_wait(deadline)
     }
+    fn prepare_wait_until(deadline: Option<u64>, alarm: Option<u64>) {
+        threads::prepare_wait_until(deadline, alarm)
+    }
     fn wait() -> WakeReason {
         threads::wait()
     }

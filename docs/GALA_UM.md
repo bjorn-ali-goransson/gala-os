@@ -86,7 +86,7 @@ and also wants the `x64emu:` line (`... (at a state dump):` for those). Debuggin
 | Entering user mode | the thread is sent SIGUSR2, whose handler writes the registers into the `ucontext`, and the x87/SSE/AVX state into its FPU area; returning from the handler loads them all |
 | FPU state | `xsave`/`xrstor` act on the signal context's FPU area (the handler runs with fresh FPU state). Before a thread's first entry there is no frame: `xrstor`/`set_mxcsr` then set the state `enter_user` puts in the SIGUSR2 frame, which is otherwise the initial one (MXCSR 0x1f80, registers 0), never the host thread's own registers (inherited at clone, left by host code's SSE memcpy/memset) |
 | Threads | one host thread per NT thread and per NT helper thread (timers) |
-| Waits | the NT dispatcher unchanged; `prepare_wait`/`wait`/`wake` with a mutex and condition variable per thread |
+| Waits | the NT dispatcher unchanged; `prepare_wait`/`wait`/`wake` with a mutex and condition variable per thread. `prepare_wait_until`'s alarms (ARCHITECTURE "Alarms between ticks") end on the host's clock, or the simulation's, not at a tick |
 | Suspending a running thread | `Threads::interrupt(id)` ("pass through the user-return hook soon"); gala-um sends SIGURG, whose handler runs the hook only if the thread was in program code (host code reaches it at the end of its system call) |
 | Memory, sections | frames of one memfd (below); sections share frames as in the kernel |
 | Files | gala's ramfs unchanged; boot modules come from host files (`--module=`) |

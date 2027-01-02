@@ -2038,6 +2038,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_seccomp_pie", "user/lx/bin/seccomp_test-pie", "lx"),
     ("lx_fdbits", "user/lx/bin/fdbits_test", "lx"),
     ("lx_fdbits_pie", "user/lx/bin/fdbits_test-pie", "lx"),
+    ("lx_alarm", "user/lx/bin/alarm_test", "lx"),
+    ("lx_alarm_pie", "user/lx/bin/alarm_test-pie", "lx"),
     ("lx_timerfd", "user/lx/bin/timerfd_test", "lx"),
     ("lx_timerfd_pie", "user/lx/bin/timerfd_test-pie", "lx"),
     ("lx_caps", "user/lx/bin/caps_test", "lx"),
@@ -9231,6 +9233,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_fsid",
     "lx_seccomp",
     "lx_fdbits",
+    "lx_alarm",
     "lx_timerfd",
     "lx_caps",
     "lx_fdioctl",
@@ -23162,6 +23165,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/fdbits_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/alarm_test (UP): waits of a fraction of a millisecond in
+        // five ways end when they are due, not at a tick; its transcript
+        // must be its expected.txt (real Linux's).
+        name: "lx_alarm",
+        cmdline: "qemu_exit lxrun=/lx/alarm_test lxargs=./alarm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/alarm_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/alarm_test as a static-pie.
+        name: "lx_alarm_pie",
+        cmdline: "qemu_exit lxrun=/lx/alarm_test-pie lxargs=./alarm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/alarm_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/timerfd_test (LD: Ubuntu 26.04's glycin waits with one in
         // epoll): timerfds on the monotonic, real-time and boot clocks, a
         // blocking read, poll, epoll, interval and absolute timers and the
@@ -26894,6 +26913,8 @@ const INTERP_PROGRAMS: &[&str] = &[
     "lx_fsid_pie",
     "lx_fdbits",
     "lx_fdbits_pie",
+    "lx_alarm",
+    "lx_alarm_pie",
     "lx_timerfd",
     "lx_timerfd_pie",
     "lx_caps",

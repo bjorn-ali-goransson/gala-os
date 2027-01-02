@@ -244,8 +244,8 @@ export const ar: Record<string, string> = {
     "الإطارات الفيزيائية وجداول الصفحات وفضاءات العناوين مع ترحيل الصفحات الصفرية عند الطلب والصفحات الحارسة والنسخ عند الكتابة. يمكن لأي تخصيص أن يفشل دون أن تنهار النواة.",
   "Kernel stacks, context switches and the scheduler, on every CPU, with priorities and affinity as Windows programs set them.":
     "مكدسات النواة وتبديل السياق والمُجدول، على كل معالج، مع الأولويات والتقارب كما تضبطها برامج Windows.",
-  "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time.":
-    "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت.",
+  "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time. A Linux program's waits end when they are due, not at the next millisecond.":
+    "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت. وتنتهي فترات انتظار برامج لينكس في موعدها، لا عند الميلي ثانية التالية.",
   "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily; every disk the machine has is driven and named as Windows names it.":
     "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل؛ ويُشغَّل كل قرص في الجهاز ويُسمّى كما يسمّيه Windows.",
   "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
@@ -922,6 +922,8 @@ export const ar: Record<string, string> = {
     "معايرة الساعة تحت حمل المضيف",
   "SMP, the rest":
     "SMP، البقية",
+  "What gala micro teaches the PC kernel":
+    "ما يعلّمه gala micro لنواة الحاسوب الشخصي",
   "Test speed":
     "سرعة الاختبارات",
   "Boot-test limits on the VM's run time":

@@ -1044,6 +1044,17 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
              ({dead} dead not reaped yet), {slots} slots",
             sched::threads_made()
         );
+        let a = sched::alarm_stats();
+        info!(
+            "stats: alarms: {} set, {} interrupts for them ({} found nobody due), {} waits ended \
+             by one, late p50/p99 {}/{} us",
+            a.set,
+            a.interrupts,
+            a.idle,
+            a.late.count(),
+            a.late.quantile(500) / 1000,
+            a.late.quantile(990) / 1000
+        );
         let ((ticks, tick_ns), (passes, idle_ns)) = (time::tick_costs(), sched::idle_costs());
         info!(
             "stats: ticks: {ticks} in {} us; passes of an idle processor: {passes} in {} us",

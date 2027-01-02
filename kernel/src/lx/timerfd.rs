@@ -206,7 +206,7 @@ fn worker(_: usize) {
         // A real-time timer's expiry is looked at again at least every
         // second (the clock may be moved).
         let at = earliest.map(|e| e.min(platform::monotonic_ns().saturating_add(NS)));
-        platform::prepare_wait(at.map(super::wait::ticks_at));
+        platform::prepare_wait_until(None, at);
         if KICKED.load(SeqCst) {
             // Armed while it looked: look again (the wait is abandoned).
             platform::wake(platform::current());

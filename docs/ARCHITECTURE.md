@@ -4767,6 +4767,32 @@ and drives the tick source through `arch::timer` (x86-64's local APIC
 timer and its calibration below, in `arch/x86_64/timer.rs` and
 `apic.rs`).
 
+**Alarms between ticks.** A wait may end at a time of its own
+(`sched::prepare_wait_until`, nanoseconds of the monotonic clock), not
+only at a tick:
+
+- `time::alarm_here` has this CPU's timer interrupt then. An alarm later
+  than the CPU's next tick programs nothing: that tick looks at the
+  alarms again. So a machine without alarms runs its ticks as if there
+  were none, and one with many waits of seconds too.
+- The local APIC's timer does both: it runs once until the alarm, once
+  for the rest of the tick, then periodically again (`apic::alarm_in`,
+  `tick_came`, `TICK_DUE`). The tick keeps its phase. On aarch64 the
+  compare value is the alarm's, then the tick's again.
+- `time::on_tick` asks `timer::tick_came` first. An interrupt for an
+  alarm is no tick: no heartbeat, no quantum, no profiler sample, no
+  clock page; it only ends waits (`sched::on_alarm`).
+- Never early: the time is rounded up to the timer's next count, and a
+  wait ends only when the clock has reached it.
+- A lost or late interrupt costs a tick or two: each wait with an alarm
+  also has the tick after it as its deadline.
+- Who uses it: the Linux personality's waits (`lx::wait::prepare`:
+  clock_nanosleep, futex, ppoll, epoll, signals) and its timerfds;
+  `lx_alarm`. NT waits and timers keep to the tick (ROADMAP UP). Under
+  clock control every wait does.
+- `stats: alarms: ...` at the end of a run: how many were set, the
+  interrupts they took, and how late the waits ended (p50, p99).
+
 ### Device interrupts: the I/O APIC
 
 `arch::x86_64::ioapic` (x86-64 only) carries the ISA interrupts a
@@ -5247,7 +5273,7 @@ takes a stack: a machine that never idles (KVM, a program making and
 ending threads back to back) would otherwise fill the stack window's
 1024 slots with dead threads' stacks. API: `spawn`, `yield_now`, `sleep_ms`,
 `join`, `exit`, `reap`, `set_affinity`. The boot CPU's 1 kHz tick keeps
-time and wakes sleepers and timed-out waiters; every CPU's tick preempts
+time and wakes the sleepers and waiters that are due; every CPU's tick preempts
 after a 10-tick quantum. There are no priorities: every thread is
 scheduled round robin.
 
@@ -5266,10 +5292,7 @@ when its CPU is idle and would keep the 8 address spaces meanwhile.
 Invariants:
 
 - The table holds what runs and what has not been reaped yet, never
-  every thread made: the boot CPU's tick walks it under `SCHED` for
-  sleepers and timed-out waiters, as do `reap` and the state dump. With
-  records kept forever, the Click-to-Run client's 9000 short threads in
-  an hour made that walk hold the lock most of each tick under TCG
+  every thread made: `reap` and the state dump walk it under `SCHED`
   (ROADMAP OF). `stats: threads: N made since boot, M in the scheduler's
   table ..., S slots` at the end of a run and the state dump's
   `sched: M threads ... in S slots` show it.
@@ -5277,6 +5300,16 @@ Invariants:
   CPU, after switching to the next thread, runs `finish_switch` (the lock
   is released before the switch). No other CPU picks a thread with
   `on_cpu` set, and `reap` does not free its stack.
+- Who is due when is kept in three heaps (`sched::due`): sleepers by raw
+  tick, waiters by tick and by alarm. A thread is in them exactly while
+  it is `Sleeping` or `Waiting` with that time (`Scheduler::rest` puts it
+  in, `make_ready` takes it out), so a tick costs what is due and not
+  what waits. They have room for every slot of the table before a thread
+  is added: a wait never allocates. Equal times come out by slot.
+- One CPU sees to the first alarm (`alarm_cpu`): the one that set it or
+  that rang last. Its timer interrupts for it, or its tick comes first
+  and looks again. An alarm then costs one interrupt, however many CPUs
+  there are.
 - Affinity: a thread is only picked by CPUs in its mask; `set_affinity`
   moves the caller at once and others at their CPU's next tick.
 - Waking: `make_ready` sends a reschedule IPI (vector 0x31, empty handler:

@@ -5,11 +5,10 @@
 //! the slot is freed), so an id kept after its thread is gone (a wait
 //! queue's, a joiner's, the NT layer's index) names no thread rather than
 //! the next one in the slot. The table holds the live and the not yet
-//! reaped threads only: everything that walks it (each tick's timeout
-//! scan, `reap`, the state dump) costs what runs, not every thread ever
-//! made (ROADMAP OF: the Click-to-Run client made 9000 threads in an
-//! hour, and the tick's scan over their records came to hold the
-//! scheduler's lock most of the time).
+//! reaped threads only: everything that walks it (`reap`, the state
+//! dump) costs what runs, not every thread ever made (ROADMAP OF: the
+//! Click-to-Run client made 9000 threads in an hour, and walks over their
+//! records came to hold the scheduler's lock most of the time).
 
 use alloc::vec::Vec;
 
@@ -88,12 +87,6 @@ impl<T> Table<T> {
         slot.item.as_mut()
     }
 
-    /// The id of the record in slot `index`, if one is there.
-    pub(super) fn id_at(&self, index: usize) -> Option<ThreadId> {
-        let slot = self.slots.get(index)?;
-        slot.item.as_ref().map(|_| ThreadId::new(index, slot.generation))
-    }
-
     /// Takes `id`'s record out; its slot's next record gets a new id.
     pub(super) fn remove(&mut self, id: ThreadId) -> Option<T> {
         let slot = self.slots.get_mut(id.index())?;
@@ -151,7 +144,6 @@ mod tests {
         assert_eq!(t.get_mut(old), None);
         assert_eq!(t.remove(old), None);
         assert_eq!(t.get(new), Some(&2));
-        assert_eq!(t.id_at(new.index()), Some(new));
     }
 
     #[test]

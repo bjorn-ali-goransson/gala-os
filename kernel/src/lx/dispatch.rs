@@ -923,8 +923,8 @@ fn pipe2(call: &Call<'_>, fds: u64, flags: u64) -> Result {
 /// may be: `sigcalls::deliver`) or an expired timer (its SIGALRM).
 pub fn pause(call: &Call<'_>) -> core::result::Result<(), u16> {
     super::timer::fire(call);
-    let at = platform::monotonic_ns().saturating_add(super::wait::POLL_NS);
-    super::wait::sleep_until(call, Some(at))
+    super::wait::prepare_polling(call, None, true);
+    super::wait::block(call)
 }
 
 fn read(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {

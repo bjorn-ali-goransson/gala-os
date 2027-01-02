@@ -13,6 +13,7 @@ use std::vec::Vec;
 use crate::mm::heap::KArcCell;
 use crate::nt::object::{KObject, ObjectRef};
 use crate::sched::{SpawnError, ThreadId, WakeReason};
+use crate::sim::NS_PER_TICK;
 
 /// Host stack of each thread: the NT layer's code runs here (system calls
 /// run on the signal stack, see entry.rs).
@@ -21,7 +22,8 @@ const HOST_STACK: usize = 1 << 20;
 #[derive(Default)]
 struct WaitState {
     woken: bool,
-    deadline: Option<u64>,
+    /// When the wait ends, in ns of `monotonic_ns`.
+    until: Option<u64>,
 }
 
 #[derive(Default)]
@@ -150,11 +152,19 @@ pub fn exit() -> ! {
 }
 
 pub fn prepare_wait(deadline: Option<u64>) {
+    prepare_wait_until(deadline, None)
+}
+
+/// `deadline` in ticks, `alarm` in ns of `monotonic_ns`: the wait ends at
+/// the earlier one, on the host's clock and not at a tick.
+pub fn prepare_wait_until(deadline: Option<u64>, alarm: Option<u64>) {
+    let tick = deadline.map(|d| d.saturating_mul(NS_PER_TICK));
+    let until = tick.map_or(alarm, |t| Some(alarm.map_or(t, |a| a.min(t))));
     if super::sim::on() {
-        return super::sim::prepare_wait(deadline);
+        return super::sim::prepare_wait_until(until);
     }
     if let Some(s) = slot(current()) {
-        *s.state.lock().unwrap() = WaitState { woken: false, deadline };
+        *s.state.lock().unwrap() = WaitState { woken: false, until };
     }
 }
 
@@ -169,16 +179,17 @@ pub fn wait() -> WakeReason {
             state.woken = false;
             return WakeReason::Woken;
         }
-        match state.deadline {
+        match state.until {
             Some(d) => {
-                let now = ticks();
+                let now = monotonic_ns();
                 if now >= d {
                     return WakeReason::TimedOut;
                 }
                 // Under clock control the clock may run at another rate,
                 // be frozen or jump: look again every 2 ms of real time.
-                let ms = if crate::clockctl::armed() { (d - now).min(2) } else { d - now };
-                state = s.wake.wait_timeout(state, Duration::from_millis(ms)).unwrap().0;
+                let left = d - now;
+                let ns = if crate::clockctl::armed() { left.min(2 * NS_PER_TICK) } else { left };
+                state = s.wake.wait_timeout(state, Duration::from_nanos(ns)).unwrap().0;
             }
             None => state = s.wake.wait(state).unwrap(),
         }
@@ -386,7 +397,7 @@ pub fn arm_clock_control() {
 
 /// Milliseconds since start (TICK_HZ = 1000, as in the kernel).
 pub fn ticks() -> u64 {
-    monotonic_ns() / 1_000_000
+    monotonic_ns() / NS_PER_TICK
 }
 
 pub fn boot_system_time() -> u64 {

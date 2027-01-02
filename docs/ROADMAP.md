@@ -194,6 +194,7 @@ has a section under "Open items".
 | — | SMP robustness and early-boot telemetry | done | APs Limine missed started from the MADT, late APs sheltered, one-CPU boots; `smp_missed`, `smp_late`, `onecpu_*`; OBSERVABILITY "Early boot" |
 | — | Clock calibration under host load | done | `clockcal_test`, `clockcal_recal`, `handover_park_late`; ARCHITECTURE "Interrupts and time" |
 | S4 | SMP, the rest | later | per-CPU run queues, ranged shootdowns, PCIDs |
+| UP | What gala micro teaches the PC kernel | in progress | exact alarms between ticks and a tick that looks only at what is due (done; `lx_alarm`), no tick on idle CPUs, reads of untouched memory without a frame, the kernel's books checked as a whole, the block cache's evidence |
 | T1 | Test speed | done | boot tests 66 s -> 14 s; WORKFLOW "Test speed and environments" |
 | T2 | Boot-test limits on the VM's run time | done | `xtask/src/vmtime.rs`; WORKFLOW "Scenarios" |
 | O1 | Ledger, event stream, backtraces, benchmarks | done (follow-up listed) | OBSERVABILITY "Event stream", "Missing-features ledger", "Backtraces and panic output", "Benchmarks". Follow-up: import tracing can leave a slot it redirected unwritable once the image frame it traced through is dropped -- `the slot at 0x... of Mso20Win32Client.dll!#<ordinal> could not be put back -- the slot could not be written (0xc0000005)` in an `office_word` run -- so that program's import table keeps gala's trampoline for the rest of the run; what makes the write fault (a view that is gone, or a page's protection) is not measured yet. Beside it, and measured: armed on `Mso30win32client.dll` with `imports_repeat=` and `imports_answers=`, the trace makes WINWORD raise a 0xc0000005 at `Mso30win32client.dll+0xe2aa4` which it handles and resumes from, where the same scenario run with nothing armed raises no such exception at all (its only handled ones are ten unwind consolidations and one C++ throw). It happens in a run that puts every slot back, so it is not the unwritable slot above; until it is understood, a reading under that arming says nothing about the traced program's own exceptions, and a handled fault inside the armed image is the instrument's until an unarmed run shows it too. New beside them, and the first instrument that answers a question about data rather than calls: hardware watchpoints (ARCHITECTURE "Watchpoints", `watch_test`), where a thread watches up to four addresses and a write to one comes back as STATUS_SINGLE_STEP with DR6 naming which. A program arms its own, as on Windows, and the kernel arms one of its own that answers "who wrote this address" with the writer's stack and that the program cannot see (`watch=`, OBSERVABILITY "Watchpoints the kernel arms"; scenario `kernel_watch`). What it needs of the person using it is an address that holds still across runs, which a heap address of a program's own is not: a snapshot taken before the write fixes the layout (WORKFLOW "Machine snapshots"), and the address a run reports is then the address the next run from that snapshot has. Breaking on an **instruction** is the other half of it (`watch_kind=exec`, scenario `kernel_watch_exec`): the same four registers with RW bits 00 and one byte, a fault taken before the instruction runs rather than a trap after an access, so the registers reported are the ones it is about to work with -- and answered by setting the resume flag, without which returning to the same instruction faults again and the thread never moves. The address it needs is named `watch=<module>+<offset>`, because the scenarios that show a window boot through UEFI and cannot be snapshotted at all: no heap address of Word's can be handed to `watch=`, an image's base is not the same in two runs, and a module with an offset in it is. The process that maps the module fixes the address and arms the threads it already has (scenario `kernel_watch_module`); three limits are in the log rather than left to be noticed -- a thread already running takes it a switch late, a program's own executable is not a mapped view and so cannot be named this way, and a module no process mapped ends the run saying nothing was watched. Pointed at Word it answered the reading it was built for in one run: the faulting function is entered once, with r12 holding a code address and not the -1 the fault indexes with, so that -1 is computed inside it (ROADMAP OF). What that reading then wanted was the frame above, and a crash report's frames were return addresses only -- addresses a walk on its way to ending the process never comes back to, so no breakpoint on one is ever reached. ntdll's walk looked a function entry up for every frame already and threw the address away, keeping only whether it had found one; it now carries them (`Walk::entries`), and every frame of a report and of an exception note reads `frame <i>: <address> (<module>+<offset>), in <module>+<offset>`, the second being an address `watch_kind=exec` can be pointed at. A chain of frames is then a list of places the registers can be read, which is how a value an ancestor passes down is found without reading anybody's code (scenario `crash_raise` asserts the clause). It does not reach Word, and a run says why: Word's fault produces no walk at all -- MSO ends the process from its own filter, 122 calls after the exception and with the access violation's own code, so gala's ntdll never reaches `GalaUnhandledException` and passes no record. The chain quoted in OF is the report's stack scan, and that scan now takes the same lookup: every stack value an image's exception table covers names the function it is in as well as where it points (`nt::pe::function_at`, OBSERVABILITY "A scanned stack value names the function it is in"), in the crash report, in the state dump's path and in a stack capture. Word's own chain reads as 13 named values of the 14 that point into an image, the fourteenth a data address no entry covers; the entries match a `.pdata` walk of the same DLLs on the host, which is what checks the lookup against something other than itself |
@@ -777,6 +778,74 @@ shootdowns and PCIDs; boot scenarios on 4 CPUs.
 
 **Design**: ARCHITECTURE "Threads and scheduling", "Processors", "Known
 limits".
+
+### UP. What gala micro teaches the PC kernel
+
+**Goal**: ideas that 520 KB of RAM forced on gala micro (`micro/`, on
+the branch `claude/gala-micro` until item MI is merged) and that a PC
+gains from too, in this order. Each is measured before and after, as
+item PS asks, and dropped if nothing measurable shows it.
+
+1. **Sleep until the next thing is due.** Micro's kernel works out when
+   the next timer or timeout ends (`Kernel::expire`) and the board sets
+   one alarm for it (`Platform::idle(until)`). Here every CPU takes a
+   tick 1000 times a second, idle or not.
+   - Done: sleepers and timed waits are kept in order of their deadline,
+     and a Linux program's waits end at their time and not at a tick
+     (ARCHITECTURE "Alarms between ticks"; `lx_alarm`).
+   - Next, waits on sockets without looking: the Linux personality looks
+     at sockets, nested epolls and sync files again every millisecond
+     (`lx::wait::POLL_NS`), so data waits up to two ticks for its
+     reader. The stack's notify hook should wake a `WaitQueue` as well
+     as AFD.
+   - Windows' high-resolution waitable timers
+     (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) on the same alarms; other NT
+     waits keep to the tick, as on Windows.
+   - Then no tick on an idle CPU other than the boot CPU: it wakes by
+     IPI or by its own alarm. Then the boot CPU, when every CPU is idle.
+   - A thread an alarm wakes waits for the quantum to end when every CPU
+     it may use is busy. A program with a steady rhythm (sound, video, a
+     device's control loop) needs a CPU of its own, or priorities.
+
+   What the tick does today and something must go on doing:
+   KUSER_SHARED_DATA's clocks, which programs read without a system call
+   (`nt::kuser`; right before any user code runs again), the watchdogs'
+   heartbeats (`flight`: an idle CPU without ticks is not a stuck one),
+   the profiler's samples, a recalibration of the timer, the quantum.
+   Clock control and replay (R7) must see the same order of wake-ups.
+   Observability: wake-ups per second and CPU by cause, beside how late
+   the alarms came (`stats: alarms`).
+2. **A read of untouched memory takes no frame.** In micro private
+   memory reads as zero until it is written. Here the first touch maps a
+   zeroed frame of its own even for a read (`nt::vm::resolve_once`). One
+   shared frame of zeros, mapped read-only, would answer reads, and the
+   first write would replace it. The cost is a second fault for memory
+   that is read and then written, so first count how many frames of real
+   programs are only ever read. To hold: the commit charge does not
+   change, the shared frame is never written (kernel copies into user
+   memory, a fork, MEM_RESET), working set figures stay as on Windows.
+3. **The kernel's books checked as a whole.** Micro's debug builds check
+   after every turn that each reference is counted, none is kept by
+   nobody, and no thread waits for what has already happened
+   (`Kernel::consistent`). Here single parts are checked (the leak check
+   of `run=`, the allocators' `self_check`). A check of handles against
+   objects' references, and of waits against signaled objects, would run
+   with every other CPU held: at the end of a scenario, on request, and
+   between steps of the simulation (R5), not after every turn. It finds a
+   leak or a lost wake-up where it arises, not where it hurts.
+4. **Evidence for the block cache** (item WA). Micro keeps 512 decoded
+   instructions of 16 bytes each; without them some of its programs take
+   up to 8 times as long, with 256 a few lose up to a third
+   (`micro/src/mem.rs`, `CACHED`). Its cache is for one processor only
+   (`x64emu::Local`), so the design here stays the one in ARCHITECTURE
+   ("The block cache"): per thread, behind the code generation.
+
+**Not taken over**: one program at a time, one kernel stack, tables of
+fixed size. They are right for one small chip, and would hold back a
+machine with many CPUs.
+
+**Done when**: 1 to 3 are each built or recorded in PERF.md as not worth
+it, with the numbers.
 
 ### H11. busybox httpd and wget over loopback
 

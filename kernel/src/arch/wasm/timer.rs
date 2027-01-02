@@ -30,6 +30,12 @@ pub fn start_periodic_here(_c: &Calibration, _hz: u64) {
 
 pub fn eoi() {}
 
+pub fn alarm_in(_cycles: u64) {}
+
+pub fn tick_came() -> bool {
+    true
+}
+
 /// The wall clock's seconds (a PL031 RTC).
 pub fn rtc_seconds() -> Option<u8> {
     None

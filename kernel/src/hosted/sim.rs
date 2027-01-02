@@ -334,10 +334,11 @@ pub fn yield_now() {
     point(&[]);
 }
 
-pub fn prepare_wait(deadline_ticks: Option<u64>) {
+/// The next `wait` ends when the virtual clock reads `until` (ns).
+pub fn prepare_wait_until(until: Option<u64>) {
     let me = me();
     if let Some(sim) = lock().as_mut() {
-        sim.sched.prepare(me, deadline_ticks.map(|t| t.saturating_mul(NS_PER_TICK)));
+        sim.sched.prepare(me, until);
     }
 }
 
@@ -361,7 +362,7 @@ pub fn wake(id: ThreadId) {
 }
 
 pub fn sleep_ms(ms: u64) {
-    prepare_wait(Some(ticks() + ms.max(1)));
+    prepare_wait_until(Some((ticks() + ms.max(1)).saturating_mul(NS_PER_TICK)));
     wait();
 }
 

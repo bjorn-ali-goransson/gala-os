@@ -1,0 +1,18 @@
+clock_nanosleep(100 us)
+  ended early = 0
+clock_nanosleep(ABSTIME, in 400 us)
+  ended early = 0
+clock_nanosleep(2.1 ms)
+  ended early = 0
+futex(WAIT, 120 us)
+  ended early = 0
+ppoll(no files, 150 us)
+  ended early = 0
+timerfd read (400 us)
+  ended early = 0
+-- while another process sleeps 170 us at a time
+clock_nanosleep(140 us)
+  ended early = 0
+enough ended before the next whole millisecond = yes
+alarm_test: ok
+-- exit status 0
