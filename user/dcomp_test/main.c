@@ -593,7 +593,7 @@ static LRESULT CALLBACK lying_over(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 static HWND over(DWORD ex, int x) {
     HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | ex, L"over", L"", WS_POPUP, x,
-                             160, 100, 100, 0, 0, 0, 0);
+                             160, 100, 100, top, 0, 0, 0); /* its own: above it when it is clicked */
     is("a window to see through", h != 0, 1);
     return h;
 }

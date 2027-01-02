@@ -1,7 +1,7 @@
 //! Window effects and shutdown etiquette Delphi's VCL (Inno Setup) asks
 //! for: SetLayeredWindowAttributes/GetLayeredWindowAttributes (a
-//! WS_EX_LAYERED window's colour key, alpha and LWA_* flags, kept and
-//! read back; gala's desktop does not blend yet: recorded),
+//! WS_EX_LAYERED window's colour key, alpha and LWA_* flags, kept, read
+//! back and blended by the desktop),
 //! UpdateLayeredWindow (a window moved, sized and given its whole
 //! picture in one silent call: the shape a Direct2D dialog has),
 //! AnimateWindow (the window shown or hidden as documented, with its

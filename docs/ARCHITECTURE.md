@@ -20173,17 +20173,15 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   window visible on Windows, where gala drops the bit (ROADMAP OF).
 - **Effects and ownership** (`effects.rs`): SetLayeredWindowAttributes
   keeps a WS_EX_LAYERED window's key, alpha and flags for
-  GetLayeredWindowAttributes (the desktop does not blend: recorded),
-  and puts the window back on the ordinary paint path (below);
+  GetLayeredWindowAttributes, has the desktop blend by them
+  ("See-through windows"), and puts the window back on the ordinary paint path (below);
   UpdateLayeredWindow moves it, sizes it and gives it its whole picture
   in one call that sends no message of any kind -- the shape a Direct2D
   dialog has, which draws into a texture of its own and is never asked
   to paint. The picture is copied from the source DC into the window's
-  own buffer (BitBlt, SRCCOPY) with the fourth byte masked off, since a
-  window's buffer is 0x00RRGGBB, and presented at the thread's next idle
-  moment. gala's desktop copies a window's pixels over, so a colour key
-  and a per-pixel or constant alpha are recorded as not blended and the
-  picture shows at full opacity; on Windows the picture covers the whole
+  own buffer and presented at the thread's next idle moment; its alpha,
+  the constant one and the colour key are the desktop's to blend by
+  ("See-through windows"). On Windows the picture covers the whole
   window, frame included, while a gala window's buffer is its client
   area, so a window with a frame records that its frame rows were not
   covered and the desktop draws its own. What the call refuses, and with
@@ -29657,6 +29655,44 @@ draw into, transforms, clips, effects and animations are not there and leave
 ledger rows. Tests: `dcomp_test`, and `dcomp_screen_test` by the screen's
 pixels.
 
+### See-through windows
+
+A window says how what is behind it shows through (`winstate::Blend`, set
+by GalaWindowBlend), and the desktop composes by it. Its four parts:
+
+- **see-through**: the window's pixels are premultiplied 0xAARRGGBB, and
+  what nothing was painted on is transparent, not white. Two kinds of
+  window have it: one given a picture with per-pixel alpha by
+  UpdateLayeredWindow, and one made with WS_EX_NOREDIRECTIONBITMAP, which
+  on Windows has no picture of its own, only DirectComposition's layers.
+  What such a window paints in a WM_PAINT is dropped, as on Windows;
+  Chromium's menus are this kind, and the black they paint under their
+  layers would fill their shadows. A presenter that draws by GetDC (a
+  software swap chain, OpenGL) makes the window an ordinary one.
+- **faint**: 255 less the constant opacity (LWA_ALPHA, or
+  UpdateLayeredWindow's SourceConstantAlpha). The frame and the desktop's
+  shadow of the window fade with it.
+- **key**: the colour that is not there (LWA_COLORKEY, ULW_COLORKEY).
+- **pointer-through**: a layered window's fully transparent pixels let the
+  pointer through to what is behind, as on Windows. A window of
+  composition layers keeps the pointer over all of itself.
+
+For every other window the fourth byte means nothing, and the desktop
+treats it as opaque, so nothing is blended for it and what it covers is
+not composed at all. The state dump says which windows something shows
+through (`window N lies over what is behind: ...`), and the events have
+`blend`. A handover carries the blend in DESKTOPS; a kernel that predates
+it says zeros there, which is a plain window.
+
+**Limits**: DwmExtendFrameIntoClientArea's glass has no effect (recorded);
+AnimateWindow shows or hides at once, without its fading (recorded);
+WindowFromPoint goes by rectangles, so it names a layered window where the
+pointer itself would go through.
+
+Tests: `dcomp_screen_test`, by the screen's pixels, with a click on a
+layered window's picture and one beside it; `desktop/tests.rs` and
+`winstate/layers.rs`.
+
 ### Composition layers
 
 What the kernel keeps of it (`nt::winstate::layers`): a layer is a picture,
@@ -31763,6 +31799,7 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
 | GalaWindowResize(id, edges) | 0x7f55 | the caller's window is resized from those edges by the pointer, placed when the button goes up (its own border) |
 | GalaWindowFind(parent, after, \*class, \*title, \*hwnd) | 0x7f56 | FindWindow's and FindWindowEx's search: the highest matching window below `after` |
 | GalaWindowCompose(hwnd, \*request, \*pixels, stride) | 0x7f68 | a part of the picture DirectComposition keeps over or under a window of the caller's ("Composition layers") |
+| GalaWindowBlend(hwnd, flags, opacity, key) | 0x7f6f | how what is behind the caller's window shows through it: flags 1 see-through, 2 pointer-through, 4 the key is given ("See-through windows") |
 | GalaWindowIdle() | 0x7f6b | the calling process is input idle (latched for its life) |
 | GalaWindowWaitIdle(process, ms) | 0x7f6c | waits for that process's latch (WaitForInputIdle) |
 
