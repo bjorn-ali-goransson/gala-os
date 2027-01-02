@@ -944,6 +944,7 @@ fn look(sight: &Sight, screen: &Screen, tell: &Sender<News>) {
         if !sight.room.load(Relaxed) {
             continue;
         }
+        let looked = Instant::now();
         let mut rects = match screen.update(&mut viewer) {
             Ok(u) => u.rects,
             Err(e) => {
@@ -957,7 +958,7 @@ fn look(sight: &Sight, screen: &Screen, tell: &Sender<News>) {
         if rects.is_empty() {
             continue;
         }
-        pace.show();
+        pace.show(looked);
         number += 1;
         let parts = picture::parts(&viewer.picture, mode.width as usize, &rects);
         let mut data = number.to_be_bytes().to_vec();

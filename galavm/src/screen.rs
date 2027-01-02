@@ -57,9 +57,10 @@ impl Pace {
         self.left().is_zero()
     }
 
-    /// A picture is being shown.
-    pub fn show(&mut self) {
-        self.shown = Some(Instant::now());
+    /// A picture is being shown, of the screen as it was looked at `then`:
+    /// finding what changed is in the picture's time, not after it.
+    pub fn show(&mut self, then: Instant) {
+        self.shown = Some(then);
     }
 }
 
@@ -372,7 +373,8 @@ mod tests {
                 .map(|_| {
                     let began = Instant::now();
                     if show {
-                        pace.show();
+                        // Half of the time went to the picture.
+                        pace.show(began - PICTURE / 2);
                     }
                     pace.rest();
                     began.elapsed()
@@ -383,7 +385,7 @@ mod tests {
         };
         let (quiet, moving) = (middle(false), middle(true));
         assert!(quiet >= LOOK && quiet < Duration::from_millis(10), "{quiet:?}");
-        assert!(moving >= PICTURE && moving < Duration::from_millis(23), "{moving:?}");
+        assert!(moving >= PICTURE / 2 && moving < Duration::from_millis(15), "{moving:?}");
     }
 
     /// A screen whose "hypervisor" records the pages `put` writes.

@@ -289,7 +289,7 @@ impl Shown {
         let asked = l.answers.looked(began, changed);
         if changed {
             l.read.add(began - looked);
-            l.pace.show();
+            l.pace.show(looked);
         }
         for r in &update.rects {
             l.pixels += u64::from(r.width) * u64::from(r.height);

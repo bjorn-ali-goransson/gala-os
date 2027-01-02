@@ -633,7 +633,7 @@ impl Show {
                 continue;
             }
             self.read.add(began - looked);
-            pace.show();
+            pace.show(looked);
             let line = match self.picture(viewer, &rects) {
                 Ok(line) => line,
                 Err(e) => return format!("the connection broke: {e}"),
