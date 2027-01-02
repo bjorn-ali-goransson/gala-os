@@ -121,10 +121,21 @@ pub enum Stage {
 }
 
 enum News {
-    Packet { socket: usize, from: SocketAddr, data: Vec<u8> },
+    Packet {
+        socket: usize,
+        from: SocketAddr,
+        data: Vec<u8>,
+    },
     Reply(Box<Block>),
     Code(String),
-    Picture { number: u32, data: Vec<u8> },
+    /// A message's worth of picture `number`, in order; the last one ends
+    /// the picture.
+    Picture {
+        number: u32,
+        data: Vec<u8>,
+        first: bool,
+        last: bool,
+    },
     Stop,
 }
 
@@ -704,16 +715,19 @@ impl Session {
             }
             News::Reply(reply) => self.meet(reply)?,
             News::Code(typed) => return self.typed(&typed),
-            News::Picture { number, data } => {
-                self.counts.pictures += 1;
+            News::Picture { number, data, first, last } => {
                 self.counts.bytes += data.len() as u64;
-                self.flow.sent(number, data.len(), Instant::now());
-                self.sight.room.store(self.flow.open(Instant::now()), Relaxed);
-                let parts = data.len().div_ceil(MESSAGE);
-                for (i, part) in data.chunks(MESSAGE).enumerate() {
-                    let ends = u8::from(i == 0) | u8::from(i + 1 == parts) << 1;
-                    self.waiting.push_back([&[ends], part].concat());
+                if first {
+                    self.counts.pictures += 1;
+                    self.flow.sent(number, data.len(), Instant::now());
+                } else {
+                    self.flow.more(data.len());
                 }
+                if last {
+                    self.sight.room.store(self.flow.open(Instant::now()), Relaxed);
+                }
+                let ends = u8::from(first) | u8::from(last) << 1;
+                self.waiting.push_back([&[ends], &data[..]].concat());
             }
             News::Stop => {
                 self.talk(&[&[say::BYE], &b"The other person ended it."[..]].concat());
@@ -960,19 +974,29 @@ fn look(sight: &Sight, screen: &Screen, tell: &Sender<News>) {
         }
         pace.show(looked);
         number += 1;
-        let parts = picture::parts(&viewer.picture, mode.width as usize, &rects);
+        let cut = picture::cut(&rects);
         let mut data = number.to_be_bytes().to_vec();
-        data.extend((parts.len() as u16).to_be_bytes());
-        for (r, png) in parts {
+        data.extend((cut.len() as u16).to_be_bytes());
+        let mut first = true;
+        let told = picture::parts(&viewer.picture, mode.width as usize, &cut, |(r, png)| {
             for n in [r.x, r.y, r.width, r.height] {
                 data.extend((n as u16).to_be_bytes());
             }
             data.extend((png.len() as u32).to_be_bytes());
             data.extend(png);
-        }
+            // What is full leaves while the rest is coded.
+            while data.len() > MESSAGE {
+                let rest = data.split_off(MESSAGE);
+                let data = std::mem::replace(&mut data, rest);
+                tell.send(News::Picture { number, data, first, last: false })?;
+                first = false;
+            }
+            Ok(())
+        });
         // No second picture before the first is counted.
         sight.room.store(false, Relaxed);
-        if tell.send(News::Picture { number, data }).is_err() {
+        let end = News::Picture { number, data, first, last: true };
+        if told.and_then(|()| tell.send(end)).is_err() {
             break;
         }
     }

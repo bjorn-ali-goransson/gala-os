@@ -49,10 +49,19 @@ fn keep(seen: &mut VecDeque<f64>, most: usize, one: f64) {
 }
 
 impl Flow {
+    /// Picture `number` begins to leave, with its first `bytes`.
     pub fn sent(&mut self, number: u32, bytes: usize, now: Instant) {
         self.waiting += bytes;
         let alone = self.out.is_empty();
         self.out.push_back(Out { number, bytes, at: now, drawn: self.drawn, alone });
+    }
+
+    /// So many more bytes of the picture that left last.
+    pub fn more(&mut self, bytes: usize) {
+        if let Some(o) = self.out.back_mut() {
+            o.bytes += bytes;
+            self.waiting += bytes;
+        }
     }
 
     /// The page has drawn picture `number` and all before it.

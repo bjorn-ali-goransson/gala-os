@@ -664,20 +664,21 @@ impl Show {
             }
         }
         let pixels = tiles.iter().map(|t| u64::from(t.width) * u64::from(t.height)).sum();
-        let coded = together::each(&tiles, pixels, |t| {
+        let code = |t: &Rect| {
             let coded = planar::compress(t.width as usize, t.height as usize, |i, j| {
                 viewer.picture[(t.y as usize + j) * pitch + t.x as usize + i]
             });
             pdu::tile(t.x, t.y, t.width, t.height, &coded)
-        });
+        };
         let (mut batch, mut line) = (Vec::new(), Duration::ZERO);
-        for tile in coded {
+        together::each(&tiles, pixels, code, |tile| {
             batch.extend(tile);
             if batch.len() >= BATCH {
                 line += self.send(&batch)?;
                 batch.clear();
             }
-        }
+            Ok::<_, io::Error>(())
+        })?;
         if !batch.is_empty() {
             line += self.send(&batch)?;
         }

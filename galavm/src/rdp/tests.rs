@@ -490,7 +490,8 @@ fn save(c: &Client, name: &str) {
 #[ignore = "needs a machine that runs"]
 fn a_person() {
     let at = std::env::var("GALAVM_BENCH").unwrap().parse().unwrap();
-    let mut c = Client::new(at, &std::env::var("GALAVM_RDP_PASSWORD").unwrap());
+    let password = std::env::var("GALAVM_RDP_PASSWORD").unwrap();
+    let mut c = Client::new(at, &password);
     // Tiles until none comes for `quiet`: the first's time, the last's,
     // how many times something came, the tiles and their bytes.
     let settle = |c: &mut Client, quiet: u64| {
@@ -518,20 +519,28 @@ fn a_person() {
         c.s.write_all(&[1 << 2, 9, 1 << 5, f[0], f[1], x[0], x[1], y[0], y[1]]).unwrap();
         c.s.flush().unwrap();
     };
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
     let say = |what: &str, mut r: Vec<(Duration, Duration, usize, usize)>| {
         r.sort();
         let (first, _, tiles, bytes) = r[r.len() / 2];
         let mut ends: Vec<_> = r.iter().map(|r| r.1).collect();
         ends.sort();
         println!(
-            "{what:12} first {:>4} ms, done {:>4} ms (worst {:>4}), {tiles} tiles, {} KiB",
-            first.as_millis(),
-            ends[ends.len() / 2].as_millis(),
-            ends[ends.len() - 1].as_millis(),
+            "{what:12} first {:>5.1} ms, done {:>5.1} ms (worst {:>5.1}), {tiles} tiles, {} KiB",
+            ms(first),
+            ms(ends[ends.len() / 2]),
+            ms(ends[ends.len() - 1]),
             bytes >> 10
         );
     };
-    say("whole screen", vec![settle(&mut c, 700)]);
+    // A whole screen comes once a connection (GALAVM_SCREENS=<n>: that many).
+    let screens = std::env::var("GALAVM_SCREENS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let mut whole = vec![settle(&mut c, 700)];
+    for _ in 1..screens {
+        c = Client::new(at, &password);
+        whole.push(settle(&mut c, 300));
+    }
+    say("whole screen", whole);
     put(&mut c, 0x800, 100, 100);
     settle(&mut c, 300);
     say(
