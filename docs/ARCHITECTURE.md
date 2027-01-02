@@ -882,8 +882,18 @@ bootloader and the machine at once (its options are listed at the top of
   there, one pixel for one. Moves are merged only when neither axis
   turns back, here and in the kernel (`Coalescer`), because the pointer
   stops at the edges. Losing the focus lets go of every key and button.
+  Windows does not tell a window of every release (with both Shifts down,
+  of the last one only), so before each look at the screen the window asks
+  the keyboard whether the Shift, Ctrl, Alt and Windows keys it holds are
+  still down, and lets go of those that are not (`galavm: window: key ...
+  was let go and Windows did not say so`). Only its own: what a person
+  elsewhere holds is left alone.
   At its end the window logs the events sent and dropped; commands the
   controller does not know are logged as they come.
+- **Who else is there**: the window's title says how many people see the
+  machine from elsewhere (`gala - 1 remote user`): RDP clients from their
+  logon, a browser's visitor from both codes being right, each until the
+  connection ends, however it does (`Screen::remote`).
 - **RDP** (`rdp/`; `--rdp <address>:<port>`): a Remote Desktop server in
   galavm, for the clients people have (mstsc, FreeRDP), written from
   Microsoft's published specifications: [MS-RDPBCGR] (`pdu.rs`),
