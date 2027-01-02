@@ -1810,13 +1810,28 @@ impl<X: Default> State<X> {
 
     /// To the top of its layer: framed windows stay below the popups.
     pub fn raise(&mut self, id: u32) {
+        self.stack(id, true);
+    }
+
+    /// The program puts a window above or below the others of its kind
+    /// (GalaWindowShow 5 and 6: SetWindowPos's HWND_TOP and HWND_BOTTOM),
+    /// the active one staying as it was.
+    pub fn restack(&mut self, id: u32, owner: u64, top: bool) -> Result<Rect, NtStatus> {
+        let shadow = self.shadow;
+        let bounds = self.find(id, owner)?.bounds(shadow);
+        self.stack(id, top);
+        Ok(bounds)
+    }
+
+    fn stack(&mut self, id: u32, top: bool) {
         let Some(i) = self.index(id) else { return };
         let w = self.windows.remove(i);
         let bounds = w.bounds(self.shadow);
-        let at = if w.popup {
-            self.windows.len()
-        } else {
-            self.windows.iter().position(|o| o.popup).unwrap_or(self.windows.len())
+        let popups = self.windows.iter().position(|o| o.popup).unwrap_or(self.windows.len());
+        let at = match (w.popup, top) {
+            (true, true) => self.windows.len(),
+            (true, false) | (false, true) => popups,
+            (false, false) => 0,
         };
         // Back in (the capacity it left), then into place.
         let _ = self.windows.try_push(w);

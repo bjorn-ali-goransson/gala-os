@@ -1630,6 +1630,15 @@ pub extern "system" fn SetWindowPos(
             sibling => window(sibling).map_or(w.z, |s| s.z + 1),
         };
         with(|s| s.windows[i].z = z);
+        if top_level && w.desktop != 0 {
+            // SAFETY: our desktop window.
+            match after {
+                0 | usize::MAX => unsafe { GalaWindowShow(w.desktop, 5) },
+                1 => unsafe { GalaWindowShow(w.desktop, 6) },
+                // Under another window: its place in the registry only.
+                _ => 0,
+            };
+        }
     }
     if flags & SWP_SHOWWINDOW != 0 {
         crate::window::ShowWindow(hwnd, 5);

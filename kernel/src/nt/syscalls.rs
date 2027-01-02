@@ -2139,7 +2139,8 @@ fn gala_window_create(call: &mut Call<'_>) -> NtStatus {
 /// taskbar only: user32's SC_MINIMIZE), 3 shows without activating
 /// (ShowWindow's SW_SHOWNOACTIVATE and SW_SHOWNA: the keyboard stays with
 /// the active window), 4 makes a shown one the foreground window
-/// (SetForegroundWindow).
+/// (SetForegroundWindow), 5 puts it above the others and 6 below them
+/// without activating it (SetWindowPos's HWND_TOP and HWND_BOTTOM).
 fn gala_window_show(call: &mut Call<'_>) -> NtStatus {
     let (id, show) = (arg!(call, 0) as u32, arg!(call, 1) as u8);
     let owner = call.process.id;
@@ -2148,6 +2149,7 @@ fn gala_window_show(call: &mut Call<'_>) -> NtStatus {
             2 => d.show_minimized(id, owner)?,
             3 => d.show_inactive(id, owner)?,
             4 => d.foreground(id, owner)?,
+            5 | 6 => d.restack(id, owner, show == 5)?,
             _ => d.show(id, owner, show != 0)?,
         };
         Ok(((), Some(r)))

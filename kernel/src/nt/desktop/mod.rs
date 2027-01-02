@@ -1157,6 +1157,13 @@ impl Desktop {
         Ok(r)
     }
 
+    /// Puts a window above or below the others (`State::restack`).
+    pub fn restack(&mut self, id: u32, owner: u64, top: bool) -> Result<Rect, NtStatus> {
+        let r = self.s.restack(id, owner, top)?;
+        self.refresh();
+        Ok(r)
+    }
+
     /// Shows a window without activating it (SW_SHOWNOACTIVATE).
     pub fn show_inactive(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
         let r = self.s.show_inactive(id, owner)?;

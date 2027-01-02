@@ -19633,7 +19633,7 @@ registry ("Plan: windows across processes").
 | Number | Call | What it does |
 |---|---|---|
 | 0x7f30 | GalaWindowCreate(x, y, w, h, title, title_len, *id, style) | a top-level window (style 1: popup) |
-| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized, 3 shown without activating (SW_SHOWNOACTIVATE, SW_SHOWNA), 4 make a shown one the foreground window (SetForegroundWindow: a popup is active only so). A key pressed while no window is active is noted in the state dump as lost |
+| 0x7f31 | GalaWindowShow(id, show) | 0 hide, 1 show, 2 shown minimized, 3 shown without activating (SW_SHOWNOACTIVATE, SW_SHOWNA), 4 make a shown one the foreground window (SetForegroundWindow: a popup is active only so), 5 and 6 put it above and below the others of its kind without activating it (SetWindowPos's HWND_TOP and HWND_BOTTOM; under a named window is kept in the registry alone). A key pressed while no window is active is noted in the state dump as lost |
 | 0x7f32 | GalaWindowPresent(id, x, y, w, h, pixels, stride) | copies a client rectangle in |
 | 0x7f33 | GalaWindowDestroy(id) | |
 | 0x7f34 | GalaWindowListen(event) | the event set when input is queued |
