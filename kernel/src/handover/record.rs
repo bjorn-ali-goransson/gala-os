@@ -232,6 +232,9 @@ pub mod tag {
     pub const LX_CONNECTIONS: u32 = 59;
     /// epoll instances and their interest lists.
     pub const LX_EPOLLS: u32 = 60;
+    /// Files mapped into memory (mmap of a file, ld.so's libraries): per
+    /// section the views name, the file it keeps open, private or shared.
+    pub const LX_MAPS: u32 = 61;
 }
 
 /// What a kept physical range is (KEPT section).

@@ -573,7 +573,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 60 and 59 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 61 and 60 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 A Linux process's own state crosses a handover only through

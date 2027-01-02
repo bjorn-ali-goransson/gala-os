@@ -2080,6 +2080,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_dyn_pie", "user/lx/bin/dyn_test-pie", "lx"),
     ("lx_dyn_pie", "user/lx/bin/libdyn.so", "lx"),
     ("lx_dyn_pie", "user/lx/bin/libdyn2.so", "lx"),
+    ("lx_mapcarry", "user/lx/bin/mapcarry_test", "lx"),
+    ("lx_mapcarry", "user/lx/bin/libmapc.so", "lx"),
+    ("lx_mapcarry_pie", "user/lx/bin/mapcarry_test-pie", "lx"),
+    ("lx_mapcarry_pie", "user/lx/bin/libmapc.so", "lx"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib64"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib/x86_64-linux-gnu"),
     ("glibc", "target/prebuilt/glibc/libc.so.6", "lib/x86_64-linux-gnu"),
@@ -9209,6 +9213,8 @@ const ARM64_TWINS: &[&str] = &[
     "lx_wl_popup",
     "lx_dyn",
     "lx_dyn_pie",
+    "lx_mapcarry",
+    "lx_mapcarry_pie",
     "lx_gtk",
     "lx_gtk_x11",
     "lx_xterm",
@@ -9229,6 +9235,8 @@ const ARM64_TWINS: &[&str] = &[
     "handover_k32",
     "handover_k32_twice",
     "handover_lx",
+    "handover_lx_map",
+    "handover_lx_map_pie",
     "handover_upgrade",
     "handover_downgrade_refused",
     "handover_net",
@@ -17580,6 +17588,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP LX "Next" 8: a dynamically linked glibc program's files
+        // mapped into memory across a handover (user/lx/mapcarry_test,
+        // recorded on Linux): ld.so's mappings of libc.so.6 and
+        // libmapc.so, the program's own private and shared mappings of a
+        // file and of a memfd (written pages, a piece unmapped, a forked
+        // child sharing one), each section made again on its file.
+        name: "handover_lx_map",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/mapcarry_test lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 2 Linux process(es)",
+            "file mapping(s) (3 of memfds)",
+            "handover: generation 1 (from generation 0)",
+            "Linux file mapping(s) attached again to their files (3 of memfds, 3 shared)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/mapcarry_test goes on from the previous kernel",
+            "run: end /lx/mapcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_map as a PIE.
+        name: "handover_lx_map_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/mapcarry_test-pie lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "Linux file mapping(s) attached again to their files",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/mapcarry_test-pie goes on from the previous kernel",
+            "run: end /lx/mapcarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // R9 (c), twice: the kernel32 program goes on across a second
         // handover (its DLL views, pipes and kernel32 state again).
         name: "handover_k32_twice",
@@ -17937,7 +17981,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 60 section kinds; with programs)",
+             extended state 0xe7, 61 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -17988,14 +18032,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 59 section kinds; with programs)",
+             extended state 0xe7, 60 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 4; this \
              kernel writes version 5, which needs a reader of version 5",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 59 section kinds)",
+             extended state 0xe7, 60 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -22328,6 +22372,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/dyn_test", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/mapcarry_test without a handover (outside `handover=`
+        // boots the request is refused and the program goes on at once),
+        // so a difference from `handover_lx_map` is the handover's.
+        name: "lx_mapcarry",
+        cmdline: "qemu_exit lxrun=/lx/mapcarry_test lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/mapcarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/mapcarry_test as a PIE, without a handover.
+        name: "lx_mapcarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/mapcarry_test-pie lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/mapcarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/dyn_test as a PIE with an interpreter.
         name: "lx_dyn_pie",
         cmdline: "qemu_exit lxrun=/lx/dyn_test-pie lxargs=./dyn_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
@@ -24497,6 +24557,14 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_dyn", "glibc"),
     ("lx_dyn_pie", "lx_dyn_pie"),
     ("lx_dyn_pie", "glibc"),
+    ("lx_mapcarry", "lx_mapcarry"),
+    ("lx_mapcarry", "glibc"),
+    ("lx_mapcarry_pie", "lx_mapcarry_pie"),
+    ("lx_mapcarry_pie", "glibc"),
+    ("handover_lx_map", "lx_mapcarry"),
+    ("handover_lx_map", "glibc"),
+    ("handover_lx_map_pie", "lx_mapcarry_pie"),
+    ("handover_lx_map_pie", "glibc"),
     ("lx_simple_shm", "weston"),
     ("lx_simple_shm", "wayland_client"),
     ("lx_simple_shm", "glibc"),
@@ -25865,6 +25933,8 @@ const LX_FORKS: &[&str] = &[
     "lx_busybox",
     "lx_carry",
     "lx_carry_pie",
+    "lx_mapcarry",
+    "lx_mapcarry_pie",
     "lx_eventfd",
     "lx_eventfd_pie",
     "lx_exec",

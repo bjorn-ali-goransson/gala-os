@@ -12,7 +12,8 @@
 //! its ends' descriptions, a memfd (LX_MEMFDS) by the descriptions open
 //! on it, a socket (LX_SOCKETS) by its description or the listener whose
 //! backlog holds it, a connection (LX_CONNECTIONS) by its two sockets, an
-//! epoll set (LX_EPOLLS) by its description. So what two processes share
+//! epoll set (LX_EPOLLS) by its description, a file mapping (LX_MAPS)
+//! by the core's object id its views name. So what two processes share
 //! after a fork, a dup or a descriptor passed along is shared again.
 //!
 //! Every section is version 1 and REQUIRED (a reader that skipped one
@@ -138,6 +139,28 @@ pub struct FileRec {
     pub cursor_last: Option<Vec<u16>>,
     /// The access it opened the node with: read 1, write 2, delete 4.
     pub access: u32,
+}
+
+/// A file mapped into memory (mmap of a file, ld.so's of a library): the
+/// section its views show (`lx::mm`), which the core names by object id
+/// in the process's views (ADDRESS_SPACES), made again on the file it
+/// keeps open. The pages a private mapping copied on a write are the
+/// process's own (carried with the address space); the others are the
+/// file's, mapped again from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MapRec {
+    /// The section's object id (the views' `section`).
+    pub object: u32,
+    /// What the file cannot shrink below while it is mapped.
+    pub size: u64,
+    /// MAP_SHARED (else MAP_PRIVATE: copy-on-write).
+    pub shared: bool,
+    /// A shared mapping that writes the file (it is open for writing and
+    /// not sealed against it).
+    pub writes: bool,
+    /// The file it keeps open: by path, or a memfd (an unlinked file's
+    /// contents are one).
+    pub file: FileRec,
 }
 
 /// A unix socket description's options (`lx::unix`).
@@ -310,7 +333,7 @@ pub struct EpollRec {
 }
 
 /// Everything the LX_* sections hold.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Linux {
     pub processes: Vec<Process>,
     pub descs: Vec<Desc>,
@@ -319,6 +342,7 @@ pub struct Linux {
     pub sockets: Vec<SocketRec>,
     pub conns: Vec<ConnRec>,
     pub epolls: Vec<EpollRec>,
+    pub maps: Vec<MapRec>,
 }
 
 fn flag(b: bool) -> u32 {
@@ -582,6 +606,61 @@ fn read_process(r: &mut Reader<'_>) -> Result<Process, AllocError> {
     })
 }
 
+fn write_file(w: &mut Writer, f: &FileRec) -> Result<(), AllocError> {
+    w.u32(f.memfd)?;
+    let bits = flag(f.dir)
+        | flag(f.readable) << 1
+        | flag(f.writable) << 2
+        | flag(f.path_only) << 3
+        | flag(f.append) << 4;
+    w.u32(bits)?;
+    w.u32(f.access)?;
+    w.u64(f.position)?;
+    w.u64(f.cursor)?;
+    w.wide(&f.path)?;
+    w.u32(flag(f.cursor_last.is_some()))?;
+    w.wide(f.cursor_last.as_deref().unwrap_or(&[]))
+}
+
+fn read_file(r: &mut Reader<'_>) -> Result<FileRec, AllocError> {
+    let memfd = r.u32();
+    let bits = r.u32();
+    let access = r.u32();
+    let position = r.u64();
+    let cursor = r.u64();
+    let path = r.wide().to_vec()?;
+    let has_last = r.u32() != 0;
+    let last = r.wide().to_vec()?;
+    Ok(FileRec {
+        path,
+        memfd,
+        dir: bits & 1 != 0,
+        readable: bits & 2 != 0,
+        writable: bits & 4 != 0,
+        path_only: bits & 8 != 0,
+        append: bits & 16 != 0,
+        position,
+        cursor,
+        cursor_last: has_last.then_some(last),
+        access,
+    })
+}
+
+fn write_map(w: &mut Writer, m: &MapRec) -> Result<(), AllocError> {
+    w.u32(m.object)?;
+    w.u32(flag(m.shared) | flag(m.writes) << 1)?;
+    w.u64(m.size)?;
+    write_file(w, &m.file)
+}
+
+fn read_map(r: &mut Reader<'_>) -> Result<MapRec, AllocError> {
+    let object = r.u32();
+    let bits = r.u32();
+    let size = r.u64();
+    let file = read_file(r)?;
+    Ok(MapRec { object, size, shared: bits & 1 != 0, writes: bits & 2 != 0, file })
+}
+
 fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
     w.u32(d.id)?;
     w.u32(flag(d.nonblock))?;
@@ -600,19 +679,7 @@ fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
         }
         What::File(f) => {
             w.u32(kind::FILE)?;
-            w.u32(f.memfd)?;
-            let bits = flag(f.dir)
-                | flag(f.readable) << 1
-                | flag(f.writable) << 2
-                | flag(f.path_only) << 3
-                | flag(f.append) << 4;
-            w.u32(bits)?;
-            w.u32(f.access)?;
-            w.u64(f.position)?;
-            w.u64(f.cursor)?;
-            w.wide(&f.path)?;
-            w.u32(flag(f.cursor_last.is_some()))?;
-            w.wide(f.cursor_last.as_deref().unwrap_or(&[]))
+            write_file(w, f)
         }
         What::Device { kind: k, readable, writable } => {
             w.u32(kind::DEVICE)?;
@@ -659,29 +726,7 @@ fn read_desc(r: &mut Reader<'_>) -> Result<Option<Desc>, AllocError> {
         kind::CONSOLE => What::Console(r.u32()),
         kind::PIPE_READ => What::PipeRead(r.u32()),
         kind::PIPE_WRITE => What::PipeWrite(r.u32()),
-        kind::FILE => {
-            let memfd = r.u32();
-            let bits = r.u32();
-            let access = r.u32();
-            let position = r.u64();
-            let cursor = r.u64();
-            let path = r.wide().to_vec()?;
-            let has_last = r.u32() != 0;
-            let last = r.wide().to_vec()?;
-            What::File(FileRec {
-                path,
-                memfd,
-                dir: bits & 1 != 0,
-                readable: bits & 2 != 0,
-                writable: bits & 4 != 0,
-                path_only: bits & 8 != 0,
-                append: bits & 16 != 0,
-                position,
-                cursor,
-                cursor_last: has_last.then_some(last),
-                access,
-            })
-        }
+        kind::FILE => What::File(read_file(r)?),
         kind::DEVICE => {
             let k = r.u32();
             let bits = r.u32();
@@ -926,7 +971,8 @@ impl Linux {
         })?;
         each(w, tag::LX_SOCKETS, &self.sockets, write_socket)?;
         each(w, tag::LX_CONNECTIONS, &self.conns, write_conn)?;
-        each(w, tag::LX_EPOLLS, &self.epolls, write_epoll)
+        each(w, tag::LX_EPOLLS, &self.epolls, write_epoll)?;
+        each(w, tag::LX_MAPS, &self.maps, write_map)
     }
 
     /// The LX_* sections of `rec` (empty when it has none). A description
@@ -969,6 +1015,7 @@ impl Linux {
         })?;
         each(rec, tag::LX_CONNECTIONS, |e| Ok(l.conns.try_push(read_conn(e)?)?))?;
         each(rec, tag::LX_EPOLLS, |e| Ok(l.epolls.try_push(read_epoll(e)?)?))?;
+        each(rec, tag::LX_MAPS, |e| Ok(l.maps.try_push(read_map(e)?)?))?;
         Ok(l)
     }
 }
@@ -1177,6 +1224,33 @@ mod tests {
                     },
                 ],
             }],
+            maps: vec![
+                MapRec {
+                    object: 7,
+                    size: 0x3000,
+                    shared: false,
+                    writes: false,
+                    file: FileRec {
+                        path: wide("\\lib\\x86_64-linux-gnu\\libc.so.6"),
+                        readable: true,
+                        access: 1,
+                        ..FileRec::default()
+                    },
+                },
+                MapRec {
+                    object: 9,
+                    size: 0x2000,
+                    shared: true,
+                    writes: true,
+                    file: FileRec {
+                        memfd: 1,
+                        readable: true,
+                        writable: true,
+                        access: 3,
+                        ..FileRec::default()
+                    },
+                },
+            ],
         }
     }
 
@@ -1195,6 +1269,7 @@ mod tests {
             tag::LX_SOCKETS,
             tag::LX_CONNECTIONS,
             tag::LX_EPOLLS,
+            tag::LX_MAPS,
         ] {
             assert!(rec.section(t).is_some(), "section {t}");
         }

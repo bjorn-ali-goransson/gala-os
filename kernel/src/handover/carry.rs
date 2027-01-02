@@ -537,12 +537,17 @@ fn collect_stopped(
     // scheduler (where a stopped thread's are kept).
     let sched_of =
         |tid: u64| p.threads.iter().find(|t| t.snap.id == tid).and_then(|t| t.snap.sched);
-    p.linux =
-        crate::lx::carry::collect(processes, |tid| sched_of(tid).and_then(sched::user_bases_of))
-            .map_err(|r| match r {
-                crate::lx::carry::Refuse::NoMemory => Refusal::NoMemory,
-                crate::lx::carry::Refuse::Process(pid, what) => Refusal::Process { pid, what },
-            })?;
+    let object_id =
+        |o: &ObjectRef| p.objects.iter().position(|x| KArc::ptr_eq(x, o)).map(|i| i as u32 + 1);
+    p.linux = crate::lx::carry::collect(
+        processes,
+        |tid| sched_of(tid).and_then(sched::user_bases_of),
+        object_id,
+    )
+    .map_err(|r| match r {
+        crate::lx::carry::Refuse::NoMemory => Refusal::NoMemory,
+        crate::lx::carry::Refuse::Process(pid, what) => Refusal::Process { pid, what },
+    })?;
     // The desktops, whose events and surfaces' sections are carried with
     // the programs' objects.
     collect_desktops(&mut p)?;
@@ -945,15 +950,17 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
         view_sections.try_push(v.section.clone())?;
         views.try_push((v.base, v.size, v.offset))?;
     }
-    // A Linux file mapping's section holds a Linux open file description,
-    // which the record does not name (its anonymous shared memory is a
-    // plain section and is carried).
+    // A Linux file mapping's section (it keeps a Linux open file
+    // description) is written down by `lx::carry` (LX_MAPS, by the id
+    // given here); its anonymous shared memory is a plain section. A
+    // Linux process has no other kind.
     if linux
-        && view_sections
-            .iter()
-            .any(|s| matches!(&s.body, ObjectBody::Section(s) if !s.is_anonymous()))
+        && view_sections.iter().any(|s| {
+            matches!(&s.body, ObjectBody::Section(s)
+                if !s.is_anonymous() && s.linux_file().is_none())
+        })
     {
-        return Err(refuse("a file mapped into memory (mmap of a file)"));
+        return Err(refuse("a view of a section that is neither memory nor a Linux file"));
     }
     let mut view_recs = Vec::new();
     for ((base, size, offset), s) in views.iter().zip(&view_sections) {
@@ -2489,6 +2496,22 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
     // threads they name are there.
     let sockets = restore_sockets(rec, &mut objects)?;
 
+    // The Linux processes' own state: its file mappings' sections first
+    // (the views below name them), the rest once the processes are
+    // there.
+    let linux = super::linux::Linux::read(rec).map_err(|e| {
+        warn!("handover: the Linux state cannot be read: {e:?}");
+        match e {
+            super::linux::ReadError::NoMemory => NtStatus::NO_MEMORY,
+            super::linux::ReadError::Unknown(_) => NtStatus::NOT_SUPPORTED,
+        }
+    })?;
+    let (linux_rebuild, linux_sections) = crate::lx::carry::Rebuild::begin(&linux)
+        .map_err(|status| Failed { section: tag::LX_MAPS, index: 0, status })?;
+    for (id, s) in linux_sections {
+        objects.set(id, new_object(ObjectBody::Section(s))?)?;
+    }
+
     // Processes with their address spaces.
     let mut processes: Vec<KArc<Process>> = Vec::new();
     let mut first = true;
@@ -2534,15 +2557,9 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         objects.set(id, new_object(ObjectBody::Process(p))?)
     })?;
 
-    // The Linux processes' own state (their threads' pointers for below).
-    let linux = super::linux::Linux::read(rec).map_err(|e| {
-        warn!("handover: the Linux state cannot be read: {e:?}");
-        match e {
-            super::linux::ReadError::NoMemory => NtStatus::NO_MEMORY,
-            super::linux::ReadError::Unknown(_) => NtStatus::NOT_SUPPORTED,
-        }
-    })?;
-    let bases = crate::lx::carry::restore(&linux)?;
+    // The rest of the Linux processes' own state (their threads'
+    // pointers for below).
+    let bases = linux_rebuild.finish(&linux)?;
     drop(linux);
 
     // Threads: objects first, started last.

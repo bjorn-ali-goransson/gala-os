@@ -39,8 +39,10 @@ use super::state::{self, Fd, LxProcess, LxThread, Object, Pipe, PipeState, Slot,
 use crate::fs::ramfs::{self, NodeId};
 use crate::handover::linux::{self as rec, Desc, FileRec, Linux, What};
 use crate::mm::heap::{AllocError, KArc, TryVec, try_box};
+use crate::nt::object::{ObjectBody, ObjectRef};
 use crate::nt::platform::{self, UserRegs};
 use crate::nt::process::Process;
+use crate::nt::section::Section;
 use crate::nt::status::NtStatus;
 use crate::sync::IrqMutex;
 use crate::unix::{self, CarriedPhase, ConnHandle, Cred, Right, Socket};
@@ -159,6 +161,7 @@ pub struct Counts {
     pub in_flight: usize,
     pub epolls: usize,
     pub entries: usize,
+    pub maps: usize,
     pub pending: usize,
     pub children: usize,
     pub zombies: usize,
@@ -393,10 +396,9 @@ impl Collector {
         }
         let pid = self.pid;
         let got = crate::nt::file::with_fs(|fs| -> core::result::Result<_, Refuse> {
+            // Its contents as its mappings (even shared writable ones:
+            // the threads are stopped) left them.
             let n = fs.node(node).ok_or(Refuse::Process(pid, "a memfd that is gone"))?;
-            if n.write_maps() > 0 {
-                return Err(Refuse::Process(pid, "a memfd mapped shared and writable"));
-            }
             let (size, mode, seals, name) = (n.size(), n.mode, n.seals(), copy(n.name())?);
             let mut data = Vec::new();
             data.try_reserve_exact(size as usize).map_err(|_| AllocError)?;
@@ -508,6 +510,33 @@ impl Collector {
         Ok(id)
     }
 
+    /// A Linux file mapping's section, object `object` in the core's list
+    /// (once: the views cut from one mapping, and a fork's, share it).
+    fn map(&mut self, object: u32, section: &Section) -> core::result::Result<(), Refuse> {
+        if self.out.maps.iter().any(|m| m.object == object) {
+            return Ok(());
+        }
+        let pid = self.pid;
+        let Some((file, node, shared, writes)) = section.linux_file() else { return Ok(()) };
+        let detached = crate::nt::file::with_fs(|fs| fs.node(node).map(|n| n.detached()));
+        if writes && detached == Some(false) {
+            // What its views wrote is in the file's pages only: no record
+            // of the file system holds it (NT's writable views of a file
+            // are refused alike). A memfd's or unlinked file's contents
+            // are carried whole.
+            if let Ok(path) = super::file::path_of(ramfs::ROOT, node) {
+                crate::warn!(
+                    "handover: Linux process {pid} maps {} shared and writable: what it wrote                      through the mapping would not be in the next kernel's file",
+                    crate::events::Str(core::str::from_utf8(&path).unwrap_or("?"))
+                );
+            }
+            return refuse(pid, "a file mapped shared and writable (its writes are not carried)");
+        }
+        let file = self.file(file)?;
+        self.out.maps.try_push(rec::MapRec { object, size: section.size, shared, writes, file })?;
+        Ok(())
+    }
+
     /// The epoll sets' entries, once every description is known.
     fn epoll_entries(&mut self) -> core::result::Result<(), Refuse> {
         let mut i = 0;
@@ -552,10 +581,12 @@ fn pending_rec(p: &Pending) -> core::result::Result<rec::Pending, AllocError> {
 
 /// Writes down the Linux state of `processes` (those with the Linux
 /// personality among the programs carried; their threads stopped), with
-/// each thread's thread pointers from `bases`; logs what is carried.
+/// each thread's thread pointers from `bases` and the object ids the
+/// core gave their views' sections (`object_id`); logs what is carried.
 pub fn collect(
     processes: &[KArc<Process>],
     bases: impl Fn(u64) -> Option<(u64, u64)>,
+    object_id: impl Fn(&ObjectRef) -> Option<u32>,
 ) -> core::result::Result<Linux, Refuse> {
     let mut c = Collector {
         out: Linux::default(),
@@ -671,6 +702,23 @@ pub fn collect(
             fds.try_push(rec::FdRec { fd: *fd, desc: c.desc(f)?, cloexec: *cloexec })?;
         }
         drop(slots);
+        // Its file mappings (ld.so's libraries among them): each view's
+        // section that keeps a Linux file open.
+        let mut sections = Vec::new();
+        for v in p.views.lock().iter() {
+            if let ObjectBody::Section(s) = &v.section.body
+                && s.linux_file().is_some()
+                && !sections.iter().any(|o: &ObjectRef| KArc::ptr_eq(o, &v.section))
+            {
+                sections.try_push(v.section.clone())?;
+            }
+        }
+        for o in &sections {
+            let ObjectBody::Section(s) = &o.body else { continue };
+            let id =
+                object_id(o).ok_or(Refuse::Process(pid, "a file mapping the core did not list"))?;
+            c.map(id, s)?;
+        }
         let children = lx.children.lock();
         let running = copy(&children.running)?;
         let mut ended = Vec::new();
@@ -691,6 +739,7 @@ pub fn collect(
             sockets: c.out.sockets.len() - before.3,
             connections: c.out.conns.len() - before.4,
             epolls: c.out.epolls.len() - before.5,
+            maps: sections.len(),
             pending: pending.queue.len()
                 + threads.iter().map(|t| t.pending.queue.len()).sum::<usize>(),
             children: running.len(),
@@ -738,8 +787,8 @@ pub fn collect(
     for (pid, name, n) in &counts {
         crate::info!(
             "handover: carrying Linux process {pid} ({name}): {} thread(s), {} fd(s), {} pipe(s), \
-             {} memfd(s), {} unix socket(s) on {} connection(s), {} epoll set(s), {} pending \
-             signal(s), {} child(ren) running, {} ended not waited for",
+             {} memfd(s), {} unix socket(s) on {} connection(s), {} epoll set(s), {} file \
+             mapping(s), {} pending signal(s), {} child(ren) running, {} ended not waited for",
             n.threads,
             n.fds,
             n.pipes,
@@ -747,6 +796,7 @@ pub fn collect(
             n.sockets,
             n.connections,
             n.epolls,
+            n.maps,
             n.pending,
             n.children,
             n.zombies
@@ -758,7 +808,7 @@ pub fn collect(
         "handover: carrying {} Linux process(es): {} thread(s), {} fd(s) on {} open file \
          description(s), {} pipe(s) ({} bytes), {} memfd(s) ({} bytes), {} unix socket(s), {} \
          connection(s) with {} message(s) queued and {} fd(s) in flight, {} epoll set(s) with {} \
-         entr(ies)",
+         entr(ies), {} file mapping(s) ({} of memfds)",
         c.out.processes.len(),
         total.threads,
         total.fds,
@@ -772,7 +822,9 @@ pub fn collect(
         total.queued,
         total.in_flight,
         c.out.epolls.len(),
-        total.entries
+        total.entries,
+        c.out.maps.len(),
+        c.out.maps.iter().filter(|m| m.file.memfd != 0).count()
     );
     Ok(c.out)
 }
@@ -793,42 +845,130 @@ fn pending_of(p: &rec::Pending) -> core::result::Result<Pending, NtStatus> {
     Ok(Pending::adopt(SigSet(p.set), queue))
 }
 
-/// Rebuilds the Linux state a handover record carries (its processes'
-/// core already rebuilt, their threads not started yet); returns their
-/// threads' pointers. Logs what it rebuilt.
-pub fn restore(l: &Linux) -> core::result::Result<Bases, NtStatus> {
-    let mut bases = Vec::new();
-    if l.processes.is_empty() {
-        return Ok(bases);
-    }
-    let now = platform::system_time();
-    // memfds: made again with their contents, held open until their
-    // descriptions are (their creation's open closed last).
-    let mut memfds: Vec<(u32, NodeId)> = Vec::new();
-    for m in &l.memfds {
-        let node = crate::nt::file::with_fs(|fs| -> core::result::Result<NodeId, ramfs::FsError> {
-            let node = fs.create_anonymous(
-                &m.name,
-                m.mode as u16,
-                Some(0),
-                super::file::READ_WRITE,
-                super::file::SHARE_ALL,
-                now,
-            )?;
-            fs.write(node, 0, &m.data, now)?;
-            fs.adopt_seals(node, (m.seals != u32::MAX).then_some(m.seals))?;
-            Ok(node)
-        })
-        .map_err(crate::nt::file::fs_status)?;
-        memfds.try_push((m.id, node)).map_err(no_memory)?;
-    }
-    let result = restore_with(l, &memfds, &mut bases);
-    crate::nt::file::with_fs(|fs| {
-        for &(_, node) in &memfds {
-            fs.close(node, super::file::READ_WRITE, super::file::SHARE_ALL);
+/// The Linux state being rebuilt from a handover record: begun before
+/// the processes' address spaces (their views name the file mappings'
+/// sections), finished once their core is rebuilt, their threads not
+/// started yet. The memfds are held open by their making until then
+/// (their descriptions and sections hold them after), and closed when it
+/// goes, finished or not.
+pub struct Rebuild {
+    memfds: Vec<(u32, NodeId)>,
+}
+
+impl Drop for Rebuild {
+    fn drop(&mut self) {
+        let memfds = core::mem::take(&mut self.memfds);
+        if memfds.is_empty() {
+            return;
         }
-    });
-    result.map(|()| bases)
+        crate::nt::file::with_fs(|fs| {
+            for &(_, node) in &memfds {
+                fs.close(node, super::file::READ_WRITE, super::file::SHARE_ALL);
+            }
+        });
+    }
+}
+
+/// A carried file's description made again: on its path, or on memfd
+/// `f.memfd` of `memfds`.
+fn open_file(f: &FileRec, memfds: &[(u32, NodeId)]) -> core::result::Result<OpenFile, NtStatus> {
+    let node = if f.memfd != 0 {
+        memfds.iter().find(|m| m.0 == f.memfd).map(|m| m.1).ok_or(NtStatus::INVALID_PARAMETER)?
+    } else {
+        node_at(&f.path)?
+    };
+    let cursor = Cursor {
+        index: f.cursor,
+        last: match &f.cursor_last {
+            Some(l) => Some(copy(l).map_err(no_memory)?),
+            None => None,
+        },
+    };
+    OpenFile::adopt(
+        node,
+        f.dir,
+        f.readable,
+        f.writable,
+        f.path_only,
+        f.append,
+        f.position,
+        cursor,
+        f.access,
+    )
+    .map_err(crate::nt::file::fs_status)
+}
+
+impl Rebuild {
+    /// Makes the memfds again with their contents, then the file
+    /// mappings' sections on their files (by the core's object ids, for
+    /// the views), then the memfds' seals (a seal against future writes
+    /// keeps the shared writable mappings made before it). Logs them.
+    pub fn begin(l: &Linux) -> core::result::Result<(Rebuild, Vec<(u32, Section)>), NtStatus> {
+        let mut rebuild = Rebuild { memfds: Vec::new() };
+        let mut sections = Vec::new();
+        if l.processes.is_empty() {
+            return Ok((rebuild, sections));
+        }
+        let now = platform::system_time();
+        for m in &l.memfds {
+            let node =
+                crate::nt::file::with_fs(|fs| -> core::result::Result<NodeId, ramfs::FsError> {
+                    let node = fs.create_anonymous(
+                        &m.name,
+                        m.mode as u16,
+                        Some(0),
+                        super::file::READ_WRITE,
+                        super::file::SHARE_ALL,
+                        now,
+                    )?;
+                    fs.write(node, 0, &m.data, now)?;
+                    Ok(node)
+                })
+                .map_err(crate::nt::file::fs_status)?;
+            rebuild.memfds.try_push((m.id, node)).map_err(no_memory)?;
+        }
+        for m in &l.maps {
+            let file = open_file(&m.file, &rebuild.memfds)?;
+            let node = file.node;
+            let file = KArc::try_new(file).map_err(no_memory)?;
+            let section = Section::new_linux_file(file, node, m.size, m.shared, m.writes)
+                .inspect_err(|e| {
+                    crate::warn!(
+                        "handover: Linux file mapping {} cannot be made again on its file: {e:?}",
+                        m.object
+                    );
+                })?;
+            sections.try_push((m.object, section)).map_err(no_memory)?;
+        }
+        for (m, &(_, node)) in l.memfds.iter().zip(&rebuild.memfds) {
+            crate::nt::file::with_fs(|fs| {
+                fs.adopt_seals(node, (m.seals != u32::MAX).then_some(m.seals))
+            })
+            .map_err(crate::nt::file::fs_status)?;
+        }
+        if !l.maps.is_empty() {
+            crate::info!(
+                "handover: {} Linux file mapping(s) attached again to their files ({} of memfds, \
+                 {} shared)",
+                l.maps.len(),
+                l.maps.iter().filter(|m| m.file.memfd != 0).count(),
+                l.maps.iter().filter(|m| m.shared).count()
+            );
+        }
+        Ok((rebuild, sections))
+    }
+
+    /// Rebuilds the rest of the Linux state (the processes' core rebuilt,
+    /// their threads not started yet); returns their threads' pointers.
+    /// Logs what it rebuilt.
+    pub fn finish(self, l: &Linux) -> core::result::Result<Bases, NtStatus> {
+        let mut bases = Vec::new();
+        if l.processes.is_empty() {
+            return Ok(bases);
+        }
+        restore_with(l, &self.memfds, &mut bases)?;
+        Ok(bases)
+    }
 }
 
 fn restore_with(
@@ -909,34 +1049,7 @@ fn restore_with(
             What::PipeRead(p) => Object::PipeRead(pipe(*p)?),
             What::PipeWrite(p) => Object::PipeWrite(pipe(*p)?),
             What::File(f) => {
-                let node = if f.memfd != 0 {
-                    memfds
-                        .iter()
-                        .find(|m| m.0 == f.memfd)
-                        .map(|m| m.1)
-                        .ok_or(NtStatus::INVALID_PARAMETER)?
-                } else {
-                    node_at(&f.path)?
-                };
-                let cursor = Cursor {
-                    index: f.cursor,
-                    last: match &f.cursor_last {
-                        Some(l) => Some(copy(l).map_err(no_memory)?),
-                        None => None,
-                    },
-                };
-                let file = OpenFile::adopt(
-                    node,
-                    f.dir,
-                    f.readable,
-                    f.writable,
-                    f.path_only,
-                    f.append,
-                    f.position,
-                    cursor,
-                    f.access,
-                )
-                .map_err(crate::nt::file::fs_status)?;
+                let file = open_file(f, memfds)?;
                 Object::File(KArc::try_new(file).map_err(no_memory)?)
             }
             What::Device { kind, readable, writable } => Object::Device(super::file::Device {
@@ -1160,14 +1273,15 @@ fn restore_with(
     }
     crate::info!(
         "handover: rebuilt {} Linux process(es): {} open file description(s), {} pipe(s), {} \
-         memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s)",
+         memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s), {} file mapping(s)",
         l.processes.len(),
         l.descs.len(),
         l.pipes.len(),
         l.memfds.len(),
         l.sockets.len(),
         l.conns.len(),
-        l.epolls.len()
+        l.epolls.len(),
+        l.maps.len()
     );
     Ok(())
 }

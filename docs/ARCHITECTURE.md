@@ -26797,7 +26797,10 @@ The running parts (milestone 1; `lxrun=`):
     by pages, so the views are cut with them (`mm::cut`): a munmap,
     MAP_FIXED, mprotect or mremap over part of a view leaves views for
     the parts outside, each at its offset (host-tested); a removed view
-    is dropped after the locks (its section may close the file). Lock
+    is dropped after the locks (its section may close the file). Across
+    a kernel handover each section is made again on its file
+    (`Section::linux_file`, LX_MAPS: "Linux programs across a
+    handover"). Lock
     order: views, VAD, space.
   - **mremap** (mmap_test): shrinks in place; grows in place when the
     pages after it are free (anonymous memory, or the next pages of a
@@ -32796,7 +32799,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 | 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 | 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
-| 54-60 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
+| 54-61 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
 
 #### Memory
 
@@ -33149,9 +33152,36 @@ parent's and the child's pages: the frame allocator's owner counts are
 not in the record, so the next kernel counts each OWNED frame's pages
 and gives it back its owners (`carry::share_owned_frames`, logged
 `handover: N frame(s) shared copy-on-write again`; NT programs never
-list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-60,
+list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-61,
 `handover::linux`'s formats, host-tested), written and rebuilt by
 `lx::carry`.
+
+- **Files mapped into memory** (mmap of a file; ld.so's mappings of a
+  dynamically linked program's libraries): a file mapping's view names
+  a section that keeps a Linux open file description
+  (`Section::new_linux_file`, `lx::mm`). The core gives the section an
+  object id with the process's views (ADDRESS_SPACES), as an NT
+  process's sections; `lx::carry` writes it in LX_MAPS by that id: the
+  size the file cannot shrink below, private or shared, whether it
+  writes through, and the file (by path, or a memfd of LX_MEMFDS: an
+  unlinked file's contents are one). The next kernel makes those
+  sections first (`lx::carry::Rebuild::begin`: the memfds with their
+  contents, then the sections on their files, then the memfds' seals,
+  so a seal against future writes keeps the mappings made before it),
+  before the processes whose views name them; the rest of the Linux
+  state after them (`Rebuild::finish`). The pages a private mapping
+  copied on a write are the process's own (OWNED, kept in place); the
+  others are the file's pages (ADDRESS_SPACES' Section pages), mapped
+  again from the next kernel's file, which is the same file: only a
+  file the next kernel finds is mapped (not written since boot, or
+  under `persist`), as for an open file. A private mapping's page never
+  written still shows what is written to the file, as on Linux. One
+  mapping cut into pieces (munmap of its middle) or shared by a fork is
+  one section, made again once. A shared writable mapping of a file
+  refuses: what its views wrote is in the file's pages only, which no
+  record of the file system holds (NT's writable views of a file are
+  refused alike); a memfd's (or an unlinked file's) is carried, its
+  contents whole.
 
 - **Stopping a blocked call** (Linux's freezer): after the threads
   returning to user mode are held (`thread::hold_for_handover`),
@@ -33210,30 +33240,40 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   (an NT program's standard handle, `lx::ntio`), a pseudo-terminal or
   /dev/tty, a serial port, the GPU's render node, seccomp state, a vfork
   child that has not exec'd, a System V shared memory segment (the
-  segment table is not carried), a file mapped into memory (mmap of a
-  file: its section holds a Linux description the record does not
-  name), a memfd mapped shared and writable, a file or directory the
+  segment table is not carried), a file mapped shared and writable (its
+  writes are not carried; a memfd's are), a file or directory the
   next kernel would not find (written since boot without `persist`, or
-  on a mounted volume), a unix socket with a path name (its socket file
+  on a mounted volume; mapped or open alike), a unix socket with a path name (its socket file
   is not carried), a process rooted in a WSL distribution (its volume
   is not carried), a Linux program's windows (the Wayland server's
   per-client state: layer 2, ROADMAP LX "Next" 8).
 - **Observability**: each process carried is logged with its counts
   (`handover: carrying Linux process 4 (carry_test): 4 thread(s), 21
-  fd(s), 4 pipe(s), ...`), then the totals (`handover: carrying 2 Linux
-  process(es): ... {n} connection(s) with {m} message(s) queued and {k}
-  fd(s) in flight, ...`); a refusal names the process and what it holds
-  (`handover: refused: process 4 has an inotify instance`); the next
-  kernel logs each process that goes on and what it rebuilt
-  (`handover: rebuilt 2 Linux process(es): ...`), and `run: /lx/<path>
-  goes on from the previous kernel` for `lxrun=`'s.
+  fd(s), 4 pipe(s), ... {m} file mapping(s), ...`), then the totals
+  (`handover: carrying 2 Linux process(es): ... {n} connection(s) with
+  {m} message(s) queued and {k} fd(s) in flight, ... {f} file
+  mapping(s) ({d} of memfds)`); a refusal names the process and what it
+  holds (`handover: refused: process 4 has an inotify instance`), and a
+  file refused by its path is named on a `warn` line before it; the
+  next kernel logs the mappings attached again (`handover: {f} Linux
+  file mapping(s) attached again to their files ({d} of memfds, {s}
+  shared)`, or why one cannot be), each process that goes on and what
+  it rebuilt (`handover: rebuilt 2 Linux process(es): ...`), and `run:
+  /lx/<path> goes on from the previous kernel` for `lxrun=`'s.
 - **Test**: user/lx/carry_test sets up each kind of state, asks for a
   handover (GalaRequestHandover 0x7f5a and GalaHandoverPause 0x7f5b, as
   NT's numbers: ENOSYS on Linux, where the program just goes on) and
   checks it all after; its expected.txt is real Linux's. Boot scenarios
   `handover_lx` (and its aarch64 twin) and `handover_lx_pie`; `lx_carry`
   (and its twin, and `lx_carry_pie`) runs it without a handover, so a
-  difference between the two is the handover's.
+  difference between the two is the handover's. user/lx/mapcarry_test
+  (glibc, dynamically linked, with a library of its own) maps files
+  and a memfd privately and shared, writes some pages, unmaps a piece
+  and forks a child holding a shared mapping, and checks after the
+  handover that each mapping holds what it held, that the library's
+  calls and data go on and that dlopen maps a library anew:
+  `handover_lx_map` and `handover_lx_map_pie` (and their aarch64
+  twins), `lx_mapcarry` and `lx_mapcarry_pie` without a handover.
 
 #### Sockets across a handover
 
@@ -33824,7 +33864,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 60 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 61 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
