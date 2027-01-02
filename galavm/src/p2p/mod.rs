@@ -48,7 +48,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input as Heard, Output, Rtc};
 
 use crate::input::{self, Input};
 use crate::rdp::identity::Identity;
-use crate::screen::{Pace, Rect, Screen};
+use crate::screen::{Pace, Rect, Remote, Screen};
 use block::{Address, Block, Kind};
 use flow::Flow;
 
@@ -321,6 +321,7 @@ pub fn start(
         counts: Counts::default(),
         heard: false,
         until: Instant::now() + GOOD,
+        remote: None,
     };
     std::thread::Builder::new()
         .name("share".into())
@@ -561,6 +562,8 @@ struct Session {
     heard: bool,
     /// Nobody may answer the invitation from then on.
     until: Instant,
+    /// Once the machine is open to them.
+    remote: Option<Remote>,
 }
 
 /// The two codes: galavm's, which its user reads out, and the visitor's.
@@ -601,6 +604,7 @@ impl Session {
         } else {
             log(format_args!("{why}"));
         }
+        self.remote = None;
         self.stage(Stage::Ended { why });
     }
 
@@ -865,6 +869,7 @@ impl Session {
             return Ok(());
         }
         log(format_args!("open: the visitor sees the screen and works the machine"));
+        self.remote = Some(self.screen.remote());
         self.stage(Stage::Open);
         let mode = self.screen.mode();
         let [a, b] = (mode.width as u16).to_be_bytes();

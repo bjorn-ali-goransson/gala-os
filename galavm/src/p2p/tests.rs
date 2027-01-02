@@ -243,11 +243,16 @@ fn machine() -> (Arc<Screen>, Arc<Input>) {
 }
 
 fn invite(stun: &[String]) -> (Arc<Share>, String, Arc<Input>) {
+    let (share, link, input, _) = invite_to(stun);
+    (share, link, input)
+}
+
+fn invite_to(stun: &[String]) -> (Arc<Share>, String, Arc<Input>, Arc<Screen>) {
     let (screen, input) = machine();
-    let share = start(stun, screen, input.clone()).unwrap();
+    let share = start(stun, screen.clone(), input.clone()).unwrap();
     let Stage::Invited { link } = share.stage() else { panic!("{:?}", share.stage()) };
     assert!(link.starts_with(PAGE));
-    (share, link, input)
+    (share, link, input, screen)
 }
 
 /// Waits for `share` to be somewhere, while the visitor goes on.
@@ -260,7 +265,7 @@ fn stage(share: &Share, v: &mut Visitor, is: impl Fn(&Stage) -> bool) -> Stage {
 
 #[test]
 fn a_visit() {
-    let (share, link, input) = invite(&[]);
+    let (share, link, input, screen) = invite_to(&[]);
     assert!(share.hear("123456").is_err());
     assert!(share.hear(&link).unwrap_err().contains("invitation"));
     let (mut v, reply) = Visitor::new(&link, |_| {});
@@ -277,11 +282,12 @@ fn a_visit() {
     v.until(|_| since.elapsed() > Duration::from_secs(1));
     assert!(matches!(share.stage(), Stage::Codes { theirs_typed: false, .. }));
     assert!(input.idle() && v.drawn == 0 && v.said.is_empty());
+    assert_eq!(screen.remotes(), 0, "not let in yet");
     share.hear(&format!("{} {}", &mine[..3], &mine[3..])).unwrap();
     assert_eq!(v.next(), [say::SCREEN, 1, 64, 1, 64]);
     assert!(v.until(|v| v.drawn > 0));
     assert!(v.screen.iter().all(|p| *p == 0x11_1111));
-    assert_eq!(share.stage(), Stage::Open);
+    assert_eq!((share.stage(), screen.remotes()), (Stage::Open, 1));
     v.talk(&[said::KEY, 0x1e, 2]);
     v.until(|_| !input.idle());
     assert_eq!(input.data(), 0x1e);
@@ -305,6 +311,7 @@ fn a_visit() {
     v.talk(&[said::BYE]);
     let end = stage(&share, &mut v, |s| matches!(s, Stage::Ended { .. }));
     assert_eq!(end, Stage::Ended { why: "the visitor left".into() });
+    assert_eq!(screen.remotes(), 0);
     assert_eq!(input.data(), 0x9e);
     assert!(share.hear(&reply).unwrap_err().contains("over"));
 }

@@ -340,7 +340,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Sharing with a browser",
         path: "galavm",
         status: "works",
-        what: "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told.",
+        what: "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told. While they are in, the window's title says so.",
       },
       {
         name: "Remote sessions from a browser",
