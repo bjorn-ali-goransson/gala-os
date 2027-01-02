@@ -556,7 +556,8 @@ mod tests {
     #[test]
     fn blending_rounds_and_never_carries_between_channels() {
         assert_eq!(over(0x0000_0000, 0x0012_3456), 0x0012_3456);
-        assert_eq!(over(0x8000_0000, 0x00ff_ffff), 0x007f_7f7f);
-        assert_eq!(over(0x01ff_ffff, 0x00ff_ffff), 0x00ff_ffff);
+        assert_eq!(over(0x8000_0000, 0xffff_ffff), 0xff7f_7f7f);
+        assert_eq!(over(0x8000_0000, 0x8040_4040), 0xc020_2020);
+        assert_eq!(over(0x01ff_ffff, 0xffff_ffff), u32::MAX);
     }
 }
