@@ -273,10 +273,9 @@ impl Screen {
         // pointer's together.
         let was = std::mem::replace(&mut viewer.drawn, pointer);
         let areas = [&was, &viewer.drawn].map(|p| p.as_ref().map(|p| place(p, self.mode)));
-        let pointed = |i: usize| {
-            areas.iter().flatten().any(|[x0, x1, y0, y1]| {
-                i >= y0 * width && i < y1 * width && (*x0..*x1).contains(&(i % width))
-            })
+        let pointed = |x: usize, y: usize| {
+            let mut all = areas.iter().flatten();
+            all.any(|[x0, x1, y0, y1]| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y))
         };
         for (word, bits) in pages.iter().enumerate() {
             let mut bits = *bits;
@@ -284,15 +283,26 @@ impl Screen {
                 let page = word * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 update.pages += 1;
-                let first = page * PAGE / 4;
-                for i in first..(first + PAGE / 4).min(viewer.picture.len()) {
-                    let now = self.pixel(i);
-                    if viewer.picture[i] != now && !pointed(i) {
-                        viewer.picture[i] = now;
-                        let x = i % width;
-                        let row = &mut rows[i / width];
-                        *row = Some(row.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+                let end = ((page + 1) * PAGE / 4).min(viewer.picture.len());
+                let mut from = page * PAGE / 4;
+                // Row by row: what is asked of a whole row is not asked of
+                // each of its pixels, a million on a full screen.
+                while from < end {
+                    let (y, x) = (from / width, from % width);
+                    let to = end.min((y + 1) * width);
+                    let near = areas.iter().flatten().any(|[.., y0, y1]| (*y0..*y1).contains(&y));
+                    let mut changed: Option<(usize, usize)> = None;
+                    for (n, shown) in viewer.picture[from..to].iter_mut().enumerate() {
+                        let now = self.pixel(from + n);
+                        if *shown != now && !(near && pointed(x + n, y)) {
+                            *shown = now;
+                            changed = Some((changed.map_or(x + n, |(a, _)| a), x + n));
+                        }
                     }
+                    if let Some((c, d)) = changed {
+                        rows[y] = Some(rows[y].map_or((c, d), |(a, b)| (a.min(c), b.max(d))));
+                    }
+                    from = to;
                 }
             }
         }
