@@ -60,8 +60,8 @@ fn timer_of(object: &ObjectRef) -> Option<&super::object::Timer> {
     }
 }
 
-/// NtSetTimer: (re)arms `object`, resetting its signal state. Returns the
-/// previous signal state.
+/// NtSetTimer: (re)arms `object`, resetting its signal state (`resume`: a
+/// wake timer). Returns the previous signal state.
 pub fn arm(
     object: &ObjectRef,
     due: u64,
@@ -69,6 +69,7 @@ pub fn arm(
     period: u64,
     absolute: bool,
     apc: Option<(u64, u64)>,
+    resume: bool,
 ) -> Result<bool, NtStatus> {
     let timer = timer_of(object).ok_or(NtStatus::OBJECT_TYPE_MISMATCH)?;
     let apc = match apc {
@@ -94,7 +95,8 @@ pub fn arm(
         if let Some((thread, ..)) = state.apc.take() {
             thread::remove_timer_apcs(&thread, timer.serial);
         }
-        *state = super::object::TimerState { due: Some(due), due_time, period, absolute, apc };
+        *state =
+            super::object::TimerState { due: Some(due), due_time, period, absolute, apc, resume };
         previous
     };
     // Then list it. Armed first: the worker prunes listed timers that are
@@ -170,6 +172,25 @@ pub fn remaining(object: &ObjectRef) -> i64 {
     let Some(timer) = timer_of(object) else { return 0 };
     let state = timer.state.lock();
     state.due.map_or(0, |_| state.due_time.saturating_sub(platform::system_time()) as i64)
+}
+
+/// The earliest armed wake timer's expiry (NT system time) and how many
+/// wake timers are armed; None without one. For the sleep (`acpi::sleep`,
+/// at the point of no return: the programs are stopped, so none changes
+/// while it looks).
+pub fn earliest_resume() -> Option<(u64, u32)> {
+    let list = TIMERS.lock();
+    let mut earliest: Option<u64> = None;
+    let mut n = 0u32;
+    for t in list.iter().filter(|t| t.handle_count() > 0) {
+        let Some(timer) = timer_of(t) else { continue };
+        let state = timer.state.lock();
+        if state.resume && state.due.is_some() {
+            n += 1;
+            earliest = Some(earliest.map_or(state.due_time, |e| e.min(state.due_time)));
+        }
+    }
+    earliest.map(|e| (e, n))
 }
 
 /// The absolute system time of an NT due time (negative = relative).

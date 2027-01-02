@@ -11256,20 +11256,35 @@ owner's laptop):
    the 64-bit kernel through the handover's trampoline, every CPU
    started again from the MADT, the PCI headers, the standard VGA's
    mode and q35's ECAM window set again, the clock moved on by the
-   sleep, `\_WAK(3)`, `\_TTS(0)` and PBT_APMRESUMEAUTOMATIC
-   (`acpi_sleep`, `shutdown_sleep`, `shutdown_sleep_refused`,
+   sleep, `\_WAK(3)`, `\_TTS(0)` and PBT_APMRESUMEAUTOMATIC; the wake
+   sources armed: the fixed power button, the devices' `_PRW` wake
+   (lids, buttons, keyboards and mice, through `_DSW`/`_PSW`, their
+   power resources and GPE enables) and wake timers (SetWaitableTimer's
+   fResume) as the CMOS RTC's alarm with RTC_EN; SetSuspendState's
+   bWakeupEventsDisabled honoured; the wake source read and logged
+   (PM1 and GPE status, the GPE's device) and LastSleepTime/LastWakeTime
+   answered; PBT_APMRESUMESUSPEND at once after a person's wake, else
+   at the first input (`sleep_wake_timer`: woken by the RTC with no
+   `system_wakeup`, `sleep_wake_button`, `sleep_wake_key`: a PS/2 key
+   wakes QEMU, `sleep_wake_disabled`, `sleep_refused_timer`;
+   `acpi_sleep`, `shutdown_sleep`, `shutdown_sleep_refused`,
    `handover_net_sleep`, `desktop_sleep`, `desktop_sleep_virtio`: a
    virtio-gpu's picture is not kept through a sleep, its device reset
    and set up again; what a handover carries of a desktop, remote
    assistance, layers and the network icon included, comes across a
    sleep too; q35 with `-global
    ICH9-LPC.disable_s3=0`, woken by the monitor's `system_wakeup`,
-   under SeaBIOS and OVMF). Next: the wake sources armed (`_PRW`,
-   `_PSW`, the GPEs' wake enables: today only the host's
-   `system_wakeup` wakes the machine), PBT_APMRESUMESUSPEND once a
-   person is at the machine again, a record on disk of a wake that
-   fails past the serial port's lines, aarch64's PSCI SYSTEM_SUSPEND
-   (refused today, logged), and the owner's laptop (step 6), whose
+   under SeaBIOS and OVMF). QEMU wakes no machine by its power button
+   (`system_powerdown` while asleep sets PWRBTN_STS only; its
+   `system_wakeup` is the power button's wake) nor by a USB keyboard
+   (xHCI's remote wake resumes a port, not the machine), so those two
+   are first met on the owner's laptop. A wake that does not finish is
+   told by the next boot from the disk's sleep record, with how far it
+   got (`sleep_wake_unfinished`). aarch64 asks PSCI for SYSTEM_SUSPEND
+   and refuses with its answer: QEMU's virt (TCG's PSCI 1.1) answers
+   PSCI_FEATURES(SYSTEM_SUSPEND) NOT_SUPPORTED and has no handler for
+   it (`arm_sleep_refused_timer`), so aarch64's sleep waits for a
+   machine that offers it. Next: the owner's laptop (step 6), whose
    firmware and devices QEMU's do not stand for.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
@@ -11729,11 +11744,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   when all are inherited; a detached one gets NULL, one with a new hidden
   console that console's where its own would be NULL. Fix: the rule in
   `gala_create_process`, with the flags kernel32 already has.
-- **Only the host wakes a sleeping machine** (open, HW step 5 (i)):
-  gala sleeps (S3) and wakes, but arms no wake source (`_PRW`, `_PSW`,
-  the GPEs' wake enables), so on real hardware the power button alone
-  may wake it, as the firmware has it; QEMU is woken by the monitor's
-  `system_wakeup`. Fix: step 5 (i)'s next item.
 - **The embedded controller is tested on a model, not a machine's**
   (open, HW step 5): QEMU has no EC, so gala's EC driver has only met
   gala's own model of one (`ec=sim`); a laptop's EC, with its own

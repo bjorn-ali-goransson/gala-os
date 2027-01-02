@@ -439,6 +439,8 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // with gala's C: partition, IN step 4) keeps it without being asked.
     if cmdline.flag("persist") || nt::persist::installed() {
         nt::persist::CRASH_TEST.store(cmdline.flag("crashtest"), Ordering::Relaxed);
+        #[cfg(all(metal, target_arch = "x86_64"))]
+        handover::sleep::WAKE_TEST.store(cmdline.flag("waketest"), Ordering::Relaxed);
         // `writeback_ms=`: the lazy writer's cadence.
         if let Some(ms) = cmdline.value("writeback_ms").and_then(|v| v.parse().ok()) {
             nt::persist::set_cadence_ms(ms);

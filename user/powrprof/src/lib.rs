@@ -1,6 +1,7 @@
 //! gala's powrprof.dll: CallNtPowerInformation for processor information
-//! (the JVM reads processor frequencies) and the battery's state
-//! (ntdll's NtPowerInformation, the firmware's AML in the kernel), and
+//! (the JVM reads processor frequencies), the battery's state and the
+//! last sleep's and wake's times (ntdll's NtPowerInformation, the
+//! firmware's AML in the kernel), and
 //! SetSuspendState (ntdll's NtInitiatePowerAction: the kernel's sleep,
 //! ARCHITECTURE "Sleep (S3)"). gala does no processor power management:
 //! every processor runs at its base frequency, read from CPUID leaf 0x16
@@ -112,6 +113,8 @@ const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
 const PROCESSOR_INFORMATION: u32 = 11;
 const SYSTEM_BATTERY_STATE: u32 = 5;
+const LAST_WAKE_TIME: u32 = 14;
+const LAST_SLEEP_TIME: u32 = 15;
 
 /// The base frequency in MHz (CPUID 0x16 EAX), or 0.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -137,7 +140,9 @@ fn base_mhz() -> u32 {
 /// MaxIdleState, CurrentIdleState) per processor; STATUS_INVALID_PARAMETER
 /// for no buffer, STATUS_BUFFER_TOO_SMALL for a shorter one.
 /// SystemBatteryState (5) is the kernel's (NtPowerInformation: the AC
-/// adapters' and batteries' AML). Other levels are reported.
+/// adapters' and batteries' AML), and so are LastWakeTime (14) and
+/// LastSleepTime (15), the interrupt time at the last wake and sleep.
+/// Other levels are reported.
 #[unsafe(no_mangle)]
 pub extern "system" fn CallNtPowerInformation(
     level: u32,
@@ -146,7 +151,7 @@ pub extern "system" fn CallNtPowerInformation(
     output: *mut u32,
     output_length: u32,
 ) -> u32 {
-    if level == SYSTEM_BATTERY_STATE {
+    if level == SYSTEM_BATTERY_STATE || level == LAST_WAKE_TIME || level == LAST_SLEEP_TIME {
         // SAFETY: the caller's buffers, passed on as they came.
         return unsafe {
             NtPowerInformation(level, input, input_length, output.cast(), output_length)

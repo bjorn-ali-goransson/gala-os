@@ -30,6 +30,15 @@
  * Until the OS says the EC's region works (_REG(3, 1)) the methods do
  * not touch it (ECOK), as laptops' firmware does.
  *
+ * Wake devices (ACPI 6.5 7.3.13 _PRW, 7.3.14 _PSW, 7.3.1 _DSW): the lid
+ * wakes the machine through the EC's GPE from S3 (_DSW; its power
+ * resource WKPR turned on for it), a keyboard through GPE 0x18 from S3
+ * (_PSW only, as older firmware has it), a sleep button only from S1,
+ * and a device of gala's own that wakes from S4 but is no device whose
+ * wake an OS arms unasked. Each records what it was told (WAKE, the
+ * last _DSW's or _PSW's enable; DSWS, _DSW's sleep state) for the host
+ * tests.
+ *
  * Compile: iasl -p ec ec.asl (WORKFLOW "ACPI test tables").
  */
 DefinitionBlock ("", "SSDT", 2, "GALA", "EC", 1)
@@ -199,9 +208,78 @@ DefinitionBlock ("", "SSDT", 2, "GALA", "EC", 1)
             }
         }
 
+        PowerResource (WKPR, 0, 0)
+        {
+            Name (ON, Zero)
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (ON)
+            }
+
+            Method (_ON, 0, NotSerialized)
+            {
+                ON = One
+            }
+
+            Method (_OFF, 0, NotSerialized)
+            {
+                ON = Zero
+            }
+        }
+
+        Device (KBD1)
+        {
+            Name (_HID, EisaId ("PNP0303"))
+            Name (_PRW, Package (0x02)
+            {
+                0x18, 0x03
+            })
+            Name (WAKE, 0xFF)
+            Method (_PSW, 1, NotSerialized)
+            {
+                WAKE = Arg0
+            }
+        }
+
+        Device (SLPB)
+        {
+            Name (_HID, EisaId ("PNP0C0E"))
+            Name (_PRW, Package (0x02)
+            {
+                0x19, One
+            })
+        }
+
+        Device (GWK0)
+        {
+            Name (_HID, "GALA0001")
+            Name (_PRW, Package (0x02)
+            {
+                0x1A, 0x04
+            })
+        }
+
         Device (LID0)
         {
             Name (_HID, EisaId ("PNP0C0D"))
+            Name (_PRW, Package (0x03)
+            {
+                0x17, 0x03, WKPR
+            })
+            Name (WAKE, 0xFF)
+            Name (DSWS, 0xFF)
+            Method (_DSW, 3, NotSerialized)
+            {
+                WAKE = Arg0
+                DSWS = Arg1
+            }
+
+            Method (_PSW, 1, NotSerialized)
+            {
+                /* Never called: _DSW is there. */
+                WAKE = 0x55
+            }
+
             Method (_LID, 0, NotSerialized)
             {
                 If (\_SB.EC0.ECOK)

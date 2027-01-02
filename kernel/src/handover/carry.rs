@@ -1889,6 +1889,7 @@ impl Programs {
                     due_time: st.due_time,
                     period: st.period,
                     apc,
+                    resume: st.resume,
                 }
                 .write(w, &name_of(object)?)?;
             }
@@ -2318,6 +2319,7 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             // handover is refused while it is armed.
             absolute: false,
             apc: None,
+            resume: t.resume,
         };
         let o = new_object(ObjectBody::Timer(Timer {
             dispatcher: Dispatcher::new(t.signal),

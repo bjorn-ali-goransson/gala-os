@@ -81,6 +81,9 @@ pub(super) fn nt_shutdown_system(call: &mut Call<'_>) -> NtStatus {
 const POWER_ACTION_NONE: u32 = 0;
 const POWER_ACTION_SLEEP: u32 = 2;
 const POWER_ACTION_DISPLAY_OFF: u32 = 8;
+/// NtInitiatePowerAction's flag for SetSuspendState's
+/// bWakeupEventsDisabled (POWER_ACTION_DISABLE_WAKES, winnt.h).
+const POWER_ACTION_DISABLE_WAKES: u32 = 0x4000_0000;
 /// SYSTEM_POWER_STATE: PowerSystemSleeping1 to PowerSystemSleeping3.
 const POWER_SYSTEM_SLEEPING: core::ops::RangeInclusive<u32> = 2..=4;
 
@@ -88,6 +91,7 @@ const POWER_SYSTEM_SLEEPING: core::ops::RangeInclusive<u32> = 2..=4;
 /// Asynchronous).
 pub(super) fn nt_initiate_power_action(call: &mut Call<'_>) -> NtStatus {
     let (action, state) = (arg!(call, 0) as u32, arg!(call, 1) as u32);
+    let wakes_disabled = arg!(call, 2) as u32 & POWER_ACTION_DISABLE_WAKES != 0;
     let asynchronous = arg!(call, 3) as u8 != 0;
     let (pid, name) = (call.process.id, call.process.name);
     match action {
@@ -108,7 +112,7 @@ pub(super) fn nt_initiate_power_action(call: &mut Call<'_>) -> NtStatus {
         );
         return NtStatus::PRIVILEGE_NOT_HELD;
     }
-    let event = match super::super::power::sleep(pid, name) {
+    let event = match super::super::power::sleep(pid, name, wakes_disabled) {
         Ok(e) => e,
         Err(why) => {
             crate::warn!("power: pid {pid} ({name}): no sleep: {why}");
@@ -129,8 +133,11 @@ pub(super) fn nt_initiate_power_action(call: &mut Call<'_>) -> NtStatus {
     super::super::power::sleep_answer()
 }
 
-/// POWER_INFORMATION_LEVEL's SystemBatteryState.
+/// POWER_INFORMATION_LEVEL's SystemBatteryState, LastWakeTime and
+/// LastSleepTime.
 const SYSTEM_BATTERY_STATE: u32 = 5;
+const LAST_WAKE_TIME: u32 = 14;
+const LAST_SLEEP_TIME: u32 = 15;
 /// SYSTEM_BATTERY_STATE's size: four BOOLEANs, three spare, the tag,
 /// six DWORDs.
 const BATTERY_STATE_LEN: usize = 32;
@@ -141,11 +148,24 @@ const BATTERY_STATE_LEN: usize = 32;
 /// Discharging, the tag (0: no battery), MaxCapacity and
 /// RemainingCapacity (mWh), Rate (mW, negative discharging),
 /// EstimatedTime (seconds, discharging; 0xFFFFFFFF unknown),
-/// DefaultAlert1 (low) and DefaultAlert2 (warning). A buffer shorter
-/// than the structure is STATUS_BUFFER_TOO_SMALL; another level is
-/// STATUS_NOT_IMPLEMENTED, logged once a level.
+/// DefaultAlert1 (low) and DefaultAlert2 (warning). LastWakeTime (14)
+/// and LastSleepTime (15): a ULONGLONG, the interrupt time (100 ns units)
+/// at the last wake and at the sleep before it (0 before any sleep). A
+/// buffer shorter than the answer is STATUS_BUFFER_TOO_SMALL; another
+/// level is STATUS_NOT_IMPLEMENTED, logged once a level.
 pub(super) fn nt_power_information(call: &mut Call<'_>) -> NtStatus {
     let (level, output, length) = (arg!(call, 0) as u32, arg!(call, 3), arg!(call, 4) as u32);
+    if level == LAST_WAKE_TIME || level == LAST_SLEEP_TIME {
+        if output == 0 || length < 8 {
+            return NtStatus::BUFFER_TOO_SMALL;
+        }
+        let (slept, woke) = platform::sleep_times();
+        let v = if level == LAST_WAKE_TIME { woke } else { slept };
+        if call.process.write(output, &v.to_le_bytes()).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        return NtStatus::SUCCESS;
+    }
     if level != SYSTEM_BATTERY_STATE {
         static SAID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let bit = 1u64 << (level % 64);
