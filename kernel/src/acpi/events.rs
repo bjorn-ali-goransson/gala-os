@@ -574,7 +574,7 @@ pub(super) fn notifications(it: &mut Aml) {
         crate::nt::power::power_button();
     }
     if let Some(cause) = sleep {
-        let _ = super::sleep::request(cause);
+        let _ = super::sleep::request(cause, false);
     }
 }
 

@@ -121,7 +121,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   impersonation token (must_read 2). 3: the extended-state blob after
 ///   the APCs (empty while gala uses FXSAVE; a writer that fills it marks
 ///   the section must_read 3, `programs::threads_must_read`).
-/// - TIMERS 2: the timer's APC (must_read 2: losing it loses a call).
+/// - TIMERS 2: the timer's APC (must_read 2: losing it loses a call). 3:
+///   a wake timer (ResumeTimer; a version-2 reader keeps it as an
+///   ordinary timer, which wakes no sleeping machine: must_read stays 2).
 /// - PIPES 2: the quotas as asked for, the time WaitNamedPipe waits by
 ///   default, the processes at the two ends (a version-1 reader reports the
 ///   larger quotas and no processes).
@@ -195,7 +197,7 @@ pub const KINDS: [Kind; 60] = [
     kind(tag::EVENTS, "EVENTS", 1, 0, true),
     kind(tag::SEMAPHORES, "SEMAPHORES", 1, 0, true),
     kind(tag::MUTANTS, "MUTANTS", 1, 0, true),
-    kind(tag::TIMERS, "TIMERS", 2, 2, true),
+    kind(tag::TIMERS, "TIMERS", 3, 2, true),
     kind(tag::SECTIONS, "SECTIONS", 1, 0, true),
     kind(tag::FILES, "FILES", 1, 0, true),
     kind(tag::IO_COMPLETIONS, "IO_COMPLETIONS", 1, 0, true),

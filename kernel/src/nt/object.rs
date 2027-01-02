@@ -414,6 +414,10 @@ pub struct TimerState {
     pub absolute: bool,
     /// (thread, routine, context) of the APC to queue on expiry.
     pub apc: Option<(ObjectRef, u64, u64)>,
+    /// A wake timer (NtSetTimer's ResumeTimer, SetWaitableTimer's
+    /// fResume): the machine asleep when it is due is woken for it
+    /// (`acpi::sleep`, the RTC's alarm).
+    pub resume: bool,
 }
 
 pub const SYMBOLIC_LINK_QUERY: u32 = 0x0001;

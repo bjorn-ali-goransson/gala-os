@@ -681,3 +681,46 @@ fn a_panel_behind_an_embedded_controller() {
         [(panel, 0x86), (panel, 0x87)]
     );
 }
+
+/// Wake devices (fixtures/ec.asl; ACPI 6.5 7.3.13 `_PRW`, 7.3.1 `_DSW`,
+/// 7.3.14 `_PSW`): each device with a `_PRW` found, its GPE, deepest
+/// sleep state and power resources read; the lid's wake set through
+/// `_DSW` (not its `_PSW`), the keyboard's through `_PSW`; a device with
+/// neither needs its GPE alone.
+#[test]
+fn wake_devices() {
+    use crate::power::{WakeEvent, WakeMethod};
+    let mut it = loaded("ec");
+    let path = |it: &Interpreter<Model>, n| std::format!("{}", it.ns.path(n));
+    let found: Vec<String> = it.wake_devices().unwrap().into_iter().map(|n| path(&it, n)).collect();
+    assert_eq!(found, ["\\_SB_.KBD1", "\\_SB_.SLPB", "\\_SB_.GWK0", "\\_SB_.LID0"]);
+    let lid = it.find_devices(b"PNP0C0D").unwrap()[0];
+    let kbd = it.find_devices(b"PNP0303").unwrap()[0];
+    let slpb = it.find_devices(b"PNP0C0E").unwrap()[0];
+    let w = it.wake_info(lid).unwrap().unwrap();
+    assert_eq!((w.event, w.deepest), (WakeEvent::Gpe(0x17), 3));
+    assert_eq!(w.resources.len(), 1);
+    assert_eq!(path(&it, w.resources[0]), "\\_SB_.WKPR");
+    let w = it.wake_info(kbd).unwrap().unwrap();
+    assert_eq!((w.event, w.deepest, w.resources.len()), (WakeEvent::Gpe(0x18), 3, 0));
+    let w = it.wake_info(slpb).unwrap().unwrap();
+    assert_eq!((w.event, w.deepest), (WakeEvent::Gpe(0x19), 1));
+    let bat = it.find_devices(b"PNP0C0A").unwrap()[0];
+    assert_eq!(it.wake_info(bat).unwrap(), None);
+    // The lid's power resource on, then its wake enabled for S3 (D3).
+    let wkpr = it.wake_info(lid).unwrap().unwrap().resources[0];
+    assert!(it.power_resource_on(wkpr).unwrap());
+    assert_eq!(eval(&mut it, "\\_SB.WKPR._STA"), Value::Integer(1));
+    assert!(!it.power_resource_on(lid).unwrap());
+    assert_eq!(it.set_wake(lid, true, 3, 3).unwrap(), WakeMethod::Dsw);
+    assert_eq!(eval(&mut it, "\\_SB.LID0.WAKE"), Value::Integer(1));
+    assert_eq!(eval(&mut it, "\\_SB.LID0.DSWS"), Value::Integer(3));
+    assert_eq!(it.set_wake(kbd, true, 3, 3).unwrap(), WakeMethod::Psw);
+    assert_eq!(eval(&mut it, "\\_SB.KBD1.WAKE"), Value::Integer(1));
+    assert_eq!(it.set_wake(slpb, true, 3, 3).unwrap(), WakeMethod::None);
+    // Disabled after the wake.
+    assert_eq!(it.set_wake(lid, false, 0, 0).unwrap(), WakeMethod::Dsw);
+    assert_eq!(eval(&mut it, "\\_SB.LID0.WAKE"), Value::Integer(0));
+    assert_eq!(it.set_wake(kbd, false, 0, 0).unwrap(), WakeMethod::Psw);
+    assert_eq!(eval(&mut it, "\\_SB.KBD1.WAKE"), Value::Integer(0));
+}

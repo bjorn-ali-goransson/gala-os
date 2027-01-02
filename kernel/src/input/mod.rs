@@ -389,6 +389,7 @@ fn key(
 ) {
     if down {
         KEYS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::nt::power::first_input("a key");
     }
     mouse.flush(deliver);
     if let Some((session, program)) = crate::nt::desktop::key_event(vk, scan, extended, down) {
@@ -410,6 +411,7 @@ fn pointer(
     if buttons & !*held != 0 {
         PRESSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+    crate::nt::power::first_input("the mouse");
     *held = buttons;
     if dz != 0 {
         WHEEL_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -433,6 +435,7 @@ fn positioned(
     mouse.flush(deliver);
     let launch = match e {
         Event::Absolute { x, y, buttons, dz } => {
+            crate::nt::power::first_input("a tablet");
             ABSOLUTE.fetch_add(1, Relaxed);
             PACKETS.fetch_add(1, Relaxed);
             if buttons & !*held != 0 {

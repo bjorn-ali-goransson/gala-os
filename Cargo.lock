@@ -2785,6 +2785,13 @@ name = "restricted_test"
 version = "0.1.0"
 
 [[package]]
+name = "resume_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "resutils"
 version = "0.1.0"
 

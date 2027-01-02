@@ -47,6 +47,16 @@ const NOT_SUPPORTED: crate::nt::status::NtStatus = crate::nt::status::NtStatus::
 static ASKED_AT: AtomicU64 = AtomicU64::new(0);
 /// Whether `\_PTS(3)` was called for the sleep under way.
 static PTS: AtomicBool = AtomicBool::new(false);
+/// What asked for the sleep under way.
+static CAUSE: crate::sync::IrqMutex<&'static str> = crate::sync::IrqMutex::named("sleep.cause", "");
+/// Whether the sleep record is on the disk (to clear when the sleep is
+/// refused after `prepared`, or the wake is done).
+static RECORDED: AtomicBool = AtomicBool::new(false);
+/// `waketest` (kernel command line): the woken kernel stops as if its
+/// power went once it has marked the disk's record, unless the record is
+/// of a sleep taken after a boot found a wake unfinished (so the test's
+/// next boot, which reports it, sleeps and wakes to the end).
+pub static WAKE_TEST: AtomicBool = AtomicBool::new(false);
 
 fn ms_since_asked() -> u64 {
     crate::time::raw_monotonic_ns().saturating_sub(ASKED_AT.load(Ordering::Relaxed)) / 1_000_000
@@ -58,6 +68,7 @@ fn ms_since_asked() -> u64 {
 pub fn sleep(info: &BootInfo, cmdline: &Cmdline, cause: &'static str) {
     ASKED_AT.store(crate::time::raw_monotonic_ns(), Ordering::Relaxed);
     PTS.store(false, Ordering::Relaxed);
+    *CAUSE.lock() = cause;
     info!("sleep: S3 asked by {cause}: a handover to this kernel through the firmware");
     let screen = info.framebuffer_facts.map(|f| f.phys);
     if crate::acpi::sleep_step(Request::SleepBegin { cause, screen }).is_err() {
@@ -67,6 +78,7 @@ pub fn sleep(info: &BootInfo, cmdline: &Cmdline, cause: &'static str) {
     }
     let refuse = |why: &'static str| {
         let _ = crate::acpi::sleep_step(Request::SleepAbandon { pts: PTS.load(Ordering::Relaxed) });
+        clear_record("the sleep was refused");
         crate::acpi::sleep::refuse(cause, why);
         crate::nt::power::sleep_refused(NOT_SUPPORTED);
     };
@@ -117,10 +129,97 @@ pub fn sleep(info: &BootInfo, cmdline: &Cmdline, cause: &'static str) {
 pub fn prepared() {
     let _ = crate::acpi::sleep_step(Request::SleepPrepare);
     PTS.store(true, Ordering::Relaxed);
+    write_record();
     info!(
         "sleep: \\_PTS(3) called; the devices stop now ({} ms after the request)",
         ms_since_asked()
     );
+}
+
+/// The sleep's record on the disk (`crash`'s area), while the disk is
+/// still up: when and why the sleep was entered, and that the wake has
+/// reached nothing the disk saw yet. A boot that finds it says the wake
+/// did not finish.
+fn write_record() {
+    let mut entered = crate::acpi::Line::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut entered,
+        format_args!(
+            "S3 entered, asked by {}, at {} s (the RTC's Unix time){}",
+            *CAUSE.lock(),
+            crate::arch::refclock::rtc_unix_seconds().unwrap_or(0),
+            if crate::crash::wake_unfinished() {
+                core::str::from_utf8(crate::crash::AFTER_FAILED).unwrap_or("")
+            } else {
+                ""
+            }
+        ),
+    );
+    let reached = b"the wake reached: nothing the disk saw (the woken kernel never mounted it: the serial port's `gala: wake:` lines and the firmware's log say how far it got)";
+    match crate::crash::write_sleep(entered.as_str().as_bytes(), reached) {
+        Ok(at) => {
+            RECORDED.store(true, Ordering::Relaxed);
+            info!(
+                "sleep: record: on the disk (sector {at}): a wake that does not finish is told by the next boot"
+            );
+        }
+        Err(why) => info!(
+            "sleep: record: not written ({why}): a wake that does not finish leaves no record"
+        ),
+    }
+}
+
+/// The sleep's record, cleared (`why`), if it was written.
+fn clear_record(why: &str) {
+    if !RECORDED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    match crate::crash::clear_sleep() {
+        Ok(()) => info!("sleep: record: cleared ({why})"),
+        Err(e) => warn!("sleep: record: not cleared ({why}): {e}"),
+    }
+}
+
+/// Whether this kernel started from a sleep's record (woken, or entered
+/// directly when the machine did not sleep).
+pub fn from_sleep() -> bool {
+    FROM_SLEEP.load(Ordering::Relaxed)
+}
+
+/// The disk is mounted in a kernel that started from a sleep, its own
+/// sleep's record there (`entered`: its first line): the record now says
+/// the wake reached the mount (what woke the machine, when); cleared if
+/// the machine did not sleep. `waketest` stops the machine here.
+pub fn record_mounted(entered: &[u8], after_failed: bool) {
+    RECORDED.store(true, Ordering::Relaxed);
+    if WOKE.lock().is_none() {
+        clear_record("the machine did not sleep");
+        return;
+    }
+    let mut reached = crate::acpi::Line::new();
+    let ms =
+        crate::time::raw_monotonic_ns().saturating_sub(WOKE_NS.load(Ordering::Relaxed)) / 1_000_000;
+    let by = crate::acpi::sleep::woken_by();
+    let none: &dyn core::fmt::Display = &"a source not read";
+    let named: &dyn core::fmt::Display = by.as_ref().map_or(none, |b| b);
+    let _ = core::fmt::Write::write_fmt(
+        &mut reached,
+        format_args!(
+            "the wake reached: the woken kernel mounted the disk (woken by {named}; {ms} ms after it read the firmware), and not the programs' resume"
+        ),
+    );
+    match crate::crash::write_sleep(entered, reached.as_str().as_bytes()) {
+        Ok(at) => {
+            info!("wake: record: the disk's (sector {at}) says the wake reached the disk's mount")
+        }
+        Err(why) => warn!("wake: record: not updated ({why})"),
+    }
+    if WAKE_TEST.load(Ordering::Relaxed) && !after_failed {
+        warn!(
+            "waketest: the woken kernel stops here as if its power went (the disk's record says how far the wake got)"
+        );
+        crate::arch::qemu::exit(crate::arch::qemu::QemuExitCode::Failure);
+    }
 }
 
 /// Chipset registers past the header that the firmware's resume leaves
@@ -128,8 +227,15 @@ pub fn prepared() {
 /// given): q35's MCH (8086:29c0), PCIEXBAR's high and low dwords (0x64,
 /// 0x60: the MCFG's ECAM window and its enable), which SeaBIOS's resume
 /// does not set again (it only uses the window itself): without it the
-/// woken kernel has no extended configuration space.
-const CHIPSET_REGISTERS: &[((u16, u16), &[u16])] = &[((0x8086, 0x29c0), &[0x64, 0x60])];
+/// woken kernel has no extended configuration space; and q35's LPC
+/// bridge (ICH9, 8086:2918), PMBASE (0x40) before ACPI_CNTL (0x44, its
+/// ACPI_EN and SCI line) and the PIRQ routes (0x60 A-D, 0x68 E-H), which
+/// the wake resets to no PM I/O decode and no route: without them the
+/// woken kernel's PM1 and GPE registers read 0xffff (no wake source, no
+/// SCI, a false "ACPI mode already on") and the links' `_CRS` say
+/// disabled.
+const CHIPSET_REGISTERS: &[((u16, u16), &[u16])] =
+    &[((0x8086, 0x29c0), &[0x64, 0x60]), ((0x8086, 0x2918), &[0x40, 0x44, 0x60, 0x68])];
 
 /// The SLEEP section: the waking stub's page; each PCI function's address
 /// and header (`arch::pci::HEADER_DWORDS` dwords), in the order they were
@@ -171,7 +277,7 @@ pub fn write_section(w: &mut Writer, stub: u64) -> Result<(), AllocError> {
         }
         None => w.u32(0)?,
     }
-    let mut chipset = [(0u32, 0u16, 0u32); 4];
+    let mut chipset = [(0u32, 0u16, 0u32); 8];
     let mut n = 0;
     crate::arch::pci::for_each(|f| {
         for (_, offsets) in CHIPSET_REGISTERS.iter().filter(|(ids, _)| *ids == (f.vendor, f.device))
@@ -208,6 +314,28 @@ struct Woke {
 }
 
 static WOKE: crate::sync::IrqMutex<Option<Woke>> = crate::sync::IrqMutex::named("sleep.woke", None);
+/// The clock (ns) when the woken kernel first looked at the firmware
+/// (`woken`): the wake's time for LastWakeTime.
+static WOKE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this kernel woke from S3 (the acpi module, before ACPI mode:
+/// what woke the machine is read then); notes the wake's time.
+pub fn woken() -> bool {
+    let woke = WOKE.lock().is_some();
+    if woke && WOKE_NS.load(Ordering::Relaxed) == 0 {
+        WOKE_NS.store(crate::time::raw_monotonic_ns().max(1), Ordering::Relaxed);
+    }
+    woke
+}
+
+/// The interrupt time (100 ns units) at SLP_EN and at the wake, in a
+/// kernel a wake started: CallNtPowerInformation's LastSleepTime and
+/// LastWakeTime. (0, 0) in any other kernel (a later plain handover does
+/// not carry them).
+pub fn times() -> (u64, u64) {
+    let Some(w) = *WOKE.lock() else { return (0, 0) };
+    (w.stub.monotonic_ns / 100, WOKE_NS.load(Ordering::Relaxed) / 100)
+}
 /// Whether this kernel starts from a sleep's record (woken, or entered
 /// directly when the machine did not sleep).
 static FROM_SLEEP: AtomicBool = AtomicBool::new(false);
@@ -403,9 +531,9 @@ pub fn keep_kernel_file(info: &mut BootInfo, wanted: bool) {
 }
 
 /// After the programs are resumed: PBT_APMRESUMEAUTOMATIC to every
-/// top-level window ("delivered every time the system resumes").
-/// PBT_APMRESUMESUSPEND, which Windows sends once it sees a person at the
-/// machine after the wake, is not sent yet (ROADMAP HW step 5 (i)).
+/// top-level window ("delivered every time the system resumes"), then
+/// PBT_APMRESUMESUSPEND at once after a person's wake (the power button,
+/// the lid, a keyboard), else at the first input (`nt::power::resumed`).
 pub fn after_programs() {
     if !FROM_SLEEP.load(Ordering::Relaxed) {
         return;
@@ -416,9 +544,17 @@ pub fn after_programs() {
         "wake: PBT_APMRESUMEAUTOMATIC to {n} window(s); the machine is {}",
         if woke { "awake again" } else { "on (it did not sleep)" }
     );
+    // What woke it (texts of gala's own, no quote in them).
+    let by = crate::acpi::sleep::woken_by();
+    let none: &dyn core::fmt::Display = &"";
+    let named: &dyn core::fmt::Display = by.as_ref().map_or(none, |b| b);
     crate::events::emit(
         crate::events::Category::Process,
         "woke",
-        format_args!(r#""slept":{woke},"windows":{n}"#),
+        format_args!(r#""slept":{woke},"windows":{n},"by":"{named}""#),
     );
+    clear_record("the wake is done: the programs resumed");
+    if let (true, Some(by)) = (woke, by) {
+        crate::nt::power::resumed(&by, by.person());
+    }
 }

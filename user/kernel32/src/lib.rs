@@ -87,6 +87,8 @@ const TRUE: Bool = 1;
 const FALSE: Bool = 0;
 const CURRENT_PROCESS: isize = -1;
 const STATUS_SUCCESS: u32 = 0;
+/// NtSetTimer's answer to a wake timer the machine cannot wake for.
+const STATUS_TIMER_RESUME_IGNORED: u32 = 0x4000_0025;
 const STATUS_TIMEOUT: u32 = 0x102;
 const STATUS_PENDING: u32 = 0x103;
 const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xc000_00ba;
@@ -4124,6 +4126,12 @@ pub extern "system" fn SetWaitableTimer(
     let status = unsafe {
         NtSetTimer(h, due, routine, arg, u8::from(resume != 0), period, core::ptr::null_mut())
     };
+    // A wake timer this machine cannot wake for: set as an ordinary one,
+    // "the function succeeds but GetLastError returns ERROR_NOT_SUPPORTED".
+    if status == STATUS_TIMER_RESUME_IGNORED {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return TRUE;
+    }
     if status != STATUS_SUCCESS { fail(status, FALSE) } else { TRUE }
 }
 

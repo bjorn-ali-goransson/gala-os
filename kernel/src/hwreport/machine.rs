@@ -467,6 +467,19 @@ fn build(stage: &str, writes: u32, number: u32) -> Text {
     input(&mut o);
     let mut log: Vec<u8> = Vec::new();
     let copied = copy_log(&mut log).is_ok();
+    let _ = writeln!(
+        o,
+        "[sleep] the sleeps and wakes (the log's lines: a wake that did not finish, what woke the machine)"
+    );
+    let n = put_log(&mut o, &log, |l| {
+        find(l, b"sleep: record:").is_some()
+            || find(l, b"wake: the wake source:").is_some()
+            || find(l, b"acpi: S3 refused").is_some()
+    });
+    if n == 0 {
+        let _ = writeln!(o, "  none (no sleep, and no record of an unfinished wake)");
+    }
+    let _ = writeln!(o);
     let _ = writeln!(o, "[ledger] the gaps programs ran into (the log's ledger rows)");
     let n = put_log(&mut o, &log, |l| {
         find(l, b"ledger: ").is_some() || find(l, b"gapreport").is_some()

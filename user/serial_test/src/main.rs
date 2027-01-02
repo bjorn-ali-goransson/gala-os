@@ -1584,8 +1584,10 @@ fn overlapped(c: &mut Checks, port: &[u8], loopback: bool) -> Result<(), u32> {
         c, h, b"io
 ",
     )?;
-    // The write's packet and the read's, in either order.
+    // The write's packet and the read's, in either order. Both are
+    // taken: a packet left in the port would answer the next wait.
     let mut seen_read = false;
+    let mut others = 0u64;
     for _ in 0..2 {
         let (mut n, mut key, mut got) = (0u32, 0usize, null_mut::<Overlapped>());
         // SAFETY: outputs; waits for a packet.
@@ -1600,10 +1602,12 @@ fn overlapped(c: &mut Checks, port: &[u8], loopback: bool) -> Result<(), u32> {
                 .print();
             c.eq(u64::from(n), len as u64)?;
             seen_read = true;
-            break;
+        } else {
+            others += 1;
         }
     }
     c.ok(seen_read, 0)?;
+    c.eq(others, 1)?;
     c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
     // CancelIo ends a pending WaitCommEvent; its packet says so.
     // SAFETY: as above.

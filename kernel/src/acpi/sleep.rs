@@ -19,12 +19,28 @@
 //! acpi thread's events or a system call) goes to the boot thread, which
 //! owns handovers (`handover::sleep`). On the acpi thread: `begin`
 //! (`\_S3`'s sleep types, the FACS, every driver that could not come
-//! back, which refuses the sleep, then `\_TTS(3)`), later `prepare`
-//! (`\_PTS(3)`, once the programs are stopped); `abandon` (`\_WAK(3)` and
-//! `\_TTS(0)`) when the handover is refused after that. With interrupts
-//! off at the point of no return, `enter`: the waking vector, WAK_STS
-//! cleared, SLP_TYP, then SLP_TYP with SLP_EN. After the wake, `woke`
-//! (`\_WAK(3)`, `\_TTS(0)`).
+//! back, which refuses the sleep, then `\_TTS(3)`), later `prepare` (the
+//! wake devices armed, then `\_PTS(3)`, once the programs are stopped);
+//! `abandon` (the devices disarmed, `\_WAK(3)` and `\_TTS(0)`) when the
+//! handover is refused after that. With interrupts off at the point of no
+//! return, `enter`: the waking vector, the wake sources (the wake GPEs'
+//! enables, PM1's PWRBTN_EN and, for the earliest wake timer, the RTC's
+//! alarm and RTC_EN), WAK_STS cleared, SLP_TYP, then SLP_TYP with
+//! SLP_EN. After the wake, `wake_source` (before ACPI mode: what woke the
+//! machine, from PM1 status and GPE0 status), then `woke` (`\_WAK(3)`,
+//! the GPE that woke it named by its device's `_PRW`, the devices
+//! disarmed, `\_TTS(0)`).
+//!
+//! Wake sources (ACPI 6.5 4.8.2.1.1, 7.3.13 `_PRW`, 7.3.1 `_DSW`): the
+//! fixed power button always (its PWRBTN_EN, where the FADT does not
+//! make it a control-method device); each device with a `_PRW` that
+//! wakes from S3 and is one whose wake Windows arms unasked (lids, power
+//! and sleep buttons, keyboards and mice): its power resources turned on
+//! (`_ON`), `_DSW(1, 3, 3)` (else `_PSW(1)`), its GPE's enable set and
+//! every other GPE's cleared; the RTC's alarm for the earliest wake
+//! timer (NtSetTimer's ResumeTimer) within a day, with PM1's RTC_EN.
+//! SetSuspendState's bWakeupEventsDisabled arms none of them but the
+//! power button.
 
 use super::power;
 use super::{Aml, ErrorLine, log_errors};
@@ -32,7 +48,9 @@ use crate::boot::acpi::{Facs, Fadt, Register};
 use crate::sync::IrqMutex;
 use crate::{info, warn};
 use aml::Value;
-use core::sync::atomic::{AtomicU64, Ordering};
+use aml::power::{WakeEvent, WakeMethod};
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Sleeps asked, refused, and entered (the dump).
 static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -41,6 +59,63 @@ static ENTERED: AtomicU64 = AtomicU64::new(0);
 
 /// The cause of the sleep asked and not yet taken by the boot thread.
 static PENDING: IrqMutex<Option<&'static str>> = IrqMutex::named("acpi.sleep", None);
+/// The sleep asked disables the wake events (SetSuspendState's
+/// bWakeupEventsDisabled).
+static WAKES_DISABLED: AtomicBool = AtomicBool::new(false);
+/// Whether the machine offers S3 (`note_offered`, at boot): None before
+/// the AML is read.
+static OFFERED: IrqMutex<Option<Result<(), &'static str>>> =
+    IrqMutex::named("acpi.sleep.offered", None);
+
+/// The most GPEs a wake plan names (GPE0's first 256).
+const WAKE_GPES: usize = 256;
+
+/// The GPEs `prepare` armed for the sleep under way, a bit each, which
+/// `enter` enables (and no other).
+static ARMED_GPES: IrqMutex<[u8; WAKE_GPES / 8]> =
+    IrqMutex::named("acpi.sleep.gpes", [0; WAKE_GPES / 8]);
+
+/// What woke the machine (the woken kernel's `wake_source`, named further
+/// by `woke`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WokenBy {
+    Rtc,
+    PowerButton,
+    SleepButton,
+    /// A GPE, and the kind of the device whose `_PRW` names it (once the
+    /// AML is read; None: no device of a kind gala arms).
+    Gpe(u16, Option<&'static str>),
+    Unknown,
+}
+
+impl WokenBy {
+    /// A person's wake (Windows sends PBT_APMRESUMESUSPEND at once): the
+    /// power or sleep button, a lid, a keyboard or a mouse.
+    pub fn person(self) -> bool {
+        matches!(self, WokenBy::PowerButton | WokenBy::SleepButton | WokenBy::Gpe(_, Some(_)))
+    }
+}
+
+impl core::fmt::Display for WokenBy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            WokenBy::Rtc => f.write_str("the RTC alarm"),
+            WokenBy::PowerButton => f.write_str("the power button"),
+            WokenBy::SleepButton => f.write_str("the sleep button"),
+            WokenBy::Gpe(n, Some(kind)) => write!(f, "{kind} (GPE {n:#04x})"),
+            WokenBy::Gpe(n, None) => write!(f, "GPE {n:#04x}"),
+            WokenBy::Unknown => f.write_str("a source not known"),
+        }
+    }
+}
+
+static WOKEN_BY: IrqMutex<Option<WokenBy>> = IrqMutex::named("acpi.sleep.woken", None);
+
+/// What woke the machine, in the kernel a wake started (None: this kernel
+/// did not wake from S3).
+pub fn woken_by() -> Option<WokenBy> {
+    *WOKEN_BY.lock()
+}
 
 /// What `enter` writes, as `begin` found it.
 #[derive(Clone, Copy, Debug)]
@@ -56,9 +131,38 @@ pub struct Plan {
     /// SLP_EN there, not in PM1).
     control: Option<Register>,
     facs: u64,
+    pm1_evt_len: u8,
+    gpe0: Option<Register>,
+    gpe0_len: u8,
+    /// The power button is the fixed one (FADT PWR_BUTTON clear).
+    fixed_button: bool,
+    /// RTC_STS and RTC_EN are in PM1 (FADT FIX_RTC clear).
+    rtc_in_pm1: bool,
 }
 
 static PLAN: IrqMutex<Option<Plan>> = IrqMutex::named("acpi.sleep.plan", None);
+
+/// PM1 status's and enable's PWRBTN, SLPBTN and RTC bits (4.8.3.1).
+#[cfg(target_arch = "x86_64")]
+const PWRBTN: u64 = 1 << 8;
+#[cfg(target_arch = "x86_64")]
+const SLPBTN: u64 = 1 << 9;
+#[cfg(target_arch = "x86_64")]
+const RTC: u64 = 1 << 10;
+/// FADT flags' FIX_RTC: the RTC's wake status is not in PM1 (5.2.9).
+const FIX_RTC: u32 = 1 << 6;
+/// The sleep state a wake device is armed for, and the device state it
+/// is told it goes to (`_DSW`'s second and third arguments: S3, D3).
+const SLEEP_STATE: u8 = 3;
+const DEVICE_STATE: u8 = 3;
+/// The RTC's alarm names a time of day: a wake timer a day or more away
+/// is not armed (the FADT's day-of-month alarm is not used).
+#[cfg(target_arch = "x86_64")]
+const ALARM_MAX_S: u64 = 86_399;
+/// The nearest the alarm is set (in the RTC's whole seconds: 1 to 2 s
+/// from now): SLP_EN must come before it.
+#[cfg(target_arch = "x86_64")]
+const ALARM_MIN_S: u64 = 2;
 
 /// PM1 control's SLP_TYP and SLP_EN; PM1 status's WAK_STS; the sleep
 /// control register's (4.8.3.7).
@@ -96,16 +200,19 @@ fn refused(cause: &str, why: &'static str) -> &'static str {
     why
 }
 
-/// `cause` asks to sleep: the boot thread is asked to (it owns
+/// `cause` asks to sleep (`wakes_disabled`: SetSuspendState's
+/// bWakeupEventsDisabled): the boot thread is asked to (it owns
 /// handovers, and a sleep is one). Err(why) when it cannot be asked.
-pub fn request(cause: &'static str) -> Result<(), &'static str> {
+pub fn request(cause: &'static str, wakes_disabled: bool) -> Result<(), &'static str> {
     let n = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    WAKES_DISABLED.store(wakes_disabled, Ordering::Relaxed);
     info!("acpi: sleep (S3) asked by {cause} (asked {n} time(s) this boot)");
+    #[cfg(target_arch = "aarch64")]
+    if let Err(why) = crate::arch::psci::system_suspend() {
+        return Err(refused(cause, why));
+    }
     if !cfg!(target_arch = "x86_64") {
-        return Err(refused(
-            cause,
-            "this architecture has no sleep yet (aarch64: PSCI SYSTEM_SUSPEND is not used)",
-        ));
+        return Err(refused(cause, "this architecture has no sleep yet"));
     }
     *PENDING.lock() = Some(cause);
     if !crate::nt::syscalls::request_sleep() {
@@ -127,6 +234,42 @@ pub fn take_pending() -> Option<&'static str> {
 /// outside the acpi thread's steps), with why.
 pub fn refuse(cause: &str, why: &'static str) -> &'static str {
     refused(cause, why)
+}
+
+/// Whether the machine offers S3 (`offered`), noted for `wake_timers`
+/// (at boot, once the AML is read).
+pub(super) fn note_offered(
+    it: &mut Aml,
+    fadt: Option<Fadt>,
+    facs: bool,
+) -> Result<(), &'static str> {
+    let r = offered(it, fadt, facs);
+    *OFFERED.lock() = Some(r);
+    r
+}
+
+/// Whether a wake timer can wake this machine from sleep: it sleeps (S3),
+/// and its RTC wakes it through PM1 (not hardware-reduced, FIX_RTC
+/// clear). Err(why not).
+pub fn wake_timers() -> Result<(), &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::psci::system_suspend()?;
+    if !cfg!(target_arch = "x86_64") {
+        return Err("this architecture has no sleep yet");
+    }
+    match *OFFERED.lock() {
+        Some(Ok(())) => {}
+        Some(Err(why)) => return Err(why),
+        None => return Err("the firmware's sleep states are not read yet"),
+    }
+    let Some(f) = super::fadt() else { return Err("no FADT") };
+    if f.hardware_reduced() {
+        return Err("a hardware-reduced machine: no RTC_EN in PM1");
+    }
+    if f.flags & FIX_RTC != 0 {
+        return Err("the FADT says the RTC's wake is not in PM1 (FIX_RTC)");
+    }
+    Ok(())
 }
 
 /// Whether the machine offers S3 (on the acpi thread): Err(why not).
@@ -207,33 +350,262 @@ pub(super) fn begin(
         pm1b_evt: fadt.pm1b_evt,
         control,
         facs: fadt.facs,
+        pm1_evt_len: fadt.pm1_evt_len,
+        gpe0: fadt.gpe0,
+        gpe0_len: fadt.gpe0_len,
+        fixed_button: fadt.flags & Fadt::PWR_BUTTON == 0,
+        rtc_in_pm1: fadt.flags & FIX_RTC == 0,
     });
     tell(it, "\\_TTS", 3);
     info!("acpi: S3: begun ({} us)", us());
     Ok(())
 }
 
-/// `\_PTS(3)` (on the acpi thread), once the programs are stopped.
+/// The wake devices armed, then `\_PTS(3)` (on the acpi thread), once
+/// the programs are stopped.
 pub(super) fn prepare(it: &mut Aml) {
+    let disabled = WAKES_DISABLED.load(Ordering::Relaxed);
+    let gpes = wake_devices(it, Some(disabled));
+    *ARMED_GPES.lock() = gpes;
     tell(it, "\\_PTS", 3);
 }
 
 /// The sleep will not happen after `begin` (and `prepare` when `pts`):
-/// `\_WAK(3)` undoes `\_PTS`, then `\_TTS(0)` (7.3.7: OSPM calls `\_WAK`
-/// when it aborts a sleep after `\_PTS`).
+/// the wake devices disarmed, `\_WAK(3)` undoes `\_PTS`, then `\_TTS(0)`
+/// (7.3.7: OSPM calls `\_WAK` when it aborts a sleep after `\_PTS`).
 pub(super) fn abandon(it: &mut Aml, pts: bool) {
     PLAN.lock().take();
     if pts {
+        let _ = wake_devices(it, None);
         wak(it);
     }
     tell(it, "\\_TTS", 0);
 }
 
-/// After the wake (on the woken kernel's acpi thread): `\_WAK(3)`, then
-/// `\_TTS(0)`.
+/// After the wake (on the woken kernel's acpi thread): `\_WAK(3)`, the
+/// GPE that woke the machine named by its device, the wake devices
+/// disarmed, then `\_TTS(0)`.
 pub(super) fn woke(it: &mut Aml) {
     wak(it);
+    let _ = wake_devices(it, None);
     tell(it, "\\_TTS", 0);
+}
+
+/// The ids of the devices whose wake is armed (Windows arms a lid's, the
+/// power and sleep buttons', keyboards' and mice's unasked), and what
+/// each is: all of them a person's.
+const WAKE_KINDS: &[(&[u8], &str)] = &[
+    (b"PNP0C0D", "the lid"),
+    (b"PNP0C0C", "a power button"),
+    (b"PNP0C0E", "a sleep button"),
+    (b"PNP0303", "a keyboard"),
+    (b"PNP030B", "a keyboard"),
+    (b"PNP0F03", "a mouse"),
+    (b"PNP0F13", "a mouse"),
+];
+
+fn wake_kind(it: &mut Aml, dev: aml::NodeId) -> Option<&'static str> {
+    WAKE_KINDS.iter().find(|(id, _)| it.has_id(dev, id).unwrap_or(false)).map(|&(_, what)| what)
+}
+
+/// Every device with a `_PRW`: `arm` Some(disabled) arms those that wake
+/// from S3 and are of a kind gala arms (unless `disabled`, the wake
+/// events disabled): their power resources on, `_DSW(1, 3, 3)` or
+/// `_PSW(1)`; the GPEs armed, a bit each. None disarms the same devices
+/// (`_DSW(0, 0, 0)` or `_PSW(0)`) and, in a kernel a GPE woke, names the
+/// device whose `_PRW` it is. Each logged.
+fn wake_devices(it: &mut Aml, arm: Option<bool>) -> [u8; WAKE_GPES / 8] {
+    let mut gpes = [0u8; WAKE_GPES / 8];
+    let before = it.error_count;
+    let devices = match it.wake_devices() {
+        Ok(d) => d,
+        Err(e) => {
+            warn!("acpi: S3: the wake devices cannot be found: {}", ErrorLine(it, &e));
+            return gpes;
+        }
+    };
+    let woken = *WOKEN_BY.lock();
+    for dev in devices {
+        let mut name = super::Line::new();
+        let _ = write!(name, "{}", it.ns.path(dev));
+        let path = name.as_str();
+        let w = match it.wake_info(dev) {
+            Ok(Some(w)) => w,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!("acpi: S3: wake: {path}'s _PRW cannot be read: {}", ErrorLine(it, &e));
+                continue;
+            }
+        };
+        let kind = wake_kind(it, dev);
+        if let (None, Some(WokenBy::Gpe(n, None)), WakeEvent::Gpe(g)) = (arm, woken, w.event)
+            && u32::from(n) == g
+        {
+            let named = WokenBy::Gpe(n, kind);
+            info!("wake: GPE {n:#04x} woke the machine: {path}'s (_PRW): {named}");
+            *WOKEN_BY.lock() = Some(named);
+        }
+        if arm == Some(true) {
+            info!("acpi: S3: wake: {path}: not armed (wake events disabled)");
+            continue;
+        }
+        if w.deepest < SLEEP_STATE {
+            if arm.is_some() {
+                info!("acpi: S3: wake: {path}: wakes from S{} at most: not armed", w.deepest);
+            }
+            continue;
+        }
+        let Some(kind) = kind else {
+            if arm.is_some() {
+                info!(
+                    "acpi: S3: wake: {path}: not armed (gala arms lids, buttons, keyboards and mice, as Windows does unasked)"
+                );
+            }
+            continue;
+        };
+        let gpe = match w.event {
+            WakeEvent::Gpe(g) if (g as usize) < WAKE_GPES => g as u16,
+            WakeEvent::Gpe(g) => {
+                warn!("acpi: S3: wake: {path}: GPE {g:#x} is beyond the first 256: not armed");
+                continue;
+            }
+            WakeEvent::Block { device, index } => {
+                warn!(
+                    "acpi: S3: wake: {path}: its GPE is {index} of the GPE block device {}, which gala does not read: not armed",
+                    it.ns.path(device)
+                );
+                continue;
+            }
+        };
+        let enable = arm.is_some();
+        let mut on = super::Line::new();
+        if enable {
+            for &r in &w.resources {
+                match it.power_resource_on(r) {
+                    Ok(true) => {
+                        let _ = write!(on, "; {} on (_ON)", it.ns.path(r));
+                    }
+                    Ok(false) => {
+                        let _ = write!(on, "; {} not a power resource with _ON", it.ns.path(r));
+                    }
+                    Err(e) => warn!(
+                        "acpi: S3: wake: {path}: power resource {}'s _ON failed: {}",
+                        it.ns.path(r),
+                        ErrorLine(it, &e)
+                    ),
+                }
+            }
+        }
+        let (s, d) = if enable { (SLEEP_STATE, DEVICE_STATE) } else { (0, 0) };
+        let method = match it.set_wake(dev, enable, s, d) {
+            Ok(WakeMethod::Dsw) => "_DSW",
+            Ok(WakeMethod::Psw) => "_PSW",
+            Ok(WakeMethod::None) => "",
+            Err(e) => {
+                warn!(
+                    "acpi: S3: wake: {path}: _DSW/_PSW({}) failed: {}",
+                    u8::from(enable),
+                    ErrorLine(it, &e)
+                );
+                continue;
+            }
+        };
+        let mut told = super::Line::new();
+        let _ = match (method, enable) {
+            ("", _) => Ok(()),
+            ("_DSW", true) => write!(told, "_DSW(1, {s}, {d}) evaluated"),
+            ("_DSW", false) => told.write_str("_DSW(0, 0, 0) evaluated"),
+            (m, e) => write!(told, "{m}({}) evaluated", u8::from(e)),
+        };
+        let told = told.as_str();
+        if enable {
+            gpes[usize::from(gpe / 8)] |= 1 << (gpe % 8);
+            info!(
+                "acpi: S3: wake: {path} armed ({kind}): GPE {gpe:#04x}, from S{}{} ({})",
+                w.deepest,
+                on.as_str(),
+                if told.is_empty() { "neither _DSW nor _PSW" } else { told }
+            );
+        } else if !told.is_empty() {
+            info!("acpi: wake: {path} disarmed ({told})");
+        }
+    }
+    log_errors(it, before);
+    gpes
+}
+
+#[cfg(target_arch = "x86_64")]
+fn reg_read(r: Register, offset: u64, bits: u8) -> u64 {
+    power::read(Register { address: r.address + offset, ..r }, bits).unwrap_or(0)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn reg_write(r: Register, offset: u64, bits: u8, value: u64) {
+    let _ = power::write(Register { address: r.address + offset, ..r }, bits, value);
+}
+
+/// The woken kernel, before ACPI mode and before the events are enabled
+/// (which clears their status): what woke the machine, from PM1 status
+/// (WAK_STS with RTC_STS, PWRBTN_STS or SLPBTN_STS) and GPE0 status
+/// (a GPE `woke` names by its device), logged; the RTC's alarm that a
+/// wake timer set is cleared. The power button's status that woke the
+/// machine is not a press: the events' start clears it unseen.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(metal), allow(dead_code))]
+pub(super) fn wake_source(f: &Fadt) {
+    let mut pm1 = 0u64;
+    let mut line = super::Line::new();
+    for (name, evt) in [("PM1a", f.pm1a_evt), ("PM1b", f.pm1b_evt)] {
+        let Some(evt) = evt else { continue };
+        let s = reg_read(evt, 0, 16);
+        pm1 |= s;
+        let mut bits = super::Line::new();
+        for (bit, text) in
+            [(WAK_STS, "WAK_STS"), (RTC, "RTC_STS"), (PWRBTN, "PWRBTN_STS"), (SLPBTN, "SLPBTN_STS")]
+        {
+            if s & bit != 0 {
+                let _ = write!(bits, "{}{text}", if bits.len == 0 { "" } else { ", " });
+            }
+        }
+        let _ = write!(
+            line,
+            "{}{name} status {s:#06x}: {}",
+            if line.len == 0 { "" } else { "; " },
+            if bits.len == 0 { "none of the wake bits" } else { bits.as_str() }
+        );
+    }
+    let mut gpe = None;
+    if let Some(g) = f.gpe0 {
+        let half = u64::from(f.gpe0_len / 2);
+        let mut set = super::Line::new();
+        for i in 0..half.min((WAKE_GPES / 8) as u64) {
+            // The enables are lost with the sleep (the chipset is reset):
+            // a status bit alone says which GPE woke the machine.
+            let st = reg_read(g, i, 8);
+            for bit in (0..8).filter(|b| st & 1 << b != 0) {
+                let n = (i * 8 + bit) as u16;
+                gpe.get_or_insert(n);
+                let _ = write!(set, "{}{n:#04x}", if set.len == 0 { "" } else { ", " });
+            }
+        }
+        let _ = write!(line, "; GPE0 status: {}", if set.len == 0 { "none" } else { set.as_str() });
+    }
+    let by = if pm1 & RTC != 0 {
+        WokenBy::Rtc
+    } else if pm1 & PWRBTN != 0 {
+        WokenBy::PowerButton
+    } else if pm1 & SLPBTN != 0 {
+        WokenBy::SleepButton
+    } else if let Some(n) = gpe {
+        WokenBy::Gpe(n, None)
+    } else {
+        WokenBy::Unknown
+    };
+    *WOKEN_BY.lock() = Some(by);
+    info!("wake: the wake source: {by} ({})", line.as_str());
+    if crate::arch::refclock::rtc_clear_alarm() {
+        info!("wake: the RTC's alarm (a wake timer's) cleared");
+    }
 }
 
 /// `\_WAK(3)`, its answer logged (7.3.7: a package of a status, bit 0 the
@@ -282,6 +654,7 @@ pub fn enter(vector: u32, note: &dyn Fn(&crate::arch::sleep::StubState)) -> &'st
     {
         return "the FACS's waking vector cannot be written";
     }
+    arm_wake_sources(&plan);
     for evt in [plan.pm1a_evt, plan.pm1b_evt].into_iter().flatten() {
         let _ = power::write(evt, 16, WAK_STS);
     }
@@ -333,6 +706,90 @@ pub fn enter(vector: u32, note: &dyn Fn(&crate::arch::sleep::StubState)) -> &'st
         core::hint::spin_loop();
     }
     "the machine is still running 1 s after SLP_EN"
+}
+
+/// At the point of no return: the wake GPEs `prepare` armed enabled (and
+/// every other GPE disabled), their status and PM1's cleared, PM1's
+/// enables set to the power button's PWRBTN_EN (the fixed one) and, for
+/// the earliest wake timer within a day, the RTC's alarm and RTC_EN;
+/// what is armed logged in one line.
+#[cfg(target_arch = "x86_64")]
+fn arm_wake_sources(plan: &Plan) {
+    let disabled = WAKES_DISABLED.load(Ordering::Relaxed);
+    let armed = *ARMED_GPES.lock();
+    let mut gpes = super::Line::new();
+    if let Some(g) = plan.gpe0 {
+        let half = u64::from(plan.gpe0_len / 2);
+        for i in 0..half {
+            let en = armed.get(i as usize).copied().unwrap_or(0);
+            reg_write(g, half + i, 8, u64::from(en));
+            reg_write(g, i, 8, 0xff);
+            for bit in (0..8).filter(|b| en & 1 << b != 0) {
+                let _ =
+                    write!(gpes, "{}{:#04x}", if gpes.len == 0 { "" } else { ", " }, i * 8 + bit);
+            }
+        }
+    }
+    let timers = crate::nt::timer::earliest_resume();
+    let mut alarm = super::Line::new();
+    let mut pm1_en = if plan.fixed_button { PWRBTN } else { 0 };
+    match timers {
+        None => {
+            let _ = alarm.write_str("no wake timer");
+        }
+        Some((_, n)) if disabled => {
+            let _ = write!(alarm, "{n} wake timer(s) not armed");
+        }
+        Some((due, n)) if plan.rtc_in_pm1 => {
+            let now = crate::time::system_time();
+            // The RTC's second under way is part gone: the alarm at its
+            // count + N comes N - 1 to N s from now, so one more second
+            // keeps the wake from coming before the timer is due.
+            let secs = (due.saturating_sub(now).div_ceil(10_000_000) + 1).max(ALARM_MIN_S);
+            if secs > ALARM_MAX_S {
+                let _ = write!(
+                    alarm,
+                    "the wake timer due in {secs} s not armed (the RTC's alarm reaches a day)"
+                );
+            } else if let Some((h, m, sec)) = crate::arch::refclock::rtc_set_alarm(secs as u32) {
+                pm1_en |= RTC;
+                let _ = write!(
+                    alarm,
+                    "the RTC alarm at {h:02}:{m:02}:{sec:02} (in {secs} s, the earliest of {n} wake timer(s); PM1 RTC_EN)"
+                );
+            } else {
+                let _ = alarm.write_str("the RTC is updating: the wake timer not armed");
+            }
+        }
+        Some((_, n)) => {
+            let _ = write!(alarm, "{n} wake timer(s) not armed (the RTC's wake is not in PM1)");
+        }
+    }
+    let half = u64::from(plan.pm1_evt_len / 2);
+    for evt in [plan.pm1a_evt, plan.pm1b_evt].into_iter().flatten() {
+        reg_write(evt, 0, 16, PWRBTN | SLPBTN | RTC);
+        reg_write(evt, half, 16, pm1_en);
+    }
+    let button = if !plan.fixed_button {
+        "the power button is a device's"
+    } else if disabled {
+        "the power button alone"
+    } else {
+        "the power button (PM1 PWRBTN_EN)"
+    };
+    let mut line = super::Line::new();
+    let _ = write!(line, "{button}");
+    if gpes.len != 0 {
+        let _ = write!(line, ", GPEs {}", gpes.as_str());
+    }
+    if disabled {
+        let _ = write!(line, " (wake events disabled: {})", alarm.as_str());
+    } else if pm1_en & RTC != 0 {
+        let _ = write!(line, ", {}", alarm.as_str());
+    } else {
+        let _ = write!(line, "; {}", alarm.as_str());
+    }
+    info!("acpi: S3: wake sources: {}", line.as_str());
 }
 
 /// Logs each part of the machine in use that would not come back from

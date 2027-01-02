@@ -538,6 +538,9 @@ pub struct TimerRec<'a> {
     /// Version 2: the APC queued when it expires: (thread object id,
     /// routine, context); None from an older writer.
     pub apc: Option<(u32, u64, u64)>,
+    /// Version 3: a wake timer (the u32 after the APC's thread, 0 in
+    /// version 2: bit 0); false from an older writer.
+    pub resume: bool,
 }
 
 /// A SECTIONS entry (a pagefile-backed section) and its frames.
@@ -682,7 +685,7 @@ impl<'a> TimerRec<'a> {
         w.u64(self.period)?;
         let (thread, routine, context) = self.apc.unwrap_or((0, 0, 0));
         w.u32(thread)?;
-        w.u32(0)?;
+        w.u32(u32::from(self.resume))?;
         w.u64(routine)?;
         w.u64(context)?;
         w.end_entry(e)
@@ -696,11 +699,18 @@ impl<'a> TimerRec<'a> {
             due: r.u64().checked_sub(1),
             due_time: r.u64(),
             period: r.u64(),
-            apc: {
-                let (thread, _, routine, context) = (r.u32(), r.u32(), r.u64(), r.u64());
-                (thread != 0).then_some((thread, routine, context))
-            },
+            apc: None,
+            resume: false,
         }
+        .rest(r)
+    }
+
+    /// The APC and the flags after the period.
+    fn rest(mut self, r: &mut Reader<'a>) -> Self {
+        let (thread, flags, routine, context) = (r.u32(), r.u32(), r.u64(), r.u64());
+        self.apc = (thread != 0).then_some((thread, routine, context));
+        self.resume = flags & 1 != 0;
+        self
     }
 }
 
@@ -1342,6 +1352,7 @@ mod tests {
             due_time: 9,
             period: 0,
             apc: Some((20, 0x40_3000, 0x77)),
+            resume: true,
         }
         .write(&mut w, &[])
         .unwrap();
@@ -1353,6 +1364,7 @@ mod tests {
             due_time: 0,
             period: 0,
             apc: None,
+            resume: false,
         }
         .write(&mut w, &[])
         .unwrap();
@@ -1534,8 +1546,8 @@ mod tests {
         let t1 = TimerRec::read(&mut timers.entry().unwrap());
         let t2 = TimerRec::read(&mut timers.entry().unwrap());
         assert_eq!((t1.due, t1.synchronization), (Some(1500), true));
-        assert_eq!(t1.apc, Some((20, 0x40_3000, 0x77)));
-        assert_eq!((t2.due, t2.signal, t2.apc), (None, 1, None));
+        assert_eq!((t1.apc, t1.resume), (Some((20, 0x40_3000, 0x77)), true));
+        assert_eq!((t2.due, t2.signal, t2.apc, t2.resume), (None, 1, None, false));
         let (sec, frames) =
             SectionRec::read(&mut rec.section(tag::SECTIONS).unwrap().entry().unwrap());
         assert_eq!((sec.head.id, sec.size, sec.protect), (3, 0x1_0000, 4));

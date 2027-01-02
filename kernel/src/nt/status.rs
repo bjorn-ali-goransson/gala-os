@@ -45,6 +45,9 @@ impl NtStatus {
     pub const DIRECTORY_NOT_EMPTY: NtStatus = NtStatus(0xc000_0101);
     pub const NOT_A_DIRECTORY: NtStatus = NtStatus(0xc000_0103);
     pub const NOT_IMPLEMENTED: NtStatus = NtStatus(0xc000_0002);
+    /// NtSetTimer's ResumeTimer on a machine that cannot wake for a timer
+    /// (informational: the timer is set).
+    pub const TIMER_RESUME_IGNORED: NtStatus = NtStatus(0x4000_0025);
     pub const ACCESS_VIOLATION: NtStatus = NtStatus(0xc000_0005);
     /// A mapped file's page could not be brought in (a Linux file
     /// mapping's page past the file's end: SIGBUS).

@@ -3676,6 +3676,12 @@ Test programs are freestanding Windows executables on `user/ntrt` (or
 kernel32 through `raw-dylib`), run under gala and under Windows
 (`user/bin/run-all.ps1`).
 
+- **A completion port's test takes every packet it caused.** Each
+  request on a handle tied to a port queues a packet, even one done at
+  once, in an order the test doesn't choose; a loop that stops at the
+  packet it wanted leaves the other for the next
+  GetQueuedCompletionStatus, which then answers the wrong question only
+  when the order changes (`serial_test`'s read and write).
 - **System call numbers.** Long-stable x64 numbers are used directly
   (list in `kernel/src/nt/syscalls.rs`). Numbers that change between
   builds are gala's own choices, unverified: tests must call those
@@ -4438,20 +4444,37 @@ live in `acpi::ec`'s `sim_world_init`, in ec.asl's units (10 mWh):
 change them, power_test's `ec` checks and the expected lines together.
 
 Sleep (S3; `S3_SCENARIOS`: `acpi_sleep`, `shutdown_sleep`,
-`handover_net_sleep`, `desktop_sleep`, `desktop_sleep_virtio`) runs on q35 with `-global
+`handover_net_sleep`, `desktop_sleep`, `desktop_sleep_virtio`, the
+`sleep_wake_*` ones) runs on q35 with `-global
 ICH9-LPC.disable_s3=0` (QEMU 11's default as well: `NO_S3_SCENARIOS`,
-`shutdown_sleep_refused`, set it to 1 for a machine without `\_S3`).
-The wake is a `LINK_STEPS` step of its own, `SYSTEM_WAKEUP` on the
-line `acpi: S3: SLP_EN`: xtask polls the monitor's `info status` until
-QEMU says `suspended` (QEMU refuses `system_wakeup` before), keeps the
-machine asleep `SLEEP_HOLD` (2 s) and wakes it, noting both times
-(`xtask: link: the guest suspended at N s; "system_wakeup" at N s`).
+`shutdown_sleep_refused`, `sleep_refused_timer`, set it to 1 for a
+machine without `\_S3`). The wake is a `LINK_STEPS` step of its own
+on the line `acpi: S3: SLP_EN` (`wake_from_s3`, by the step's
+command, `Wake::of`): xtask polls the monitor's `info status` until
+QEMU says `suspended` (QEMU refuses `system_wakeup` before), then
+`SYSTEM_WAKEUP` keeps the machine asleep `SLEEP_HOLD` (2 s) and wakes
+it, `SYSTEM_WAKEUP_LATE` after `LATE_HOLD` (8 s: past a wake timer the
+sleep must not wake for), `WAKE_BY_KEY` with a PS/2 key (`sendkey a`:
+QEMU wakes for it as for its power button), and `WAKE_BY_ITSELF` sends
+nothing and waits up to `SELF_WAKE_WAIT` for QEMU to say `running` (a
+wake timer's RTC alarm; past the wait it wakes the machine and says
+so, and the scenario's lines then fail), noting each time (`xtask:
+link: the guest suspended at N s; "system_wakeup" at N s; running at
+N s`). `resume_test` (`args=timer|person|disabled|refused`) is the
+Windows side: a wake timer with fResume, SetSuspendState,
+CallNtPowerInformation's LastSleepTime/LastWakeTime and the
+WM_POWERBROADCAST events it gets. A wake that does not finish is
+`sleep_wake_unfinished` (a DISK_SCENARIOS entry on a `persist` disk):
+`waketest` stops the earlier boot's woken kernel once it has marked the
+disk's sleep record, and the judged boot reports it and then sleeps and
+wakes to the end (its record says it follows an unfinished wake, which
+`waketest` lets by).
 Pitfalls: a screen check holds the run's loop while it waits for its
 lines, so a scenario with both starts its screen check at the wake
 (`DESKTOP_SLEEP_SCREEN`'s marker), or the wakeup step is never sent;
 QEMU resets the whole machine at `system_wakeup` (every PCI BAR and
 command register, the standard VGA back to text mode, q35's PCIEXBAR),
-SeaBIOS's resume sets up none of it again and OVMF's only the chipset,
+SeaBIOS's resume sets up none of it again (nor the LPC bridge's PMBASE, ACPI_CNTL and PIRQ routes: PM1 reads 0xffff until the woken kernel sets them, `CHIPSET_REGISTERS`) and OVMF's only the chipset,
 so what the woken kernel needs is in the SLEEP record section
 (ARCHITECTURE "ACPI in the kernel", Sleep); a wake that goes wrong
 early shows in the `gala: wake:` lines on the serial port and in the

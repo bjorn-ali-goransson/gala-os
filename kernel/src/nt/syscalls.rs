@@ -4210,19 +4210,56 @@ fn nt_set_timer(call: &mut Call<'_>) -> NtStatus {
     let now = platform::system_time();
     let due_time = timer::due_system_time(due, now);
     let ticks = timer::due_tick(due, platform::ticks(), now);
+    // A wake timer: armed as one where the machine can be woken by a
+    // timer, else an ordinary timer and STATUS_TIMER_RESUME_IGNORED
+    // (SetWaitableTimer: TRUE with ERROR_NOT_SUPPORTED).
+    let asked_resume = arg!(call, 4) as u8 != 0;
+    let resume = asked_resume && wake_timer_offered(call, due_time.saturating_sub(now));
     let previous = tri!(timer::arm(
         &object,
         ticks,
         due_time,
         timer::period_ticks(period as u32),
         due > 0,
-        apc
+        apc,
+        resume
     ));
     let ptr = arg!(call, 6);
     if ptr != 0 && call.process.write(ptr, &[u8::from(previous)]).is_err() {
         return NtStatus::ACCESS_VIOLATION;
     }
+    if asked_resume && !resume {
+        return NtStatus::TIMER_RESUME_IGNORED;
+    }
     NtStatus::SUCCESS
+}
+
+/// A program asks for a wake timer due `due` (100 ns units) from now:
+/// whether this machine can wake for it (logged: the first 16 wake timers
+/// set, every refusal's first of a process).
+fn wake_timer_offered(call: &Call<'_>, due: u64) -> bool {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let (pid, name) = (call.process.id, call.process.name);
+    match platform::wake_timers() {
+        Ok(()) => {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::info!(
+                    "timer: pid {pid} ({name}) sets a wake timer (fResume) due in {} ms",
+                    due / 10_000
+                );
+            }
+            true
+        }
+        Err(why) => {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::info!(
+                    "timer: pid {pid} ({name}) asks for a wake timer (fResume): this machine wakes by no timer ({why}): STATUS_TIMER_RESUME_IGNORED"
+                );
+            }
+            false
+        }
+    }
 }
 
 /// NtCancelTimer(TimerHandle, *CurrentState)

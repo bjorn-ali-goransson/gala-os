@@ -83,9 +83,14 @@ static SLEEP_WAIT: crate::sync::IrqMutex<
     Option<(super::object::ObjectRef, super::status::NtStatus)>,
 > = crate::sync::IrqMutex::named("nt.power.sleep", None);
 
-/// `pid` (`name`) asks the machine to sleep: the event to wait on for a
+/// `pid` (`name`) asks the machine to sleep (`wakes_disabled`:
+/// SetSuspendState's bWakeupEventsDisabled): the event to wait on for a
 /// refusal (`sleep_answer` then says it), or why it cannot be asked.
-pub fn sleep(pid: u64, name: &str) -> Result<super::object::ObjectRef, &'static str> {
+pub fn sleep(
+    pid: u64,
+    name: &str,
+    wakes_disabled: bool,
+) -> Result<super::object::ObjectRef, &'static str> {
     use super::object::{Event, EventType, KObject, ObjectBody};
     use super::wait::Dispatcher;
     events::emit(Category::Process, "sleep", format_args!(r#""pid":{pid}"#));
@@ -106,7 +111,12 @@ pub fn sleep(pid: u64, name: &str) -> Result<super::object::ObjectRef, &'static 
             }
         }
     };
-    platform::request_sleep("a program (NtInitiatePowerAction: SetSuspendState)")?;
+    let cause = if wakes_disabled {
+        "a program (NtInitiatePowerAction: SetSuspendState, wake events disabled)"
+    } else {
+        "a program (NtInitiatePowerAction: SetSuspendState)"
+    };
+    platform::request_sleep(cause, wakes_disabled)?;
     Ok(event)
 }
 
@@ -126,4 +136,52 @@ pub fn sleep_refused(status: super::status::NtStatus) {
 /// The answer the waiters of `sleep` get once its event is signalled.
 pub fn sleep_answer() -> super::status::NtStatus {
     SLEEP_WAIT.lock().as_ref().map_or(super::status::NtStatus::SUCCESS, |(_, s)| *s)
+}
+
+/// WM_POWERBROADCAST's PBT_APMRESUMESUSPEND: the machine resumed and a
+/// person is at it ("the system sends [it] ... only if the system
+/// detected user activity", after PBT_APMRESUMEAUTOMATIC).
+const PBT_APMRESUMESUSPEND: u64 = 0x7;
+
+/// PBT_APMRESUMESUSPEND waits for the first input after a wake no person
+/// made (a wake timer's, a device's not known).
+static AWAIT_PERSON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// After a wake, once PBT_APMRESUMEAUTOMATIC is sent: PBT_APMRESUMESUSPEND
+/// at once when `by` is a person's wake (`person`: the power button, the
+/// lid, a keyboard), else at the first input (`first_input`). Logged.
+pub fn resumed(by: &dyn core::fmt::Display, person: bool) {
+    if person {
+        let n = super::desktop::power_broadcast(PBT_APMRESUMESUSPEND);
+        crate::info!("wake: PBT_APMRESUMESUSPEND to {n} window(s): woken by {by}, a person's");
+        events::emit(
+            Category::Process,
+            "resume_suspend",
+            format_args!(r#""windows":{n},"at_wake":true"#),
+        );
+    } else {
+        AWAIT_PERSON.store(true, core::sync::atomic::Ordering::Release);
+        crate::info!(
+            "wake: nobody at the machine yet (woken by {by}): PBT_APMRESUMESUSPEND waits for the first input"
+        );
+    }
+}
+
+/// An input (`what`: a key, the mouse, a touch) from the input thread:
+/// the first since a wake no person made sends PBT_APMRESUMESUSPEND.
+#[inline]
+pub fn first_input(what: &str) {
+    use core::sync::atomic::Ordering;
+    if !AWAIT_PERSON.load(Ordering::Relaxed) || !AWAIT_PERSON.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let n = super::desktop::power_broadcast(PBT_APMRESUMESUSPEND);
+    crate::info!(
+        "wake: the first input since the wake ({what}): PBT_APMRESUMESUSPEND to {n} window(s)"
+    );
+    events::emit(
+        Category::Process,
+        "resume_suspend",
+        format_args!(r#""windows":{n},"at_wake":false"#),
+    );
 }

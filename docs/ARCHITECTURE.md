@@ -3961,7 +3961,8 @@ routing (`acpi` boot phase).
     STATUS_SUCCESS: its call returns TRUE after the wake), the new
     tables mapping the waking entry's page at its own address, no CPU
     parked (the woken kernel starts them all from the MADT), and the
-    SLEEP section written. Then `\_PTS(3)` (`prepared`): past it a
+    SLEEP section written. Then the wake devices armed and `\_PTS(3)`
+    (`prepare`, `prepared`; Wake sources below): past it a
     failure still returns (`\_WAK(3)`, `\_TTS(0)`, the reason logged,
     STATUS_NOT_SUPPORTED to a waiting program, PBT_APMRESUMEAUTOMATIC).
   - The point of no return (`arch::handover::quiesce_and_sleep`): the
@@ -3970,7 +3971,9 @@ routing (`acpi` boot phase).
     its 4 low pages (its GDT, the new kernel's page tables, the
     trampoline's entry, stack, record and HHDM), the FACS's
     FIRMWARE_WAKING_VECTOR set to it (the 64-bit X_ vector cleared, so
-    the firmware enters it in real mode), WAK_STS cleared, the TSC, the
+    the firmware enters it in real mode), the wake sources enabled
+    (`arm_wake_sources`, one `acpi: S3: wake sources:` line), WAK_STS
+    cleared, the TSC, the
     monotonic clock and the RTC noted in the entry's page, the caches
     written back (wbinvd), SLP_TYP then SLP_TYP | SLP_EN into PM1a/b_CNT
     (or the sleep control register). A machine still running 1 s later
@@ -3997,10 +4000,61 @@ routing (`acpi` boot phase).
     count when it went on through the sleep and agrees with the RTC's
     within 2 s, else the RTC's whole seconds; the monotonic clock, and
     so GetTickCount and a program's timers, count the time asleep, as
-    Windows' interrupt time does. After the AML is loaded, `\_WAK(3)`
+    Windows' interrupt time does. Before ACPI mode (`wake_source`, in
+    `acpi::init`): what woke the machine, from PM1a/b status (WAK_STS
+    with RTC_STS: the RTC alarm; PWRBTN_STS: the power button; SLPBTN_STS)
+    and GPE0's status (the enables are lost with the sleep; a GPE is
+    named by the device whose `_PRW` it is once the AML is read), logged
+    with the registers (`wake: the wake source: the RTC alarm (PM1a
+    status 0x8400: WAK_STS, RTC_STS; GPE0 status: none)`); the RTC's
+    alarm interrupt cleared; the power button's status is not taken as
+    a press (the events' start clears it). After the AML is loaded,
+    `\_WAK(3)`, the wake devices disarmed (`_DSW(0, 0, 0)` or `_PSW(0)`)
     and `\_TTS(0)`; after the programs resume, PBT_APMRESUMEAUTOMATIC
-    to every top-level window and a `woke` event (`sleep`, `sleep
-    refused` and `woke` in the event stream).
+    to every top-level window and a `woke` event naming the source
+    (`sleep`, `sleep refused`, `woke` and `resume_suspend` in the event
+    stream); then PBT_APMRESUMESUSPEND ("only if the system detected
+    user activity"): at once after a person's wake (the power or sleep
+    button, a lid, a keyboard or mouse device's GPE), else at the first
+    key, mouse or tablet input the input thread reads
+    (`nt::power::resumed`, `first_input`), each logged. LastSleepTime
+    and LastWakeTime (CallNtPowerInformation 15 and 14,
+    NtPowerInformation): the interrupt time (100 ns) at SLP_EN and when
+    the woken kernel first read the firmware; 0 before any sleep, and
+    not carried by a later plain handover.
+  - Wake sources (ACPI 6.5 4.8.2.1.1, 7.3.13 `_PRW`, 7.3.1 `_DSW`,
+    7.3.14 `_PSW`; `acpi::sleep::wake_devices`, `aml::power`'s
+    `wake_devices`, `wake_info`, `set_wake`): the fixed power button
+    always (PM1's PWRBTN_EN; none where the FADT makes it a device's);
+    each device with a `_PRW` whose deepest sleep state is S3 or deeper
+    and whose `_HID`/`_CID` is a kind Windows arms unasked (a lid, power
+    or sleep button, keyboard, mouse): its `_PRW` power resources on
+    (`_ON`), `_DSW(1, 3, 3)`, else `_PSW(1)`, its GPE's enable set at
+    the point of no return and every other GPE's cleared (their status
+    too). Other devices are logged as not armed, with why (S1 at most, a
+    kind gala does not arm, a GPE block device's GPE, a GPE beyond 255).
+    Wake timers (NtSetTimer's ResumeTimer, SetWaitableTimer's fResume;
+    `nt::timer::earliest_resume`): the earliest armed one sets the
+    CMOS RTC's alarm (its time of day in the RTC's own BCD/12-hour
+    format, status B's AIE) and PM1's RTC_EN, a second past the timer's
+    due time (the RTC's second under way is part gone: never earlier),
+    at least 2 s ahead and within a day (the alarm names a time of day; a later timer is logged
+    as not armed). A machine that cannot wake for a timer (no S3,
+    hardware-reduced, FIX_RTC) sets the timer as an ordinary one and
+    answers STATUS_TIMER_RESUME_IGNORED: SetWaitableTimer returns TRUE
+    with ERROR_NOT_SUPPORTED, as Windows does. A timer's wake flag is
+    carried by a handover (TIMERS 3). SetSuspendState's
+    bWakeupEventsDisabled (NtInitiatePowerAction's
+    POWER_ACTION_DISABLE_WAKES) arms the power button alone. In QEMU
+    (11.1, read in its source): the RTC's alarm wakes a suspended
+    guest with RTC_EN set (RTC_STS with WAK_STS after the wake); a PS/2
+    key and the monitor's `system_wakeup` wake it as its power button
+    (PWRBTN_STS: "pretend that resume was caused by power button");
+    `system_powerdown` while asleep only sets PWRBTN_STS and wakes
+    nothing; a USB keyboard's remote wake reaches no suspended machine
+    (xHCI resumes a port of a running controller only); q35's DSDT has
+    no `_PRW`, so the wake devices are tested on the EC fixture's SSDT
+    (`acpi_sleep`).
   - What a handover carries of a desktop comes across a sleep the
     same way (the record is a handover's): remote assistance (ASSIST,
     its RDP connection carried as any TCP connection), composition
@@ -4011,6 +4065,21 @@ routing (`acpi` boot phase).
     down): `display::keep_for_handover` says `the virtio-gpu at ... is
     reset with the other devices: the machine sleeps ...`, and the woken
     kernel sets it up as at boot.
+  - The sleep record on the disk (`crash`'s area, the last sectors of
+    C:'s volume, `persist` or an installed disk): written just before
+    the devices stop (`write_record`: `S3 entered, asked by <cause>, at
+    <RTC time>`, `the wake reached: nothing the disk saw`), rewritten
+    by the woken kernel when it mounts the disk (`record_mounted`: the
+    wake source and how long after the wake), cleared once the programs
+    resume (or when the sleep is refused after `\_PTS`, or the machine
+    did not sleep). A boot that finds one says the last wake did not
+    finish and how far it got (`sleep: record:` warnings, also the
+    hardware report's [sleep] section) and clears it; a crash record in
+    the same area is a panic's. `waketest` (kernel command line, a test
+    hook) stops the woken kernel as if its power went once it has
+    marked the record, unless the record's sleep came after a boot that
+    found an unfinished wake (`sleep_wake_unfinished`: the next boot
+    reports it, then sleeps and wakes to the end).
   - The kernel's own file, which a sleep needs, is kept from the
     bootloader's memory on every boot that takes handover requests,
     and freed once the AML says the machine offers no S3 (`sleep: the
@@ -4060,11 +4129,15 @@ routing (`acpi` boot phase).
   I/O ports only (an ECDT or `_CRS` naming memory is refused, logged),
   its burst mode not used, and its region's accesses answered from the
   acpi thread only (by polling IBF/OBF); a GPE
-  block 1 is not read; sleep (S3) is x86-64's only (aarch64's PSCI
-  SYSTEM_SUSPEND is not used: refused, logged), PBT_APMRESUMESUSPEND
-  (sent once a person is at the machine again) is not sent, the wake
-  sources (`_PRW`, `_PSW`, the GPEs' wake enables) are not armed, and a
-  wake that fails past the serial lines leaves no record on disk;
+  block 1 is not read; sleep (S3) is x86-64's only (aarch64 asks
+  PSCI_FEATURES for SYSTEM_SUSPEND, logs the answer and refuses with it:
+  QEMU's virt, PSCI 1.1, answers NOT_SUPPORTED, `arm_sleep_refused_timer`;
+  a firmware that offers it is refused too until gala uses it), a wake
+  device's GPE in a GPE block device is not armed, a wake timer more
+  than a day ahead is not armed (the RTC alarm's day-of-month register
+  is not used), and a wake that fails before the woken kernel mounts
+  the disk leaves only the serial port's lines and the disk record's
+  "nothing the disk saw";
   neither hibernation (S4) nor modern standby exists;
   a Generic Event Device's interrupts are taken on aarch64 only, at
   most 64 of them; one panel (the first display output device with
@@ -16710,7 +16783,9 @@ first boots on hardware report back without a serial cable.
   panel's size and pixels an inch, and the mode in use against the
   screen's own: `Screen::report`),
   `[input]` (USB HID devices, the log's `input:` lines: PS/2 is probed
-  when the desktop starts), `[ledger]` (the log's ledger rows) and
+  when the desktop starts), `[sleep]` (the log's `sleep: record:`
+  lines of a wake that did not finish, `wake: the wake source:` and
+  sleep refusals), `[ledger]` (the log's ledger rows) and
   `[log]`, the whole log. **Invariant: no serial number and no network
   address is in the file**: the log is copied through `redact` (the
   word after `serial `, up to ` firmware ` where the disk lines have it;
@@ -33027,7 +33102,7 @@ older entries).
   spanned the handover is due at once and may ask on another CPU before
   the boot thread logs "resumed".
 - **What is carried** (sections, all REQUIRED; version 1 except
-  PROCESSES 4 (5 in `handover_next`), THREADS 3, TIMERS 2; lists are
+  PROCESSES 4 (5 in `handover_next`), THREADS 3, TIMERS 3 (a wake timer's flag); lists are
   entries with a length, or tables with a stride, so items gain fields
   at their end; objects are named by ids unique in the record, one
   section per object kind, so a kernel that does not know a kind refuses

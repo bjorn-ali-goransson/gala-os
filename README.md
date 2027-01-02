@@ -509,7 +509,9 @@ The report is plain text: the processor and its features, the firmware
 (UEFI or BIOS, SMBIOS: the maker, model and BIOS version), the memory
 map's totals, the ACPI tables, every PCI device with the driver gala
 has for it (or none), the USB devices seen, the disks, the screen's
-mode, the input devices, the ledger's rows and the boot's whole log.
+mode, the input devices, the sleeps and wakes (a wake that did not
+finish, what woke the machine), the ledger's rows and the boot's whole
+log.
 Serial numbers (of the machine, its boards and disks) and network (MAC)
 addresses are left out; nothing else in it is about the person, and
 gala writes to no disk of the machine, only to the stick's report

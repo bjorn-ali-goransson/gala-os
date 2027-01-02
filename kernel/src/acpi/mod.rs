@@ -235,6 +235,14 @@ pub fn init(info: &crate::boot::BootInfo, off: bool, ec_sim: bool) {
     if !crate::arch::firmware_io::init(&info.memory_map, hhdm) {
         warn!("acpi: no memory for the memory map's ranges: AML's SystemMemory accesses refused");
     }
+    // A woken kernel: what woke the machine, read (through firmware_io) before anything clears
+    // the status it left (ACPI mode, the events' start).
+    #[cfg(all(metal, target_arch = "x86_64"))]
+    if let Some(f) = &fadt
+        && crate::handover::sleep::woken()
+    {
+        sleep::wake_source(f);
+    }
     // An ACPI OS takes the machine into ACPI mode before it runs the
     // firmware's AML (the SCI and the sleep registers are then its).
     if let Some(f) = &fadt {
@@ -372,7 +380,7 @@ fn serve(it: &mut Aml, request: Request) -> Answer {
             sleep::prepare(it);
             Ok(())
         }
-        Request::SleepOffered => sleep::offered(it, fadt(), facs().is_some()),
+        Request::SleepOffered => sleep::note_offered(it, fadt(), facs().is_some()),
         Request::SleepAbandon { pts } => {
             sleep::abandon(it, pts);
             Ok(())
@@ -817,17 +825,17 @@ impl fmt::Display for FadtLine<'_> {
 }
 
 /// A line of text that needs no heap (cut at 240 bytes).
-struct Line {
+pub(crate) struct Line {
     buf: [u8; 240],
     len: usize,
 }
 
 impl Line {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Line { buf: [0; 240], len: 0 }
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
