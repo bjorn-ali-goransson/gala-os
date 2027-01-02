@@ -629,7 +629,7 @@ export const liveCapabilities: Capability[] = [
     status: "works",
     what: "The running kernel hands the machine to a new kernel image, without the firmware or the bootloader, and the programs carry on: their memory stays where it is, threads blocked in waits and I/O are reissued, and open TCP and UDP connections survive.",
     how: "Every thread is stopped at a quiescent point and the kernel's state is written as a versioned record. The new kernel can be a newer build with a different state format; what it cannot carry yet makes the handover refuse with the reason, never half-happen.",
-    proof: ["handover_k32", "handover_lx", "handover_lx_map", "handover_lx_tcp_host", "handover_lx_pty", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "handover_desk_altdesk", "handover_desk_layers", "handover_desk_virtio", "wifi_handover", "update_desktop"],
+    proof: ["handover_k32", "handover_lx", "handover_lx_map", "handover_lx_tcp_host", "handover_lx_httpd", "handover_lx_pty", "handover_upgrade", "handover_net", "handover_desk", "handover_desk_console", "handover_desk_assist", "handover_desk_altdesk", "handover_desk_layers", "handover_desk_virtio", "wifi_handover", "update_desktop"],
   },
   {
     id: "snapshot",

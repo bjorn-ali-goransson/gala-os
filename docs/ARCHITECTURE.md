@@ -33325,7 +33325,12 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   connection held across the handover and one waiting in its backlog
   with a line unread: `handover_lx_tcp_host` (and its twin; its
   transcript, `handover_lx_tcp_host.txt`, recorded on Linux with a
-  client doing the same). user/lx/ptycarry_test (glibc) holds a pty that
+  client doing the same); with `handover` it only asks for one, for a
+  script: `handover_lx_httpd`, a real server across it (busybox httpd
+  serving /lx, busybox wget before and after, busybox sh waiting;
+  user/lx/busybox/httpd_handover.sh, its transcript recorded on Linux;
+  no aarch64 twin, as `lx_httpd` has none). user/lx/ptycarry_test
+  (glibc) holds a pty that
   is a child's controlling terminal with its size and termios set, a
   line typed and not ended and output not read, the child blocked in
   read on the slave with /dev/tty open, a raw pty with bytes typed and

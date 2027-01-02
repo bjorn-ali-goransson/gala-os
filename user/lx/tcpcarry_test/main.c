@@ -23,6 +23,9 @@
  * connection established across the handover and one waiting in the
  * backlog.
  *
+ * With `handover` it only asks for one and waits for it: a shell
+ * script's way to ask (user/lx/busybox/httpd_handover.sh).
+ *
  * The handover is asked for through gala's request (0x7f5a, as NT's
  * GalaRequestHandover; GalaHandoverPause, 0x7f5b, tells when it is done).
  * On Linux both are ENOSYS and the program goes on at once: the
@@ -302,5 +305,11 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc > 1 && strcmp(argv[1], "host") == 0)
 		return host();
+	/* A handover for a shell script to ask for (user/lx/busybox/
+	 * httpd_handover.sh): nothing printed, status 0 either way. */
+	if (argc > 1 && strcmp(argv[1], "handover") == 0) {
+		handover();
+		return 0;
+	}
 	return loopback();
 }

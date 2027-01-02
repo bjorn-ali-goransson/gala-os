@@ -6792,7 +6792,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       and `handover_lx_map` (user/lx/mapcarry_test, glibc; aarch64
       twins), `handover_lx_tcp` (user/lx/tcpcarry_test over loopback)
       and `handover_lx_tcp_host` (the same program holding connections
-      to the host, xtask's client, across it), `handover_lx_pty`
+      to the host, xtask's client, across it), `handover_lx_httpd`
+      (busybox httpd serving across it), `handover_lx_pty`
       (user/lx/ptycarry_test) show it. Still refused, each with the
       reason naming it (the next steps, in the order programs need
       them): a unix socket with a path name (its socket file); inotify;

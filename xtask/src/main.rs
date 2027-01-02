@@ -2157,6 +2157,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_statedump", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("lx_httpd", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("lx_httpd", "user/lx/busybox/httpd.sh", "lx"),
+    ("handover_lx_httpd", "target/prebuilt/busybox-linux/busybox", "lx"),
+    ("handover_lx_httpd", "user/lx/busybox/httpd_handover.sh", "lx"),
+    ("handover_lx_httpd", "user/lx/bin/tcpcarry_test", "lx"),
     // ROADMAP CT step 2: gala's wsl.exe in System32 as Windows has it,
     // the busybox rootfs tarballs (`wsl_rootfs`) beside wsl_test.
     ("wsl", "user/bin/wsl.exe", "Windows/System32"),
@@ -23707,6 +23710,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/busybox", BOOT_OK_MARKER],
     },
     Scenario {
+        // A real Linux server across a kernel handover (ROADMAP LX "Next"
+        // 8, R9): busybox httpd serves /lx on 127.0.0.1:8080, busybox
+        // wget fetches a file before and after `tcpcarry_test handover`
+        // asks for the handover; busybox sh waits for it meanwhile.
+        // user/lx/busybox/httpd_handover.sh, the transcript must be
+        // user/lx/busybox/handover_lx_httpd.txt (recorded on Linux).
+        name: "handover_lx_httpd",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/busybox lxargs=busybox%20sh%20/lx/httpd_handover.sh lxenv=PATH=/lx",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 3 Linux process(es)",
+            "1 TCP socket(s) (1 listening with 0 connection(s) waiting, 0 connected, 0 bytes in \
+             flight)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 3 Linux process(es)",
+            "run: /lx/busybox goes on from the previous kernel",
+            "run: end /lx/busybox",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // ROADMAP CT step 2: gala's wsl.exe as Windows' WSL answers
         // (user/wsl_test): --import of a busybox rootfs (tar and tar.gz),
         // `-d bb -- echo hi`, two distributions with separate file
@@ -24720,6 +24745,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_lx_tcp_pie", "glibc"),
     ("handover_lx_tcp_host", "lx_tcpcarry"),
     ("handover_lx_tcp_host", "glibc"),
+    ("handover_lx_httpd", "handover_lx_httpd"),
+    ("handover_lx_httpd", "glibc"),
     ("lx_ptycarry", "lx_ptycarry"),
     ("lx_ptycarry", "glibc"),
     ("lx_ptycarry_pie", "lx_ptycarry_pie"),
@@ -26112,6 +26139,7 @@ const LX_FORKS: &[&str] = &[
     "lx_jobserver_pie",
     "lx_gimp_batch",
     "lx_httpd",
+    "handover_lx_httpd",
     "lx_inkscape_batch",
     "lx_memfd",
     "lx_memfd_pie",
