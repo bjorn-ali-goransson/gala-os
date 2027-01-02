@@ -2087,6 +2087,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_tcpcarry", "user/lx/bin/tcpcarry_test", "lx"),
     ("lx_tcpcarry_pie", "user/lx/bin/tcpcarry_test-pie", "lx"),
     ("lx_ptycarry", "user/lx/bin/ptycarry_test", "lx"),
+    ("lx_pidcarry", "user/lx/bin/pidcarry_test", "lx"),
+    ("lx_pidcarry_pie", "user/lx/bin/pidcarry_test-pie", "lx"),
     ("lx_ptycarry_pie", "user/lx/bin/ptycarry_test-pie", "lx"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib64"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib/x86_64-linux-gnu"),
@@ -9231,6 +9233,8 @@ const ARM64_TWINS: &[&str] = &[
     "lx_tcpcarry_pie",
     "lx_ptycarry",
     "lx_ptycarry_pie",
+    "lx_pidcarry",
+    "lx_pidcarry_pie",
     "lx_gtk",
     "lx_gtk_x11",
     "lx_xterm",
@@ -9258,6 +9262,8 @@ const ARM64_TWINS: &[&str] = &[
     "handover_lx_tcp_host",
     "handover_lx_pty",
     "handover_lx_pty_pie",
+    "handover_lx_pid",
+    "handover_lx_pid_pie",
     "handover_upgrade",
     "handover_downgrade_refused",
     "handover_net",
@@ -17703,6 +17709,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's pidfds across a handover
+        // (user/lx/pidcarry_test, glibc, recorded on Linux): of a child
+        // running, of a zombie not waited for and of one reaped; after it
+        // they poll, take signals and reap (waitid P_PIDFD) as before.
+        name: "handover_lx_pid",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/pidcarry_test lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 2 Linux process(es)",
+            "3 pidfd(s) (2 of processes that ended)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/pidcarry_test goes on from the previous kernel",
+            "run: end /lx/pidcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_pid as a PIE.
+        name: "handover_lx_pid_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/pidcarry_test-pie lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/pidcarry_test-pie goes on from the previous kernel",
+            "run: end /lx/pidcarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // handover_lx_pty as a PIE.
         name: "handover_lx_pty_pie",
         cmdline: "qemu_exit handover=1 lxrun=/lx/ptycarry_test-pie lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
@@ -22506,6 +22544,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/mapcarry_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/pidcarry_test without a handover, so a difference from
+        // `handover_lx_pid` is the handover's.
+        name: "lx_pidcarry",
+        cmdline: "qemu_exit lxrun=/lx/pidcarry_test lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/pidcarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/pidcarry_test as a PIE, without a handover.
+        name: "lx_pidcarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/pidcarry_test-pie lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/pidcarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/ptycarry_test without a handover, so a difference from
         // `handover_lx_pty` is the handover's.
         name: "lx_ptycarry",
@@ -24747,6 +24800,14 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_lx_tcp_host", "glibc"),
     ("handover_lx_httpd", "handover_lx_httpd"),
     ("handover_lx_httpd", "glibc"),
+    ("lx_pidcarry", "lx_pidcarry"),
+    ("lx_pidcarry", "glibc"),
+    ("lx_pidcarry_pie", "lx_pidcarry_pie"),
+    ("lx_pidcarry_pie", "glibc"),
+    ("handover_lx_pid", "lx_pidcarry"),
+    ("handover_lx_pid", "glibc"),
+    ("handover_lx_pid_pie", "lx_pidcarry_pie"),
+    ("handover_lx_pid_pie", "glibc"),
     ("lx_ptycarry", "lx_ptycarry"),
     ("lx_ptycarry", "glibc"),
     ("lx_ptycarry_pie", "lx_ptycarry_pie"),
@@ -26129,6 +26190,8 @@ const LX_FORKS: &[&str] = &[
     "lx_tcpcarry_pie",
     "lx_ptycarry",
     "lx_ptycarry_pie",
+    "lx_pidcarry",
+    "lx_pidcarry_pie",
     "lx_eventfd",
     "lx_eventfd_pie",
     "lx_exec",

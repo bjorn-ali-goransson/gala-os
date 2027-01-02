@@ -6785,7 +6785,9 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       ways, shutdowns, options; lx makes no UDP socket, so there is none
       to carry), and pseudo-terminals (LX_PTYS: termios, window size,
       the controlling terminal's session and foreground group, /dev/tty,
-      the line being typed, lines and output not read). A blocked
+      the line being typed, lines and output not read), and pidfds (a
+      running child's shares its life again; a zombie's and a reaped
+      one's have ended). A blocked
       call is stopped as Linux's freezer stops it and made again
       transparently with its deadline. `handover_lx` (user/lx/
       carry_test, recorded on Linux; aarch64 twin), `handover_lx_pie`
@@ -6794,10 +6796,11 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       and `handover_lx_tcp_host` (the same program holding connections
       to the host, xtask's client, across it), `handover_lx_httpd`
       (busybox httpd serving across it), `handover_lx_pty`
-      (user/lx/ptycarry_test) show it. Still refused, each with the
+      (user/lx/ptycarry_test), `handover_lx_pid` (user/lx/pidcarry_test)
+      show it. Still refused, each with the
       reason naming it (the next steps, in the order programs need
       them): a unix socket with a path name (its socket file); inotify;
-      pidfds; an IPv6 TCP socket (the record's addresses are IPv4, as
+      an IPv6 TCP socket (the record's addresses are IPv4, as
       NT's: N3); a file mapped shared and writable (its writes are in the
       file's pages only; a memfd's are carried); seccomp; a vfork
       under way; System V segments; a process rooted in a WSL

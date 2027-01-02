@@ -38,7 +38,7 @@ done
 # release's arm64 packages from ports.ubuntu.com, each checked against
 # the SHA-256 in its signed Packages index and unpacked once into
 # target/lx-aarch64-glibc (/lib is /usr/lib, as on Ubuntu).
-AARCH64_GLIBC_TESTS="dyn_test mapcarry_test tcpcarry_test ptycarry_test gtk_test"
+AARCH64_GLIBC_TESTS="dyn_test mapcarry_test tcpcarry_test ptycarry_test pidcarry_test gtk_test"
 # gtk_test links against GTK 3 by soname, as build.sh does (the libraries
 # of the release's arm64 libgtk-3-0t64 and libglib2.0-0t64 in the sysroot).
 GTK_LIBS="-l:libgtk-3.so.0 -l:libgdk-3.so.0 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0 -Wl,--allow-shlib-undefined"

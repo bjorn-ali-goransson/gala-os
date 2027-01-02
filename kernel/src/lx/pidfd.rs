@@ -9,6 +9,10 @@
 //! which wakes the pidfds' waiters. A pidfd is readable (POLLIN) once its
 //! process has ended (a zombie or reaped), as Linux's.
 //!
+//! Across a kernel handover (`lx::carry`) a pidfd is its pid and whether
+//! it had ended: a carried process's pidfds share its new `Life`, an
+//! ended one's is a Life that has ended.
+//!
 //! Limits: a pidfd only for a process's main thread (Linux's PIDFD_THREAD
 //! pidfds are not made: EINVAL); siginfo given to pidfd_send_signal is
 //! not used (the kill's own, ledgered); pidfd_getfd is not done.

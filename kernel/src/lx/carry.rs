@@ -183,6 +183,8 @@ struct Collector {
     epolls: Vec<usize>,
     inets: Vec<KArc<super::socket::Socket>>,
     ptys: Vec<KArc<super::pty::Pty>>,
+    /// The Linux processes carried (a pidfd of another refuses).
+    carried: Vec<u64>,
     /// The process whose fds are being written (a refusal names it).
     pid: u64,
 }
@@ -310,7 +312,15 @@ impl Collector {
                 }
             }
             Object::Socket(sock) => What::Inet(self.inet(sock)?),
-            Object::PidFd(_) => return refuse(pid, "a pidfd"),
+            Object::PidFd(p) => {
+                let ended = p.ended();
+                // A running process outside the handover: every Linux
+                // process is carried, so none today; named all the same.
+                if !ended && !self.carried.contains(&p.pid) {
+                    return refuse(pid, "a pidfd of a process that is not carried");
+                }
+                What::PidFd { pid: p.pid, ended }
+            }
             Object::Inotify(_) => return refuse(pid, "an inotify instance"),
             Object::Nt(_) => {
                 return refuse(pid, "a Windows handle (an NT program's standard handle)");
@@ -654,6 +664,7 @@ pub fn collect(
         epolls: Vec::new(),
         inets: Vec::new(),
         ptys: Vec::new(),
+        carried: Vec::new(),
         pid: 0,
     };
     let linux: Vec<&KArc<Process>> = {
@@ -667,6 +678,9 @@ pub fn collect(
     };
     if linux.is_empty() {
         return Ok(c.out);
+    }
+    for p in &linux {
+        c.carried.try_push(p.id)?;
     }
     if super::shm::segments() > 0 {
         return refuse(
@@ -873,7 +887,7 @@ pub fn collect(
         "handover: carrying {} Linux process(es): {} thread(s), {} fd(s) on {} open file \
          description(s), {} pipe(s) ({} bytes), {} memfd(s) ({} bytes), {} unix socket(s), {} \
          connection(s) with {} message(s) queued and {} fd(s) in flight, {} epoll set(s) with {} \
-         entr(ies), {} file mapping(s) ({} of memfds), {}, {}",
+         entr(ies), {} file mapping(s) ({} of memfds), {}, {}, {}",
         c.out.processes.len(),
         total.threads,
         total.fds,
@@ -891,7 +905,8 @@ pub fn collect(
         c.out.maps.len(),
         c.out.maps.iter().filter(|m| m.file.memfd != 0).count(),
         InetTotals(&c.out.inets),
-        PtyTotals(&c.out.ptys)
+        PtyTotals(&c.out.ptys),
+        PidFdTotals(&c.out)
     );
     Ok(c.out)
 }
@@ -951,6 +966,23 @@ impl core::fmt::Display for PtyTotals<'_> {
             "{} pty(s) ({controlling} controlling terminal(s), {bytes} bytes queued)",
             self.0.len()
         )
+    }
+}
+
+/// The pidfds' totals for the log: `N pidfd(s) (E of processes that
+/// ended)`.
+struct PidFdTotals<'a>(&'a Linux);
+
+impl core::fmt::Display for PidFdTotals<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (mut all, mut ended) = (0, 0);
+        for d in &self.0.descs {
+            if let What::PidFd { ended: e, .. } = d.what {
+                all += 1;
+                ended += usize::from(e);
+            }
+        }
+        write!(f, "{all} pidfd(s) ({ended} of processes that ended)")
     }
 }
 
@@ -1184,6 +1216,13 @@ fn restore_with(
         })?;
         inets.try_push((s.id, sock)).map_err(no_memory)?;
     }
+    // The processes' lives, which their pidfds share (`lx::pidfd`).
+    let mut lives: Vec<(u64, KArc<super::pidfd::Life>)> = Vec::new();
+    for p in &l.processes {
+        lives
+            .try_push((p.pid, super::pidfd::Life::new().map_err(no_memory)?))
+            .map_err(no_memory)?;
+    }
     // Pseudo-terminals, before the descriptions that open them.
     let mut ptys: Vec<(u32, KArc<super::pty::Pty>)> = Vec::new();
     for p in &l.ptys {
@@ -1236,6 +1275,24 @@ fn restore_with(
             What::EventFd { value, semaphore, changes } => Object::EventFd(
                 super::eventfd::EventFd::adopt(*value, *semaphore, *changes).map_err(no_memory)?,
             ),
+            What::PidFd { pid, ended } => {
+                let life = if *ended {
+                    // Ended (a zombie, or reaped): readable, and a signal
+                    // finds the zombie by its parent's children.
+                    let life = super::pidfd::Life::new().map_err(no_memory)?;
+                    life.end();
+                    life
+                } else {
+                    lives
+                        .iter()
+                        .find(|x| x.0 == *pid)
+                        .map(|x| x.1.clone())
+                        .ok_or(NtStatus::INVALID_PARAMETER)?
+                };
+                Object::PidFd(
+                    KArc::try_new(super::pidfd::PidFd { pid: *pid, life }).map_err(no_memory)?,
+                )
+            }
             What::Pty { pty, master } => Object::Pty(super::pty::End::new(
                 ptys.iter()
                     .find(|x| x.0 == *pty)
@@ -1409,8 +1466,14 @@ fn restore_with(
             *l = super::resource::Limit { cur, max };
         }
         let exe = node_at(&p.exe)?;
+        let life = lives
+            .iter()
+            .find(|x| x.0 == p.pid)
+            .map(|x| x.1.clone())
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
         let lx = state::adopt(state::Adopted {
             pid: p.pid,
+            life,
             main_tid: p.main_tid,
             threads,
             parent: p.parent,
@@ -1450,7 +1513,7 @@ fn restore_with(
     crate::info!(
         "handover: rebuilt {} Linux process(es): {} open file description(s), {} pipe(s), {} \
          memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s), {} file mapping(s), \
-         {}, {}",
+         {}, {}, {}",
         l.processes.len(),
         l.descs.len(),
         l.pipes.len(),
@@ -1460,7 +1523,8 @@ fn restore_with(
         l.epolls.len(),
         l.maps.len(),
         InetTotals(&l.inets),
-        PtyTotals(&l.ptys)
+        PtyTotals(&l.ptys),
+        PidFdTotals(l)
     );
     Ok(())
 }

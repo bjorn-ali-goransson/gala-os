@@ -33220,6 +33220,15 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   themselves on it (`End::new`). /dev/tty opens the same terminal after
   it, TIOCSWINSZ raises SIGWINCH in the same group, and the last
   master's close hangs up as before.
+- **pidfds** (`lx::pidfd`): a description names its process by pid and
+  whether it had ended (LX_FILES, What::PidFd). The next kernel gives
+  each carried process a `Life` before the descriptions, so a running
+  process's pidfds share it again (readable when it ends, its waiters
+  woken); an ended one's (a zombie, or reaped) is a Life that has ended,
+  and pidfd_send_signal and waitid(P_PIDFD) find the zombie in its
+  parent's children as before. Every Linux process is carried, so a
+  pidfd of a running process outside the handover does not arise (it
+  would refuse, named).
 
 - **Stopping a blocked call** (Linux's freezer): after the threads
   returning to user mode are held (`thread::hold_for_handover`),
@@ -33274,7 +33283,7 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   compares are carried with their objects, so an edge reported before
   is not reported again. A TCP socket and a pty, above.
 - **Refused** (the handover refuses, naming the process and the thing):
-  an IPv6 TCP socket, a pidfd, an inotify instance, a Windows handle
+  an IPv6 TCP socket, an inotify instance, a Windows handle
   (an NT program's standard handle, `lx::ntio`), a serial port, the GPU's render node, seccomp state, a vfork
   child that has not exec'd, a System V shared memory segment (the
   segment table is not carried), a file mapped shared and writable (its
@@ -33291,7 +33300,8 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   {m} message(s) queued and {k} fd(s) in flight, ... {f} file
   mapping(s) ({d} of memfds), {t} TCP socket(s) ({l} listening with
   {w} connection(s) waiting, {c} connected, {b} bytes in flight), {p}
-  pty(s) ({t} controlling terminal(s), {q} bytes queued)`, the same
+  pty(s) ({t} controlling terminal(s), {q} bytes queued), {d} pidfd(s)
+  ({e} of processes that ended)`, the same
   numbers on the next kernel's `rebuilt` line); a refusal names the process and what it
   holds (`handover: refused: process 4 has an inotify instance`), and a
   file refused by its path is named on a `warn` line before it; the
@@ -33337,7 +33347,11 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   a locked one, and checks after it the queues, the child's terminal
   (termios, size, foreground group, session), SIGWINCH on a resize and
   the hang-up: `handover_lx_pty` and `handover_lx_pty_pie` (and twins),
-  `lx_ptycarry` and `lx_ptycarry_pie` without one.
+  `lx_ptycarry` and `lx_ptycarry_pie` without one. user/lx/pidcarry_test
+  (glibc) holds pidfds of a running child, a zombie and a reaped one,
+  and polls, signals and reaps through them after it:
+  `handover_lx_pid` and `handover_lx_pid_pie` (and twins),
+  `lx_pidcarry` and `lx_pidcarry_pie` without one.
 
 #### Sockets across a handover
 

@@ -43,6 +43,7 @@ pub mod kind {
     pub const TIMERFD: u32 = 9;
     pub const INET: u32 = 10;
     pub const PTY: u32 = 11;
+    pub const PIDFD: u32 = 12;
 }
 
 /// Pending signals: the set and the queued siginfos, oldest first.
@@ -289,6 +290,11 @@ pub enum What {
     Pty {
         pty: u32,
         master: bool,
+    },
+    /// A pidfd: its process by pid (a carried one's, or one that ended).
+    PidFd {
+        pid: u64,
+        ended: bool,
     },
 }
 
@@ -928,6 +934,11 @@ fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
             w.u32(*pty)?;
             w.u32(flag(*master))
         }
+        What::PidFd { pid, ended } => {
+            w.u32(kind::PIDFD)?;
+            w.u64(*pid)?;
+            w.u32(flag(*ended))
+        }
     }
 }
 
@@ -978,6 +989,7 @@ fn read_desc(r: &mut Reader<'_>) -> Result<Option<Desc>, AllocError> {
         }
         kind::INET => What::Inet(r.u32()),
         kind::PTY => What::Pty { pty: r.u32(), master: r.u32() != 0 },
+        kind::PIDFD => What::PidFd { pid: r.u64(), ended: r.u32() != 0 },
         _ => return Ok(None),
     };
     Ok(Some(Desc { id, nonblock, what }))
@@ -1374,6 +1386,8 @@ mod tests {
                 Desc { id: 10, nonblock: false, what: What::Inet(2) },
                 Desc { id: 11, nonblock: false, what: What::Pty { pty: 1, master: true } },
                 Desc { id: 12, nonblock: true, what: What::Pty { pty: 1, master: false } },
+                Desc { id: 13, nonblock: false, what: What::PidFd { pid: 12, ended: false } },
+                Desc { id: 14, nonblock: true, what: What::PidFd { pid: 20, ended: true } },
             ],
             pipes: vec![PipeRec {
                 id: 1,
