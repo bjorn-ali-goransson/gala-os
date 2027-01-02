@@ -8530,6 +8530,10 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   `visit.mjs` beside it runs on Windows too, over the public STUN servers,
   and takes a speed and a delay for the line: use it to see what a change
   does to a slow one.
+  `zoom.mjs` needs no galavm: it puts fingers and a mouse on the page's
+  screen and checks the view and what the machine would be sent, in 25
+  seconds; website.yml runs it. The running page is the published one:
+  a change shows at a local copy, or once it is on gala-os.com.
 - **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its
   file, and cargo's "Access is denied" leaves the old program there; build
   with another `--target-dir`.
