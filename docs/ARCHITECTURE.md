@@ -19636,6 +19636,7 @@ registry ("Plan: windows across processes").
 | 0x7f3e | GalaWindowSetIcon(id, *pixels, size) | size x size 0xAARRGGBB, straight alpha, size at most 64; none: the letter tile |
 | 0x7f58 | GalaDesktopAction | named desktop actions ("Server and desktop workloads") |
 | 0x7f6a | GalaWindowFilter | UIPI message filters ("Windows across processes: UIPI") |
+| 0x7f6f | GalaWindowBlend | how what is behind a window shows through it ("See-through windows") |
 | 0x7f6b-0x7f6c | GalaWindowIdle, GalaWindowWaitIdle | the input-idle latch ("Windows across processes: input idleness") |
 | 0x7f70-0x7f73 | GalaWinEventHook/Unhook/Notify/Take | WinEvents ("Windows across processes: WinEvents") |
 | 0x7f74 | GalaTrayIcon(op, *request, length, *rect) | Shell_NotifyIcon's NIM_* on the notification area, or 0x10: an icon's screen rectangle ("The notification area") |
@@ -33665,7 +33666,8 @@ its agent, `user/wifi_test`: "The Wi-Fi agent across a handover").
   - the window state shasha shows (`nt::winstate`): the top-level
     windows bottom to top with their places, flags, titles, icons,
     the DPI each is drawn at and its program's size ("Display scaling
-    (DPI)"; a record without them reads as 0 and the window's size) and
+    (DPI)"; a record without them reads as 0 and the window's size),
+    how what is behind each shows through ("See-through windows") and
     last client pixels (in the record: a 400 x 300 window is 0.4 MB),
     the active, captured, grabbed and hovered windows, the input queued
     for programs, the listeners, kiosk mode;
