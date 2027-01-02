@@ -522,6 +522,7 @@ syscall_stubs! {
     GalaWindowSurface = 0x7f52, fn(hwnd: u64, section: usize, offset: u64, width: u32, height: u32);
     GalaWindowSurfaceOpen = 0x7f53, fn(hwnd: u64, section: *mut usize, info: *mut u8);
     GalaWindowDrag = 0x7f54, fn(id: u32);
+    GalaWindowBlend = 0x7f6f, fn(id: u32, flags: u32, opacity: u32, key: u32);
     GalaWindowResize = 0x7f55, fn(id: u32, edges: u32);
     GalaWindowFind = 0x7f56, fn(
         parent: u64, after: u64, class: *const UnicodeString, title: *const UnicodeString, hwnd: *mut u64

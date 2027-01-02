@@ -13161,7 +13161,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "dcomp_screen_test",
         cmdline: "qemu_exit run=dcomp_screen_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
-        expect: &["dcomp_screen_test: ok", "exited with status 0x00000000"],
+        expect: &[
+            "dcomp_screen_test: clicked the picture",
+            "dcomp_screen_test: clicked what is behind",
+            "dcomp_screen_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // GPU G0: the Direct3D stubs fail cleanly (no adapter).
@@ -29635,6 +29640,43 @@ const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
             after: "",
             input: &["sendkey a"],
             pixels: &[PixelCheck::At(331, 191, 0x0000ff), PixelCheck::At(421, 200, 0x0000ff)],
+        },
+        // Three windows of 100 x 100 over it that it shows through (the
+        // program's `composed`, `layered` and `faded`).
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[
+                // Only its composition layer: not what it paints.
+                PixelCheck::At(315, 165, 0xff0000),
+                PixelCheck::At(385, 165, 0x80007f),
+                PixelCheck::At(385, 255, 0x0000ff),
+                // UpdateLayeredWindow's picture by its own alpha.
+                PixelCheck::At(425, 165, 0xffff00),
+                PixelCheck::At(495, 165, 0x00807f),
+                PixelCheck::At(495, 255, 0x0000ff),
+                // Half faded, and its colour key not there.
+                PixelCheck::At(535, 165, 0x0000ff),
+                PixelCheck::At(605, 165, 0x8080ff),
+            ],
+        },
+        // On the picture, then where it is not there (the pointer starts
+        // in the middle of 1280 x 800).
+        ScreenStep {
+            after: "dcomp_screen_test: shown: see-through",
+            input: &["mouse_move -210 -160", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "dcomp_screen_test: clicked the picture",
+            input: &["mouse_move 50 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        // Faded in, its key given up.
+        ScreenStep {
+            after: "dcomp_screen_test: clicked what is behind",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(535, 165, 0xff00ff), PixelCheck::At(605, 165, 0xffffff)],
         },
         ScreenStep { after: "", input: &["sendkey a"], pixels: &[] },
     ],

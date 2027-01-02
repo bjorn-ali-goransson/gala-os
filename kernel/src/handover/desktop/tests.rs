@@ -47,6 +47,12 @@ fn window(id: u32, owner: u64) -> CarriedWindow {
         dpi: 96,
         lw: 200,
         lh: 150,
+        blend: winstate::Blend {
+            see_through: true,
+            pointer_through: true,
+            faint: 7,
+            key: Some(0x0012_3456),
+        },
     }
 }
 

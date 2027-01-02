@@ -330,7 +330,10 @@ fn write_shell<O>(
                 | u32::from(win.popup) << 4
                 | u32::from(win.frameless) << 5
                 | u32::from(win.text_focus) << 6
-                | u32::from(win.unsnapped.is_some()) << 7,
+                | u32::from(win.unsnapped.is_some()) << 7
+                | u32::from(win.blend.see_through) << 8
+                | u32::from(win.blend.pointer_through) << 9
+                | u32::from(win.blend.key.is_some()) << 10,
         )?;
         w.u64(win.owner)?;
         w.u32(win.x as u32)?;
@@ -352,6 +355,8 @@ fn write_shell<O>(
         w.u32(win.dpi)?;
         w.u32(win.lw)?;
         w.u32(win.lh)?;
+        w.u32(win.blend.faint.into())?;
+        w.u32(win.blend.key.unwrap_or(0))?;
         w.end_entry(e)?;
     }
     w.table(st.input.len() as u32, INPUT_STRIDE)?;
@@ -578,6 +583,14 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
         // Written after the rest (0: a kernel from before, unstretched).
         let (dpi, lw, lh) = (w.u32(), w.u32(), w.u32());
         let (lw, lh) = if lw == 0 && lh == 0 { (ww, wh) } else { (lw, lh) };
+        // And after those (0: a plain window).
+        let (faint, key) = (w.u32(), w.u32());
+        let blend = winstate::Blend {
+            see_through: bits & 0x100 != 0,
+            pointer_through: bits & 0x200 != 0,
+            faint: faint.min(255) as u8,
+            key: (bits & 0x400 != 0).then_some(key),
+        };
         let (cw, ch) = {
             let (b, top) = if bits & 0x30 != 0 {
                 (0, 0)
@@ -616,6 +629,7 @@ fn read_shell(e: &mut Reader<'_>) -> Result<CarriedShell<u32>, NtStatus> {
                 dpi,
                 lw,
                 lh,
+                blend,
             })
             .map_err(nomem)?;
     }

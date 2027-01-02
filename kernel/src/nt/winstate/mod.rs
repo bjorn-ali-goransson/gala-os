@@ -412,6 +412,8 @@ pub struct Window<X> {
     /// (FLAG_TEXT_FOCUS on its record, `set_text_focus`). The desktop
     /// asks for an on-screen keyboard while such a window is active.
     pub text_focus: bool,
+    /// How it lies over what is behind it.
+    pub blend: Blend,
     /// The DPI its program draws it at (STYLE_DPI_SHIFT: 0 none said,
     /// DPI_PER_MONITOR, or a DPI).
     pub dpi: u32,
@@ -426,6 +428,27 @@ pub struct Window<X> {
     pub lh: u32,
     /// The compositor's data (its caption's pixels).
     pub chrome: X,
+}
+
+/// How a window lies over what is behind it on the screen
+/// (GalaWindowBlend; ARCHITECTURE "See-through windows"). The default is
+/// a plain window's: it hides what it covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Blend {
+    /// Its client pixels are premultiplied 0xAARRGGBB: what is behind
+    /// shows through them. Without, their fourth byte means nothing.
+    pub see_through: bool,
+    /// The pointer goes through where it shows nothing (a layered window,
+    /// by its picture's alpha; not one that only has no picture of its
+    /// own under its composition layers).
+    pub pointer_through: bool,
+    /// How faint the whole window is, frame and shadow too: 0 not at all,
+    /// 255 not there. (255 less the opacity, so that a record from before
+    /// it, which reads as 0, is a plain window.)
+    pub faint: u8,
+    /// A client pixel of this colour (0x00RRGGBB) is not there, nor is it
+    /// for the pointer.
+    pub key: Option<u32>,
 }
 
 /// A scale for a window drawn at `dpi` on a screen of `screen` DPI.
@@ -483,15 +506,51 @@ impl<X> Window<X> {
     }
 
     /// Its client pixel at screen-relative client point (cx, cy) (from
-    /// the client area's top-left corner on the screen): white where it
-    /// has none, the fourth byte not the window's.
+    /// the client area's top-left corner on the screen), premultiplied
+    /// 0xAARRGGBB as its `blend` has it: opaque in a plain window, whose
+    /// fourth byte is not its own, and white where it has none.
     pub fn client_at(&self, cx: i64, cy: i64) -> u32 {
         let (cw, ch) = self.client_size();
         let (lx, ly) = (self.down(cx), self.down(cy));
         if lx < 0 || ly < 0 || lx >= i64::from(cw) || ly >= i64::from(ch) {
-            return 0x00ff_ffff;
+            return 0xffff_ffff;
         }
-        self.client.get((ly * i64::from(cw) + lx) as usize).map_or(0x00ff_ffff, |p| p & 0x00ff_ffff)
+        self.client.get((ly * i64::from(cw) + lx) as usize).map_or(0xffff_ffff, |&p| self.shows(p))
+    }
+
+    /// Client pixel `p` as the screen is to have it (`client_at`).
+    pub fn shows(&self, p: u32) -> u32 {
+        if self.blend.key == Some(p & 0x00ff_ffff) {
+            0
+        } else if self.blend.see_through {
+            p
+        } else {
+            p | 0xff00_0000
+        }
+    }
+
+    /// Whether the pointer goes through it at client point (cx, cy) (from
+    /// the client area's corner, as its program draws it) to what is
+    /// behind: nothing of a layered window shows there.
+    pub fn lets_through(&self, cx: i64, cy: i64) -> bool {
+        if self.blend.faint == 255 {
+            return true;
+        }
+        if !self.blend.pointer_through && self.blend.key.is_none() {
+            return false;
+        }
+        let (cw, ch) = self.client_size();
+        if cx < 0 || cy < 0 || cx >= i64::from(cw) || cy >= i64::from(ch) {
+            return false;
+        }
+        let Some(&p) = self.client.get((cy * i64::from(cw) + cx) as usize) else { return false };
+        self.blend.key == Some(p & 0x00ff_ffff)
+            || (self.blend.pointer_through && self.shows(p) >> 24 == 0)
+    }
+
+    /// What a client pixel nobody has painted is: white, or not there.
+    fn unpainted(&self) -> u32 {
+        if self.blend.see_through { 0 } else { 0x00ff_ffff }
     }
 
     pub fn shown(&self) -> bool {
@@ -845,6 +904,7 @@ impl<X: Default> State<X> {
             frameless,
             look: 0,
             text_focus: false,
+            blend: Blend::default(),
             chrome: X::default(),
         };
         self.windows.try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -991,9 +1051,36 @@ impl<X: Default> State<X> {
         Ok(area)
     }
 
+    /// How window `id` lies over what is behind it from now on. Its client
+    /// pixels mean something else once it is or is no longer see-through,
+    /// so those it has go: its program paints them again.
+    pub fn set_blend(&mut self, id: u32, owner: u64, blend: Blend) -> Result<(), NtStatus> {
+        let shadow = self.shadow;
+        let win = self.find(id, owner)?;
+        if win.blend == blend {
+            return Ok(());
+        }
+        let turned = win.blend.see_through != blend.see_through;
+        win.blend = blend;
+        let (bounds, shown) = (win.bounds(shadow), win.shown());
+        if turned {
+            let unpainted = win.unpainted();
+            win.painted().fill(unpainted);
+            let (cw, ch) = win.client_size();
+            let State { windows, layers, .. } = self;
+            if let Some(win) = windows.iter_mut().find(|w| w.id == id) {
+                win.blend(layers, Rect { x: 0, y: 0, w: cw.into(), h: ch.into() });
+            }
+        }
+        if shown {
+            self.add_damage(bounds);
+        }
+        Ok(())
+    }
+
     /// Moves and resizes a window (outer rectangle, as its program draws
     /// it: stretched by its scale); its client pixels keep what fits, new
-    /// ones white. The area to redraw.
+    /// ones white (not there, in a see-through one). The area to redraw.
     pub fn place(
         &mut self,
         id: u32,
@@ -1017,7 +1104,7 @@ impl<X: Default> State<X> {
             let (nw, nh) = client_dims(w, h, b, top);
             let mut client = Vec::new();
             client.try_reserve_exact((nw * nh) as usize).map_err(|_| NtStatus::NO_MEMORY)?;
-            client.resize((nw * nh) as usize, 0x00_ff_ff_ff);
+            client.resize((nw * nh) as usize, win.unpainted());
             let painted = win.painted();
             for y in 0..oh.min(nh) {
                 for x in 0..ow.min(nw) {
@@ -1877,6 +1964,9 @@ pub struct CarriedWindow {
     pub dpi: u32,
     pub lw: u32,
     pub lh: u32,
+    /// How it lies over what is behind it. After the rest too: a kernel
+    /// from before shows the window plain.
+    pub blend: Blend,
 }
 
 /// A desktop's window state as data (a kernel handover, ARCHITECTURE
@@ -1988,6 +2078,7 @@ impl<X: Default> State<X> {
                     dpi: w.dpi,
                     lw: w.lw,
                     lh: w.lh,
+                    blend: w.blend,
                 })
                 .map_err(nomem)?;
         }
@@ -2072,6 +2163,7 @@ impl<X: Default> State<X> {
                     dpi: w.dpi,
                     lw: w.lw,
                     lh: w.lh,
+                    blend: w.blend,
                     // Under layers, the painted picture comes with them
                     // (`adopt_layers`, below).
                     base: None,
