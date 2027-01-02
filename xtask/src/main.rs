@@ -1886,6 +1886,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dwrite_test", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/twemoji/Twemoji.Mozilla.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
@@ -1902,6 +1903,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("chromium", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
     ("chromium", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
     ("chromium", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/twemoji/Twemoji.Mozilla.ttf", "Windows/Fonts"),
     ("browser_api_test", "ntdll.dll", "Windows/System32"),
     ("browser_api_test", "kernel32.dll", "Windows/System32"),
     ("browser_api_test", "version.dll", "Windows/System32"),
@@ -32418,6 +32420,10 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                         PixelCheck::AnyIn(120, 200, 160, 160, 0xff00ff), // the box
                         // The heading's text: the sandboxed page has a font.
                         PixelCheck::AnyIn(5, 150, 90, 30, 0xffffff),
+                        // A grinning face, in its font's own colours: the
+                        // skin's and the eyes' (page (400, 220)).
+                        PixelCheck::AnyIn(400, 300, 90, 100, 0xffcc4d),
+                        PixelCheck::AnyIn(400, 300, 90, 100, 0x664500),
                     ],
                 },
                 ScreenStep {
@@ -42324,8 +42330,8 @@ fn is_test_dll(file: &str) -> bool {
 /// the file and its path (`IDWriteFontFile::GetReferenceKey`,
 /// `GetFilePathW`) and an embedded copy would make those a lie. An image
 /// without them leaves DirectWrite with no font at all. Noto's fonts are
-/// for the scripts Selawik has not got.
-const FONT_FILES: [&str; 12] = [
+/// for the scripts Selawik has not got, and Twemoji for the emoji.
+const FONT_FILES: [&str; 13] = [
     "fonts/selawik/selawksl.ttf",
     "fonts/selawik/selawk.ttf",
     "fonts/selawik/selawksb.ttf",
@@ -42338,6 +42344,7 @@ const FONT_FILES: [&str; 12] = [
     "fonts/noto/NotoSansHebrew-Bold.ttf",
     "fonts/noto/NotoSansThai-Regular.ttf",
     "fonts/noto/NotoSansThai-Bold.ttf",
+    "fonts/twemoji/Twemoji.Mozilla.ttf",
 ];
 
 fn system_modules() -> Vec<(&'static str, &'static str)> {

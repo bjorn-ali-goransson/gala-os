@@ -1004,10 +1004,10 @@ them from, GDI's two fakes among them (`gdi32_test`'s
    the baked ones wants.
 3. Text in more scripts. DirectWrite has fonts for Latin, Greek,
    Cyrillic, Arabic, Hebrew and Thai (ARCHITECTURE "DirectWrite"); there
-   is none for Chinese, Japanese, Korean or emoji (tens of megabytes in
+   is none for Chinese, Japanese or Korean (tens of megabytes in
    Noto's files: a download on demand, like Windows' optional fonts,
    rather than a part of every image). gdi32 and the kernel's captions
-   draw Latin alone, and a DirectWrite text layout does not join Arabic
+   draw Latin alone and no emoji (window titles, Notepad), and a DirectWrite text layout does not join Arabic
    letters or set right to left (Chromium shapes for itself).
 4. Later: resizing windows by the frame, keyboard focus per window
    (SH's step 1 needs it); the shell itself leaves the kernel in item SH.

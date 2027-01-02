@@ -34,15 +34,15 @@ const IID_ANALYSIS: Iid =
 /// DWRITE_GLYPH_RUN.
 #[repr(C)]
 pub struct GlyphRun {
-    face: *const c_void,
-    em: f32,
-    count: u32,
-    indices: *const u16,
-    advances: *const f32,
+    pub face: *const c_void,
+    pub em: f32,
+    pub count: u32,
+    pub indices: *const u16,
+    pub advances: *const f32,
     /// DWRITE_GLYPH_OFFSET: advanceOffset, ascenderOffset.
-    offsets: *const [f32; 2],
-    sideways: i32,
-    bidi: u32,
+    pub offsets: *const [f32; 2],
+    pub sideways: i32,
+    pub bidi: u32,
 }
 
 /// The fontdue fonts of the system's faces, parsed on first use.
