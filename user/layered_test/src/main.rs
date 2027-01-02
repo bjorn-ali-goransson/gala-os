@@ -37,10 +37,9 @@
 //! * The source bitmap is left alone -- still selected in its DC, its
 //!   pixels untouched.
 //!
-//! gala's desktop copies the picture over; it does not blend, so
-//! per-pixel alpha, a SourceConstantAlpha below 255 and ULW_COLORKEY are
-//! each recorded as a gap and the picture shows opaque. The return
-//! values, the errors, the rect and the silence are the contract above.
+//! How the picture is blended is `dcomp_screen_test`'s to check; here
+//! the return values, the errors, the rect and the silence are the
+//! contract above.
 //!
 //! The window is left on the screen with four vertical bands and a
 //! darker block in its top left corner -- five colours, none of them the

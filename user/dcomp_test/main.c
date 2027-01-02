@@ -471,6 +471,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 1;
     }
     if (m == WM_KEYDOWN) wait_key = 0;
+#ifdef SCREEN
+    if (m == WM_LBUTTONDOWN && h == top) {
+        printf(NAME ": clicked what is behind\n");
+        fflush(stdout);
+    }
+#endif
     if (m == WM_PAINT && h == top) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
@@ -563,6 +569,85 @@ static void windows(void) {
     step(DESTROYED);
 }
 #else
+/* ---- Windows something shows through, over `top` (blue) ---- */
+
+static LRESULT CALLBACK lying_over(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) { /* the left half in the colour that is the key below */
+        PAINTSTRUCT ps;
+        RECT r = {0, 0, 50, 100};
+        HDC dc = BeginPaint(h, &ps);
+        HBRUSH b = CreateSolidBrush(RGB(255, 0, 255));
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+        r.left = 50, r.right = 100;
+        FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
+        EndPaint(h, &ps);
+        return 0;
+    }
+    if (m == WM_LBUTTONDOWN) {
+        printf(NAME ": clicked the picture\n");
+        fflush(stdout);
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static HWND over(DWORD ex, int x) {
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | ex, L"over", L"", WS_POPUP, x,
+                             160, 100, 100, 0, 0, 0, 0);
+    is("a window to see through", h != 0, 1);
+    return h;
+}
+
+/* A menu as Chromium's: no picture of its own, whatever it paints, and a
+ * DirectComposition tree: left half red, the right half's upper half see-through,
+ * its lower not there. */
+static void composed(void) {
+    HWND h = over(WS_EX_NOREDIRECTIONBITMAP, 310);
+    void *dc, *t = 0, *v = 0;
+    device();
+    if (!dev || !ctx || !(dc = composition())) return;
+    hr("over: target", target(dc, h, TRUE, &t), 0);
+    hr("over: visual", call1(dc, VISUAL, &v), 0);
+    hr("over: chain", chain(100, 100, 87, 2, 0, 3, 1, &shown), 0);
+    call1(t, ROOT, v);
+    call1(v, CONTENT, shown);
+    hr("over: commit", call0(dc, COMMIT), 0);
+    fill_part(0, 0, 0, 100, 100);
+    fill_part(0xffff0000, 0, 0, 50, 100);
+    fill_part(0x80800000, 50, 0, 50, 50);
+    hr("over: present", IDXGISwapChain1_Present(shown, 0, 0), 0);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    UpdateWindow(h);
+}
+
+/* UpdateLayeredWindow's picture: left half yellow, the right half's upper half
+ * see-through green, its lower not there. */
+static void layered(void) {
+    HWND h = over(WS_EX_LAYERED, 420);
+    BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), 100, -100, 1, 32, BI_RGB, 0, 0, 0, 0, 0}, {{0}}};
+    DWORD *px = 0;
+    HDC dc = CreateCompatibleDC(0);
+    HBITMAP b = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, 0, 0);
+    SelectObject(dc, b);
+    for (int i = 0; i < 100 * 100; i++)
+        px[i] = i % 100 < 50 ? 0xffffff00 : i < 50 * 100 ? 0x80008000 : 0;
+    SIZE s = {100, 100};
+    POINT p = {0, 0};
+    BLENDFUNCTION f = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    is("UpdateLayeredWindow", UpdateLayeredWindow(h, 0, 0, &s, dc, &p, 0, &f, ULW_ALPHA), 1);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+}
+
+/* A painted window, half faded, without its left half. */
+static HWND faded(void) {
+    HWND h = over(WS_EX_LAYERED, 530);
+    is("SetLayeredWindowAttributes",
+       SetLayeredWindowAttributes(h, RGB(255, 0, 255), 128, LWA_ALPHA | LWA_COLORKEY), 1);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    UpdateWindow(h);
+    return h;
+}
+
 /* Says that `what` is on the screen and waits for a key. */
 static void look(const char *what) {
     MSG m;
@@ -634,6 +719,19 @@ int main(int argc, char **argv) {
 #ifdef SCREEN
     /* What it showed goes with it. */
     look("alone");
+    WNDCLASSW o = c;
+    o.lpfnWndProc = lying_over;
+    o.lpszClassName = L"over";
+    RegisterClassW(&o);
+    composed();
+    layered();
+    HWND fading = faded();
+    look("see-through");
+    /* Above `top`, which the click may have raised. */
+    SetWindowPos(fading, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    is("faded in", SetLayeredWindowAttributes(fading, 0, 255, LWA_ALPHA), 1);
+    UpdateWindow(fading);
+    look("faded in");
 #endif
     if (differ) {
         printf(NAME ": %d of %d checks differ\n", differ, checks);

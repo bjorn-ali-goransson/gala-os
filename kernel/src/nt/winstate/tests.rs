@@ -416,3 +416,32 @@ fn a_window_shown_without_activation_leaves_the_keyboard_where_it_was() {
     t.show_inactive(c, 3).unwrap();
     assert_eq!(t.active, None);
 }
+
+#[test]
+fn a_program_puts_its_window_above_and_below_the_others() {
+    // SetWindowPos's HWND_TOP and HWND_BOTTOM: GalaWindowShow 5 and 6.
+    // Popups stay above the rest, and the active window active.
+    let mut s = state();
+    let a = s.create(1, 0, 0, 100, 100, &title("A"), 0).unwrap();
+    let b = s.create(1, 0, 0, 100, 100, &title("B"), 0).unwrap();
+    let c = s.create(1, 0, 0, 100, 100, &[], STYLE_POPUP).unwrap();
+    let d = s.create(1, 0, 0, 100, 100, &[], STYLE_POPUP).unwrap();
+    for w in [a, b, c, d] {
+        s.show(w, 1, true).unwrap();
+    }
+    let order = |s: &State<()>| s.windows.iter().map(|w| w.id).collect::<Vec<_>>();
+    assert_eq!(order(&s), [a, b, c, d]);
+    for (window, top, want) in [
+        (a, true, [b, a, c, d]),
+        (c, true, [b, a, d, c]),
+        (a, false, [a, b, d, c]),
+        (c, false, [a, b, c, d]),
+        (c, false, [a, b, c, d]),
+    ] {
+        let area = s.restack(window, 1, top).unwrap();
+        assert_eq!(area, Rect { x: 0, y: 0, w: 100, h: 100 });
+        assert_eq!(order(&s), want);
+        assert_eq!(s.active, Some(b));
+    }
+    assert_eq!(s.restack(a, 2, true).err(), Some(NtStatus::INVALID_HANDLE));
+}

@@ -37,6 +37,7 @@ unsafe extern "system" {
     ) -> u32;
     fn GalaWindowShow(id: u32, show: u8) -> u32;
     fn GalaWindowDrag(id: u32) -> u32;
+    fn GalaWindowBlend(id: u32, flags: u32, opacity: u32, key: u32) -> u32;
     fn GalaWindowResize(id: u32, edges: u32) -> u32;
     fn GalaWindowPresent(
         id: u32,
@@ -252,6 +253,13 @@ pub(crate) struct Window {
     /// SetLayeredWindowAttributes' colour key, alpha and LWA_* flags (a
     /// WS_EX_LAYERED window that was given them).
     pub(crate) layered: Option<(u32, u8, u32)>,
+    /// UpdateLayeredWindow gave it its picture, at this opacity.
+    pub(crate) carried: Option<u8>,
+    /// A top-level window made with WS_EX_NOREDIRECTIONBITMAP: it has no
+    /// picture of its own, so nothing it paints shows, only its
+    /// composition layers and what is behind them. Until a swap chain
+    /// draws in it (`claim`).
+    pub(crate) unredirected: bool,
     /// The owned popup activated last (GetLastActivePopup).
     pub(crate) last_popup: Hwnd,
     /// A message-only window: HWND_MESSAGE was its parent.
@@ -366,11 +374,13 @@ fn set_frame(i: usize, custom: Option<(i32, i32)>) {
             0
         } | crate::dpi::desktop_style(w.dpi_context);
         let _ = GalaWindowCreate(x, y, wd as u32, ht as u32, w.title.as_ptr(), len, &mut id, style);
-        if id != 0 && w.visible {
-            GalaWindowShow(id, 1);
-        }
     }
     with(|s| s.windows[i].desktop = id);
+    blend(i);
+    if id != 0 && w.visible {
+        // SAFETY: our desktop window.
+        unsafe { GalaWindowShow(id, 1) };
+    }
     let hwnd = hwnd_of(i);
     crate::foreign::sync(hwnd);
     show_icon(hwnd);
@@ -399,6 +409,62 @@ pub(crate) fn desktop_frame(w: &Window) -> (i32, i32) {
 /// The start of a top-level window's buffer (the menu bar's first row).
 /// WS_EX_LAYERED: the window's picture is not the system's to paint.
 pub(crate) const WS_EX_LAYERED: u32 = 0x0008_0000;
+
+/// Tells the desktop how window `i` lies over what is behind it: what
+/// its layered attributes or UpdateLayeredWindow's picture say, or that
+/// it has no picture of its own (ARCHITECTURE "See-through windows").
+pub(crate) fn blend(i: usize) {
+    const SEE_THROUGH: u32 = 1;
+    const POINTER_THROUGH: u32 = 2;
+    const KEY: u32 = 4;
+    const LWA_COLORKEY: u32 = 1;
+    const LWA_ALPHA: u32 = 2;
+    let w = with(|s| s.windows[i]);
+    if w.desktop == 0 {
+        return;
+    }
+    let layered = w.ex_style & WS_EX_LAYERED != 0;
+    let (flags, opacity, key) = match (w.layered, w.carried) {
+        (Some((key, alpha, set)), _) if layered => (
+            if set & LWA_COLORKEY != 0 { KEY } else { 0 },
+            if set & LWA_ALPHA != 0 { alpha } else { 255 },
+            rgb(key),
+        ),
+        (None, Some(opacity)) if layered => (SEE_THROUGH | POINTER_THROUGH, opacity, 0),
+        _ if w.unredirected => (SEE_THROUGH, 255, 0),
+        _ => (0, 255, 0),
+    };
+    // SAFETY: a plain call on our desktop window.
+    let status = unsafe { GalaWindowBlend(w.desktop, flags, opacity.into(), key) };
+    if status != 0 {
+        unsupported(b"user32.dll!window blending (GalaWindowBlend failed)", status.into());
+    }
+}
+
+/// A COLORREF (0x00BBGGRR) as a pixel (0x00RRGGBB).
+pub(crate) fn rgb(c: u32) -> u32 {
+    (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff
+}
+
+/// Something drew on a DC that GetDC gave of window `hwnd` or a child of
+/// it: if its top-level window has no picture of its own
+/// (`unredirected`), it has one from here on. On Windows GDI drawing in
+/// such a window goes nowhere, and a swap chain shows there without GDI;
+/// gala's swap chains (Vulkan's and OpenGL's software presenters) draw
+/// with GDI on such a DC, and painting, which must not show, comes
+/// through BeginPaint.
+fn claim(hwnd: Hwnd) {
+    let Some(i) = index_of(crate::tree::GetAncestor(hwnd, 2)) else { return };
+    if with(|s| core::mem::replace(&mut s.windows[i].unredirected, false)) {
+        reached(b"user32.dll!WS_EX_NOREDIRECTIONBITMAP(drawn in through a DC)", hwnd as u64);
+        blend(i);
+    }
+}
+
+/// Whether window `hwnd`'s top-level window has no picture of its own.
+fn unredirected(hwnd: Hwnd) -> bool {
+    window(crate::tree::GetAncestor(hwnd, 2)).is_some_and(|w| w.unredirected)
+}
 
 /// Whether gala paints and erases the window of its own accord.
 ///
@@ -729,6 +795,8 @@ pub(crate) const NO_WINDOW: Window = Window {
     owner: 0,
     custom: None,
     layered: None,
+    carried: None,
+    unredirected: false,
     message: false,
     last_popup: 0,
     hidden_with_owner: false,
@@ -1682,6 +1750,8 @@ pub extern "system" fn CreateWindowExW(
             owner,
             custom: None,
             layered: None,
+            carried: None,
+            unredirected: ex_style & crate::tree::WS_EX_NOREDIRECTIONBITMAP != 0,
             message,
             last_popup: 0,
             hidden_with_owner: false,
@@ -1713,6 +1783,7 @@ pub extern "system" fn CreateWindowExW(
         crate::menu::attach(hwnd_of(i), menu as usize);
     }
     show_icon(hwnd_of(i));
+    blend(i);
     // The CREATESTRUCT keeps the size that was asked for, whatever the
     // window was made at (measured).
     finish_create(
@@ -2285,6 +2356,9 @@ extern "system" fn drew(hdc: Handle) {
     if hwnd == 0 {
         return;
     }
+    if !painting(hdc) {
+        claim(hwnd);
+    }
     if let Some((root, _)) = mark_dirty(hwnd) {
         flush_window(root);
     }
@@ -2308,11 +2382,14 @@ const KEPT_DCS: usize = 64;
 struct KeptDc {
     hdc: usize,
     hwnd: Hwnd,
-    /// Bounds accumulate (it was out at an idle moment).
+    /// Bounds accumulate (it was out at an idle moment, or its window
+    /// has no picture of its own: `claim`).
     bounded: bool,
+    /// BeginPaint gave it.
+    painting: bool,
 }
 
-const NO_KEPT: KeptDc = KeptDc { hdc: 0, hwnd: 0, bounded: false };
+const NO_KEPT: KeptDc = KeptDc { hdc: 0, hwnd: 0, bounded: false, painting: false };
 
 struct KeptTable {
     lock: AtomicBool,
@@ -2343,7 +2420,7 @@ fn keep_dc(hdc: Handle, hwnd: Hwnd) {
     }
     let kept = with_kept(|t| match t.iter_mut().find(|k| k.hdc == 0) {
         Some(k) => {
-            *k = KeptDc { hdc: hdc as usize, hwnd, bounded: false };
+            *k = KeptDc { hdc: hdc as usize, hwnd, bounded: false, painting: false };
             KEPT_COUNT.fetch_add(1, Ordering::Relaxed);
             true
         }
@@ -2440,6 +2517,11 @@ fn forget_dc(hdc: Handle) {
     });
 }
 
+/// Whether BeginPaint gave this DC.
+fn painting(hdc: Handle) -> bool {
+    with_kept(|t| t.iter().any(|k| k.hdc == hdc as usize && k.painting))
+}
+
 /// The window a DC handed out draws on (WindowFromDC), or 0.
 pub(crate) fn dc_window(hdc: usize) -> Hwnd {
     if hdc == 0 || KEPT_COUNT.load(Ordering::Relaxed) == 0 {
@@ -2477,6 +2559,9 @@ fn present_kept() {
             true
         };
         if drew {
+            if !k.painting {
+                claim(k.hwnd);
+            }
             mark_dirty(k.hwnd);
         }
     }
@@ -2547,6 +2632,9 @@ fn mark_dirty(hwnd: Hwnd) -> Option<(usize, bool)> {
             return None;
         }
         let w = &mut s.windows[root];
+        if w.unredirected {
+            return None;
+        }
         w.dirty = if w.dirty[2] <= w.dirty[0] {
             w.dirty_at = now;
             [l, t, r, b]
@@ -2624,6 +2712,11 @@ pub extern "system" fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> Handle {
     if hdc.is_null() {
         return hdc;
     }
+    with_kept(|t| {
+        if let Some(k) = t.iter_mut().find(|k| k.hdc == hdc as usize) {
+            k.painting = true;
+        }
+    });
     let erase = with(|s| {
         let w = &mut s.windows[i];
         w.invalid = false;
@@ -2665,7 +2758,22 @@ pub extern "system" fn GetDC(hwnd: Hwnd) -> Handle {
         return crate::icon::screen_dc();
     }
     match window(hwnd) {
-        Some(_) => client_dc(hwnd),
+        Some(_) => {
+            let hdc = client_dc(hwnd);
+            if unredirected(hwnd) {
+                // What it draws decides (`claim`): its bounds from the
+                // start.
+                if let Some(g) = gdi() {
+                    (g.set_bounds)(hdc, core::ptr::null(), 4 | 1);
+                }
+                with_kept(|t| {
+                    if let Some(k) = t.iter_mut().find(|k| k.hdc == hdc as usize) {
+                        k.bounded = true;
+                    }
+                });
+            }
+            hdc
+        }
         // Another process's window: its surface.
         None => crate::surface::foreign_dc(hwnd),
     }
@@ -2679,6 +2787,13 @@ pub extern "system" fn ReleaseDC(hwnd: Hwnd, hdc: Handle) -> i32 {
     }
     if window(hwnd).is_none() {
         return crate::surface::release_foreign(hwnd, hdc).unwrap_or(0);
+    }
+    if unredirected(hwnd) {
+        let mut drawn = [0i32; 4];
+        // DCB_SET (3): something was drawn.
+        if gdi().is_some_and(|g| (g.get_bounds)(hdc, &mut drawn, 0) & 3 == 3) {
+            claim(hwnd);
+        }
     }
     present(hwnd);
     forget_dc(hdc);

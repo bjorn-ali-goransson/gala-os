@@ -1011,6 +1011,11 @@ them from, GDI's two fakes among them (`gdi32_test`'s
    letters or set right to left (Chromium shapes for itself).
 4. Later: resizing windows by the frame, keyboard focus per window
    (SH's step 1 needs it); the shell itself leaves the kernel in item SH.
+   A window owned by a pop-up kept above it, as Windows does: gala keeps
+   pop-ups above ordinary windows, so raising a pop-up puts it over the
+   ones it owns. SetWindowPos under a named window moves it on the
+   desktop too (HWND_TOP and HWND_BOTTOM do). AnimateWindow's fading and sliding, and the glass of
+   DwmExtendFrameIntoClientArea ("See-through windows").
 
 **Design**: ARCHITECTURE "Windows on the screen".
 

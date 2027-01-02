@@ -474,6 +474,13 @@ pub fn dump() {
             dropped,
             d.shell.popup_grab()
         );
+        for (id, b) in d.shell.blended().iter().flatten() {
+            log!(
+                info,
+                "statedump: session {} window {id} lies over what is behind: {b:?}",
+                d.session
+            );
+        }
         let touches = d.shell.touches();
         for c in touches.down.iter().flatten() {
             log!(

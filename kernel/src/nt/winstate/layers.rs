@@ -59,9 +59,9 @@ pub struct Part<'a> {
     pub stride: usize,
 }
 
-/// `src` (premultiplied) over `dst`; the fourth byte of the result means
-/// nothing.
-fn over(src: u32, dst: u32) -> u32 {
+/// `src` over `dst`, both premultiplied 0xAARRGGBB (the result's fourth
+/// byte means nothing when `dst`'s does not).
+pub fn over(src: u32, dst: u32) -> u32 {
     let keep = 255 - (src >> 24);
     let scale = |v: u32| {
         // Two channels at once, each v * keep / 255 rounded.
@@ -69,10 +69,10 @@ fn over(src: u32, dst: u32) -> u32 {
         ((t + ((t >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
     };
     let rb = (src & 0x00ff_00ff) + scale(dst & 0x00ff_00ff);
-    let g = ((src >> 8) & 0xff) + scale((dst >> 8) & 0xff);
+    let ag = ((src >> 8) & 0x00ff_00ff) + scale((dst >> 8) & 0x00ff_00ff);
     // A colour above its alpha (not premultiplied) must not carry over.
-    let (r, b) = ((rb >> 16).min(255), (rb & 0xffff).min(255));
-    (r << 16) | (g.min(255) << 8) | b
+    let low = |v: u32| (v & 0xffff).min(255);
+    (low(ag >> 16) << 24) | (low(rb >> 16) << 16) | (low(ag) << 8) | low(rb)
 }
 
 impl<X> Window<X> {
@@ -464,6 +464,31 @@ mod tests {
         assert!(s.window(id).unwrap().base.is_none() && !s.has_layers());
     }
 
+    /// A window without a picture of its own (Chromium's menus): what its
+    /// layer does not hide is not there, in new pixels too.
+    #[test]
+    fn a_see_through_window_shows_only_its_layer() {
+        let (mut s, id) = state();
+        let see = super::super::Blend { see_through: true, ..Default::default() };
+        s.set_blend(id, 1, see).unwrap();
+        assert_eq!(s.damage, [Rect { x: 100, y: 50, w: 40, h: 30 }]);
+        give(&mut s, 40, 30, full(20, 30), 0x8080_0000);
+        let clip = full(40, 30);
+        s.place_layers(7, Some(Place { window: id, x: 0, y: 0, clip })).unwrap();
+        let whole = |s: &State<()>, x: i64| s.window(id).unwrap().client_at(x, 5);
+        assert_eq!((whole(&s, 5), whole(&s, 30)), (0x8080_0000, 0));
+        s.place(id, 1, 100, 50, 60, 30).unwrap();
+        assert_eq!((whole(&s, 5), whole(&s, 50)), (0x8080_0000, 0));
+        // The pointer stays with it: only a layered window lets it go.
+        assert!(!s.window(id).unwrap().lets_through(50, 5));
+        // A painted picture under it, its alpha its own.
+        s.present(id, full(1, 1), &[0x4000_0040], 1).unwrap();
+        assert_eq!(s.window(id).unwrap().client_at(0, 0), 0xa080_0020);
+        s.set_blend(id, 1, Default::default()).unwrap();
+        assert_eq!(whole(&s, 50), 0xffff_ffff);
+        assert!(s.set_blend(id, 2, see).is_err(), "not its owner's");
+    }
+
     #[test]
     fn a_layer_outlives_the_window_it_shows_in_and_goes_with_its_owner() {
         let (mut s, id) = state();
@@ -531,7 +556,8 @@ mod tests {
     #[test]
     fn blending_rounds_and_never_carries_between_channels() {
         assert_eq!(over(0x0000_0000, 0x0012_3456), 0x0012_3456);
-        assert_eq!(over(0x8000_0000, 0x00ff_ffff), 0x007f_7f7f);
-        assert_eq!(over(0x01ff_ffff, 0x00ff_ffff), 0x00ff_ffff);
+        assert_eq!(over(0x8000_0000, 0xffff_ffff), 0xff7f_7f7f);
+        assert_eq!(over(0x8000_0000, 0x8040_4040), 0xc020_2020);
+        assert_eq!(over(0x01ff_ffff, 0xffff_ffff), u32::MAX);
     }
 }

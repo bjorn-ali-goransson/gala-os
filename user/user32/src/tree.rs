@@ -1208,6 +1208,11 @@ pub extern "system" fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -
             }
             GWL_EXSTYLE => {
                 let (_, ex_style) = crate::window::settled_styles(w.style, value as u32, false);
+                if ex_style & crate::window::WS_EX_LAYERED == 0 {
+                    // No longer layered: what made it so is gone, and the
+                    // style set again starts afresh.
+                    (w.layered, w.carried) = (None, None);
+                }
                 core::mem::replace(&mut w.ex_style, ex_style) as i32 as isize
             }
             GWLP_USERDATA => core::mem::replace(&mut w.user_data, value),
@@ -1223,6 +1228,9 @@ pub extern "system" fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -
         Some(old) if matches!(index, GWL_STYLE | GWL_EXSTYLE) => {
             // What other processes and the desktop's layers go by.
             crate::foreign::sync(hwnd);
+            if let Some(i) = index_of(hwnd).filter(|_| index == GWL_EXSTYLE) {
+                crate::window::blend(i);
+            }
             old
         }
         Some(isize::MIN) => match crate::dialog::set_long(hwnd, index, value) {
@@ -1622,6 +1630,15 @@ pub extern "system" fn SetWindowPos(
             sibling => window(sibling).map_or(w.z, |s| s.z + 1),
         };
         with(|s| s.windows[i].z = z);
+        if top_level && w.desktop != 0 {
+            // SAFETY: our desktop window.
+            match after {
+                0 | usize::MAX => unsafe { GalaWindowShow(w.desktop, 5) },
+                1 => unsafe { GalaWindowShow(w.desktop, 6) },
+                // Under another window: its place in the registry only.
+                _ => 0,
+            };
+        }
     }
     if flags & SWP_SHOWWINDOW != 0 {
         crate::window::ShowWindow(hwnd, 5);
@@ -1892,7 +1909,7 @@ pub(crate) const GALA_SETPARENT: u32 = 0x03f5;
 /// The parent of a child of another process is being destroyed: its
 /// user32 destroys the child (GALA_DESTROYWINDOW, sent), as Windows does.
 pub(crate) const GALA_DESTROYWINDOW: u32 = 0x03f6;
-const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
+pub(crate) const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
 
 /// The children of `parent` (being destroyed) other processes own go with
 /// it.

@@ -267,6 +267,9 @@ pub const GALA_WINDOW_WAIT_IDLE: u32 = 0x7f6c;
 /// UAC's elevation: a program started with the caller's full token once
 /// the user has said yes (shell32's "runas"; nt::elevate).
 pub const GALA_ELEVATE: u32 = 0x7f6d;
+/// How a window lies over what is behind it (layered windows, windows
+/// that only composition layers show in; `Blend`).
+pub const GALA_WINDOW_BLEND: u32 = 0x7f6f;
 /// GalaDisplayDpi: the screen's DPI, and the user's change of it.
 pub const GALA_DISPLAY_DPI: u32 = 0x7f6e;
 /// WinEvents across processes (SetWinEventHook, UnhookWinEvent,
@@ -569,6 +572,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WINDOW_SURFACE, "GalaWindowSurface", 5, gala_window_surface),
     (GALA_WINDOW_SURFACE_OPEN, "GalaWindowSurfaceOpen", 3, gala_window_surface_open),
     (GALA_WINDOW_COMPOSE, "GalaWindowCompose", 4, gala_window_compose),
+    (GALA_WINDOW_BLEND, "GalaWindowBlend", 4, gala_window_blend),
     (GALA_WINDOW_DRAG, "GalaWindowDrag", 1, gala_window_drag),
     (GALA_WINDOW_RESIZE, "GalaWindowResize", 2, gala_window_resize),
     (GALA_WINDOW_FIND, "GalaWindowFind", 5, gala_window_find),
@@ -2135,7 +2139,8 @@ fn gala_window_create(call: &mut Call<'_>) -> NtStatus {
 /// taskbar only: user32's SC_MINIMIZE), 3 shows without activating
 /// (ShowWindow's SW_SHOWNOACTIVATE and SW_SHOWNA: the keyboard stays with
 /// the active window), 4 makes a shown one the foreground window
-/// (SetForegroundWindow).
+/// (SetForegroundWindow), 5 puts it above the others and 6 below them
+/// without activating it (SetWindowPos's HWND_TOP and HWND_BOTTOM).
 fn gala_window_show(call: &mut Call<'_>) -> NtStatus {
     let (id, show) = (arg!(call, 0) as u32, arg!(call, 1) as u8);
     let owner = call.process.id;
@@ -2144,6 +2149,7 @@ fn gala_window_show(call: &mut Call<'_>) -> NtStatus {
             2 => d.show_minimized(id, owner)?,
             3 => d.show_inactive(id, owner)?,
             4 => d.foreground(id, owner)?,
+            5 | 6 => d.restack(id, owner, show == 5)?,
             _ => d.show(id, owner, show != 0)?,
         };
         Ok(((), Some(r)))
@@ -3029,6 +3035,41 @@ fn gala_window_surface_open(call: &mut Call<'_>) -> NtStatus {
         drop(closed);
         return NtStatus::ACCESS_VIOLATION;
     }
+    NtStatus::SUCCESS
+}
+
+/// GalaWindowBlend(id, flags, opacity, key): how the caller's window `id`
+/// lies over what is behind it. Flags 1: its pixels are premultiplied
+/// 0xAARRGGBB (else their fourth byte means nothing); 2: the pointer goes
+/// through where they show nothing; 4: a pixel of colour `key`
+/// (0x00RRGGBB) is not there. `opacity` is the whole window's, 255 a plain
+/// one's. Setting or dropping flag 1 drops the pixels it has: the caller
+/// presents them again.
+fn gala_window_blend(call: &mut Call<'_>) -> NtStatus {
+    let (id, flags) = (arg!(call, 0) as u32, arg!(call, 1) as u32);
+    let (opacity, key) = (arg!(call, 2) as u32, arg!(call, 3) as u32);
+    if flags & !7 != 0 || opacity > 255 || key >> 24 != 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let blend = super::desktop::Blend {
+        see_through: flags & 1 != 0,
+        pointer_through: flags & 2 != 0,
+        faint: 255 - opacity as u8,
+        key: (flags & 4 != 0).then_some(key),
+    };
+    let owner = call.process.id;
+    tri!(super::desktop::with(&call.process.desk.shell, |d| {
+        d.set_blend(id, owner, blend)?;
+        Ok(((), None))
+    }));
+    crate::events::emit(
+        crate::events::Category::Window,
+        "window",
+        format_args!(
+            r#""op":"blend","id":{id},"flags":{flags},"opacity":{opacity},"key":{key},"pid":{owner},"session":{}"#,
+            call.process.session
+        ),
+    );
     NtStatus::SUCCESS
 }
 

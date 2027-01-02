@@ -2206,6 +2206,15 @@ fn composing_from_the_topmost_opaque_window_changes_no_point() {
     shown(&mut d, 2, 200, 120, 260, 220, 0);
     shown(&mut d, 3, 420, 60, 120, 90, STYLE_POPUP);
     shown(&mut d, 3, 500, 300, 100, 80, STYLE_FRAMELESS);
+    // See-through ones, each way, over the others.
+    let see = Blend { see_through: true, ..Default::default() };
+    let p = shown(&mut d, 3, 60, 200, 80, 60, STYLE_POPUP);
+    d.set_blend(p, 3, see).unwrap();
+    d.present(p, Rect { x: 0, y: 0, w: 2, h: 1 }, &[0xff12_3456, 0x8000_0000], 2).unwrap();
+    let p = shown(&mut d, 3, 250, 130, 120, 90, 0);
+    d.set_blend(p, 3, Blend { faint: 100, ..see }).unwrap();
+    let p = shown(&mut d, 3, 320, 30, 90, 90, STYLE_FRAMELESS);
+    d.set_blend(p, 3, Blend { faint: 60, key: Some(0xff_ffff), ..Default::default() }).unwrap();
     let mut differ = 0;
     for y in 0..i64::from(sh) {
         for x in 0..i64::from(sw) {
@@ -2215,6 +2224,35 @@ fn composing_from_the_topmost_opaque_window_changes_no_point() {
         }
     }
     assert_eq!(differ, 0);
+}
+
+/// What is behind a window shows through it, and the pointer goes
+/// through where a layered window shows nothing.
+#[test]
+fn what_is_behind_shows_through() {
+    let (mut d, a) = desktop_with_window();
+    let green = [0x0000_ff00; 100 * 50];
+    d.present(a, Rect { x: 0, y: 0, w: 100, h: 50 }, &green, 100).unwrap();
+    let (x, y) = (i64::from(300 + BORDER), i64::from(100 + BORDER + CAPTION));
+    let p = d.create(9, x as i32, y as i32, 3, 1, &[], STYLE_POPUP).unwrap();
+    let see = Blend { see_through: true, pointer_through: true, ..Default::default() };
+    d.set_blend(p, 9, see).unwrap();
+    d.show(p, 9, true).unwrap();
+    let all = Rect { x: 0, y: 0, w: 3, h: 1 };
+    d.present(p, all, &[0xff00_00ff, 0x8080_0000, 0], 3).unwrap();
+    let row = |d: &Desktop| [d.pixel(x, y), d.pixel(x + 1, y), d.pixel(x + 2, y)];
+    assert_eq!(row(&d), [0x0000_00ff, 0x0080_7f00, 0x0000_ff00]);
+    let hit = |d: &Desktop| [d.hit(x, y), d.hit(x + 1, y), d.hit(x + 2, y)];
+    assert_eq!(hit(&d), [Hit::Client(p), Hit::Client(p), Hit::Client(a)]);
+    // Faded to nothing: neither there to see nor to click.
+    d.set_blend(p, 9, Blend { faint: 255, ..see }).unwrap();
+    assert_eq!(row(&d), [0x0000_ff00; 3]);
+    assert_eq!(hit(&d), [Hit::Client(a); 3]);
+    // Its fourth byte means nothing without `see_through`; its key does.
+    d.set_blend(p, 9, Blend { key: Some(0x0012_3456), ..Default::default() }).unwrap();
+    d.present(p, all, &[0x0000_00ff, 0xab12_3456, 0x0112_3457], 3).unwrap();
+    assert_eq!(row(&d), [0x0000_00ff, 0x0000_ff00, 0x0012_3457]);
+    assert_eq!(hit(&d), [Hit::Client(p), Hit::Client(a), Hit::Client(p)]);
 }
 
 /// Where typed text goes (`Desktop::typing`, which the browser's

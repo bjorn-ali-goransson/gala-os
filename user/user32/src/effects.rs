@@ -1,7 +1,7 @@
 //! Window effects and shutdown etiquette Delphi's VCL (Inno Setup) asks
 //! for: SetLayeredWindowAttributes/GetLayeredWindowAttributes (a
-//! WS_EX_LAYERED window's colour key, alpha and LWA_* flags, kept and
-//! read back; gala's desktop does not blend yet: recorded),
+//! WS_EX_LAYERED window's colour key, alpha and LWA_* flags, kept, read
+//! back and blended by the desktop),
 //! UpdateLayeredWindow (a window moved, sized and given its whole
 //! picture in one silent call: the shape a Direct2D dialog has),
 //! AnimateWindow (the window shown or hidden as documented, with its
@@ -57,9 +57,7 @@ pub extern "system" fn SetLayeredWindowAttributes(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (flags & LWA_ALPHA != 0 && alpha != 255) || flags & LWA_COLORKEY != 0 {
-        unsupported(b"user32.dll!SetLayeredWindowAttributes(not blended)", u64::from(flags));
-    }
+    crate::window::blend(i);
     // Giving the attributes is itself a repaint: a layered window nothing
     // painted until now is on the ordinary paint path from here on
     // (`window::system_paints`), and measured on Windows the call paints
@@ -127,8 +125,11 @@ fn usable_source(src: Handle) -> bool {
 
 /// The picture reaches the window's own buffer: a DC over it, a plain
 /// copy from the source, and the desktop told at the thread's next idle
-/// moment (`window::present`).
-fn carry(hwnd: Hwnd, src: Handle, sx: i32, sy: i32) {
+/// moment (`window::present`). The buffer is premultiplied 0xAARRGGBB
+/// from then on, as the desktop is told (`window::blend`): the source's
+/// own alpha with `alpha`, else opaque, and nothing where the source is
+/// of colour `key`.
+fn carry(hwnd: Hwnd, src: Handle, sx: i32, sy: i32, alpha: bool, key: Option<u32>) {
     let Some(g) = crate::window::gdi() else { return };
     let Some(w) = window(hwnd) else { return };
     if w.pixels.is_null() {
@@ -152,13 +153,17 @@ fn carry(hwnd: Hwnd, src: Handle, sx: i32, sy: i32) {
     (g.bit_blt)(hdc, 0, 0, bw, bh, src, sx, sy, SRCCOPY);
     crate::window::free_surface_dc(hdc);
     // A copy between two 32-bit surfaces keeps the source's fourth byte
-    // (gdi32's `StretchBlt` keeps it for an AlphaBlend to read later) and
-    // a window's buffer is 0x00RRGGBB. Dropping the alpha here is what
-    // "gala's desktop does not blend" comes to in the pixels; the row
-    // above says the program asked for more than that.
-    for k in 0..(bw as usize * bh as usize) {
-        // SAFETY: inside the window's own buffer, bw by bh.
-        unsafe { *w.pixels.add(k) &= 0x00ff_ffff };
+    // (gdi32's `StretchBlt` keeps it for an AlphaBlend to read later).
+    if !alpha || key.is_some() {
+        for k in 0..(bw as usize * bh as usize) {
+            // SAFETY: inside the window's own buffer, bw by bh.
+            let p = unsafe { &mut *w.pixels.add(k) };
+            if key == Some(*p & 0x00ff_ffff) {
+                *p = 0;
+            } else if !alpha {
+                *p |= 0xff00_0000;
+            }
+        }
     }
     crate::window::present(hwnd);
 }
@@ -191,7 +196,7 @@ pub extern "system" fn UpdateLayeredWindow(
     size: *const i32,
     src: usize,
     src_pos: *const i32,
-    _key: u32,
+    key: u32,
     blend: *const u8,
     flags: u32,
 ) -> i32 {
@@ -223,10 +228,6 @@ pub extern "system" fn UpdateLayeredWindow(
         // no repaint, so SetWindowPos cannot stand in for it.
         crate::tree::place_top_level(i, nx, ny, nw, nh);
     }
-    if src != 0 {
-        let (sx, sy) = pair(src_pos).unwrap_or((0, 0));
-        carry(hwnd, src as Handle, sx, sy);
-    }
     // SAFETY: the caller's BLENDFUNCTION when it passed one: BlendOp,
     // BlendFlags, SourceConstantAlpha, AlphaFormat, a byte each.
     let (constant, per_pixel) = if blend.is_null() {
@@ -234,13 +235,18 @@ pub extern "system" fn UpdateLayeredWindow(
     } else {
         unsafe { (*blend.add(2), *blend.add(3) != 0) }
     };
-    if flags & ULW_COLORKEY != 0 || (flags & ULW_ALPHA != 0 && (constant != 255 || per_pixel)) {
-        // gala's desktop copies a window's pixels over: it has no colour
-        // key and blends nothing, so the picture shows at full opacity.
-        unsupported(
-            b"user32.dll!UpdateLayeredWindow(not blended)",
-            (u64::from(flags) << 16) | (u64::from(constant) << 8) | u64::from(per_pixel),
-        );
+    let blends = flags & ULW_ALPHA != 0;
+    // A call with neither a picture nor a blend keeps what the window has.
+    if src != 0 || (blends && w.carried.is_some()) {
+        with(|s| s.windows[i].carried = Some(if blends { constant } else { 255 }));
+        // Before the picture: a window that becomes see-through drops the
+        // pixels it had.
+        crate::window::blend(i);
+    }
+    if src != 0 {
+        let (sx, sy) = pair(src_pos).unwrap_or((0, 0));
+        let key = (flags & ULW_COLORKEY != 0).then(|| crate::window::rgb(key));
+        carry(hwnd, src as Handle, sx, sy, blends && per_pixel, key);
     }
     // Which window got a picture of its own, and how big: the one record
     // of a call that is otherwise invisible (no message, no paint).

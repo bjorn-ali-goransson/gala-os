@@ -48,7 +48,7 @@ use super::winstate::layers::{Level, Part, Place};
 /// The window state's names, as the desktop's (the system calls, the
 /// named actions use them).
 pub use super::winstate::{
-    Action, BORDER, CAPTION, GALA_WM_ACTIVE, GALA_WM_MINIMIZED, GALA_WM_PLACE,
+    Action, BORDER, Blend, CAPTION, GALA_WM_ACTIVE, GALA_WM_MINIMIZED, GALA_WM_PLACE,
     GALA_WM_POINTER_LEFT, HTCAPTION, ICON, InputEvent, LISTED_ACTIVE, LISTED_MAXIMIZED,
     LISTED_MINIMIZED, LISTED_SNAPPED, LISTED_TITLE, Listed, Listener, Rect, SC_CLOSE, SC_MAXIMIZE,
     SC_RESTORE, SMALL_ICON, STYLE_FRAMELESS, STYLE_POPUP, SnapTo, TASKBAR, WHEEL_DELTA, WM_CLOSE,
@@ -56,7 +56,7 @@ pub use super::winstate::{
     WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_SYSKEYUP, scale_icon, scale_icon_to,
 };
-use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window};
+use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window, layers};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
@@ -721,8 +721,18 @@ impl Window<Chrome> {
         round_coverage2(lx, ly, self.lw.into(), self.lh.into(), top, bottom)
     }
 
+    /// Whether nothing behind it shows at window point (lx, ly) (on the
+    /// screen, from its top-left corner).
+    fn hides(&self, lx: i64, ly: i64) -> bool {
+        let b = &self.blend;
+        self.coverage(lx, ly) == 255
+            && b.faint == 0
+            && (!b.see_through && b.key.is_none() || self.body(lx, ly, false) >> 24 == 255)
+    }
+
     /// The colour of window point (lx, ly) (on the screen, from its
-    /// top-left corner) inside its shape: a stretched window's frame and
+    /// top-left corner) inside its shape, premultiplied 0xAARRGGBB (only
+    /// client pixels may be see-through: `Window::blend`): a stretched window's frame and
     /// client pixels are its program's, each shown over as many screen
     /// pixels as its scale gives (the nearest: Windows stretches a
     /// DPI-unaware window's bitmap so).
@@ -737,7 +747,7 @@ impl Window<Chrome> {
         let inner = round_coverage2(lx - b, ly - b, w - 2 * b, h - 2 * b, rt, rb);
         let outline = if active { OUTLINE_ACTIVE } else { OUTLINE_INACTIVE };
         if inner == 0 {
-            return outline;
+            return 0xff00_0000 | outline;
         }
         let c = if ly < b + i64::from(CAPTION) {
             self.chrome
@@ -747,13 +757,17 @@ impl Window<Chrome> {
         } else {
             let (cw, _) = self.client_size();
             let (cx, cy) = (lx - b, ly - b - i64::from(CAPTION));
-            // A program's fourth byte (e.g. an alpha it copied in) is not
-            // the window's: client pixels are opaque.
-            self.client
+            let p = self
+                .client
                 .get((cy * i64::from(cw) + cx) as usize)
-                .map_or(0x00ff_ffff, |p| p & 0x00ff_ffff)
+                .map_or(0xffff_ffff, |&p| self.shows(p));
+            if inner == 255 {
+                return p;
+            }
+            // The frame's own inner edge, over the outline.
+            layers::over(p, outline) & 0x00ff_ffff
         };
-        blend(outline, c, inner)
+        0xff00_0000 | blend(outline, c, inner)
     }
 
     /// Draws the caption bar for its state: the background, the title at
@@ -1143,6 +1157,13 @@ impl Desktop {
         Ok(r)
     }
 
+    /// Puts a window above or below the others (`State::restack`).
+    pub fn restack(&mut self, id: u32, owner: u64, top: bool) -> Result<Rect, NtStatus> {
+        let r = self.s.restack(id, owner, top)?;
+        self.refresh();
+        Ok(r)
+    }
+
     /// Shows a window without activating it (SW_SHOWNOACTIVATE).
     pub fn show_inactive(&mut self, id: u32, owner: u64) -> Result<Rect, NtStatus> {
         let r = self.s.show_inactive(id, owner)?;
@@ -1167,6 +1188,11 @@ impl Desktop {
         stride: usize,
     ) -> Result<Rect, NtStatus> {
         self.s.present(id, r, pixels, stride)
+    }
+
+    /// How window `id` lies over what is behind it (`State::set_blend`).
+    pub fn set_blend(&mut self, id: u32, owner: u64, blend: Blend) -> Result<(), NtStatus> {
+        self.s.set_blend(id, owner, blend)
     }
 
     /// The windows with a composition layer.
@@ -1977,6 +2003,12 @@ impl Desktop {
         for w in self.s.windows.iter().rev().filter(|w| w.shown()) {
             let (lx, ly) = (x - i64::from(w.x), y - i64::from(w.y));
             if !w.rect().contains(x, y) || w.coverage(lx, ly) < 128 {
+                continue;
+            }
+            // What is not there is not there for the pointer either.
+            let (b, top) = w.frame();
+            let (cx, cy) = w.local(x, y);
+            if w.lets_through(cx - i64::from(b), cy - i64::from(top)) {
                 continue;
             }
             if w.popup || w.frameless {
@@ -3754,7 +3786,7 @@ impl Desktop {
     }
 
     /// Composes point (x, y) bottom up. With `from_opaque`, from the
-    /// topmost window that covers the point whole (coverage 255): what
+    /// topmost window that hides what is behind it there (`hides`): what
     /// lies under it cannot show, and `blend` at 255 is that window's
     /// own colour whatever was under it, so the result is the same and
     /// a window's commit pays for the layers that show (the wallpaper's
@@ -3769,7 +3801,7 @@ impl Desktop {
                 windows.iter().rposition(|w| {
                     w.shown()
                         && w.rect().contains(x, y)
-                        && w.coverage(x - i64::from(w.x), y - i64::from(w.y)) == 255
+                        && w.hides(x - i64::from(w.x), y - i64::from(w.y))
                 })
             })
             .flatten();
@@ -3790,10 +3822,11 @@ impl Desktop {
                 let r = w.rect();
                 let rect = (r.x + 3, r.y + SHADOW_DROP, r.x + r.w - 3, r.y + r.h + SHADOW_DROP - 2);
                 let strength = if active { SHADOW_ACTIVE } else { SHADOW_INACTIVE };
-                c = blend(c, 0, shadow_alpha(x, y, rect, SHADOW_REACH, strength));
+                let a = shadow_alpha(x, y, rect, SHADOW_REACH, strength);
+                c = blend(c, 0, faded(a, w.blend.faint));
             }
             if cov > 0 {
-                c = blend(c, w.body(lx, ly, active), cov);
+                c = lay(c, w.body(lx, ly, active), faded(cov, w.blend.faint));
             }
         }
         if self.s.screen.0 == 0 {
@@ -3892,6 +3925,23 @@ pub struct TrayListed {
     pub rect: Rect,
     pub tip: [u16; tray::TIP_LEN],
     pub tip_len: usize,
+}
+
+/// `strength` of a window this `faint` (`Blend::faint`).
+fn faded(strength: u8, faint: u8) -> u8 {
+    (u32::from(strength) * (255 - u32::from(faint)) / 255) as u8
+}
+
+/// A premultiplied window pixel over `under`, at `strength`.
+fn lay(under: u32, pixel: u32, strength: u8) -> u32 {
+    if pixel >> 24 == 255 {
+        return blend(under, pixel & 0x00ff_ffff, strength);
+    }
+    if strength == 255 {
+        return layers::over(pixel, under) & 0x00ff_ffff;
+    }
+    let part = |shift: u32| (((pixel >> shift) & 0xff) * u32::from(strength) / 255) << shift;
+    layers::over(part(24) | part(16) | part(8) | part(0), under) & 0x00ff_ffff
 }
 
 /// A layer's rectangle with the room its shadow takes.
@@ -4131,6 +4181,18 @@ impl Shell {
         (out, d.s.input_dropped, d.s.input.len())
     }
 
+    /// The windows something shows through and how (the state dump), the
+    /// topmost first.
+    pub fn blended(&self) -> [Option<(u32, Blend)>; 8] {
+        let d = self.d.lock();
+        let mut out = [None; 8];
+        let blended = d.s.windows.iter().rev().filter(|w| w.blend != Blend::default());
+        for (slot, w) in out.iter_mut().zip(blended) {
+            *slot = Some((w.id, w.blend));
+        }
+        out
+    }
+
     /// The window holding the popup grab (the state dump).
     pub fn popup_grab(&self) -> Option<u32> {
         self.d.lock().s.popup_grab
@@ -4277,7 +4339,8 @@ const UNCOVERED_MAX: usize = 32;
 /// corners (coverage and the frame's inner coverage both 255, so
 /// `pixel`'s blend gives the client pixel itself), and under no other
 /// layer -- no higher window or its shadow, the taskbar, the start menu,
-/// the card or the pointer's box. `pixel` composes every layer at every
+/// the card or the pointer's box. Of a see-through window only its opaque
+/// pixels are; a faint or colour-keyed one's are all composed. `pixel` composes every layer at every
 /// point, which under the desktop's lock with interrupts off is what
 /// made a Wayland client's frame late (ROADMAP CI, arm_lx_gimp); this
 /// copies those pixels instead and leaves only the rest to `pixel`.
@@ -4296,6 +4359,7 @@ struct Uncovered {
 impl Uncovered {
     fn plan(d: &Desktop, area: Rect) -> Uncovered {
         let none = Rect { x: 0, y: 0, w: 0, h: 0 };
+        let whole = |w: &Window<Chrome>| w.blend.faint == 0 && w.blend.key.is_none();
         let mut u = Uncovered {
             over: [none; UNCOVERED_MAX],
             windows: [(0, none, 0); UNCOVERED_MAX],
@@ -4325,6 +4389,7 @@ impl Uncovered {
         }
         for (i, w) in d.s.windows.iter().enumerate().rev().filter(|(_, w)| w.shown()) {
             if let Some(direct) = Self::direct(w).intersect(area)
+                && whole(w)
                 && u.n_windows < UNCOVERED_MAX
             {
                 u.windows[u.n_windows] = (i, direct, u.n_over);
@@ -4390,9 +4455,14 @@ impl Uncovered {
                 if over.iter().any(|o| o.contains(x, y)) {
                     continue;
                 }
-                // As `Window::body`: missing pixels white, the fourth
-                // byte not the window's, a stretched window's nearest.
-                row[(x - x0) as usize] = w.client_at(x - ox, y - oy);
+                // As `Window::body`: missing pixels white, a stretched
+                // window's nearest. One that something shows through is
+                // composed.
+                let p = w.client_at(x - ox, y - oy);
+                if p >> 24 != 255 {
+                    continue;
+                }
+                row[(x - x0) as usize] = p & 0x00ff_ffff;
                 copied += 1;
             }
         }
