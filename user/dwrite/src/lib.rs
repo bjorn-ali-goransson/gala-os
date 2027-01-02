@@ -9,7 +9,8 @@
 //! Regular (400), SemiBold (600) and Bold (700). As gdi32 does, the faces
 //! programs ask for by name that Windows ships (Segoe UI, Arial, Times New
 //! Roman, ...) are found as Selawik (`FindFamilyName`). It has Latin alone:
-//! the other families are Noto's, for more scripts, and the system's font
+//! the other families are Noto's, for more scripts, and Twemoji Mozilla's
+//! coloured emoji (`color`), and the system's font
 //! fallback (`fallback`, and a text layout) finds the font that has a
 //! character. The files are in `C:\Windows\Fonts`.
 //!
@@ -90,6 +91,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod analyze;
+mod color;
 mod fallback;
 mod font;
 mod format;
@@ -273,7 +275,7 @@ static FACTORY_VTBL: VTable<57> = VTable([
     params::factory1_CreateCustomRenderingParams as *const (),
     fallback::factory2_GetSystemFontFallback as *const (),
     factory2_CreateFontFallbackBuilder as *const (),
-    fallback::factory2_TranslateColorGlyphRun as *const (),
+    color::factory2_TranslateColorGlyphRun as *const (),
     params::factory2_CreateCustomRenderingParams as *const (),
     glyphs::factory2_CreateGlyphRunAnalysis as *const (),
     factory3_CreateGlyphRunAnalysis as *const (),

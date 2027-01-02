@@ -12,9 +12,6 @@ use core::ffi::c_void;
 const IID_FALLBACK: Iid =
     guid(0xefa0_08f9, 0xf7a1, 0x48bf, [0xb0, 0x5c, 0xf2, 0x24, 0x71, 0x3c, 0xc0, 0xff]);
 
-/// DWRITE_E_NOCOLOR.
-const DWRITE_E_NOCOLOR: HResult = 0x8898_500c_u32 as i32;
-
 #[repr(C)]
 struct Fallback {
     vtbl: *const (),
@@ -67,29 +64,6 @@ pub extern "system" fn factory1_GetEudcFontCollection(
     // SAFETY: the caller's output.
     unsafe { *out = font::no_fonts() };
     S_OK
-}
-
-/// IDWriteFactory2::TranslateColorGlyphRun(originX, originY, glyphRun,
-/// description, measuringMode, transform, palette, &layers): no font of
-/// gala's has coloured glyphs.
-#[allow(clippy::too_many_arguments)]
-pub extern "system" fn factory2_TranslateColorGlyphRun(
-    _this: *const c_void,
-    _x: f32,
-    _y: f32,
-    run: *const c_void,
-    _description: *const c_void,
-    _measuring: u32,
-    _transform: *const c_void,
-    _palette: u32,
-    out: *mut *const c_void,
-) -> HResult {
-    if run.is_null() || out.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the caller's output.
-    unsafe { *out = core::ptr::null() };
-    DWRITE_E_NOCOLOR
 }
 
 /// The characters of an analysis source from a position on, asked of it a

@@ -1822,6 +1822,362 @@ mod source {
     }
 }
 
+/// Step 74: what IDWriteFontFace1 and 2 add to a face, and coloured glyphs:
+/// Selawik's and Twemoji Mozilla's numbers as Windows gives them for the
+/// same files (only where the files are), and of whatever font the system
+/// has emoji in, that a run of them comes apart into coloured layers.
+///
+/// # Safety
+/// A DirectWrite factory, of IDWriteFactory2.
+unsafe fn coloured(factory: *mut c_void) {
+    // SAFETY (the whole function): DirectWrite's interfaces through their
+    // documented slots, with our own buffers.
+    unsafe {
+        let selawik = face2_at(factory, "C:\\Windows\\Fonts\\selawk.ttf");
+        if !selawik.is_null() {
+            check(
+                metrics1(selawik)
+                    == [
+                        2048, 2210, 514, 0, 1434, 1024, -75, 50, 584, 50, -800, 1976, 2402, -617,
+                        0, -153, 1331, 1228, 0, 716, 1331, 1228, 0, 0,
+                    ],
+                74,
+            );
+            numbers(selawik, (40, [0x0d, 0x0d]), [1321, 1272, 1104, 1322], 1922);
+            let color: GetU32 = method(selawik, 30);
+            check(color(selawik) == 0, 74);
+            drop_com(selawik);
+        }
+        let emoji = face2_at(factory, "C:\\Windows\\Fonts\\Twemoji.Mozilla.ttf");
+        if !emoji.is_null() {
+            check(
+                metrics1(emoji)
+                    == [
+                        512, 448, 64, 46, 358, 256, -37, 25, 132, 25, -27, 477, 541, -91, 0, -71,
+                        332, 358, 0, 245, 332, 358, 1, 0,
+                    ],
+                74,
+            );
+            numbers(emoji, (165, [0x23, 0x23]), [512; 4], 512);
+            let (color, palettes, entries): (GetU32, GetU32, GetU32) =
+                (method(emoji, 30), method(emoji, 31), method(emoji, 32));
+            check(color(emoji) == 1 && palettes(emoji) == 1 && entries(emoji) == 1063, 74);
+            twemoji(factory, emoji);
+            drop_com(emoji);
+        }
+
+        // The system's own emoji font.
+        let mut system: *mut c_void = core::ptr::null_mut();
+        let get: GetPtr = method(factory, 26);
+        check(get(factory, &mut system) == 0, 74);
+        let mut collection: *mut c_void = core::ptr::null_mut();
+        let get_collection: extern "system" fn(*mut c_void, *mut *mut c_void, i32) -> HResult =
+            method(factory, 3);
+        check(get_collection(factory, &mut collection, 0) == 0, 74);
+        let mut name = [0u16; 64];
+        let (mut index, mut exists) = (0u32, 0i32);
+        let find: extern "system" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> HResult =
+            method(collection, 5);
+        let wanted = w("Segoe UI Emoji", &mut name);
+        check(find(collection, wanted, &mut index, &mut exists) == 0 && exists == 1, 74);
+        /// Text and how much of it goes with its first character.
+        const TEXTS: [(&[u16], u32); 7] = [
+            (&[0xd83d, 0xde00], 2),
+            (&[0xd83d, 0xde00, 0x20, 0x62], 2),
+            // Two, a skin tone, a family of joiners, a flag, a variation
+            // selector.
+            (&[0xd83d, 0xde00, 0xd83d, 0xde01, 0x20], 4),
+            (&[0xd83d, 0xdc4d, 0xd83c, 0xdffd], 4),
+            (&[0xd83d, 0xdc68, 0x200d, 0xd83d, 0xdc69, 0x200d, 0xd83d, 0xdc67], 8),
+            (&[0xd83c, 0xddea, 0xd83c, 0xddec], 4),
+            (&[0x2764, 0xfe0f], 2),
+        ];
+        for (text, want) in TEXTS {
+            let source = source::over(text);
+            let (mut mapped, mut scale) = (0u32, 0.0f32);
+            let (mut font, mut face): (*mut c_void, *mut c_void) =
+                (core::ptr::null_mut(), core::ptr::null_mut());
+            let map: MapCharacters = method(system, 3);
+            let len = text.len() as u32;
+            let hr = map(
+                system,
+                &source,
+                0,
+                len,
+                collection,
+                core::ptr::null(),
+                400,
+                0,
+                5,
+                &mut mapped,
+                &mut font,
+                &mut scale,
+            );
+            check(hr == 0 && mapped == want && !font.is_null(), 74);
+            let make_face: GetPtr = method(font, 13);
+            check(make_face(font, &mut face) == 0, 74);
+            let emoji = face2_of(face);
+            check(!emoji.is_null(), 74);
+            let color: GetU32 = method(emoji, 30);
+            check(color(emoji) == 1, 74);
+            drop_com(emoji);
+            drop_com(face);
+            drop_com(font);
+        }
+        drop_com(collection);
+        drop_com(system);
+    }
+}
+
+type MapCharacters = extern "system" fn(
+    *mut c_void,
+    *const source::Source,
+    u32,
+    u32,
+    *mut c_void,
+    *const u16,
+    u32,
+    u32,
+    u32,
+    *mut u32,
+    *mut *mut c_void,
+    *mut f32,
+) -> HResult;
+
+/// A face's IDWriteFontFace2, or null.
+///
+/// # Safety
+/// A DirectWrite face.
+unsafe fn face2_of(face: *mut c_void) -> *mut c_void {
+    const IID_FACE2: Iid =
+        guid(0xd8b768ff, 0x64bc, 0x4e66, [0x98, 0x2b, 0xec, 0x8e, 0x87, 0xf6, 0x93, 0xf7]);
+    // SAFETY: as the caller promises.
+    unsafe {
+        let qi: extern "system" fn(*mut c_void, *const Iid, *mut *mut c_void) -> HResult =
+            method(face, 0);
+        let mut out: *mut c_void = core::ptr::null_mut();
+        if qi(face, &IID_FACE2, &mut out) == 0 { out } else { core::ptr::null_mut() }
+    }
+}
+
+/// The IDWriteFontFace2 of the font file at `path`; null without the file.
+///
+/// # Safety
+/// A DirectWrite factory.
+unsafe fn face2_at(factory: *mut c_void, path: &str) -> *mut c_void {
+    let mut name = [0u16; 64];
+    // SAFETY: as the caller promises.
+    unsafe {
+        let mut file: *mut c_void = core::ptr::null_mut();
+        let reference: extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HResult = method(factory, 7);
+        if reference(factory, w(path, &mut name), core::ptr::null(), &mut file) != 0 {
+            return core::ptr::null_mut();
+        }
+        let mut face: *mut c_void = core::ptr::null_mut();
+        let make: extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *const *mut c_void,
+            u32,
+            u32,
+            *mut *mut c_void,
+        ) -> HResult = method(factory, 9);
+        check(make(factory, 1, 1, &file, 0, 0, &mut face) == 0, 74);
+        let face2 = face2_of(face);
+        check(!face2.is_null(), 74);
+        drop_com(face);
+        drop_com(file);
+        face2
+    }
+}
+
+/// IDWriteFontFace1::GetMetrics.
+///
+/// # Safety
+/// An IDWriteFontFace1.
+unsafe fn metrics1(face: *mut c_void) -> [i16; 24] {
+    let mut out = [0i16; 24];
+    // SAFETY: as the caller promises.
+    let get: extern "system" fn(*mut c_void, *mut [i16; 24]) = unsafe { method(face, 18) };
+    get(face, &mut out);
+    out
+}
+
+/// What IDWriteFontFace1 says of a font with no kerning: how many ranges of
+/// characters it has and the first, the advances of 'A', 'V', '1' and a
+/// character it has not got, and the one of them all sideways.
+///
+/// # Safety
+/// An IDWriteFontFace2.
+unsafe fn numbers(face: *mut c_void, ranges: (u32, [u32; 2]), wide: [i32; 4], sideways: i32) {
+    const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
+    const E_NOT_SUFFICIENT_BUFFER: HResult = 0x8007_007a_u32 as i32;
+    // SAFETY: as the caller promises, with our own buffers.
+    unsafe {
+        let get_ranges: extern "system" fn(*mut c_void, u32, *mut [u32; 2], *mut u32) -> HResult =
+            method(face, 21);
+        let (mut count, mut some) = (0u32, [[0u32; 2]; 200]);
+        let none = core::ptr::null_mut();
+        check(get_ranges(face, 0, none, &mut count) == E_NOT_SUFFICIENT_BUFFER, 74);
+        check(count == ranges.0, 74);
+        check(get_ranges(face, 200, some.as_mut_ptr(), &mut count) == 0, 74);
+        check(count == ranges.0 && some[0] == ranges.1, 74);
+        let indices: extern "system" fn(*mut c_void, *const u32, u32, *mut u16) -> HResult =
+            method(face, 11);
+        let (mut glyphs, mut got) = ([0u16; 4], [7i32; 4]);
+        check(indices(face, [0x41, 0x56, 0x31, 0x378].as_ptr(), 4, glyphs.as_mut_ptr()) == 0, 74);
+        let advances: extern "system" fn(*mut c_void, u32, *const u16, *mut i32, i32) -> HResult =
+            method(face, 23);
+        check(advances(face, 4, glyphs.as_ptr(), got.as_mut_ptr(), 0) == 0 && got == wide, 74);
+        check(advances(face, 4, glyphs.as_ptr(), got.as_mut_ptr(), 1) == 0, 74);
+        check(got == [sideways; 4], 74);
+        let kerning: extern "system" fn(*mut c_void, u32, *const u16, *mut i32) -> HResult =
+            method(face, 25);
+        check(kerning(face, 4, glyphs.as_ptr(), got.as_mut_ptr()) == 0 && got == [0; 4], 74);
+        check(kerning(face, 4, core::ptr::null(), got.as_mut_ptr()) == E_INVALIDARG, 74);
+        let vertical: extern "system" fn(*mut c_void, u32, *const u16, *mut u16) -> HResult =
+            method(face, 28);
+        let mut same = [9u16; 4];
+        check(vertical(face, 4, glyphs.as_ptr(), same.as_mut_ptr()) == 0 && same == glyphs, 74);
+        let (has_kerning, has_vertical): (GetU32, GetU32) = (method(face, 26), method(face, 29));
+        check(has_kerning(face) == 0 && has_vertical(face) == 0, 74);
+        // An outline (6) from an em of 100 pixels on, 350 if aliased.
+        let mode: extern "system" fn(
+            *mut c_void,
+            f32,
+            f32,
+            f32,
+            *const c_void,
+            i32,
+            u32,
+            u32,
+            *mut u32,
+        ) -> HResult = method(face, 27);
+        for (em, threshold, outline) in [
+            (30.0, 0, false),
+            (99.0, 0, false),
+            (101.0, 0, true),
+            (300.0, 1, false),
+            (351.0, 1, true),
+        ] {
+            let mut m = 99;
+            let hr = mode(face, em, 96.0, 96.0, core::ptr::null(), 0, threshold, 0, &mut m);
+            check(hr == 0 && (m == 6) == outline && m < 7, 74);
+        }
+    }
+}
+
+/// DWRITE_COLOR_GLYPH_RUN.
+#[repr(C)]
+struct ColorRun {
+    run: renderer::Run,
+    description: *const c_void,
+    x: f32,
+    y: f32,
+    color: [f32; 4],
+    palette: u16,
+}
+
+/// Twemoji Mozilla's U+1F600, with a glyph without colours between two of
+/// it, left to right and right to left.
+///
+/// # Safety
+/// An IDWriteFactory2, and that font's IDWriteFontFace2.
+unsafe fn twemoji(factory: *mut c_void, face: *mut c_void) {
+    const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
+    const DWRITE_E_NOCOLOR: HResult = 0x8898_500c_u32 as i32;
+    const E_NOT_VALID_STATE: HResult = 0x8007_139f_u32 as i32;
+    // Its layers: glyph, palette entry.
+    const LAYERS: [(u16, u16); 3] = [(3150, 195), (8287, 823), (8288, 11)];
+    // SAFETY: as the caller promises, with our own buffers.
+    unsafe {
+        let entries: extern "system" fn(*mut c_void, u32, u32, u32, *mut [f32; 4]) -> HResult =
+            method(face, 33);
+        let mut colors = [[9.0f32; 4]; 2];
+        check(entries(face, 0, 195, 1, colors.as_mut_ptr()) == 0, 74);
+        let yellow = colors[0];
+        check(near(yellow[0], 1.0) && near(yellow[1], 0.8) && near(yellow[2], 0.302), 74);
+        check(near(yellow[3], 1.0) && colors[1] == [9.0; 4], 74);
+        check(entries(face, 1, 0, 2, colors.as_mut_ptr()) == DWRITE_E_NOCOLOR, 74);
+        check(entries(face, 0, 1062, 2, colors.as_mut_ptr()) == E_INVALIDARG, 74);
+
+        let translate: extern "system" fn(
+            *mut c_void,
+            f32,
+            f32,
+            *const renderer::Run,
+            *const c_void,
+            u32,
+            *const c_void,
+            u32,
+            *mut *mut c_void,
+        ) -> HResult = method(factory, 28);
+        let none = core::ptr::null();
+        let (glyphs, advances) = ([884u16, 0, 884], [10.0f32, 20.0, 30.0]);
+        let offsets = [[1.0f32, 2.0], [3.0, 4.0], [5.0, 6.0]];
+        let run = |first: usize, count: u32, bidi: u32| renderer::Run {
+            face,
+            em: 20.0,
+            glyphs: count,
+            indices: &glyphs[first],
+            advances: &advances[first],
+            offsets: offsets[first..].as_ptr().cast(),
+            sideways: 0,
+            bidi,
+        };
+        let mut e: *mut c_void = core::ptr::null_mut();
+        // Nothing coloured in it; a palette it has not got.
+        let plain = run(1, 1, 0);
+        let hr = translate(factory, 100.0, 200.0, &plain, none, 0, none, 0, &mut e);
+        check(hr == DWRITE_E_NOCOLOR && e.is_null(), 74);
+        let hr = translate(factory, 100.0, 200.0, &run(0, 3, 0), none, 0, none, 1, &mut e);
+        check(hr == DWRITE_E_NOCOLOR && e.is_null(), 74);
+
+        // The whole run with the glyph without colours, where the last one
+        // starts left to right and right to left; then a run of one emoji.
+        for (run, mixed, last) in
+            [(run(0, 3, 0), true, 130.0), (run(0, 3, 1), true, 70.0), (run(0, 1, 0), false, 100.0)]
+        {
+            let hr = translate(factory, 100.0, 200.0, &run, none, 0, none, 0, &mut e);
+            check(hr == 0 && !e.is_null(), 74);
+            let next: extern "system" fn(*mut c_void, *mut i32) -> HResult = method(e, 3);
+            let current: extern "system" fn(*mut c_void, *mut *const ColorRun) -> HResult =
+                method(e, 4);
+            let (mut has, mut at) = (0i32, core::ptr::null::<ColorRun>());
+            if mixed {
+                check(next(e, &mut has) == 0 && has == 1 && current(e, &mut at) == 0, 74);
+                let r = &*at;
+                check(r.palette == 0xffff && r.color == [0.0; 4] && r.run.glyphs == 3, 74);
+                check(r.x == 100.0 && r.y == 200.0 && *r.run.indices.add(1) == 0, 74);
+                check(*r.run.indices != 884 && *r.run.advances.add(1) == 20.0, 74);
+                check(r.run.face == face && r.run.bidi == run.bidi && r.run.em == 20.0, 74);
+            }
+            let places = [100.0, last];
+            for x in places.into_iter().take(if mixed { 2 } else { 1 }) {
+                for (glyph, palette) in LAYERS {
+                    check(next(e, &mut has) == 0 && has == 1 && current(e, &mut at) == 0, 74);
+                    let r = &*at;
+                    check(r.run.glyphs == 1 && *r.run.indices == glyph, 74);
+                    // The run's first advance, whichever glyph it is a layer of.
+                    check(r.palette == palette && *r.run.advances == 10.0, 74);
+                    check(r.x == x && r.y == 200.0 && r.description.is_null(), 74);
+                    check(palette != 195 || r.color == yellow, 74);
+                }
+            }
+            check(next(e, &mut has) == 0 && has == 0, 74);
+            check(current(e, &mut at) == E_NOT_VALID_STATE, 74);
+            check(next(e, &mut has) == 0 && has == 0, 74);
+            drop_com(e);
+        }
+    }
+}
+
 /// Step 72: IDWriteFactory2::GetSystemFontFallback's MapCharacters (all of it
 /// measured on Windows): the base family's font for what it has, the
 /// system's for what it has not, up to where the font changes; and
@@ -4408,6 +4764,7 @@ fn tests() {
         // 72. The system's font fallback, and the rest of what
         // IDWriteFactory1 and 2 add.
         system_fallback(factory);
+        coloured(factory);
 
         // Release what we were given (each Release is slot 2).
         for o in [

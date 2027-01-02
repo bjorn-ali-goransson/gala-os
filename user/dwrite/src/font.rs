@@ -21,6 +21,11 @@ const IID_STRINGS: Iid =
     guid(0x08256209, 0x099a, 0x4b34, [0xb8, 0x6d, 0xc2, 0x2b, 0x11, 0x0e, 0x77, 0x71]);
 const IID_FACE: Iid =
     guid(0x5f49804d, 0x7024, 0x4d43, [0xbf, 0xa9, 0xd2, 0x59, 0x84, 0xf5, 0x38, 0x49]);
+/// IDWriteFontFace1 and IDWriteFontFace2.
+const IID_FACE1: Iid =
+    guid(0xa71efdb4, 0x9fdb, 0x4838, [0xad, 0x90, 0xcf, 0xc3, 0xbe, 0x8c, 0x3d, 0xaf]);
+const IID_FACE2: Iid =
+    guid(0xd8b768ff, 0x64bc, 0x4e66, [0x98, 0x2b, 0xec, 0x8e, 0x87, 0xf6, 0x93, 0xf7]);
 const IID_FILE: Iid =
     guid(0x739d886a, 0xcef5, 0x47dc, [0x87, 0x69, 0x1a, 0x8b, 0x41, 0xbe, 0xbb, 0xb0]);
 const IID_FILE_LOADER: Iid =
@@ -93,14 +98,22 @@ const R: (u32, &str) = (400, "Regular");
 const B: (u32, &str) = (700, "Bold");
 
 /// The families, in the order a character is looked for: Selawik (Latin),
-/// which stands in for Windows' own faces, then the scripts' fonts.
-const FAMILIES: usize = 5;
-const FAMILY_TEXT: [&str; FAMILIES] =
-    ["Selawik", "Noto Sans", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Thai"];
+/// which stands in for Windows' own faces, then the scripts' fonts, then
+/// the emoji's, which stands in for Segoe UI Emoji.
+const FAMILIES: usize = 6;
+const FAMILY_TEXT: [&str; FAMILIES] = [
+    "Selawik",
+    "Noto Sans",
+    "Noto Sans Arabic",
+    "Noto Sans Hebrew",
+    "Noto Sans Thai",
+    "Twemoji Mozilla",
+];
+const EMOJI: usize = 5;
 /// Each family's first font, and past the last one the end.
-const FIRST: [usize; FAMILIES + 1] = [0, 4, 6, 8, 10, FONTS];
+const FIRST: [usize; FAMILIES + 1] = [0, 4, 6, 8, 10, 12, FONTS];
 
-pub(crate) const FONTS: usize = 12;
+pub(crate) const FONTS: usize = 13;
 const OWN_FONTS: [Own; FONTS] = [
     own("selawksl.ttf", 0, (350, "SemiLight"), ("Selawik Semilight", "Selawik-Semilight")),
     own("selawk.ttf", 0, R, ("Selawik", "Selawik-Regular")),
@@ -114,6 +127,7 @@ const OWN_FONTS: [Own; FONTS] = [
     own("NotoSansHebrew-Bold.ttf", 3, B, ("Noto Sans Hebrew Bold", "NotoSansHebrew-Bold")),
     own("NotoSansThai-Regular.ttf", 4, R, ("Noto Sans Thai Regular", "NotoSansThai-Regular")),
     own("NotoSansThai-Bold.ttf", 4, B, ("Noto Sans Thai Bold", "NotoSansThai-Bold")),
+    own("Twemoji.Mozilla.ttf", EMOJI, R, ("Twemoji Mozilla", "TwemojiMozilla")),
 ];
 /// The regular face: what a family's best match falls back to.
 const REGULAR: usize = 1;
@@ -644,7 +658,7 @@ unsafe impl Sync for Obj {}
 unsafe impl Sync for Indexed {}
 unsafe impl Sync for Strings {}
 
-fn index_of(this: *const c_void) -> usize {
+pub(crate) fn index_of(this: *const c_void) -> usize {
     // SAFETY: `this` is one of the static Indexed objects.
     unsafe { (*this.cast::<Indexed>()).index }
 }
@@ -1047,6 +1061,14 @@ pub fn font_of_face(face: *const c_void) -> Option<usize> {
     FACE_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), face))
 }
 
+/// The font index of a face of ours: one of gala's fonts, or of a file a
+/// program referenced. None for a face of someone else's.
+pub(crate) fn own_face(face: *const c_void) -> Option<usize> {
+    // SAFETY: a COM object, which begins with its vtable's address.
+    let ours = !face.is_null() && unsafe { *face.cast::<*const ()>() } == vt(&FACE_VTBL);
+    ours.then(|| index_of(face))
+}
+
 /// The font index of a font object of ours.
 pub fn index_of_font(font: *const c_void) -> Option<usize> {
     FONT_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), font)).map(font_at)
@@ -1191,6 +1213,9 @@ fn same_name(name: &str, given: &[u16]) -> bool {
 fn family_named(given: &[u16]) -> Option<usize> {
     if family_stands_in_for(given) {
         return Some(0);
+    }
+    if same_name("Segoe UI Emoji", given) {
+        return Some(EMOJI);
     }
     (0..FAMILIES).find(|&f| same_name(FAMILY_TEXT[f], given))
 }
@@ -1501,7 +1526,7 @@ pub(crate) fn design(f: &ttf_parser::Face<'_>) -> (i32, i32, i32, i32) {
 /// DWRITE_FONT_METRICS of font `i` (design units): the Windows ascent and
 /// descent (OS/2), the line gap (hhea), cap and x heights, underline
 /// (post) and strikethrough (OS/2).
-fn metrics(i: usize) -> [u8; 20] {
+pub(crate) fn metrics(i: usize) -> [u8; 20] {
     let mut m = [0u8; 20];
     let Some(f) = face(i) else { return m };
     let (upem, ascent, descent, line_gap) = design(&f);
@@ -1657,7 +1682,7 @@ extern "system" fn strings_get(
 
 // ---- IDWriteFontFace ------------------------------------------------------
 
-static FACE_VTBL: VTable<18> = VTable([
+static FACE_VTBL: VTable<35> = VTable([
     face_qi as *const (),
     crate::static_add_ref as *const (),
     crate::static_release as *const (),
@@ -1676,6 +1701,23 @@ static FACE_VTBL: VTable<18> = VTable([
     face_recommended_rendering_mode as *const (),
     face_gdi_metrics as *const (),
     face_gdi_glyph_metrics as *const (),
+    crate::color::face1_GetMetrics as *const (),
+    crate::color::face1_GetGdiCompatibleMetrics as *const (),
+    crate::color::face1_GetCaretMetrics as *const (),
+    crate::color::face1_GetUnicodeRanges as *const (),
+    crate::color::face1_IsMonospacedFont as *const (),
+    crate::color::face1_GetDesignGlyphAdvances as *const (),
+    crate::color::face1_GetGdiCompatibleGlyphAdvances as *const (),
+    crate::color::face1_GetKerningPairAdjustments as *const (),
+    crate::color::face1_HasKerningPairs as *const (),
+    crate::color::face1_GetRecommendedRenderingMode as *const (),
+    crate::color::face1_GetVerticalGlyphVariants as *const (),
+    crate::color::face1_HasVerticalGlyphVariants as *const (),
+    crate::color::face2_IsColorFont as *const (),
+    crate::color::face2_GetColorPaletteCount as *const (),
+    crate::color::face2_GetPaletteEntryCount as *const (),
+    crate::color::face2_GetPaletteEntries as *const (),
+    crate::color::face2_GetRecommendedRenderingMode as *const (),
 ]);
 
 extern "system" fn face_qi(
@@ -1683,7 +1725,8 @@ extern "system" fn face_qi(
     riid: *const Iid,
     out: *mut *const c_void,
 ) -> HResult {
-    query(this, b"dwrite.dll!IDWriteFontFace::QueryInterface", &[IID_FACE], riid, out)
+    const IIDS: [Iid; 3] = [IID_FACE, IID_FACE1, IID_FACE2];
+    query(this, b"dwrite.dll!IDWriteFontFace::QueryInterface", &IIDS, riid, out)
 }
 
 /// The face type of the file this face is of: TrueType, or
