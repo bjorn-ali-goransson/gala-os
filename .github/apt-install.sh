@@ -24,6 +24,11 @@
 # apt's own mechanism for an unreliable mirror and not a loop around a
 # command that keeps failing.
 #
+# The runner's image also lists Microsoft's package server, which has
+# nothing these workflows install. It is taken off the list first: with
+# --error-on=any its "429 Too Many Requests" failed a job that had no use
+# for it.
+#
 # Usage: .github/apt-install.sh <package>...
 set -e
 
@@ -31,6 +36,11 @@ if [ $# -eq 0 ]; then
     echo "usage: $0 <package>..." >&2
     exit 2
 fi
+
+grep -rls 'packages\.microsoft\.com' /etc/apt/sources.list.d/ | while read -r list; do
+    echo "not asked, nothing here comes from it: $list"
+    sudo rm -f "$list"
+done
 
 sudo apt-get -o Acquire::Retries=3 update --error-on=any
 

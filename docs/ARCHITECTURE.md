@@ -949,6 +949,14 @@ bootloader and the machine at once (its options are listed at the top of
     everything else of the two SDPs is fixed. The addresses from outside
     are asked of STUN servers (`stun.rs`), two, so that a network that
     shows everybody another port is noticed and said at once.
+  - **Until when**: an invitation is for one visit and waits an hour for
+    its reply; galavm ends it then (`GOOD`) and the link says until when.
+    So the page of a link that is over says that instead of making a reply
+    that nobody can use. It cannot ask anybody, so it knows of two cases:
+    the hour is gone (five minutes' grace for a wrong clock), or this
+    browser connected with the link before (it keeps the links' marks, 50
+    at most, in its own storage). A link that ended otherwise (another was
+    made, galavm stopped) still gives a reply.
   - **Two-way verification**: both show a code of six digits, read out by
     one person and typed by the other. The codes are made of both
     fingerprints and of a random number from each side; galavm's was
@@ -979,6 +987,14 @@ bootloader and the machine at once (its options are listed at the top of
     pressed; Ctrl and the wheel together stay the machine's. With a mouse
     the zoomed view goes where the mouse is, edge to edge. The buttons go
     away after 3 s unused, leaving a tab that brings them back.
+  - **A phone's keyboard** comes up by the Keyboard button (shown where
+    there is a touch screen; a browser opens it only for a touch of its
+    own page, so a text field of the machine's cannot). Such keyboards name
+    no keys: they write text, and write a word anew with every letter. So
+    they write in a field of the page, and the difference is typed, as
+    Backspaces and the US layout's keys. Other letters have no key there:
+    they are not sent, and the page says so. The view then ends where the
+    keyboard begins, with the place last touched in sight.
   - **Observability**: `galavm: share:` lines: the addresses found, the
     reply, each stage, which way the sides reached each other, codes
     wrong or right, why it ended, and the pictures' number, size and time.

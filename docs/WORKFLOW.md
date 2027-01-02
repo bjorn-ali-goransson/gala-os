@@ -4937,7 +4937,9 @@ source).
   serves it) and fails naming it, with the image version and the
   runner's mirror configuration printed. So the step that caused it is
   the step that fails, and a re-run is a judgement about the runner
-  rather than a guess. Check what came of it in the code, not
+  rather than a guess. Microsoft's package server, which the runner's
+  image lists too, is taken off first: nothing installed comes from it,
+  and its "429 Too Many Requests" failed the step. Check what came of it in the code, not
   in `-march=` alone, which says nothing about musl-dev: no `__AVX2__`
   from `gcc -dM -E -`, and no VEX-encoded instruction in
   `/usr/lib/x86_64-linux-musl/libc.a` or in a binary the build produced.
@@ -8531,7 +8533,8 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   and takes a speed and a delay for the line: use it to see what a change
   does to a slow one.
   `zoom.mjs` needs no galavm: it puts fingers and a mouse on the page's
-  screen and checks the view and what the machine would be sent, in 25
+  screen, types on a phone's keyboard, opens links that are over, and checks
+  the view and what the machine would be sent, in 25
   seconds; website.yml runs it. The running page is the published one:
   a change shows at a local copy, or once it is on gala-os.com.
 - **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its

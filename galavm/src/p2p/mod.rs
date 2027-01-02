@@ -36,7 +36,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -67,6 +67,9 @@ const MEET: Duration = Duration::from_secs(45);
 /// Until then the addresses are tried anew this often: the page may have
 /// been asleep.
 const AGAIN: Duration = Duration::from_secs(5);
+/// How long an invitation waits for its reply. The link says until when, so
+/// that the page of a link that is over makes no reply for nothing.
+const GOOD: Duration = Duration::from_secs(3600);
 /// How often a person may mistype the other's code.
 const TRIES: u32 = 3;
 /// A message's most: every browser takes these.
@@ -94,6 +97,9 @@ mod say {
     pub const SCREEN: u8 = 5;
     pub const BYE: u8 = 6;
 }
+
+/// Why an invitation nobody answered ended.
+const OVER: &str = "no reply came in an hour: the invitation is over";
 
 fn log(what: std::fmt::Arguments) {
     crate::output::say(format_args!("galavm: share: {what}"));
@@ -274,6 +280,10 @@ pub fn start(
         name: name.ufrag,
         password: name.pass,
         addresses: paths.addresses(),
+        until: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|now| u32::try_from((now + GOOD).as_secs()).ok()),
     };
     for p in &paths.each {
         let host = Candidate::host(p.here, "udp").map_err(|e| e.to_string())?;
@@ -310,6 +320,7 @@ pub fn start(
         reply: None,
         counts: Counts::default(),
         heard: false,
+        until: Instant::now() + GOOD,
         remote: None,
     };
     std::thread::Builder::new()
@@ -549,6 +560,8 @@ struct Session {
     counts: Counts,
     /// A packet of the visitor's has arrived.
     heard: bool,
+    /// Nobody may answer the invitation from then on.
+    until: Instant,
     /// Once the machine is open to them.
     remote: Option<Remote>,
 }
@@ -630,6 +643,9 @@ impl Session {
                 if now >= keep {
                     self.paths.ask();
                     keep = now + KEEP;
+                }
+                if self.reply.is_none() && now >= self.until {
+                    return Err(OVER.into());
                 }
                 if let Some((reply, since)) = &self.reply {
                     if since.elapsed() > MEET {

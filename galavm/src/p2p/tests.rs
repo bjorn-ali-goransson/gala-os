@@ -87,6 +87,7 @@ impl Visitor {
             // As a browser that hides them: galavm finds the visitor by
             // the packets it gets.
             addresses: Vec::new(),
+            until: None,
         };
         let visitor = Visitor {
             rtc,
