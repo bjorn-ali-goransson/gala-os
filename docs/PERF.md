@@ -541,13 +541,15 @@ galavm.exe"): medians of 20 moves and 5 keys, and sweeps of 2 seconds.
 | the same with mstsc's control, which sends moves every 100-114 ms | 9 pictures a second |
 | a key, until the last of what it changes is there | 20-30 ms |
 | the Command Prompt, from the click until it is drawn | 215-294 ms |
-| its window dragged | 27 pictures a second, never 22 ms without a change |
+| its window dragged | 27 pictures a second, never 22 ms without a change; with four processors 45-50 |
 
 Of that an input waits 3.6 ms for the guest to read it (95 of 100: 6.7;
 it polls every 5 ms), and the picture it makes is found in 0.2 ms.
 Coding what a dragged window changes takes 2 ms (95 of 100: 3-5), on
-several threads; on one it took 11. galavm's log has all these of every
-session (OBSERVABILITY "Remote Desktop clients").
+several threads; on one it took 11. A browser's PNGs (`p2p/picture.rs`)
+cost 0.1-0.2 ms for a pointer's place, 4-6 ms for a window of 930x600
+and 12.5 ms for the whole screen with a photograph on it. galavm's log
+has the times of every session (OBSERVABILITY "Remote Desktop clients").
 
 A dragged window is what costs most: about 9.6 MB a second, since
 nothing is said to have moved and the tiles are lossless.
