@@ -51,15 +51,25 @@
       label { flex-basis: 100%; }
       .bad { color: var(--bad); }
       [hidden] { display: none !important; }
-      #machine { position: fixed; inset: 0; background: #000; }
-      #screen { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; cursor: none; touch-action: none; outline: none; }
+      #machine { position: fixed; inset: 0; background: #000; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+      #screen { position: absolute; top: 0; left: 0; transform-origin: 0 0; cursor: none; touch-action: none; outline: none; -webkit-touch-callout: none; }
+      #top { position: absolute; top: 0; left: 0; right: 0; display: flex; justify-content: center; pointer-events: none; }
+      #bar, #pull { pointer-events: auto; background: #0b1530; touch-action: manipulation; }
       #bar {
-        position: absolute; top: 0; left: 50%; transform: translate(-50%, calc(0.5rem - 100%)); display: flex; gap: 0.5rem;
-        padding: 0.4rem 0.6rem 0.7rem; background: #0b1530; border-radius: 0 0 10px 10px; opacity: 0.6;
+        display: flex; flex-wrap: wrap; justify-content: center; gap: 0.25rem; max-width: 100%; padding: 0.5rem 0.25rem;
+        border-radius: 0 0 10px 10px; transition: transform 0.2s, visibility 0.2s;
       }
-      #bar:hover, #bar:focus-within { transform: translate(-50%, 0); opacity: 1; }
-      #bar button { background: #1b2842; color: #e7edf7; font-size: 0.85rem; padding: 0.35rem 0.7rem; }
-      @media (hover: none) { #bar { transform: translate(-50%, 0); } }
+      #top.away #bar { transform: translateY(-100%); visibility: hidden; }
+      #bar button { background: #1b2842; color: #e7edf7; font-size: 0.85rem; padding: 0.5rem 0.55rem; white-space: nowrap; }
+      #zoom button { min-width: 2.25rem; }
+      #bar #fit { min-width: 3.5rem; font-variant-numeric: tabular-nums; }
+      #zoom { display: flex; gap: 2px; direction: ltr; }
+      #zoom :first-child { border-radius: 8px 0 0 8px; } #zoom :nth-child(2) { border-radius: 0; } #zoom :last-child { border-radius: 0 8px 8px 0; }
+      /* What is left of the bar while it is away: a tab to pull it back by. */
+      #pull { position: absolute; top: 0; width: 4rem; height: 1.5rem; padding: 0; border-radius: 0 0 10px 10px; opacity: 0.55; visibility: hidden; }
+      #pull::before { content: ""; display: block; width: 1.75rem; height: 3px; margin: 0 auto; border-radius: 2px; background: #e7edf7; }
+      #top.away #pull { visibility: visible; }
+      @media (prefers-reduced-motion: reduce) { #bar { transition: none; } }
     </style>
   </head>
   <body>
@@ -103,10 +113,18 @@
     </main>
     <div id="machine" hidden>
       <canvas id="screen" tabindex="0"></canvas>
-      <div id="bar">
-        <button id="full" data-t="full"></button>
-        <button id="cad">Ctrl+Alt+Del</button>
-        <button id="leave" data-t="leave"></button>
+      <div id="top">
+        <div id="bar">
+          <button id="full" data-t="full"></button>
+          <div id="zoom">
+            <button id="farther" data-l="farther">−</button>
+            <button id="fit" data-l="fit"></button>
+            <button id="closer" data-l="closer">+</button>
+          </div>
+          <button id="cad">Ctrl+Alt+Del</button>
+          <button id="leave" data-t="leave"></button>
+        </div>
+        <button id="pull" data-l="pull"></button>
       </div>
     </div>
     <script>
@@ -130,6 +148,10 @@
           right: "That is right. Waiting for them to type yours…",
           notRight: "That is not the code. Ask them to read it again.",
           full: "Full screen",
+          farther: "Zoom out",
+          fit: "Show the whole screen",
+          closer: "Zoom in",
+          pull: "Show the buttons",
           leave: "Leave",
           left: "You left",
           over: "The connection has ended",
@@ -162,6 +184,10 @@
           right: "صحيح. بانتظار أن يكتب رمزك…",
           notRight: "ليس هذا هو الرمز. اطلب منه أن يقرأه مرة أخرى.",
           full: "ملء الشاشة",
+          farther: "تصغير",
+          fit: "إظهار الشاشة كاملة",
+          closer: "تكبير",
+          pull: "إظهار الأزرار",
           leave: "مغادرة",
           left: "غادرت",
           over: "انتهى الاتصال",
@@ -182,6 +208,7 @@
       const W = arabic ? WORDS.ar : WORDS.en;
       if (arabic) Object.assign(document.documentElement, { lang: "ar", dir: "rtl" });
       for (const e of document.querySelectorAll("[data-t]")) e.textContent = W[e.dataset.t];
+      for (const e of document.querySelectorAll("[data-l]")) e.title = W[e.dataset.l], e.setAttribute("aria-label", e.title);
 
       // ---- the two texts (galavm/src/p2p/block.rs)
       const bytes = (s) => new TextEncoder().encode(s);
@@ -436,7 +463,65 @@
       function open(width, height) {
         show("machine");
         Object.assign(canvas, { width, height });
+        look(1);
+        bar();
         canvas.focus();
+      }
+
+      // ---- the view: 1 shows the whole screen, as large as fits (a pixel of
+      // it is never larger than one of the page's then)
+      const CLOSEST = 8;
+      const view = { zoom: 1, x: 0, y: 0 };
+      const fits = () => Math.min(1, innerWidth / canvas.width, innerHeight / canvas.height);
+      /** Puts the view's corner where it belongs: a screen smaller than the
+          page is in the middle, a larger one leaves no gap. */
+      function settle(x, y) {
+        const scale = fits() * view.zoom;
+        const along = (at, size, room) => (size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, at)));
+        view.x = along(x, canvas.width * scale, innerWidth);
+        view.y = along(y, canvas.height * scale, innerHeight);
+        canvas.style.transform = `translate(${view.x}px, ${view.y}px) scale(${scale})`;
+        $("fit").textContent = `${Math.round(view.zoom * 100)}%`;
+      }
+      /** Zooms; what was at (x, y) of the page goes to (toX, toY). */
+      function look(zoom, x = innerWidth / 2, y = innerHeight / 2, toX = x, toY = y) {
+        zoom = Math.min(CLOSEST, Math.max(1, zoom));
+        const by = zoom / view.zoom;
+        view.zoom = zoom;
+        settle(toX - (x - view.x) * by, toY - (y - view.y) * by);
+      }
+      /** A mouse has no second finger to move the view with: the view is
+          where the mouse is, its edges at the page's edges. */
+      function follow(x, y) {
+        const scale = fits() * view.zoom;
+        const along = (at, size, room) => {
+          const least = Math.max(0, (room - size / view.zoom) / 2);
+          return (Math.min(1, Math.max(0, (at - least) / (room - 2 * least - 1))) || 0) * (room - size);
+        };
+        settle(along(x, canvas.width * scale, innerWidth), along(y, canvas.height * scale, innerHeight));
+      }
+      let size = [innerWidth, innerHeight];
+      window.addEventListener("resize", () => {
+        // The middle stays the middle.
+        const old = Math.min(1, size[0] / canvas.width, size[1] / canvas.height) * view.zoom;
+        const x = (size[0] / 2 - view.x) / old, y = (size[1] / 2 - view.y) / old, scale = fits() * view.zoom;
+        size = [innerWidth, innerHeight];
+        settle(innerWidth / 2 - x * scale, innerHeight / 2 - y * scale);
+      });
+
+      // ---- the bar goes away when nobody has used it for a while
+      const AWAY = 3000;
+      let idle;
+      function bar() {
+        $("top").classList.remove("away");
+        clearTimeout(idle);
+        idle = setTimeout(() => ($("bar").matches(":hover, :focus-within") && matchMedia("(hover: hover)").matches ? bar() : $("top").classList.add("away")), AWAY);
+      }
+      for (const type of ["pointerenter", "pointermove", "pointerdown", "focusin"]) $("bar").addEventListener(type, bar);
+      $("pull").addEventListener("pointerenter", (e) => e.pointerType === "mouse" && bar());
+      $("pull").onclick = bar;
+      for (const [id, zoom] of [["farther", () => view.zoom / 1.5], ["fit", () => 1], ["closer", () => view.zoom * 1.5]]) {
+        $(id).onclick = () => (look(zoom()), canvas.focus());
       }
 
       // Scan codes of set 1 by the key's place; the second list's carry
@@ -454,10 +539,16 @@
         const k = KEYS.get(code);
         if (k) input(16, k[0], k[1] | (down ? 2 : 0));
       };
-      canvas.addEventListener("keydown", (e) => { e.preventDefault(); key(e.code, true); });
-      canvas.addEventListener("keyup", (e) => { e.preventDefault(); key(e.code, false); });
+      let control = false;
+      const typed = (down) => (e) => {
+        e.preventDefault();
+        if (e.key === "Control") control = down;
+        key(e.code, down);
+      };
+      canvas.addEventListener("keydown", typed(true));
+      canvas.addEventListener("keyup", typed(false));
       // Pressed, but its release goes elsewhere: let go of everything.
-      canvas.addEventListener("blur", () => input(20));
+      canvas.addEventListener("blur", () => ((control = false), input(20)));
 
       // Moves are sent as often as the screen is drawn, the last one only.
       let place, planned = false;
@@ -471,22 +562,100 @@
         if (place) input(17, ...two(place[0]), ...two(place[1]));
         place = undefined;
       };
-      canvas.addEventListener("pointermove", (e) => {
+      const moved = (e) => {
+        if (e.pointerType === "mouse" && view.zoom > 1) follow(e.clientX, e.clientY);
         point(e);
         if (!planned) planned = true, requestAnimationFrame(move);
-      });
+      };
       const BUTTONS = [1, 4, 2];
       const button = (e, down) => {
         e.preventDefault();
         point(e), move();
         if (e.button < 3) input(18, BUTTONS[e.button], down);
       };
-      canvas.addEventListener("pointerdown", (e) => { canvas.focus(); canvas.setPointerCapture(e.pointerId); button(e, 1); });
-      canvas.addEventListener("pointerup", (e) => button(e, 0));
-      canvas.addEventListener("pointercancel", () => input(20));
-      canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+      const byMouse = (f) => (e) => e.pointerType !== "touch" && f(e);
+      canvas.addEventListener("pointermove", byMouse(moved));
+      canvas.addEventListener("pointerdown", byMouse((e) => { canvas.focus(); canvas.setPointerCapture(e.pointerId); button(e, 1); }));
+      canvas.addEventListener("pointerup", byMouse((e) => button(e, 0)));
+      canvas.addEventListener("pointercancel", byMouse(() => input(20)));
+      $("machine").addEventListener("contextmenu", (e) => e.preventDefault());
+
+      // One finger is the machine's mouse, two are the view's. A finger
+      // presses once it is known to be alone: it left, went somewhere, or
+      // rested.
+      const SLIP = 8, REST = 200;
+      const fingers = new Map();
+      let press, resting; // the finger that may press or has: { at, last, down }
+      let held; // how two fingers took hold: the view and their spread then
+      const begins = () => {
+        clearTimeout(resting);
+        if (!press || press.down) return;
+        press.down = true;
+        button(press.at, 1);
+      };
+      const spread = () => {
+        const [a, b] = [...fingers.values()];
+        const far = Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY));
+        return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2, far };
+      };
+      const byFinger = (f) => (e) => e.pointerType === "touch" && !e.target.closest("#top") && f(e);
+      $("machine").addEventListener("pointerdown", byFinger((e) => {
+        e.preventDefault();
+        canvas.focus();
+        e.target.setPointerCapture(e.pointerId);
+        // The first finger down: no other is left, whatever was missed.
+        if (e.isPrimary) fingers.clear();
+        fingers.set(e.pointerId, e);
+        clearTimeout(resting);
+        if (fingers.size > 1) {
+          held = { ...view, by: spread() };
+          if (press?.down) button(press.last, 0);
+          press = undefined;
+        } else if (e.target === canvas) {
+          press = { at: e, last: e, down: false };
+          resting = setTimeout(begins, REST);
+        }
+      }));
+      $("machine").addEventListener("pointermove", byFinger((e) => {
+        if (!fingers.has(e.pointerId)) return;
+        fingers.set(e.pointerId, e);
+        if (fingers.size > 1) {
+          // From where they took hold, not from the last move: the fingers
+          // move one after the other, and the view stops at its edges.
+          const is = spread(), { by, ...was } = held;
+          Object.assign(view, was);
+          look(was.zoom * (is.far / by.far), by.x, by.y, is.x, is.y);
+          return;
+        }
+        if (!press) return;
+        press.last = e;
+        if (!press.down && Math.hypot(e.clientX - press.at.clientX, e.clientY - press.at.clientY) > SLIP) begins();
+        if (press.down) moved(e);
+      }));
+      const leaves = (e) => {
+        fingers.delete(e.pointerId);
+        if (fingers.size > 1) held = { ...view, by: spread() };
+      };
+      $("machine").addEventListener("pointerup", byFinger((e) => {
+        leaves(e);
+        if (!press) return;
+        // A tap is where the finger came down.
+        const tap = !press.down;
+        begins();
+        button(tap ? press.at : e, 0);
+        press = undefined;
+      }));
+      $("machine").addEventListener("pointercancel", byFinger((e) => {
+        leaves(e);
+        clearTimeout(resting);
+        press = undefined;
+        input(20);
+      }));
+
       canvas.addEventListener("wheel", (e) => {
         e.preventDefault();
+        // A trackpad's pinch comes as a wheel with a Ctrl no key pressed.
+        if (e.ctrlKey && !control) return look(view.zoom * Math.exp(-e.deltaY / 100), e.clientX, e.clientY), follow(e.clientX, e.clientY);
         // 120 a notch, away from the user up.
         const turn = -e.deltaY * [1.2, 40, 960][e.deltaMode];
         input(19, ...two(Math.round(Math.max(-960, Math.min(960, turn)))));
