@@ -8,7 +8,8 @@
 //! Base64url without padding, of: the kind (1 or 2), flags, 32 bytes of
 //! fingerprint, name and password (a length byte before each), the number
 //! of addresses, each 4 or 6 with 0x10 added if the outside of a NAT, the
-//! address, the port; last the first 4 bytes of the SHA-256 of all that,
+//! address, the port; in an invitation the second it ends at (4 bytes, of
+//! Unix time); last the first 4 bytes of the SHA-256 of all that,
 //! so that a text cut short in a message is told from a wrong one.
 
 use std::net::{IpAddr, SocketAddr};
@@ -41,6 +42,9 @@ pub struct Block {
     pub name: String,
     pub password: String,
     pub addresses: Vec<Address>,
+    /// The invitation is over then (Unix time), and the page makes no reply
+    /// to it. A reply has none.
+    pub until: Option<u32>,
 }
 
 const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -93,6 +97,7 @@ impl Block {
             }
             b.extend(a.at.port().to_be_bytes());
         }
+        b.extend(self.until.iter().flat_map(|t| t.to_be_bytes()));
         let sum = digest(&SHA256, &b);
         b.extend(&sum.as_ref()[..4]);
         encode(&b)
@@ -147,7 +152,8 @@ fn parse(mut b: &[u8]) -> Option<Block> {
         let port = u16::from_be_bytes(take(2)?.try_into().ok()?);
         addresses.push(Address { at: SocketAddr::new(ip, port), outside: kind & 0x10 != 0 });
     }
-    Some(Block { shifting, fingerprint, name, password, addresses })
+    let until = take(4).and_then(|t| Some(u32::from_be_bytes(t.try_into().ok()?)));
+    Some(Block { shifting, fingerprint, name, password, addresses, until })
 }
 
 #[cfg(test)]
@@ -165,6 +171,7 @@ mod tests {
                 Address { at: "52.0.0.1:1234".parse().unwrap(), outside: true },
                 Address { at: "[2001:db8::7]:443".parse().unwrap(), outside: false },
             ],
+            until: Some(0x6a5b_4c3d),
         }
     }
 
@@ -174,6 +181,9 @@ mod tests {
         let text = b.text(Kind::Invitation);
         assert!(text.len() < 160, "{}", text.len());
         assert_eq!(Block::read(&text, Kind::Invitation).as_ref(), Ok(&b));
+        // One of a galavm that gave them no end.
+        let old = Block { until: None, ..some() };
+        assert_eq!(Block::read(&old.text(Kind::Invitation), Kind::Invitation), Ok(old));
         let (first, second) = text.split_at(40);
         let pasted = format!("  https://gala-os.com/share/#{first}\r\n {second}\n");
         assert_eq!(Block::read(&pasted, Kind::Invitation), Ok(b));

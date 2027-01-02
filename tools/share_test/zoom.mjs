@@ -1,11 +1,12 @@
-// The shared screen's zoom, in a headless Chrome or Edge, without galavm: the
+// The shared screen's zoom, a phone's keyboard on it and links that are
+// over, in a headless Chrome or Edge, without galavm: the
 // page is shown a machine of 1280 x 800 and what it would send is recorded.
 //
 //   node tools/share_test/zoom.mjs <chrome> <a directory to write in>
 //
 // Exit status 0: every check held. Leaves phone.png and desk.png. With CI
 // set the browser runs without its sandbox, which CI's machines refuse it.
-import {spawn} from 'node:child_process'; import http from 'node:http'; import fs from 'node:fs'; import {fileURLToPath} from 'node:url';
+import {spawn} from 'node:child_process'; import http from 'node:http'; import fs from 'node:fs'; import {createHash} from 'node:crypto'; import {fileURLToPath} from 'node:url';
 const [exe, dir] = process.argv.slice(2);
 if (!dir) { console.log('zoom.mjs <chrome> <a directory to write in>'); process.exit(2); }
 const page = fileURLToPath(new URL('../../web/public/share/index.html', import.meta.url));
@@ -87,6 +88,53 @@ async function phone() {
   check('the buttons fit a small phone', bar[0] >= 0 && bar[1] <= 320 && bar[2] <= 0, bar);
 }
 
+/** What the machine makes of the keys sent: [scan, held with Shift]. */
+const struck = s => { let shift = false; const all = []; for (const [kind, scan, how] of s) { if (kind !== 16) continue; if (scan === 0x2a) shift = !!(how & 2); else if (how & 2) all.push([scan, shift]); } return [JSON.stringify(all), shift]; };
+const holds = s => { const down = new Set(); for (const [kind, scan, how] of s) if (kind === 16) how & 2 ? down.add(scan) : down.delete(scan); return down.size; };
+
+async function keyboard() {
+  await size(390, 844, true); await send('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 5}); await start();
+  const is = async (what, want) => { const s = await said(), [got] = struck(s); check(what, got === JSON.stringify(want) && !holds(s), s); };
+  await js(`document.getElementById('pull').click()`); await sleep(300); await click('type');
+  check('the button takes the keyboard to the machine', await js(`document.activeElement.id === 'keys'`)); await said();
+  await send('Input.insertText', {text: 'aB 1!'}); await is('text is typed as keys', [[0x1e, false], [0x30, true], [0x39, false], [2, false], [2, true]]);
+  // A phone's keyboard writes a word again with every letter.
+  for (const text of ['h', 'hr', 'he']) await send('Input.imeSetComposition', {text, selectionStart: text.length, selectionEnd: text.length});
+  await send('Input.insertText', {text: 'he'}); await is('a word still being written', [[0x23, false], [0x13, false], [0x0e, false], [0x12, false]]);
+  const strike = async (key, windowsVirtualKeyCode, text) => { await send('Input.dispatchKeyEvent', {type: text ? 'keyDown' : 'rawKeyDown', key, windowsVirtualKeyCode, text}); await send('Input.dispatchKeyEvent', {type: 'keyUp', key, windowsVirtualKeyCode}); };
+  await strike('Enter', 13, '\r'); await is('Enter', [[0x1c, false]]);
+  for (let i = 0; i < 9; i++) await strike('Backspace', 8);
+  await is('Backspace, past what was written here too', Array(9).fill([0x0e, false]));
+  await send('Input.insertText', {text: '\u201cit\u2019s\u201d'}); await is('curly quotes as straight ones', [[0x28, true], [0x17, false], [0x14, false], [0x28, false], [0x1f, false], [0x28, true]]);
+  await send('Input.insertText', {text: '\u0633'}); await is('a letter the machine\'s keys have not is not sent', []);
+  check('and the page says so', await js(`!document.getElementById('latin').hidden`));
+  const r = await rect(); await touch('touchStart', [100, 400]); await touch('touchEnd'); const s = await said();
+  check('a tap on the screen leaves the keyboard up', await js(`document.activeElement.id === 'keys'`) && s.some(m => m[0] === 18), s);
+  check('and the screen where it was', JSON.stringify(await rect()) === JSON.stringify(r));
+  // The keyboard covers the lower half: where the finger was stays in sight.
+  await js(`look(4, 195, 700, 195, 700); 0`); await touch('touchStart', [200, 800]); await touch('touchEnd'); const at = pixel(await rect(), 200, 800);
+  await js(`Object.defineProperty(visualViewport, 'height', {value: 420, configurable: true}); visualViewport.dispatchEvent(new Event('resize')); 0`);
+  const z = await rect(), y = z.y + (at[1] + .5) / 800 * z.h; check('what was tapped is above the keyboard', y > 0 && y < 420, [at, z, y]);
+  await js(`delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); 0`); await frame();
+}
+
+/** An invitation as galavm writes it (block.rs), good until `until`. */
+const invitation = (until, seed) => {
+  const b = [1, 0, ...Array(32).fill(seed), 4, ...Buffer.from('abcd'), 24, ...Buffer.from('a'.repeat(24)), 1, 4, 127, 0, 0, 1, 0, 9];
+  if (until !== undefined) { const t = Buffer.alloc(4); t.writeUInt32BE(until); b.push(...t); }
+  return Buffer.concat([Buffer.from(b), createHash('sha256').update(Buffer.from(b)).digest().subarray(0, 4)]).toString('base64url');
+};
+async function links() {
+  let n = 0; const now = Math.floor(Date.now() / 1000);
+  const visit = async text => { await send('Page.navigate', {url: `http://127.0.0.1:${srv.address().port}/?${++n}#${text}`}); let s; for (let i = 0; i < 120; i++) { await sleep(50); s = await js(`[!document.getElementById('end').hidden, document.getElementById('text').value.length > 0, document.getElementById('endTitle').textContent]`).catch(() => [false, false]); if (s[0] || s[1]) break; } return s; };
+  let s = await visit(invitation(now + 3600, 1)); check('a link that is good gives a reply', !s[0] && s[1], s);
+  s = await visit(invitation(undefined, 2)); check('so does one that does not say until when', !s[0] && s[1], s);
+  s = await visit(invitation(now - 3600, 3)); check('a link that ran out gives none, and says so', s[0] && !s[1] && /over/.test(s[2]), s);
+  s = await visit(invitation(now + 3600, 1)); check('a link not used yet may be opened again', !s[0] && s[1], s);
+  await js(`talk.dispatchEvent(new Event('open')); 0`);
+  s = await visit(invitation(now + 3600, 1)); check('one that was used gives none', s[0] && !s[1], s);
+}
+
 async function desk() {
   await size(1000, 700, false); await send('Emulation.setTouchEmulationEnabled', {enabled: false}); await start();
   const away = () => js(`getComputedStyle(document.getElementById('bar')).visibility === 'hidden'`);
@@ -116,7 +164,7 @@ try {
   let t; for (let i = 0; i < 80 && !t; i++) { await sleep(250); try { t = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(x => x.type === 'page'); } catch {} }
   if (!t) throw Error('the browser did not start');
   ws = new WebSocket(t.webSocketDebuggerUrl); ws.onmessage = m => { const j = JSON.parse(m.data); wait[j.id]?.(j); delete wait[j.id]; }; await new Promise(r => ws.onopen = r);
-  await send('Page.enable'); await phone(); await desk();
+  await send('Page.enable'); await phone(); await keyboard(); await links(); await desk();
 } catch (e) { console.log('FAILED ' + e.message); bad++; }
 try { await Promise.race([send('Browser.close'), sleep(2000)]); } catch {}
 await sleep(500); c.kill(); srv.close();

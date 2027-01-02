@@ -69,6 +69,11 @@
       #pull { position: absolute; top: 0; width: 4rem; height: 1.5rem; padding: 0; border-radius: 0 0 10px 10px; opacity: 0.55; visibility: hidden; }
       #pull::before { content: ""; display: block; width: 1.75rem; height: 3px; margin: 0 auto; border-radius: 2px; background: #e7edf7; }
       #top.away #pull { visibility: visible; }
+      /* What a phone's keyboard writes in: at the top, where no browser
+         scrolls to show it, and large enough that none zooms in on it. */
+      #keys { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; pointer-events: none; }
+      #latin { flex-basis: 100%; margin: 0; text-align: center; color: #f0b48a; font-size: 0.85rem; }
+      @media not (any-pointer: coarse) { #type { display: none; } }
       @media (prefers-reduced-motion: reduce) { #bar { transition: none; } }
     </style>
   </head>
@@ -113,6 +118,7 @@
     </main>
     <div id="machine" hidden>
       <canvas id="screen" tabindex="0"></canvas>
+      <textarea id="keys" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-l="type"></textarea>
       <div id="top">
         <div id="bar">
           <button id="full" data-t="full"></button>
@@ -121,8 +127,10 @@
             <button id="fit" data-l="fit"></button>
             <button id="closer" data-l="closer">+</button>
           </div>
+          <button id="type" data-t="type"></button>
           <button id="cad">Ctrl+Alt+Del</button>
           <button id="leave" data-t="leave"></button>
+          <p id="latin" role="status" hidden data-t="latin"></p>
         </div>
         <button id="pull" data-l="pull"></button>
       </div>
@@ -152,6 +160,11 @@
           fit: "Show the whole screen",
           closer: "Zoom in",
           pull: "Show the buttons",
+          type: "Keyboard",
+          latin: "Only English letters, digits and signs can be typed from here for now.",
+          ended: "This link is over",
+          ranOut: "It was good for an hour after it was made.",
+          wasUsed: "It was already used, and a link works once.",
           leave: "Leave",
           left: "You left",
           over: "The connection has ended",
@@ -188,6 +201,11 @@
           fit: "إظهار الشاشة كاملة",
           closer: "تكبير",
           pull: "إظهار الأزرار",
+          type: "لوحة المفاتيح",
+          latin: "لا يمكن من هنا حاليًا إلا كتابة الحروف الإنجليزية والأرقام والرموز.",
+          ended: "انتهت صلاحية هذا الرابط",
+          ranOut: "كان صالحًا لمدة ساعة من إنشائه.",
+          wasUsed: "استُخدم من قبل، والرابط يصلح مرة واحدة.",
           leave: "مغادرة",
           left: "غادرت",
           over: "انتهى الاتصال",
@@ -248,7 +266,9 @@
           const words = Array.from({ length: 8 }, (_, i) => ((ip[2 * i] << 8) | ip[2 * i + 1]).toString(16));
           addresses.push({ ip: six ? words.join(":") : ip.join("."), port: (port[0] << 8) | port[1], outside: !!(kind & 16) });
         }
-        return { print, name, password, addresses };
+        // The second it is over at; older galavms do not say.
+        const until = body.length - at >= 4 ? new DataView(body.slice(at).buffer).getUint32(0) : Infinity;
+        return { print, name, password, addresses, until };
       }
 
       /** An IPv6 address's 16 bytes. */
@@ -304,8 +324,23 @@
         setTimeout(() => pc?.close(), 300);
       }
 
+      // The links that led to a connection, by their fingerprints' start: one
+      // works once, and a reply to it again would be sent for nothing.
+      const USED = "gala share used";
+      const mark = (them) => [...them.print.slice(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const used = () => {
+        try { return JSON.parse(localStorage.getItem(USED)) ?? []; } catch { return []; }
+      };
+      const use = (them) => {
+        try { localStorage.setItem(USED, JSON.stringify([mark(them), ...used()].slice(0, 50))); } catch { /* no storage here */ }
+      };
+      // How wrong this computer's clock may be, in seconds.
+      const CLOCK = 300;
+
       async function connect(text) {
         const them = await readInvitation(text);
+        if (used().includes(mark(them))) return end(W.ended, W.wasUsed);
+        if (Date.now() / 1000 > them.until + CLOCK) return end(W.ended, W.ranOut);
         if (!window.RTCPeerConnection || !crypto.subtle) throw new Wrong(W.old);
         show("reply");
         $("waiting").textContent = W.making;
@@ -383,6 +418,7 @@
       function listen(them, print, pictures) {
         const mine = crypto.getRandomValues(new Uint8Array(32));
         let promise, code, tries = 0;
+        talk.addEventListener("open", () => use(them));
         talk.onclose = () => end(W.over, W.lost);
         pc.addEventListener("connectionstatechange", () => {
           if (pc.connectionState === "failed" && talk.readyState !== "connecting") end(W.over, W.lost);
@@ -472,6 +508,8 @@
       // it is never larger than one of the page's then)
       const CLOSEST = 8;
       const view = { zoom: 1, x: 0, y: 0 };
+      /** As much of the page's height as no keyboard covers. */
+      const tall = () => Math.min(innerHeight, visualViewport?.height ?? innerHeight);
       const fits = () => Math.min(1, innerWidth / canvas.width, innerHeight / canvas.height);
       /** Puts the view's corner where it belongs: a screen smaller than the
           page is in the middle, a larger one leaves no gap. */
@@ -479,7 +517,7 @@
         const scale = fits() * view.zoom;
         const along = (at, size, room) => (size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, at)));
         view.x = along(x, canvas.width * scale, innerWidth);
-        view.y = along(y, canvas.height * scale, innerHeight);
+        view.y = along(y, canvas.height * scale, tall());
         canvas.style.transform = `translate(${view.x}px, ${view.y}px) scale(${scale})`;
         $("fit").textContent = `${Math.round(view.zoom * 100)}%`;
       }
@@ -509,6 +547,14 @@
         settle(innerWidth / 2 - x * scale, innerHeight / 2 - y * scale);
       });
 
+      // A keyboard comes up or goes: the zoom stays, and where the machine
+      // was last touched is in sight.
+      let touched;
+      visualViewport?.addEventListener("resize", () => {
+        const scale = fits() * view.zoom;
+        settle(view.x, touched === undefined ? view.y : tall() / 2 - touched * scale);
+      });
+
       // ---- the bar goes away when nobody has used it for a while
       const AWAY = 3000;
       let idle;
@@ -521,8 +567,10 @@
       $("pull").addEventListener("pointerenter", (e) => e.pointerType === "mouse" && bar());
       $("pull").onclick = bar;
       for (const [id, zoom] of [["farther", () => view.zoom / 1.5], ["fit", () => 1], ["closer", () => view.zoom * 1.5]]) {
-        $(id).onclick = () => (look(zoom()), canvas.focus());
+        $(id).onclick = () => (look(zoom()), back());
       }
+      // A button takes no focus by a touch: it would close the keyboard.
+      $("bar").addEventListener("mousedown", (e) => e.preventDefault());
 
       // Scan codes of set 1 by the key's place; the second list's carry
       // the prefix E0.
@@ -549,6 +597,67 @@
       canvas.addEventListener("keyup", typed(false));
       // Pressed, but its release goes elsewhere: let go of everything.
       canvas.addEventListener("blur", () => ((control = false), input(20)));
+
+      // ---- a phone's keyboard: it names no keys, it writes text, and may
+      // write a word anew with every letter. So it writes in a field of the
+      // page, and what changed there is typed: what went away as
+      // Backspaces, what came as the keys that make it (US layout, the
+      // machine's).
+      const SIGNS = new Map();
+      "1!Digit1 2@Digit2 3#Digit3 4$Digit4 5%Digit5 6^Digit6 7&Digit7 8*Digit8 9(Digit9 0)Digit0 -_Minus =+Equal [{BracketLeft ]}BracketRight ;:Semicolon '\"Quote `~Backquote \\|Backslash ,<Comma .>Period /?Slash".split(" ").forEach((s) => {
+        SIGNS.set(s[0], [s.slice(2), false]).set(s[1], [s.slice(2), true]);
+      });
+      for (const c of "abcdefghijklmnopqrstuvwxyz") SIGNS.set(c, [`Key${c.toUpperCase()}`, false]).set(c.toUpperCase(), [`Key${c.toUpperCase()}`, true]);
+      SIGNS.set(" ", ["Space", false]).set("\u00a0", ["Space", false]).set("\n", ["Enter", false]).set("\t", ["Tab", false]);
+      // What keyboards make of plain signs by themselves.
+      for (const [fine, plain] of ["\u2018'", "\u2019'", '\u201c"', '\u201d"', "\u2013-", "\u2014-"]) SIGNS.set(fine, SIGNS.get(plain));
+      SIGNS.set("\u2026", SIGNS.get("."));
+      const strike = (code, shift) => {
+        if (shift) key("ShiftLeft", true);
+        key(code, true), key(code, false);
+        if (shift) key("ShiftLeft", false);
+      };
+      const keys = $("keys");
+      // There is always something before the cursor for Backspace to take.
+      const FILL = "\u00a0".repeat(8);
+      let wrote;
+      const clear = () => {
+        keys.value = wrote = FILL;
+        keys.setSelectionRange(FILL.length, FILL.length);
+      };
+      clear();
+      const back = () => (document.activeElement === keys ? keys : canvas).focus();
+      keys.addEventListener("input", (e) => {
+        const was = [...wrote], is = [...keys.value];
+        let same = 0;
+        while (same < was.length && was[same] === is[same]) same++;
+        for (let i = same; i < was.length; i++) strike("Backspace");
+        for (const c of is.slice(same)) {
+          const sign = SIGNS.get(c);
+          for (let n = c === "\u2026" ? 3 : 1; sign && n > 0; n--) strike(...sign);
+          if (!sign) $("latin").hidden = false, bar();
+        }
+        wrote = keys.value;
+        if (!e.isComposing && (wrote.length < FILL.length || wrote.length > 200 || wrote.endsWith("\n"))) clear();
+      });
+      // Real keys that write nothing, and those with Ctrl, Alt or Windows.
+      keys.addEventListener("keydown", (e) => {
+        const held = [["ControlLeft", e.ctrlKey], ["AltLeft", e.altKey], ["MetaLeft", e.metaKey]].filter((k) => k[1]);
+        const writes = e.key.length === 1 || ["Backspace", "Enter", "Unidentified", "Process", "Dead", "Shift", "Control", "Alt", "Meta", "AltGraph"].includes(e.key);
+        if (e.isComposing || !KEYS.has(e.code) || (writes && !(held.length && e.key.length === 1))) return;
+        e.preventDefault();
+        for (const [k] of held) key(k, true);
+        strike(e.code, e.shiftKey);
+        for (const [k] of held.reverse()) key(k, false);
+      });
+      keys.addEventListener("blur", () => input(20));
+      $("type").onclick = () => {
+        // Put away by the phone's own button, the field still has the focus.
+        const up = document.activeElement === keys && tall() < innerHeight - 100;
+        $("latin").hidden = true;
+        canvas.focus();
+        if (!up) clear(), keys.focus({ preventScroll: true });
+      };
 
       // Moves are sent as often as the screen is drawn, the last one only.
       let place, planned = false;
@@ -592,6 +701,7 @@
         if (!press || press.down) return;
         press.down = true;
         button(press.at, 1);
+        touched = (press.at.clientY - view.y) / (fits() * view.zoom);
       };
       const spread = () => {
         const [a, b] = [...fingers.values()];
@@ -601,7 +711,7 @@
       const byFinger = (f) => (e) => e.pointerType === "touch" && !e.target.closest("#top") && f(e);
       $("machine").addEventListener("pointerdown", byFinger((e) => {
         e.preventDefault();
-        canvas.focus();
+        back();
         e.target.setPointerCapture(e.pointerId);
         // The first finger down: no other is left, whatever was missed.
         if (e.isPrimary) fingers.clear();
@@ -672,7 +782,7 @@
         const all = ["ControlLeft", "AltLeft", "Delete"];
         all.forEach((k) => key(k, true));
         all.reverse().forEach((k) => key(k, false));
-        canvas.focus();
+        back();
       };
       $("leave").onclick = () => (input(10), end(W.left, ""));
       window.addEventListener("pagehide", () => input(10));
