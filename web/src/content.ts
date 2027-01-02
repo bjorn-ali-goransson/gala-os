@@ -484,7 +484,7 @@ export type Program = {
 export const windowsPrograms: Program[] = [
   {
     name: "Chromium",
-    what: "an unmodified build opens its window, takes input, exposes its accessibility tree and answers ChromeDriver",
+    what: "an unmodified build opens its window, takes input, shows emoji in colour, exposes its accessibility tree and answers ChromeDriver",
     scenarios: ["chromium_window", "chromium_uia", "chromium_driver"],
   },
   {

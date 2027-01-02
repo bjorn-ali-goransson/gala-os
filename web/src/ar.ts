@@ -406,8 +406,8 @@ export const ar: Record<string, string> = {
     "كل برنامج أدناه مقيّد بسيناريو إقلاع مذكور تحته. تُقلع أداة الاختبار gala في آلة افتراضية، وتشغّل البرنامج وتقارن مخرجاته بما يعطيه Windows الحقيقي (أو Linux الحقيقي).",
   "Windows programs, unmodified":
     "برامج Windows، دون تعديل",
-  "an unmodified build opens its window, takes input, exposes its accessibility tree and answers ChromeDriver":
-    "نسخة غير معدّلة تفتح نافذتها، وتستقبل الإدخال، وتكشف شجرة إمكانية الوصول، وتجيب ChromeDriver",
+  "an unmodified build opens its window, takes input, shows emoji in colour, exposes its accessibility tree and answers ChromeDriver":
+    "نسخة غير معدّلة تفتح نافذتها، وتستقبل الإدخال، وتعرض الرموز التعبيرية بألوانها، وتكشف شجرة إمكانية الوصول، وتجيب ChromeDriver",
   "the HotSpot VM compiles and runs a program, and serves HTTP":
     "آلة HotSpot الافتراضية تترجم برنامجًا وتشغّله، وتخدم HTTP",
   "C# on the JIT and the garbage collector":

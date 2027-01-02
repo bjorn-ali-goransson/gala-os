@@ -32420,6 +32420,10 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                         PixelCheck::AnyIn(120, 200, 160, 160, 0xff00ff), // the box
                         // The heading's text: the sandboxed page has a font.
                         PixelCheck::AnyIn(5, 150, 90, 30, 0xffffff),
+                        // A grinning face, in its font's own colours: the
+                        // skin's and the eyes' (page (400, 220)).
+                        PixelCheck::AnyIn(400, 300, 90, 100, 0xffcc4d),
+                        PixelCheck::AnyIn(400, 300, 90, 100, 0x664500),
                     ],
                 },
                 ScreenStep {
