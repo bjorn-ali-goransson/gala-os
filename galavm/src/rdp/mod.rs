@@ -38,6 +38,7 @@ use rustls::{ServerConfig, ServerConnection};
 
 use crate::input::{self, Input};
 use crate::screen::{Mode, Pace, Rect, Screen, Viewer};
+use crate::times::{Answers, Times};
 use identity::Identity;
 use pdu::{Mcs, Said};
 use planar::TILE;
@@ -233,8 +234,8 @@ enum News {
 
 type Tls = Arc<Mutex<ServerConnection>>;
 
-fn lock(tls: &Tls) -> MutexGuard<'_, ServerConnection> {
-    tls.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Server {
@@ -275,11 +276,12 @@ impl Server {
         stream.set_write_timeout(None).map_err(text)?;
         let tls = Arc::new(Mutex::new(conn));
         let (tell, news) = mpsc::channel();
+        let answers = Arc::new(Mutex::new(Answers::default()));
         let reading = {
-            let (server, tls) = (self.clone(), tls.clone());
+            let (server, tls, answers) = (self.clone(), tls.clone(), answers.clone());
             let mut stream = stream.try_clone().map_err(text)?;
             std::thread::spawn(move || {
-                let end = server.listen(&mut stream, &tls, &tell);
+                let end = server.listen(&mut stream, &tls, &tell, &answers);
                 // Whatever this client still held is let go.
                 server.input.release_all();
                 let _ = tell.send(News::End(end));
@@ -290,17 +292,25 @@ impl Server {
             stream,
             mode: self.screen.mode(),
             sent: 0,
-            pictures: 0,
-            slowest: Duration::ZERO,
+            answers,
+            read: Times::default(),
+            coded: Times::default(),
+            written: Times::default(),
         };
         let end = show.run(&self.screen, &news);
         let _ = show.stream.shutdown(Shutdown::Both);
         let _ = reading.join();
+        // Each time as the middle one, what 95 of 100 took at most, and the
+        // worst: which step a slow desktop was slow in.
+        say(format_args!("client {n}: {}", lock(&show.answers)));
+        say(format_args!(
+            "client {n}: a picture was read from the screen in {}, coded in {}, taken by the line in {}",
+            show.read, show.coded, show.written
+        ));
         Ok(format!(
-            "{end}; {} s, {} pictures (the slowest {} ms to send), {} KiB sent",
+            "{end}; {} s, {} pictures, {} KiB sent",
             began.elapsed().as_secs(),
-            show.pictures,
-            show.slowest.as_millis(),
+            show.read.count(),
             show.sent >> 10
         ))
     }
@@ -356,7 +366,13 @@ impl Server {
     }
 
     /// Reads what the client sends until it ends: why it did.
-    fn listen(&self, stream: &mut TcpStream, tls: &Tls, tell: &mpsc::Sender<News>) -> String {
+    fn listen(
+        &self,
+        stream: &mut TcpStream,
+        tls: &Tls,
+        tell: &mpsc::Sender<News>,
+        answers: &Mutex<Answers>,
+    ) -> String {
         let mut plain = Vec::new();
         let mut wheel = 0;
         // TLS may have read past the last message of the start.
@@ -394,7 +410,7 @@ impl Server {
                     Some(Err(())) => return "it sent something that is not RDP".into(),
                     _ => break,
                 };
-                if let Some(end) = self.hear(&plain[at..at + len], &mut wheel, tell) {
+                if let Some(end) = self.hear(&plain[at..at + len], &mut wheel, tell, answers) {
                     return end;
                 }
                 at += len;
@@ -410,11 +426,17 @@ impl Server {
     }
 
     /// One message; Some: it was the last, and why.
-    fn hear(&self, m: &[u8], wheel: &mut i32, tell: &mpsc::Sender<News>) -> Option<String> {
+    fn hear(
+        &self,
+        m: &[u8],
+        wheel: &mut i32,
+        tell: &mpsc::Sender<News>,
+        answers: &Mutex<Answers>,
+    ) -> Option<String> {
         let unreadable = || Some("it sent a message that cannot be read".into());
         if m[0] != 3 {
             let Some(events) = pdu::fast_input(m) else { return unreadable() };
-            events.into_iter().for_each(|e| self.put(e, wheel));
+            self.put(events, wheel, answers);
             return None;
         }
         let body = match pdu::mcs(m) {
@@ -436,7 +458,7 @@ impl Server {
                 news(News::Send(pdu::no_pointer()));
                 news(News::All);
             }
-            Some(Said::Input(events)) => events.into_iter().for_each(|e| self.put(e, wheel)),
+            Some(Said::Input(events)) => self.put(events, wheel, answers),
             Some(Said::Refresh) => news(News::All),
             Some(Said::Wanted(yes)) => news(News::Wanted(yes)),
             Some(Said::Shutdown) => news(News::Send(pdu::shutdown_denied())),
@@ -446,8 +468,22 @@ impl Server {
         None
     }
 
+    /// Hands a message's events to the machine.
+    fn put(&self, events: Vec<pdu::Input>, wheel: &mut i32, answers: &Mutex<Answers>) {
+        let now = Instant::now();
+        // A client keeps its moves and sends many in one message: how often
+        // the messages come is how often the guest's pointer moves.
+        let moves = events.iter().any(|e| matches!(e, pdu::Input::Mouse { flags: 0x0800, .. }));
+        if moves {
+            lock(answers).moved(now);
+        } else if !events.is_empty() {
+            lock(answers).asked(now);
+        }
+        events.into_iter().for_each(|e| self.put_one(e, wheel));
+    }
+
     /// Hands an event to the machine's keyboard and mouse.
-    fn put(&self, e: pdu::Input, wheel: &mut i32) {
+    fn put_one(&self, e: pdu::Input, wheel: &mut i32) {
         match e {
             pdu::Input::Key { scan, extended, down } => {
                 if scan != 0 {
@@ -494,14 +530,18 @@ struct Show {
     stream: TcpStream,
     mode: Mode,
     sent: u64,
-    pictures: u64,
-    /// The longest a picture took to code and write: a slow line's sign.
-    slowest: Duration,
+    answers: Arc<Mutex<Answers>>,
+    /// What each picture took: to find in the guest's memory, to code, and
+    /// to be taken by the line (long on a slow one).
+    read: Times,
+    coded: Times,
+    written: Times,
 }
 
 impl Show {
-    /// Sends `plain` (and whatever TLS itself has to say).
-    fn send(&mut self, plain: &[u8]) -> io::Result<()> {
+    /// Sends `plain` (and whatever TLS itself has to say); how long the
+    /// line took to take it.
+    fn send(&mut self, plain: &[u8]) -> io::Result<Duration> {
         let mut out = Vec::new();
         {
             // Only this thread writes to the stream, so records leave in
@@ -515,7 +555,9 @@ impl Show {
             }
         }
         self.sent += out.len() as u64;
-        self.stream.write_all(&out)
+        let began = Instant::now();
+        self.stream.write_all(&out)?;
+        Ok(began.elapsed())
     }
 
     fn run(&mut self, screen: &Screen, news: &mpsc::Receiver<News>) -> String {
@@ -552,6 +594,7 @@ impl Show {
             if !(ready && wanted) {
                 continue;
             }
+            let looked = Instant::now();
             let mut rects = match screen.update(viewer) {
                 Ok(update) => update.rects,
                 Err(e) => return format!("the screen cannot be read: {e}"),
@@ -559,22 +602,29 @@ impl Show {
             if std::mem::take(&mut all) {
                 rects = vec![Rect { x: 0, y: 0, width: self.mode.width, height: self.mode.height }];
             }
+            let began = Instant::now();
+            let asked = lock(&self.answers).looked(began, !rects.is_empty());
             if rects.is_empty() {
                 continue;
             }
-            self.pictures += 1;
+            self.read.add(began - looked);
             pace.show();
-            let began = Instant::now();
-            if let Err(e) = self.picture(viewer, &rects) {
-                return format!("the connection broke: {e}");
+            let line = match self.picture(viewer, &rects) {
+                Ok(line) => line,
+                Err(e) => return format!("the connection broke: {e}"),
+            };
+            self.coded.add(began.elapsed().saturating_sub(line));
+            self.written.add(line);
+            if let Some(asked) = asked {
+                lock(&self.answers).left.add(asked.elapsed());
             }
-            self.slowest = self.slowest.max(began.elapsed());
         }
     }
 
-    fn picture(&mut self, viewer: &Viewer, rects: &[Rect]) -> io::Result<()> {
+    /// Codes and sends what changed; how long the line took of it.
+    fn picture(&mut self, viewer: &Viewer, rects: &[Rect]) -> io::Result<Duration> {
         let (tile, pitch) = (TILE as u32, self.mode.width as usize);
-        let mut batch = Vec::new();
+        let (mut batch, mut line) = (Vec::new(), Duration::ZERO);
         for r in rects {
             // Bitmaps are a multiple of 4 wide.
             let (left, right) =
@@ -588,12 +638,15 @@ impl Show {
                     });
                     batch.extend(pdu::tile(x, y, width, height, &coded));
                     if batch.len() >= BATCH {
-                        self.send(&batch)?;
+                        line += self.send(&batch)?;
                         batch.clear();
                     }
                 }
             }
         }
-        if batch.is_empty() { Ok(()) } else { self.send(&batch) }
+        if !batch.is_empty() {
+            line += self.send(&batch)?;
+        }
+        Ok(line)
     }
 }

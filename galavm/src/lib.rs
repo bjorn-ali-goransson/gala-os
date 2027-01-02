@@ -40,6 +40,7 @@ pub mod rdp;
 pub mod samples;
 pub mod screen;
 pub mod smbios;
+pub mod times;
 pub mod virtio;
 #[cfg(windows)]
 pub mod whp;

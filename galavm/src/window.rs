@@ -36,6 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::input::{self, Input};
 use crate::output;
 use crate::screen::{Pace, Screen, Viewer};
+use crate::times::{Answers, Times};
 
 /// Posted to the window: look at the screen.
 const LOOK: u32 = WM_APP;
@@ -57,7 +58,10 @@ struct Look {
     /// Parts of a wheel notch not sent yet (WHEEL_DELTA a notch).
     wheel: i32,
     looks: u64,
-    changed: u64,
+    answers: Answers,
+    /// What each picture took: to find in the guest's memory, to paint.
+    read: Times,
+    painted: Times,
     pixels: u64,
 }
 
@@ -72,7 +76,9 @@ pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
             inside: false,
             wheel: 0,
             looks: 0,
-            changed: 0,
+            answers: Answers::default(),
+            read: Times::default(),
+            painted: Times::default(),
             pixels: 0,
         };
         let asked = Arc::new(AtomicBool::new(false));
@@ -94,10 +100,14 @@ pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
         }
         let l = shown.look.borrow();
         output::say(format_args!(
+            "galavm: window: {}; a picture was read from the screen in {}, painted in {}",
+            l.answers, l.read, l.painted
+        ));
+        output::say(format_args!(
             "galavm: window closed, the machine ends: {} s, {} looks at the screen, {} with changes, {} pixels painted; input: {}",
             began.elapsed().as_secs(),
             l.looks,
-            l.changed,
+            l.read.count(),
             l.pixels,
             shown.input.summary()
         ));
@@ -184,6 +194,7 @@ impl Shown {
             self.asked.store(false, Ordering::Release);
             return;
         }
+        let looked = Instant::now();
         let update = match self.screen.update(&mut l.viewer) {
             Ok(u) => u,
             Err(e) => {
@@ -193,8 +204,11 @@ impl Shown {
             }
         };
         l.looks += 1;
-        if !update.rects.is_empty() {
-            l.changed += 1;
+        let began = Instant::now();
+        let changed = !update.rects.is_empty();
+        let asked = l.answers.looked(began, changed);
+        if changed {
+            l.read.add(began - looked);
             l.pace.show();
         }
         for r in &update.rects {
@@ -209,6 +223,13 @@ impl Shown {
         // Now, not once the input is read. Nothing invalid, nothing done.
         // SAFETY: as the module says.
         unsafe { UpdateWindow(hwnd) };
+        if changed {
+            let mut l = self.look.borrow_mut();
+            l.painted.add(began.elapsed());
+            if let Some(asked) = asked {
+                l.answers.left.add(asked.elapsed());
+            }
+        }
         self.asked.store(false, Ordering::Release);
     }
 
@@ -260,12 +281,22 @@ impl Shown {
         };
         // 0: made by a program (SendInput with no scan code).
         if (1..0x80).contains(&scan) {
+            self.look.borrow_mut().answers.asked(Instant::now());
             self.input.key(scan, extended, down);
         }
     }
 
     fn mouse(&self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
-        let entered = !std::mem::replace(&mut self.look.borrow_mut().inside, true);
+        let entered = {
+            let mut l = self.look.borrow_mut();
+            let now = Instant::now();
+            if msg == WM_MOUSEMOVE {
+                l.answers.moved(now)
+            } else {
+                l.answers.asked(now)
+            }
+            !std::mem::replace(&mut l.inside, true)
+        };
         if entered {
             self.input.lose_pointer();
             // SAFETY: as the module says.

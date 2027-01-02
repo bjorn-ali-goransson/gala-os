@@ -912,8 +912,13 @@ bootloader and the machine at once (its options are listed at the top of
     written to, so input arrives while a picture is on its way.
   - **Observability**: `galavm: rdp:` lines: every connection's address,
     how it logged on or why not, the client's name, version and wishes,
-    why it ended, its pictures, the slowest one's time to send (a slow
-    line's sign) and bytes.
+    why it ended, its pictures and bytes. Two more at its end say where
+    a slow desktop was slow (`times.rs`; each time as the middle one, what
+    95 of 100 took at most, and the worst): how often the client sent
+    the pointer's moves, how long after an input the change it made was
+    noticed and its picture gone, and a picture's reading, coding and
+    writing. The window says the same of itself, and the input's summary
+    how long the guest took to read it.
   - **Tests**: the specifications' own values for NTLM; a client in
     `rdp/tests.rs` over a real connection (the screen decoded and
     compared, input as the guest reads it, wrong passwords, another TLS

@@ -15,8 +15,10 @@
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use crate::screen::Mode;
+use crate::times::Times;
 
 pub const DATA: u16 = 0x60;
 pub const COMMAND: u16 = 0x64;
@@ -66,7 +68,8 @@ struct State {
     expect: Expect,
     /// Bytes on their way to the guest: (byte, from the mouse).
     bytes: VecDeque<(u8, bool)>,
-    events: VecDeque<Event>,
+    /// Each with when it came; of moves that became one, the first.
+    events: VecDeque<(Event, Instant)>,
     /// The keyboard scans, the mouse reports: the guest turned them on.
     scanning: bool,
     reporting: bool,
@@ -81,6 +84,8 @@ struct State {
     pointer: Option<(i32, i32)>,
     notes: Vec<String>,
     counts: [u64; 3],
+    /// How long events waited for the guest to read them.
+    waits: Times,
 }
 
 pub struct Input {
@@ -106,6 +111,7 @@ impl Input {
             pointer: None,
             notes: Vec::new(),
             counts: [0; 3],
+            waits: Times::default(),
         };
         Input { mode, state: Mutex::new(state) }
     }
@@ -277,8 +283,11 @@ impl Input {
 
     /// What went through, for galavm's log.
     pub fn summary(&self) -> String {
-        let [keys, mouse, dropped] = self.lock().counts;
-        format!("{keys} key events, {mouse} mouse events, {dropped} dropped")
+        let s = self.lock();
+        let ([keys, mouse, dropped], waits) = (s.counts, &s.waits);
+        format!(
+            "{keys} key events, {mouse} mouse events, {dropped} dropped, read by the guest after {waits}"
+        )
     }
 
     fn inside(&self, x: i32, y: i32) -> (i32, i32) {
@@ -300,7 +309,7 @@ impl State {
         }
         // Moves the guest has not read yet are one move.
         if let (
-            Some(Event::Mouse { dx, dy, dz, buttons }),
+            Some((Event::Mouse { dx, dy, dz, buttons }, _)),
             Event::Mouse { dx: x, dy: y, dz: z, buttons: b },
         ) = (self.events.back_mut(), e)
             && *buttons == b
@@ -318,28 +327,31 @@ impl State {
             return;
         }
         self.counts[usize::from(matches!(e, Event::Mouse { .. }))] += 1;
-        self.events.push_back(e);
+        self.events.push_back((e, Instant::now()));
     }
 
     /// The next event as bytes, when none wait.
     fn refill(&mut self) {
         while self.bytes.is_empty() {
-            match self.events.pop_front() {
-                None => return,
-                Some(Event::Key { scan, extended, down }) => {
+            let Some((event, came)) = self.events.pop_front() else { return };
+            match event {
+                Event::Key { scan, extended, down } => {
+                    self.waits.add(came.elapsed());
                     if extended {
                         self.bytes.push_back((0xe0, false));
                     }
                     self.bytes.push_back((scan | if down { 0 } else { 0x80 }, false));
                 }
-                Some(Event::Mouse { dx, dy, dz, buttons }) => {
+                Event::Mouse { dx, dy, dz, buttons } => {
                     // One packet's worth; the rest stays next in line.
                     let (x, y) = (dx.clamp(-255, 255), dy.clamp(-255, 255));
                     let z = if self.wheel { dz.clamp(-7, 7) } else { 0 };
                     let rest = (dx - x, dy - y, if self.wheel { dz - z } else { 0 });
                     if rest != (0, 0, 0) {
                         let (dx, dy, dz) = rest;
-                        self.events.push_front(Event::Mouse { dx, dy, dz, buttons });
+                        self.events.push_front((Event::Mouse { dx, dy, dz, buttons }, came));
+                    } else {
+                        self.waits.add(came.elapsed());
                     }
                     // On the wire y goes up and z towards the user.
                     let up = -y;
