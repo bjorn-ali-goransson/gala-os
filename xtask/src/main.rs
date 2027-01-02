@@ -12213,6 +12213,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A wake that did not finish, told by the next boot from the
+        // disk's sleep record (DISK_SCENARIOS: the first boot's woken
+        // kernel stops on purpose, `waketest`), also in the hardware
+        // report's [sleep] section; then this boot's own sleep, its
+        // record marked by the woken kernel and cleared at the end.
+        name: "sleep_wake_unfinished",
+        cmdline: "qemu_exit persist waketest as=system run=resume_test.exe args=person",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sleep: record: the last sleep's wake did not finish (the disk's record, kept on this machine only):",
+            "sleep: record: S3 entered, asked by a program (NtInitiatePowerAction: SetSuspendState), at ",
+            "sleep: record: the wake reached: the woken kernel mounted the disk (woken by the power button; ",
+            "sleep: record: on the disk (sector ",
+            "acpi: S3: SLP_EN",
+            "wake: record: the disk's (sector ",
+            "sleep: record: cleared (the wake is done: the programs resumed)",
+            "resume_test: the machine stayed on after the wake",
+            "resume_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // ROADMAP HW step 5 (h): the panel's backlight (the EC SSDT's
         // display output device, its _BCL, _BCM and _BQC through the EC)
         // as Windows offers it, `\\.\LCD`'s brightness requests
@@ -24477,6 +24499,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("sleep_wake_key", "resume_test"),
     ("sleep_wake_disabled", "resume_test"),
     ("sleep_refused_timer", "resume_test"),
+    ("sleep_wake_unfinished", "resume_test"),
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
     ("battery_ui", "power_test"),
@@ -34206,6 +34229,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("sleep_wake_button", WAKE_STEPS),
     ("sleep_wake_key", KEY_WAKE_STEPS),
     ("sleep_wake_disabled", LATE_WAKE_STEPS),
+    ("sleep_wake_unfinished", WAKE_STEPS),
 ];
 
 /// sleep_wake_timer's steps: nothing wakes the machine but its wake
@@ -34264,6 +34288,7 @@ const S3_SCENARIOS: &[&str] = &[
     "sleep_wake_button",
     "sleep_wake_key",
     "sleep_wake_disabled",
+    "sleep_wake_unfinished",
     "acpi_sleep",
     "shutdown_sleep",
     "handover_net_sleep",
@@ -36345,6 +36370,27 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         check: |_| Ok(()),
         earlier_boots: &[&["writeback_test: lazy written", "powercut:"]],
         earlier_fail: false,
+    },
+    DiskScenario {
+        // A wake that does not finish (ROADMAP HW step 5 (i)): the first
+        // boot sleeps, and its woken kernel stops as if its power went
+        // once it has marked the disk's sleep record (`waketest`); this
+        // boot says how far that wake got, then sleeps and wakes to the
+        // end (its record says it came after an unfinished wake, which
+        // `waketest` lets by).
+        name: "sleep_wake_unfinished",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "sleep: record: on the disk (sector ",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: record: the disk's (sector ",
+            "waketest: the woken kernel stops here as if its power went",
+        ]],
+        earlier_fail: true,
     },
     DiskScenario {
         // R4: the first boot panics on purpose (`crashtest`, no record yet)

@@ -4065,6 +4065,21 @@ routing (`acpi` boot phase).
     down): `display::keep_for_handover` says `the virtio-gpu at ... is
     reset with the other devices: the machine sleeps ...`, and the woken
     kernel sets it up as at boot.
+  - The sleep record on the disk (`crash`'s area, the last sectors of
+    C:'s volume, `persist` or an installed disk): written just before
+    the devices stop (`write_record`: `S3 entered, asked by <cause>, at
+    <RTC time>`, `the wake reached: nothing the disk saw`), rewritten
+    by the woken kernel when it mounts the disk (`record_mounted`: the
+    wake source and how long after the wake), cleared once the programs
+    resume (or when the sleep is refused after `\_PTS`, or the machine
+    did not sleep). A boot that finds one says the last wake did not
+    finish and how far it got (`sleep: record:` warnings, also the
+    hardware report's [sleep] section) and clears it; a crash record in
+    the same area is a panic's. `waketest` (kernel command line, a test
+    hook) stops the woken kernel as if its power went once it has
+    marked the record, unless the record's sleep came after a boot that
+    found an unfinished wake (`sleep_wake_unfinished`: the next boot
+    reports it, then sleeps and wakes to the end).
   - The kernel's own file, which a sleep needs, is kept from the
     bootloader's memory on every boot that takes handover requests,
     and freed once the AML says the machine offers no S3 (`sleep: the
@@ -4115,10 +4130,12 @@ routing (`acpi` boot phase).
   its burst mode not used, and its region's accesses answered from the
   acpi thread only (by polling IBF/OBF); a GPE
   block 1 is not read; sleep (S3) is x86-64's only (aarch64's PSCI
-  SYSTEM_SUSPEND is not used: refused, logged), a wake device's GPE in
-  a GPE block device is not armed, a wake timer more than a day ahead
-  is not armed (the RTC alarm's day-of-month register is not used), and
-  a wake that fails past the serial lines leaves no record on disk;
+  SYSTEM_SUSPEND is not used: refused, logged), a wake
+  device's GPE in a GPE block device is not armed, a wake timer more
+  than a day ahead is not armed (the RTC alarm's day-of-month register
+  is not used), and a wake that fails before the woken kernel mounts
+  the disk leaves only the serial port's lines and the disk record's
+  "nothing the disk saw";
   neither hibernation (S4) nor modern standby exists;
   a Generic Event Device's interrupts are taken on aarch64 only, at
   most 64 of them; one panel (the first display output device with
@@ -16764,7 +16781,9 @@ first boots on hardware report back without a serial cable.
   panel's size and pixels an inch, and the mode in use against the
   screen's own: `Screen::report`),
   `[input]` (USB HID devices, the log's `input:` lines: PS/2 is probed
-  when the desktop starts), `[ledger]` (the log's ledger rows) and
+  when the desktop starts), `[sleep]` (the log's `sleep: record:`
+  lines of a wake that did not finish, `wake: the wake source:` and
+  sleep refusals), `[ledger]` (the log's ledger rows) and
   `[log]`, the whole log. **Invariant: no serial number and no network
   address is in the file**: the log is copied through `redact` (the
   word after `serial `, up to ` firmware ` where the disk lines have it;

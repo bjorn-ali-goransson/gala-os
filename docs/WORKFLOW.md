@@ -4457,7 +4457,12 @@ link: the guest suspended at N s; "system_wakeup" at N s; running at
 N s`). `resume_test` (`args=timer|person|disabled|refused`) is the
 Windows side: a wake timer with fResume, SetSuspendState,
 CallNtPowerInformation's LastSleepTime/LastWakeTime and the
-WM_POWERBROADCAST events it gets.
+WM_POWERBROADCAST events it gets. A wake that does not finish is
+`sleep_wake_unfinished` (a DISK_SCENARIOS entry on a `persist` disk):
+`waketest` stops the earlier boot's woken kernel once it has marked the
+disk's sleep record, and the judged boot reports it and then sleeps and
+wakes to the end (its record says it follows an unfinished wake, which
+`waketest` lets by).
 Pitfalls: a screen check holds the run's loop while it waits for its
 lines, so a scenario with both starts its screen check at the wake
 (`DESKTOP_SLEEP_SCREEN`'s marker), or the wakeup step is never sent;

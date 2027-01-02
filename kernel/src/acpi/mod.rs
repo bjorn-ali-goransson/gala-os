@@ -825,17 +825,17 @@ impl fmt::Display for FadtLine<'_> {
 }
 
 /// A line of text that needs no heap (cut at 240 bytes).
-struct Line {
+pub(crate) struct Line {
     buf: [u8; 240],
     len: usize,
 }
 
 impl Line {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Line { buf: [0; 240], len: 0 }
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
