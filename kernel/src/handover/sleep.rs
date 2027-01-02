@@ -128,8 +128,15 @@ pub fn prepared() {
 /// given): q35's MCH (8086:29c0), PCIEXBAR's high and low dwords (0x64,
 /// 0x60: the MCFG's ECAM window and its enable), which SeaBIOS's resume
 /// does not set again (it only uses the window itself): without it the
-/// woken kernel has no extended configuration space.
-const CHIPSET_REGISTERS: &[((u16, u16), &[u16])] = &[((0x8086, 0x29c0), &[0x64, 0x60])];
+/// woken kernel has no extended configuration space; and q35's LPC
+/// bridge (ICH9, 8086:2918), PMBASE (0x40) before ACPI_CNTL (0x44, its
+/// ACPI_EN and SCI line) and the PIRQ routes (0x60 A-D, 0x68 E-H), which
+/// the wake resets to no PM I/O decode and no route: without them the
+/// woken kernel's PM1 and GPE registers read 0xffff (no wake source, no
+/// SCI, a false "ACPI mode already on") and the links' `_CRS` say
+/// disabled.
+const CHIPSET_REGISTERS: &[((u16, u16), &[u16])] =
+    &[((0x8086, 0x29c0), &[0x64, 0x60]), ((0x8086, 0x2918), &[0x40, 0x44, 0x60, 0x68])];
 
 /// The SLEEP section: the waking stub's page; each PCI function's address
 /// and header (`arch::pci::HEADER_DWORDS` dwords), in the order they were
@@ -171,7 +178,7 @@ pub fn write_section(w: &mut Writer, stub: u64) -> Result<(), AllocError> {
         }
         None => w.u32(0)?,
     }
-    let mut chipset = [(0u32, 0u16, 0u32); 4];
+    let mut chipset = [(0u32, 0u16, 0u32); 8];
     let mut n = 0;
     crate::arch::pci::for_each(|f| {
         for (_, offsets) in CHIPSET_REGISTERS.iter().filter(|(ids, _)| *ids == (f.vendor, f.device))
@@ -208,6 +215,28 @@ struct Woke {
 }
 
 static WOKE: crate::sync::IrqMutex<Option<Woke>> = crate::sync::IrqMutex::named("sleep.woke", None);
+/// The clock (ns) when the woken kernel first looked at the firmware
+/// (`woken`): the wake's time for LastWakeTime.
+static WOKE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this kernel woke from S3 (the acpi module, before ACPI mode:
+/// what woke the machine is read then); notes the wake's time.
+pub fn woken() -> bool {
+    let woke = WOKE.lock().is_some();
+    if woke && WOKE_NS.load(Ordering::Relaxed) == 0 {
+        WOKE_NS.store(crate::time::raw_monotonic_ns().max(1), Ordering::Relaxed);
+    }
+    woke
+}
+
+/// The interrupt time (100 ns units) at SLP_EN and at the wake, in a
+/// kernel a wake started: CallNtPowerInformation's LastSleepTime and
+/// LastWakeTime. (0, 0) in any other kernel (a later plain handover does
+/// not carry them).
+pub fn times() -> (u64, u64) {
+    let Some(w) = *WOKE.lock() else { return (0, 0) };
+    (w.stub.monotonic_ns / 100, WOKE_NS.load(Ordering::Relaxed) / 100)
+}
 /// Whether this kernel starts from a sleep's record (woken, or entered
 /// directly when the machine did not sleep).
 static FROM_SLEEP: AtomicBool = AtomicBool::new(false);
@@ -403,9 +432,9 @@ pub fn keep_kernel_file(info: &mut BootInfo, wanted: bool) {
 }
 
 /// After the programs are resumed: PBT_APMRESUMEAUTOMATIC to every
-/// top-level window ("delivered every time the system resumes").
-/// PBT_APMRESUMESUSPEND, which Windows sends once it sees a person at the
-/// machine after the wake, is not sent yet (ROADMAP HW step 5 (i)).
+/// top-level window ("delivered every time the system resumes"), then
+/// PBT_APMRESUMESUSPEND at once after a person's wake (the power button,
+/// the lid, a keyboard), else at the first input (`nt::power::resumed`).
 pub fn after_programs() {
     if !FROM_SLEEP.load(Ordering::Relaxed) {
         return;
@@ -416,9 +445,16 @@ pub fn after_programs() {
         "wake: PBT_APMRESUMEAUTOMATIC to {n} window(s); the machine is {}",
         if woke { "awake again" } else { "on (it did not sleep)" }
     );
+    // What woke it (texts of gala's own, no quote in them).
+    let by = crate::acpi::sleep::woken_by();
+    let none: &dyn core::fmt::Display = &"";
+    let named: &dyn core::fmt::Display = by.as_ref().map_or(none, |b| b);
     crate::events::emit(
         crate::events::Category::Process,
         "woke",
-        format_args!(r#""slept":{woke},"windows":{n}"#),
+        format_args!(r#""slept":{woke},"windows":{n},"by":"{named}""#),
     );
+    if let (true, Some(by)) = (woke, by) {
+        crate::nt::power::resumed(&by, by.person());
+    }
 }

@@ -258,6 +258,110 @@ pub fn unix_seconds(year: u8, month: u8, day: u8, hour: u8, m: u8, s: u8) -> Opt
     Some(days * 86_400 + u64::from(hour) * 3600 + u64::from(m) * 60 + u64::from(s))
 }
 
+fn cmos_write(reg: u8, value: u8) {
+    // SAFETY: the CMOS index/data ports; the caller writes only the RTC's
+    // alarm registers and status B (NMIs stay enabled) with interrupts
+    // off, so the pair is not split.
+    let (mut index, mut data) =
+        unsafe { (Port::<u8>::new(CMOS_INDEX), Port::<u8>::new(CMOS_DATA)) };
+    index.write(reg | CMOS_NMI_ENABLED);
+    data.write(value);
+}
+
+/// The MC146818's alarm registers (seconds 0x01, minutes 0x03, hours
+/// 0x05), status B's alarm interrupt enable (AIE, bit 5) and status C,
+/// whose read clears the alarm flag (AF, bit 5).
+const CMOS_ALARM: [u8; 3] = [0x01, 0x03, 0x05];
+const CMOS_B: u8 = 0x0b;
+const CMOS_C: u8 = 0x0c;
+const AIE: u8 = 1 << 5;
+const B_BINARY: u8 = 1 << 2;
+const B_HOURS_24: u8 = 1 << 1;
+
+/// The time of day `seconds` after `now` (h, m, s; binary, 24-hour),
+/// wrapping at midnight.
+pub fn time_of_day_after(now: (u8, u8, u8), seconds: u32) -> (u8, u8, u8) {
+    let (h, m, s) = now;
+    let t = (u32::from(h) * 3600 + u32::from(m) * 60 + u32::from(s) + seconds) % 86_400;
+    ((t / 3600) as u8, (t / 60 % 60) as u8, (t % 60) as u8)
+}
+
+/// A binary 24-hour hour, minute or second in the RTC's own format
+/// (status B: BCD unless binary; a 12-hour clock's hours 1-12 with bit 7
+/// for PM).
+pub fn rtc_encode(value: u8, hour: bool, b: u8) -> u8 {
+    let (v, pm) = if hour && b & B_HOURS_24 == 0 {
+        let h12 = match value % 12 {
+            0 => 12,
+            h => h,
+        };
+        (h12, value >= 12)
+    } else {
+        (value, false)
+    };
+    let raw = if b & B_BINARY != 0 { v } else { ((v / 10) << 4) | (v % 10) };
+    if pm { raw | 0x80 } else { raw }
+}
+
+fn rtc_decode(raw: u8, hour: bool, b: u8) -> u8 {
+    let bcd = |v: u8| if b & B_BINARY != 0 { v } else { (v >> 4) * 10 + (v & 0xf) };
+    if hour && b & B_HOURS_24 == 0 {
+        let h = bcd(raw & 0x7f) % 12;
+        h + if raw & 0x80 != 0 { 12 } else { 0 }
+    } else {
+        bcd(raw)
+    }
+}
+
+/// Sets the RTC's alarm `seconds` from now (at most a day: the alarm
+/// names a time of day) and enables its interrupt, which the chipset
+/// takes as the RTC's wake event while the machine sleeps (PM1's
+/// RTC_STS, with RTC_EN): the time of day it is set for (binary, 24-hour),
+/// or None while the RTC keeps updating. The alarm flag is cleared first.
+pub fn rtc_set_alarm(seconds: u32) -> Option<(u8, u8, u8)> {
+    let restore = cpu::disable_interrupts();
+    let mut now = None;
+    for _ in 0..100_000 {
+        if cmos_read(CMOS_STATUS_A) & CMOS_UPDATING == 0 {
+            let b = cmos_read(CMOS_B);
+            let [s, m, h] = [0x00, 0x02, 0x04].map(cmos_read);
+            now = Some((
+                b,
+                (rtc_decode(h, true, b), rtc_decode(m, false, b), rtc_decode(s, false, b)),
+            ));
+            break;
+        }
+    }
+    let r = now.map(|(b, now)| {
+        let at = time_of_day_after(now, seconds);
+        cmos_write(CMOS_ALARM[0], rtc_encode(at.2, false, b));
+        cmos_write(CMOS_ALARM[1], rtc_encode(at.1, false, b));
+        cmos_write(CMOS_ALARM[2], rtc_encode(at.0, true, b));
+        let _ = cmos_read(CMOS_C);
+        cmos_write(CMOS_B, b | AIE);
+        at
+    });
+    if restore {
+        cpu::enable_interrupts();
+    }
+    r
+}
+
+/// Clears the RTC's alarm interrupt enable (and its flag): whether it was
+/// set (a wake timer's alarm, armed before the sleep).
+pub fn rtc_clear_alarm() -> bool {
+    let restore = cpu::disable_interrupts();
+    let b = cmos_read(CMOS_B);
+    if b & AIE != 0 {
+        cmos_write(CMOS_B, b & !AIE);
+    }
+    let _ = cmos_read(CMOS_C);
+    if restore {
+        cpu::enable_interrupts();
+    }
+    b & AIE != 0
+}
+
 /// The rates CPUID states.
 #[derive(Clone, Copy, Debug)]
 pub struct Stated {
@@ -303,7 +407,25 @@ pub fn stated() -> Option<Stated> {
 
 #[cfg(test)]
 mod rtc_tests {
-    use super::unix_seconds;
+    use super::{rtc_encode, time_of_day_after, unix_seconds};
+
+    #[test]
+    fn an_alarm_is_the_time_of_day_in_the_rtcs_format() {
+        assert_eq!(time_of_day_after((12, 59, 58), 5), (13, 0, 3));
+        assert_eq!(time_of_day_after((23, 59, 59), 2), (0, 0, 1));
+        // BCD, 24-hour (QEMU's default status B 0x02).
+        assert_eq!(rtc_encode(23, true, 0x02), 0x23);
+        assert_eq!(rtc_encode(59, false, 0x02), 0x59);
+        // Binary, 24-hour.
+        assert_eq!(rtc_encode(23, true, 0x06), 23);
+        // BCD, 12-hour: 0 h is 12 AM, 13 h 1 PM, 12 h 12 PM.
+        assert_eq!(rtc_encode(0, true, 0x00), 0x12);
+        assert_eq!(rtc_encode(13, true, 0x00), 0x81);
+        assert_eq!(rtc_encode(12, true, 0x00), 0x92);
+        for (v, b) in [(0, 0x00), (13, 0x00), (12, 0x04), (23, 0x06), (9, 0x02)] {
+            assert_eq!(super::rtc_decode(rtc_encode(v, true, b), true, b), v, "{v} {b:#x}");
+        }
+    }
 
     #[test]
     fn an_rtc_date_is_its_unix_time() {

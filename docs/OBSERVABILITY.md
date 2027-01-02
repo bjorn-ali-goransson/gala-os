@@ -830,10 +830,20 @@ Lines that tools and agents rely on:
   back (set up again after the wake)` or a warning `...: cannot come
   back from sleep`, `sleep: PBT_APMSUSPEND to N window(s), taken (N ms
   after the request)`, the handover's own lines, `sleep: \_PTS(3)
-  called; the devices stop now (N ms ...)`, `acpi: S3: waking stub at
+  called; the devices stop now (N ms ...)`, each wake device armed or
+  not and why (`acpi: S3: wake: \_SB_.LID0 armed (the lid): GPE 0x17,
+  from S3; \_SB_.WKPR on (_ON) (_DSW(1, 3, 3) evaluated)`, `...: wakes
+  from S1 at most: not armed`), `acpi: S3: waking stub at
   0x9b000 ...; bus mastering off on N PCI function(s)`, `acpi: S3: FACS
-  waking vector <- 0x9b000; SLP_TYP 1/1, then SLP_EN`, `acpi: S3:
-  SLP_EN`); a refusal says why (`acpi: S3 refused: ...; the machine
+  waking vector <- 0x9b000; SLP_TYP 1/1, then SLP_EN`, what may wake
+  the machine (`acpi: S3: wake sources: the power button (PM1
+  PWRBTN_EN), GPEs 0x17, 0x18, the RTC alarm at 12:00:05 (in 5 s, the
+  earliest of 1 wake timer(s); PM1 RTC_EN)`, or `; no wake timer`, or
+  `the power button alone (wake events disabled: ...)`), `acpi: S3:
+  SLP_EN`); a program's wake timer says whether the machine can wake
+  for it (`timer: pid N (name) sets a wake timer (fResume) due in N ms`
+  or `... asks for a wake timer (fResume): this machine wakes by no
+  timer (<why>): STATUS_TIMER_RESUME_IGNORED`); a refusal says why (`acpi: S3 refused: ...; the machine
   stays on`, with a `sleep refused` event), and a machine that did not
   sleep says so (`acpi: S3: the machine did not sleep: ...; the new
   kernel is entered directly`, then `wake: the machine did not sleep`).
@@ -841,14 +851,27 @@ Lines that tools and agents rely on:
   mode`, `protected mode`, `long mode, into the kernel`: a wake that
   fails leaves on the serial port how far it got), then the woken
   kernel's `wake: woke from S3: the waking stub at ... reached the
-  handover's trampoline`, each PCI header set again with what the wake
+  handover's trampoline`, what woke it with the registers that say so
+  (`wake: the wake source: the RTC alarm (PM1a status 0x8400: WAK_STS,
+  RTC_STS; GPE0 status: none)`, `the power button`, a GPE, then `wake:
+  GPE 0x17 woke the machine: \_SB_.LID0's (_PRW): the lid (GPE 0x17)`
+  once the AML is read; `a source not known` when no status bit is
+  left), each PCI header set again with what the wake
   left (`wake: PCI 00:01.0 (1234:1111): header restored (the wake left
   command 0x0000, BAR0 0x8; now 0x0103, 0xfd000008)`), the display's
   mode and the chipset's registers, how the clock went on (`wake: the
   TSC counted on through the sleep: N ms (the RTC: N s)` or `... the
   clock goes on by the RTC's N s`), `wake: \_WAK(3) and \_TTS(0)
-  called` and `wake: PBT_APMRESUMEAUTOMATIC to N window(s)`; a `sleep`
-  event per program's request and a `woke` event (`"slept":true`), and
+  called` (after `acpi: wake: <device> disarmed (_DSW(0, 0, 0)
+  evaluated)`), `wake: PBT_APMRESUMEAUTOMATIC to N window(s)` and
+  PBT_APMRESUMESUSPEND's line (`wake: PBT_APMRESUMESUSPEND to N
+  window(s): woken by the power button, a person's`, or `wake: nobody
+  at the machine yet (woken by the RTC alarm): PBT_APMRESUMESUSPEND
+  waits for the first input`, then `wake: the first input since the
+  wake (a key): PBT_APMRESUMESUSPEND to N window(s)`); a `sleep`
+  event per program's request, a `woke` event (`"slept":true`, `"by"`:
+  the wake source) and a `resume_suspend` event (`"at_wake"`: at the
+  wake or at the first input), and
   the dump's count of sleeps asked, refused and entered), each
   adapter's and battery's (`acpi: AC adapter \_SB_.ADP1: off line`,
   `acpi: battery \_SB_.BAT0: 40000 of 50000 mWh designed at its last

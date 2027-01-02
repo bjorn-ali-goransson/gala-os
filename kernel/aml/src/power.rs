@@ -5,7 +5,8 @@
 //! status (`_BST`), an AC adapter's `_PSR`, a lid's `_LID`, a Generic
 //! Event Device's interrupts (`_CRS`) and its `_EVT`, a panel's
 //! brightness levels (`_BCL`), its level (`_BQC`) and setting it
-//! (`_BCM`). Each reads
+//! (`_BCM`); chapter 7's wake devices (`_PRW`, `_DSW`, `_PSW`, a power
+//! resource's `_ON`). Each reads
 //! one object and checks its shape; what it means for a program
 //! (SYSTEM_BATTERY_STATE) is the kernel's.
 
@@ -217,5 +218,120 @@ impl<P: Platform> Interpreter<P> {
             Some(l) => Ok(Some(l)),
             None => Err(self.fail(ErrorKind::WrongType)),
         }
+    }
+}
+
+/// Where a device's wake event comes from (`_PRW`'s first element,
+/// 7.3.13): a GPE of the FADT's blocks, or a GPE of a GPE block device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeEvent {
+    Gpe(u32),
+    Block { device: NodeId, index: u32 },
+}
+
+/// A device's `_PRW` (7.3.13): its wake event, the deepest sleep state
+/// it wakes the machine from, and the power resources it needs on to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wake {
+    pub event: WakeEvent,
+    pub deepest: u8,
+    pub resources: Vec<NodeId>,
+}
+
+/// What enabled or disabled a device's wake (`set_wake`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeMethod {
+    /// `_DSW(enable, sleep state, device state)` (7.3.1).
+    Dsw,
+    /// `_PSW(enable)` (7.3.14), which firmware before ACPI 3.0 has.
+    Psw,
+    /// Neither: the wake needs only its GPE.
+    None,
+}
+
+impl<P: Platform> Interpreter<P> {
+    /// Every Device with a `_PRW`, in namespace order.
+    pub fn wake_devices(&mut self) -> Result<Vec<NodeId>, Error> {
+        let mut out = Vec::new();
+        let mut oom = false;
+        self.ns.walk(crate::namespace::ROOT, |n, _| {
+            if matches!(self.ns.object(n), Some(crate::namespace::Object::Device))
+                && self.ns.child(n, *b"_PRW").is_some()
+                && out.try_push(n).is_err()
+            {
+                oom = true;
+            }
+            true
+        });
+        if oom {
+            return Err(Error::from(ErrorKind::OutOfMemory));
+        }
+        Ok(out)
+    }
+
+    /// A device's `_PRW`; None without one. Its first element an integer
+    /// (a GPE) or a package of a GPE block device and an index, then the
+    /// deepest sleep state, then power resources (references; a name not
+    /// defined is left out).
+    pub fn wake_info(&mut self, device: NodeId) -> Result<Option<Wake>, Error> {
+        let Some(v) = self.child(device, *b"_PRW")? else { return Ok(None) };
+        let Value::Package(p) = &v else { return Err(self.fail(ErrorKind::WrongType)) };
+        let node = |v: &Value| match v {
+            Value::Ref(r) if r.depth == 0 => match r.base {
+                crate::value::Base::Node(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        };
+        let shape = || -> Result<Wake, ErrorKind> {
+            let event = match p.first() {
+                Some(Value::Integer(g)) => WakeEvent::Gpe(*g as u32),
+                Some(Value::Package(b)) => WakeEvent::Block {
+                    device: b.first().and_then(node).ok_or(ErrorKind::WrongType)?,
+                    index: integer(b, 1)?,
+                },
+                _ => return Err(ErrorKind::WrongType),
+            };
+            let deepest = u8::try_from(integer(p, 1)?).map_err(|_| ErrorKind::WrongType)?;
+            let mut resources = Vec::new();
+            for r in p.iter().skip(2).filter_map(node) {
+                resources.try_push(r).map_err(|_| ErrorKind::OutOfMemory)?;
+            }
+            Ok(Wake { event, deepest, resources })
+        };
+        shape().map(Some).map_err(|k| self.fail(k))
+    }
+
+    /// Enables (or disables) a device's wake: `_DSW(enable, sleep_state,
+    /// device_state)` where it has one, else `_PSW(enable)` (7.3.1: an OS
+    /// that knows `_DSW` calls it instead of `_PSW`).
+    pub fn set_wake(
+        &mut self,
+        device: NodeId,
+        enable: bool,
+        sleep_state: u8,
+        device_state: u8,
+    ) -> Result<WakeMethod, Error> {
+        let on = Value::Integer(u64::from(enable));
+        if self.ns.child(device, *b"_DSW").is_some() {
+            let mut args =
+                [on, Value::Integer(sleep_state.into()), Value::Integer(device_state.into())];
+            self.call(device, *b"_DSW", &mut args)?;
+            return Ok(WakeMethod::Dsw);
+        }
+        if self.call(device, *b"_PSW", &mut [on])?.is_some() {
+            return Ok(WakeMethod::Psw);
+        }
+        Ok(WakeMethod::None)
+    }
+
+    /// A power resource's `_ON` (7.2.3); false when it has none or is no
+    /// power resource.
+    pub fn power_resource_on(&mut self, resource: NodeId) -> Result<bool, Error> {
+        if !matches!(self.ns.object(resource), Some(crate::namespace::Object::PowerResource { .. }))
+        {
+            return Ok(false);
+        }
+        Ok(self.call(resource, *b"_ON_", &mut [])?.is_some())
     }
 }

@@ -481,11 +481,24 @@ pub trait Firmware {
     fn power_off() -> &'static str {
         "this platform has no machine of its own to turn off"
     }
-    /// Asks the machine to sleep (S3) for `cause`; Err(why) when it cannot
-    /// be asked (none by default). The sleep happens later, or is refused
+    /// Asks the machine to sleep (S3) for `cause` (`wakes_disabled`:
+    /// SetSuspendState's bWakeupEventsDisabled, no wake source armed but
+    /// what the hardware wakes by anyway); Err(why) when it cannot be
+    /// asked (none by default). The sleep happens later, or is refused
     /// (`nt::power::sleep_refused`).
-    fn request_sleep(_cause: &'static str) -> Result<(), &'static str> {
+    fn request_sleep(_cause: &'static str, _wakes_disabled: bool) -> Result<(), &'static str> {
         Err("this platform has no machine of its own to put to sleep")
+    }
+    /// Whether a wake timer (NtSetTimer's ResumeTimer) can wake this
+    /// machine from sleep: Err(why not) (none by default).
+    fn wake_timers() -> Result<(), &'static str> {
+        Err("this platform has no machine of its own that sleeps")
+    }
+    /// The interrupt time (100 ns units) at the last sleep and at the
+    /// wake after it (CallNtPowerInformation's LastSleepTime and
+    /// LastWakeTime): 0 for none.
+    fn sleep_times() -> (u64, u64) {
+        (0, 0)
     }
     /// The power source and batteries now (the default: AC, none).
     fn power_status() -> PowerStatus {
@@ -1022,8 +1035,16 @@ pub fn power_off() -> &'static str {
     <P as Firmware>::power_off()
 }
 #[inline]
-pub fn request_sleep(cause: &'static str) -> Result<(), &'static str> {
-    <P as Firmware>::request_sleep(cause)
+pub fn request_sleep(cause: &'static str, wakes_disabled: bool) -> Result<(), &'static str> {
+    <P as Firmware>::request_sleep(cause, wakes_disabled)
+}
+#[inline]
+pub fn wake_timers() -> Result<(), &'static str> {
+    <P as Firmware>::wake_timers()
+}
+#[inline]
+pub fn sleep_times() -> (u64, u64) {
+    <P as Firmware>::sleep_times()
 }
 #[inline]
 pub fn power_status() -> PowerStatus {

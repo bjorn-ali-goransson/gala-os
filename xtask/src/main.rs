@@ -1151,6 +1151,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("power_test", "ntdll.dll", "Windows/System32"),
     ("power_test", "kernel32.dll", "Windows/System32"),
     ("power_test", "powrprof.dll", "Windows/System32"),
+    ("resume_test", "ntdll.dll", "Windows/System32"),
+    ("resume_test", "kernel32.dll", "Windows/System32"),
+    ("resume_test", "advapi32.dll", "Windows/System32"),
+    ("resume_test", "secur32.dll", "Windows/System32"),
+    ("resume_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("resume_test", "bcrypt.dll", "Windows/System32"),
+    ("resume_test", "user32.dll", "Windows/System32"),
+    ("resume_test", "gdi32.dll", "Windows/System32"),
+    ("resume_test", "powrprof.dll", "Windows/System32"),
     ("fwenv_test", "ntdll.dll", "Windows/System32"),
     ("fwenv_test", "kernel32.dll", "Windows/System32"),
     ("fwenv_test", "advapi32.dll", "Windows/System32"),
@@ -4891,6 +4900,7 @@ const USER_PROGRAMS: &[&str] = &[
     "procsec_test",
     "fwenv_test",
     "shutdown_test",
+    "resume_test",
     "power_test",
     "session_test",
     "presenter_test",
@@ -11950,6 +11960,110 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A wake timer wakes the machine (user/resume_test args=timer;
+        // ROADMAP HW step 5 (i)): SetWaitableTimer with fResume, then
+        // SetSuspendState; the kernel sets the CMOS RTC's alarm for it and
+        // PM1's RTC_EN before SLP_EN, and nobody wakes the machine
+        // (WAKE_BY_ITSELF: xtask only watches QEMU wake). The woken kernel
+        // reads the wake source (PM1 status RTC_STS), the program gets
+        // PBT_APMRESUMEAUTOMATIC alone, LastSleepTime and LastWakeTime,
+        // and PBT_APMRESUMESUSPEND only at the first key (presenter=test:
+        // a desktop that takes the local input).
+        name: "sleep_wake_timer",
+        cmdline: "qemu_exit presenter=test run=resume_test.exe args=timer",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " sets a wake timer (fResume) due in ",
+            "resume_test: a wake timer due in 5000 ms",
+            "acpi: S3: wake sources: the power button (PM1 PWRBTN_EN), the RTC alarm at ",
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: the wake source: the RTC alarm (PM1a status 0x",
+            "wake: PBT_APMRESUMEAUTOMATIC",
+            "resume_test: LastSleepTime ",
+            "wake: nobody at the machine yet (woken by the RTC alarm): PBT_APMRESUMESUSPEND waits for the first input",
+            "resume_test: nobody at the machine: waiting for a key",
+            "wake: the first input since the wake (a key): PBT_APMRESUMESUSPEND to 1 window(s)",
+            "resume_test: WM_POWERBROADCAST 0x0000000000000007",
+            "resume_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The power button wakes the machine (QEMU's `system_wakeup`,
+        // which its ACPI reports as the power button: WAKE_STEPS): a
+        // person's wake, so PBT_APMRESUMESUSPEND follows
+        // PBT_APMRESUMEAUTOMATIC at once; the button's status is not taken
+        // as a press (the machine stays on).
+        name: "sleep_wake_button",
+        cmdline: "qemu_exit as=system run=resume_test.exe args=person",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: S3: wake sources: the power button (PM1 PWRBTN_EN); no wake timer",
+            "acpi: S3: SLP_EN",
+            "wake: the wake source: the power button (PM1a status 0x",
+            "wake: PBT_APMRESUMEAUTOMATIC",
+            "wake: PBT_APMRESUMESUSPEND to 1 window(s): woken by the power button, a person's",
+            "resume_test: WM_POWERBROADCAST 0x0000000000000007",
+            "resume_test: the machine stayed on after the wake",
+            "resume_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // A key on the PS/2 keyboard wakes the machine (WAKE_BY_KEY: HMP
+        // `sendkey` while QEMU is suspended; QEMU's ACPI then reports the
+        // power button, hw/acpi/core.c's "pretend that resume was caused
+        // by power button").
+        name: "sleep_wake_key",
+        cmdline: "qemu_exit presenter=test run=resume_test.exe args=person",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: S3: SLP_EN",
+            "gala: wake: long mode, into the kernel",
+            "wake: the wake source: the power button (PM1a status 0x",
+            "wake: PBT_APMRESUMESUSPEND to 1 window(s)",
+            "resume_test: the machine stayed on after the wake",
+            "resume_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SetSuspendState(FALSE, FALSE, TRUE): wake events disabled, the
+        // wake timer due 3 s later not armed; the host wakes the machine
+        // 8 s later (SYSTEM_WAKEUP_LATE) and the timer fires then.
+        name: "sleep_wake_disabled",
+        cmdline: "qemu_exit as=system run=resume_test.exe args=disabled",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sleep: S3 asked by a program (NtInitiatePowerAction: SetSuspendState, wake events disabled)",
+            "acpi: S3: wake sources: the power button alone (wake events disabled: 1 wake timer(s) not armed)",
+            "acpi: S3: SLP_EN",
+            "wake: the wake source: the power button (PM1a status 0x",
+            "resume_test: LastSleepTime ",
+            "resume_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // A machine that cannot sleep (q35 without \_S3, NO_S3_SCENARIOS;
+        // its aarch64 twin: virt, whose PSCI has no SYSTEM_SUSPEND):
+        // SetWaitableTimer with fResume succeeds with ERROR_NOT_SUPPORTED
+        // (NtSetTimer's STATUS_TIMER_RESUME_IGNORED), SetSuspendState
+        // fails with ERROR_NOT_SUPPORTED.
+        name: "sleep_refused_timer",
+        cmdline: "qemu_exit as=system run=resume_test.exe args=refused",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " asks for a wake timer (fResume): this machine wakes by no timer (",
+            "resume_test: SetWaitableTimer(fResume): TRUE, ERROR_NOT_SUPPORTED",
+            "acpi: S3 refused: the firmware has no \\_S3 (sleep); the machine stays on",
+            "resume_test: the sleep was refused: ERROR_NOT_SUPPORTED",
+            "resume_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The power source and battery a program reads (user/power_test:
         // GetSystemPowerStatus, CallNtPowerInformation's
         // SystemBatteryState) on QEMU's machine, which has neither an AC
@@ -12065,17 +12179,31 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "ahci: comes back (set up again after the wake)",
             "acpi: S3: begun",
             "handover: carrying 1 process(es)",
+            // The SSDT's wake devices (fixtures/ec.asl): the lid through
+            // _DSW with its power resource on, the keyboard through _PSW,
+            // the sleep button (S1 at most) and a device of no kind
+            // Windows arms unasked left alone.
+            "acpi: S3: wake: \\_SB_.KBD1 armed (a keyboard): GPE 0x18, from S3 (_PSW(1) evaluated)",
+            "acpi: S3: wake: \\_SB_.SLPB: wakes from S1 at most: not armed",
+            "acpi: S3: wake: \\_SB_.GWK0: not armed (gala arms lids, buttons, keyboards and mice",
+            "acpi: S3: wake: \\_SB_.LID0 armed (the lid): GPE 0x17, from S3; \\_SB_.WKPR on (_ON) (_DSW(1, 3, 3) evaluated)",
             "sleep: \\_PTS(3) called",
             "acpi: S3: waking stub at 0x",
+            "acpi: S3: wake sources: the power button (PM1 PWRBTN_EN), GPEs 0x17, 0x18; no wake timer",
             "acpi: S3: SLP_EN",
             "gala: wake: real mode",
             "gala: wake: long mode, into the kernel",
             "handover: generation 1 (from generation 0)",
             "wake: woke from S3: the waking stub at 0x",
+            // QEMU's system_wakeup is its power button's wake.
+            "wake: the wake source: the power button (PM1a status 0x",
+            ": WAK_STS, PWRBTN_STS; GPE0 status: none)",
             " PCI function header(s) restored, 0 not there",
             "wake: the TSC ",
             "handover: clock monotonic",
             "CPUs online again",
+            "acpi: wake: \\_SB_.LID0 disarmed (_DSW(0, 0, 0) evaluated)",
+            "acpi: wake: \\_SB_.KBD1 disarmed (_PSW(0) evaluated)",
             "wake: \\_WAK(3) and \\_TTS(0) called",
             "handover: resumed process power_test.exe",
             "power_test: the machine slept: a 100 ms wait took ",
@@ -24344,6 +24472,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("shutdown_reboot", "shutdown_test"),
     ("shutdown_sleep", "shutdown_test"),
     ("shutdown_sleep_refused", "shutdown_test"),
+    ("sleep_wake_timer", "resume_test"),
+    ("sleep_wake_button", "resume_test"),
+    ("sleep_wake_key", "resume_test"),
+    ("sleep_wake_disabled", "resume_test"),
+    ("sleep_refused_timer", "resume_test"),
     ("acpi_battery", "power_test"),
     ("acpi_power_button", "power_test"),
     ("battery_ui", "power_test"),
@@ -27716,8 +27849,8 @@ fn run_vm_once(
         if let Some(&(line, command)) = link_steps.get(link_sent)
             && fs::read(&log).is_ok_and(|b| b.windows(line.len()).any(|w| w == line.as_bytes()))
         {
-            let note = if command == SYSTEM_WAKEUP {
-                wake_from_s3(&socket, start)
+            let note = if let Some(wake) = Wake::of(command) {
+                wake_from_s3(&socket, start, wake)
             } else {
                 match monitor_command(&socket, command) {
                     Ok(reply) if reply.is_empty() => format!(
@@ -34069,7 +34202,25 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("desktop_sleep", EC_LID_SLEEP_STEPS),
     ("desktop_sleep_virtio", EC_LID_SLEEP_STEPS),
     ("handover_net_sleep", WAKE_STEPS),
+    ("sleep_wake_timer", WAKE_TIMER_STEPS),
+    ("sleep_wake_button", WAKE_STEPS),
+    ("sleep_wake_key", KEY_WAKE_STEPS),
+    ("sleep_wake_disabled", LATE_WAKE_STEPS),
 ];
+
+/// sleep_wake_timer's steps: nothing wakes the machine but its wake
+/// timer (xtask watches it wake), then a key once the program waits for
+/// a person.
+const WAKE_TIMER_STEPS: &[(&str, &str)] = &[
+    ("acpi: S3: SLP_EN", WAKE_BY_ITSELF),
+    ("resume_test: nobody at the machine: waiting for a key", "sendkey b"),
+];
+
+/// sleep_wake_key's step: a key pressed while the machine sleeps.
+const KEY_WAKE_STEPS: &[(&str, &str)] = &[("acpi: S3: SLP_EN", WAKE_BY_KEY)];
+
+/// sleep_wake_disabled's step: the machine woken 8 s after it slept.
+const LATE_WAKE_STEPS: &[(&str, &str)] = &[("acpi: S3: SLP_EN", SYSTEM_WAKEUP_LATE)];
 
 /// desktop_sleep's steps: the lid closed once the desktop is live, then
 /// the machine woken once it sleeps.
@@ -34109,6 +34260,10 @@ const EC_SCENARIOS: &[&str] = &[
 /// `-global ICH9-LPC.disable_s3=0`, QEMU's default, named so that the
 /// scenario does not depend on it).
 const S3_SCENARIOS: &[&str] = &[
+    "sleep_wake_timer",
+    "sleep_wake_button",
+    "sleep_wake_key",
+    "sleep_wake_disabled",
     "acpi_sleep",
     "shutdown_sleep",
     "handover_net_sleep",
@@ -34118,7 +34273,7 @@ const S3_SCENARIOS: &[&str] = &[
 
 /// Scenarios whose q35 offers no S3 (`-global ICH9-LPC.disable_s3=1`: no
 /// `\_S3`).
-const NO_S3_SCENARIOS: &[&str] = &["shutdown_sleep_refused"];
+const NO_S3_SCENARIOS: &[&str] = &["shutdown_sleep_refused", "sleep_refused_timer"];
 const EC_SSDT: &str = "kernel/aml/fixtures/ec.aml";
 const EC_ECDT: &str = "kernel/aml/fixtures/ecdt.aml";
 
@@ -34135,42 +34290,112 @@ const EC_LID_STEPS: &[(&str, &str)] =
 
 /// The step that wakes a machine from S3 (`wake_from_s3`): QEMU's
 /// `system_wakeup`, once QEMU says the guest is suspended (it refuses a
-/// wakeup before), after `SLEEP_HOLD` asleep.
+/// wakeup before), after `SLEEP_HOLD` asleep. QEMU's ACPI says a
+/// `system_wakeup` was the power button (PM1 status WAK_STS and
+/// PWRBTN_STS, hw/acpi/core.c's `acpi_notify_wakeup`).
 const SYSTEM_WAKEUP: &str = "system_wakeup";
+/// A machine that must wake by itself (a wake timer's RTC alarm): the
+/// step watches QEMU go from suspended to running and notes when; a
+/// machine still asleep after `SELF_WAKE_WAIT` is woken with
+/// `system_wakeup` (the run then lacks the guest's lines for its wake
+/// source), so the run ends.
+const WAKE_BY_ITSELF: &str = "(the machine wakes by itself)";
+/// A key pressed while the machine sleeps (HMP `sendkey`, QEMU's PS/2
+/// keyboard: `ps2_keyboard_event` asks for a wakeup while its scanning is
+/// on), after `SLEEP_HOLD`.
+const WAKE_BY_KEY: &str = "sendkey a";
+/// `system_wakeup` after `LATE_HOLD` asleep: a wake timer due before that
+/// must not have woken the machine (SetSuspendState's
+/// bWakeupEventsDisabled).
+const SYSTEM_WAKEUP_LATE: &str = "system_wakeup (late)";
 /// How long a scenario's machine is kept asleep: long enough that the
 /// guest's clock must count it (a 100 ms wait across it ends after it).
 const SLEEP_HOLD: Duration = Duration::from_secs(2);
+/// `SYSTEM_WAKEUP_LATE`'s hold.
+const LATE_HOLD: Duration = Duration::from_secs(8);
+/// How long `WAKE_BY_ITSELF` waits for the machine to wake.
+const SELF_WAKE_WAIT: Duration = Duration::from_secs(60);
 /// How long the guest may take from its SLP_EN line to being suspended
 /// before the step reports it never slept (the write follows the line).
 const SUSPEND_WAIT: Duration = Duration::from_secs(30);
 
-/// `SYSTEM_WAKEUP`'s step: waits for QEMU to say the guest is suspended,
-/// keeps it asleep `SLEEP_HOLD`, wakes it; the note for the run's
-/// output (when it suspended and woke, from the run's start).
-fn wake_from_s3(socket: &Path, start: Instant) -> String {
+/// How a sleeping machine is woken (the LINK_STEPS commands above).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wake {
+    Host,
+    Late,
+    Key,
+    Itself,
+}
+
+impl Wake {
+    fn of(command: &str) -> Option<Wake> {
+        match command {
+            SYSTEM_WAKEUP => Some(Wake::Host),
+            SYSTEM_WAKEUP_LATE => Some(Wake::Late),
+            WAKE_BY_KEY => Some(Wake::Key),
+            WAKE_BY_ITSELF => Some(Wake::Itself),
+            _ => None,
+        }
+    }
+}
+
+/// Polls QEMU's `info status` until it says `want` or `wait` passes: the
+/// time from the run's start, or the last status.
+fn wait_status(socket: &Path, start: Instant, want: &str, wait: Duration) -> Result<f64> {
     let asked = Instant::now();
     loop {
         match monitor_command(socket, "info status") {
-            Ok(r) if r.contains("suspended") => break,
-            Ok(r) if asked.elapsed() >= SUSPEND_WAIT => {
-                return format!(
-                    "xtask: link: the guest did not suspend within {} s of its SLP_EN line (QEMU: {r:?})\n",
-                    SUSPEND_WAIT.as_secs()
-                );
-            }
+            Ok(r) if r.contains(want) => return Ok(start.elapsed().as_secs_f64()),
+            Ok(r) if asked.elapsed() >= wait => return Err(format!("QEMU: {r:?}")),
             Ok(_) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => return format!("xtask: link: \"info status\" not sent: {e}\n"),
+            Err(e) => return Err(format!("\"info status\" not sent: {e}")),
         }
     }
-    let suspended = start.elapsed().as_secs_f64();
-    thread::sleep(SLEEP_HOLD);
-    match monitor_command(socket, SYSTEM_WAKEUP) {
-        Ok(r) if r.is_empty() => format!(
-            "xtask: link: the guest suspended at {suspended:.1} s; {SYSTEM_WAKEUP:?} at {:.1} s\n",
-            start.elapsed().as_secs_f64()
-        ),
-        Ok(r) => format!("xtask: link: {SYSTEM_WAKEUP:?}: QEMU said {r:?}\n"),
-        Err(e) => format!("xtask: link: {SYSTEM_WAKEUP:?} not sent: {e}\n"),
+}
+
+/// A wake step: waits for QEMU to say the guest is suspended, then wakes
+/// it as `how` says; the note for the run's output (when it suspended
+/// and woke, from the run's start).
+fn wake_from_s3(socket: &Path, start: Instant, how: Wake) -> String {
+    let suspended = match wait_status(socket, start, "suspended", SUSPEND_WAIT) {
+        Ok(t) => t,
+        Err(e) => {
+            return format!(
+                "xtask: link: the guest did not suspend within {} s of its SLP_EN line ({e})\n",
+                SUSPEND_WAIT.as_secs()
+            );
+        }
+    };
+    if how == Wake::Itself {
+        return match wait_status(socket, start, "running", SELF_WAKE_WAIT) {
+            Ok(t) => format!(
+                "xtask: link: the guest suspended at {suspended:.1} s and woke by itself at {t:.1} s\n"
+            ),
+            Err(e) => {
+                let woken = monitor_command(socket, SYSTEM_WAKEUP);
+                format!(
+                    "xtask: link: the guest suspended at {suspended:.1} s and did not wake by itself within {} s ({e}); {SYSTEM_WAKEUP:?} sent ({woken:?})\n",
+                    SELF_WAKE_WAIT.as_secs()
+                )
+            }
+        };
+    }
+    thread::sleep(if how == Wake::Late { LATE_HOLD } else { SLEEP_HOLD });
+    let command = if how == Wake::Key { WAKE_BY_KEY } else { SYSTEM_WAKEUP };
+    let sent = start.elapsed().as_secs_f64();
+    match monitor_command(socket, command) {
+        Ok(r) if r.is_empty() => {
+            let woke = match wait_status(socket, start, "running", SUSPEND_WAIT) {
+                Ok(t) => format!("running at {t:.1} s"),
+                Err(e) => format!("still not running {} s later ({e})", SUSPEND_WAIT.as_secs()),
+            };
+            format!(
+                "xtask: link: the guest suspended at {suspended:.1} s; {command:?} at {sent:.1} s; {woke}\n"
+            )
+        }
+        Ok(r) => format!("xtask: link: {command:?}: QEMU said {r:?}\n"),
+        Err(e) => format!("xtask: link: {command:?} not sent: {e}\n"),
     }
 }
 
