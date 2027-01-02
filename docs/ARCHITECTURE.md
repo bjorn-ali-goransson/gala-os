@@ -27172,7 +27172,10 @@ The running parts (milestone 1; `lxrun=`):
   PIDFD_NONBLOCK, ESRCH; always close-on-exec; `anon_inode:[pidfd]`) gives
   an `Object::PidFd` holding the process's `Life` (an ended flag and a
   wait queue, shared with the `LxProcess`: not the process, whose
-  descriptors would stay open); `state::ended` ends it before the parent
+  descriptors would stay open); a zombie (ended, not waited for: out of
+  the table, in its parent's `Children::ended`) still gets one, of a
+  `Life` that has ended, as on Linux, where a child that ended before
+  its parent asked is common; `state::ended` ends it before the parent
   hears, so poll and epoll see the pidfd readable once its process has
   ended. pidfd_send_signal is kill(2) of its process (flags: the thread,
   its group or its process group, one at most; EBADF for what is not a

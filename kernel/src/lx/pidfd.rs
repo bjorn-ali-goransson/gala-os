@@ -74,13 +74,26 @@ pub fn of(call: &Call<'_>, fd: u64) -> core::result::Result<(KArc<Fd>, KArc<PidF
 
 /// pidfd_open(pid, flags): a close-on-exec descriptor for process `pid`
 /// (EINVAL for pid 0 or below and flags other than PIDFD_NONBLOCK, ESRCH
-/// for no such process).
+/// for no such process or one already reaped). A zombie's is made, as
+/// Linux's: a child that ended before its parent asked is the usual case
+/// (pidfd_test's "a zombie").
 pub fn pidfd_open(call: &Call<'_>, pid: u64, flags: u64) -> Result {
     if flags & !PIDFD_NONBLOCK != 0 || pid as i32 <= 0 {
         return Err(EINVAL);
     }
-    let target = super::state::get(pid).ok_or(ESRCH)?;
-    let p = KArc::try_new(PidFd { pid, life: target.life.clone() }).map_err(|_| ENOMEM)?;
+    let life = match super::state::get(pid) {
+        Some(target) => target.life.clone(),
+        // A process that ended and is not waited for still has its pid, as
+        // on Linux: its pidfd is of a life that has ended (readable at
+        // once; waitid(P_PIDFD) reaps it from its parent's ended children).
+        None if super::state::is_zombie(pid) => {
+            let life = Life::new().map_err(|_| ENOMEM)?;
+            life.ended.store(true, Ordering::Release);
+            life
+        }
+        None => return Err(ESRCH),
+    };
+    let p = KArc::try_new(PidFd { pid, life }).map_err(|_| ENOMEM)?;
     let fd = KArc::try_new(Fd::new(Object::PidFd(p), flags & PIDFD_NONBLOCK != 0))
         .map_err(|_| ENOMEM)?;
     call.lx.install_from(fd, true, 0)
