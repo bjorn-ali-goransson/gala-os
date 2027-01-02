@@ -26361,8 +26361,8 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    - **Testing**: an xtask client (IronRDP's client crates on the host)
      through a forwarded port (built: `rdp_server`, with FreeRDP's
      `/auth-only` too; IronRDP with NTLM's own tokens and with SPNEGO);
-     real Windows' mstsc as the reference client in the Windows test
-     lab (WORKFLOW "Remote desktop into a running gala").
+     real Windows' mstsc as the reference client, which connects and
+     works (WORKFLOW "Remote desktop into a running gala").
 4. **Remote shasha** (later, only for what RDP cannot carry): gala's
    own protocol, in which the server owns window state and the client
    owns presentation (composition, chrome, hover; only input inside
