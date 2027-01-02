@@ -235,6 +235,12 @@ pub mod tag {
     /// Files mapped into memory (mmap of a file, ld.so's libraries): per
     /// section the views name, the file it keeps open, private or shared.
     pub const LX_MAPS: u32 = 61;
+    /// TCP sockets (`lx::socket`): per socket its family, where it is in
+    /// its life, its options, a non-blocking connect's error, shutdowns
+    /// and counts, and the kernel socket behind it as SOCKETS holds one
+    /// (`sockets::write_entry`: a listener's backlog, a connection's
+    /// state and bytes in flight).
+    pub const LX_INET: u32 = 62;
 }
 
 /// What a kept physical range is (KEPT section).

@@ -162,6 +162,7 @@ pub struct Counts {
     pub epolls: usize,
     pub entries: usize,
     pub maps: usize,
+    pub inets: usize,
     pub pending: usize,
     pub children: usize,
     pub zombies: usize,
@@ -179,6 +180,7 @@ struct Collector {
     sockets: Vec<KArc<Socket>>,
     conns: Vec<usize>,
     epolls: Vec<usize>,
+    inets: Vec<KArc<super::socket::Socket>>,
     /// The process whose fds are being written (a refusal names it).
     pid: u64,
 }
@@ -305,7 +307,7 @@ impl Collector {
                     changes: s.changes,
                 }
             }
-            Object::Socket(_) => return refuse(pid, "a TCP or UDP socket"),
+            Object::Socket(sock) => What::Inet(self.inet(sock)?),
             Object::PidFd(_) => return refuse(pid, "a pidfd"),
             Object::Inotify(_) => return refuse(pid, "an inotify instance"),
             Object::Nt(_) => {
@@ -510,6 +512,46 @@ impl Collector {
         Ok(id)
     }
 
+    /// A TCP socket with the stack's socket behind it (the network is
+    /// stopped: nothing arrives or is acknowledged while it is read).
+    fn inet(&mut self, s: &KArc<super::socket::Socket>) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.inets.iter().position(|k| KArc::ptr_eq(k, s)) {
+            return Ok(i as u32 + 1);
+        }
+        let pid = self.pid;
+        let c = s.carried();
+        // The record's addresses are IPv4 (NT's IPv6 endpoints are refused
+        // alike: ROADMAP N3).
+        if c.family != super::socket::AF_INET {
+            return refuse(pid, "an IPv6 TCP socket (the record's addresses are IPv4)");
+        }
+        let entry = match c.id {
+            Some(id) => Some(crate::net::tcp::carry_entry(id).map_err(|e| match e {
+                crate::net::tcp::NetError::NoMemory => Refuse::NoMemory,
+                crate::net::tcp::NetError::Unreachable => Refuse::Process(
+                    pid,
+                    "a TCP socket on a second network card (only the first card's are carried)",
+                ),
+                _ => Refuse::Process(pid, "a TCP socket whose connection cannot be written down"),
+            })?),
+            None => None,
+        };
+        self.inets.try_push(s.clone())?;
+        let id = self.inets.len() as u32;
+        self.out.inets.try_push(rec::InetRec {
+            id,
+            family: u32::from(c.family),
+            phase: c.phase,
+            options: c.options,
+            error: u32::from(c.error),
+            shut_read: c.shut_read,
+            shut_write: c.shut_write,
+            taken: c.taken,
+            entry,
+        })?;
+        Ok(id)
+    }
+
     /// A Linux file mapping's section, object `object` in the core's list
     /// (once: the views cut from one mapping, and a fork's, share it).
     fn map(&mut self, object: u32, section: &Section) -> core::result::Result<(), Refuse> {
@@ -596,6 +638,7 @@ pub fn collect(
         sockets: Vec::new(),
         conns: Vec::new(),
         epolls: Vec::new(),
+        inets: Vec::new(),
         pid: 0,
     };
     let linux: Vec<&KArc<Process>> = {
@@ -640,6 +683,7 @@ pub fn collect(
             c.out.sockets.len(),
             c.out.conns.len(),
             c.out.epolls.len(),
+            c.out.inets.len(),
         );
         let root = carried_path(lx.root)
             .ok_or(Refuse::Process(pid, "a root the next kernel would not find"))?;
@@ -740,6 +784,7 @@ pub fn collect(
             connections: c.out.conns.len() - before.4,
             epolls: c.out.epolls.len() - before.5,
             maps: sections.len(),
+            inets: c.out.inets.len() - before.6,
             pending: pending.queue.len()
                 + threads.iter().map(|t| t.pending.queue.len()).sum::<usize>(),
             children: running.len(),
@@ -788,7 +833,8 @@ pub fn collect(
         crate::info!(
             "handover: carrying Linux process {pid} ({name}): {} thread(s), {} fd(s), {} pipe(s), \
              {} memfd(s), {} unix socket(s) on {} connection(s), {} epoll set(s), {} file \
-             mapping(s), {} pending signal(s), {} child(ren) running, {} ended not waited for",
+             mapping(s), {} TCP socket(s), {} pending signal(s), {} child(ren) running, {} ended \
+             not waited for",
             n.threads,
             n.fds,
             n.pipes,
@@ -797,6 +843,7 @@ pub fn collect(
             n.connections,
             n.epolls,
             n.maps,
+            n.inets,
             n.pending,
             n.children,
             n.zombies
@@ -808,7 +855,7 @@ pub fn collect(
         "handover: carrying {} Linux process(es): {} thread(s), {} fd(s) on {} open file \
          description(s), {} pipe(s) ({} bytes), {} memfd(s) ({} bytes), {} unix socket(s), {} \
          connection(s) with {} message(s) queued and {} fd(s) in flight, {} epoll set(s) with {} \
-         entr(ies), {} file mapping(s) ({} of memfds)",
+         entr(ies), {} file mapping(s) ({} of memfds), {}",
         c.out.processes.len(),
         total.threads,
         total.fds,
@@ -824,9 +871,43 @@ pub fn collect(
         c.out.epolls.len(),
         total.entries,
         c.out.maps.len(),
-        c.out.maps.iter().filter(|m| m.file.memfd != 0).count()
+        c.out.maps.iter().filter(|m| m.file.memfd != 0).count(),
+        InetTotals(&c.out.inets)
     );
     Ok(c.out)
+}
+
+/// The TCP sockets' totals for the log: `N TCP socket(s) (L listening
+/// with W connection(s) waiting, C connected, B bytes in flight)`.
+struct InetTotals<'a>(&'a [rec::InetRec]);
+
+impl core::fmt::Display for InetTotals<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::net::tcp::CarriedKind;
+        let (mut listening, mut waiting, mut connected, mut bytes) = (0, 0, 0, 0);
+        for s in self.0 {
+            match s.entry.as_ref().map(|e| &e.kind) {
+                Some(CarriedKind::Listener { ready, opening, .. }) => {
+                    listening += 1;
+                    waiting += ready.len() + opening.len();
+                    for c in ready.iter().map(|r| &r.1).chain(opening) {
+                        bytes += c.received.len() + c.unsent.len();
+                    }
+                }
+                Some(CarriedKind::Conn { conn, .. }) => {
+                    connected += 1;
+                    bytes += conn.received.len() + conn.unsent.len();
+                }
+                _ => {}
+            }
+        }
+        write!(
+            f,
+            "{} TCP socket(s) ({listening} listening with {waiting} connection(s) waiting, \
+             {connected} connected, {bytes} bytes in flight)",
+            self.0.len()
+        )
+    }
 }
 
 /// What `restore` rebuilt that the core needs: each Linux thread's
@@ -1039,6 +1120,26 @@ fn restore_with(
             .try_push((e.id, super::epoll::Epoll::empty().map_err(no_memory)?))
             .map_err(no_memory)?;
     }
+    // TCP sockets, their stack sockets made again (the stack's own state
+    // is rebuilt before: NET).
+    let mut inets: Vec<(u32, KArc<super::socket::Socket>)> = Vec::new();
+    for s in &l.inets {
+        let carried = super::socket::Carried {
+            family: s.family as u16,
+            phase: s.phase,
+            id: None,
+            options: s.options,
+            error: s.error as u16,
+            shut_read: s.shut_read,
+            shut_write: s.shut_write,
+            taken: s.taken,
+        };
+        let sock = super::socket::Socket::adopt(carried, s.entry.as_ref()).map_err(|e| {
+            crate::warn!("handover: Linux TCP socket {} cannot be made again: {e:?}", s.id);
+            crate::nt::afd::status_of(e)
+        })?;
+        inets.try_push((s.id, sock)).map_err(no_memory)?;
+    }
     // The descriptions.
     let mut descs: Vec<(u32, KArc<Fd>)> = Vec::new();
     for d in &l.descs {
@@ -1073,6 +1174,13 @@ fn restore_with(
             ),
             What::EventFd { value, semaphore, changes } => Object::EventFd(
                 super::eventfd::EventFd::adopt(*value, *semaphore, *changes).map_err(no_memory)?,
+            ),
+            What::Inet(i) => Object::Socket(
+                inets
+                    .iter()
+                    .find(|x| x.0 == *i)
+                    .map(|x| x.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
             ),
             What::TimerFd { realtime, clock, next, interval, ticks, changes } => {
                 let setting = super::timerfd::Setting {
@@ -1273,7 +1381,8 @@ fn restore_with(
     }
     crate::info!(
         "handover: rebuilt {} Linux process(es): {} open file description(s), {} pipe(s), {} \
-         memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s), {} file mapping(s)",
+         memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s), {} file mapping(s), \
+         {}",
         l.processes.len(),
         l.descs.len(),
         l.pipes.len(),
@@ -1281,7 +1390,8 @@ fn restore_with(
         l.sockets.len(),
         l.conns.len(),
         l.epolls.len(),
-        l.maps.len()
+        l.maps.len(),
+        InetTotals(&l.inets)
     );
     Ok(())
 }

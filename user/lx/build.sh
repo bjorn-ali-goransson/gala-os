@@ -32,7 +32,7 @@ out=$(cd "$out" && pwd)
 cc=${MUSL_GCC:-musl-gcc}
 gcc=${GLIBC_GCC:-gcc}
 # Linked against glibc, dynamically.
-GLIBC_TESTS="dyn_test mapcarry_test gtk_test radv_test llama_test"
+GLIBC_TESTS="dyn_test mapcarry_test tcpcarry_test gtk_test radv_test llama_test"
 # Linked against GTK 3 as well (the host's Ubuntu 26.04 libgtk-3-0t64, its
 # libraries by soname: no development package needed; the program
 # declares what it calls). The binary depends only on the sonames and

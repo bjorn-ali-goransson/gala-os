@@ -6767,8 +6767,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
    waits on it). In two layers, in this order:
    1. **Done**: the Linux processes themselves (ARCHITECTURE "Linux
       programs across a handover"): PROCESSES version 4 carries the
-      personality, and the lx state is in LX_PROCESSES to LX_MAPS
-      (tags 54-61, `handover::linux`, `lx::carry`): fds and their open
+      personality, and the lx state is in LX_PROCESSES to LX_INET
+      (tags 54-62, `handover::linux`, `lx::carry`): fds and their open
       file descriptions (flags, offsets, shared after fork, dup and
       SCM_RIGHTS), pipes with their bytes, memfds with their contents,
       AF_UNIX sockets (stream, datagram and seqpacket, pairs, listeners
@@ -6779,17 +6779,23 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       children and zombies, the break and the user memory, and files
       mapped into memory (LX_MAPS: each mapping's section made again on
       its file, private or shared, the copied pages kept; ld.so's
-      libraries, so dynamically linked glibc programs go on). A blocked
+      libraries, so dynamically linked glibc programs go on), and TCP
+      sockets (LX_INET over the stack's carried sockets: listeners
+      with their backlog, connections with their bytes in flight both
+      ways, shutdowns, options; lx makes no UDP socket, so there is none
+      to carry). A blocked
       call is stopped as Linux's freezer stops it and made again
       transparently with its deadline. `handover_lx` (user/lx/
       carry_test, recorded on Linux; aarch64 twin), `handover_lx_pie`
       and `handover_lx_map` (user/lx/mapcarry_test, glibc; aarch64
-      twins) show it. Still refused, each with the reason naming it
-      (the next steps, in the order programs need them): TCP and UDP
-      sockets (the stack's sockets are carried for NT's AFD,
-      `handover::sockets`: the Linux view on them); ptys and /dev/tty;
+      twins), `handover_lx_tcp` (user/lx/tcpcarry_test over loopback)
+      and `handover_lx_tcp_host` (the same program holding connections
+      to the host, xtask's client, across it) show it. Still refused,
+      each with the reason naming it (the next steps, in the order
+      programs need them): ptys and /dev/tty;
       a unix socket with a path name (its socket file); inotify;
-      pidfds; a file mapped shared and writable (its writes are in the
+      pidfds; an IPv6 TCP socket (the record's addresses are IPv4, as
+      NT's: N3); a file mapped shared and writable (its writes are in the
       file's pages only; a memfd's are carried); seccomp; a vfork
       under way; System V segments; a process rooted in a WSL
       distribution (its volume); files the next kernel would not find.
@@ -9428,7 +9434,7 @@ cannot be carried makes the handover refuse cleanly with the reason.
    connections), which wait on LX "Next" 8's second layer, the
    Wayland server's per-client state and Xwayland's window manager
    (its first, the Linux processes themselves with their mapped
-   libraries, is done). Done: the Wi-Fi agent and its icon, the wlanapi sessions
+   libraries and TCP sockets, is done). Done: the Wi-Fi agent and its icon, the wlanapi sessions
    and the connection (WIFI, `wifi_handover`). Real
    machines take the updater's handover request (only the updater's:
    `syscalls::take_handover_requests`, `update_desktop`). Also neither

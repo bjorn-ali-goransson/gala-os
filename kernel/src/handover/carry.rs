@@ -819,7 +819,9 @@ fn collect_sockets(p: &mut Programs, stopped_ns: u64) -> Result<(), Refusal> {
         };
         p.sockets.try_push(rec)?;
     }
-    if !p.sockets.is_empty() {
+    // The stack's own state with the programs' sockets: NT's endpoints'
+    // and the Linux processes' TCP sockets (LX_INET).
+    if !p.sockets.is_empty() || !p.linux.inets.is_empty() {
         let stack = tcp::carry_stack(stopped_ns).map_err(|_| Refusal::NoMemory)?;
         if stack.lingering.iter().any(|c| c.state.tuple.is_some_and(|(l, _)| l.ip.is_v6())) {
             return Err(Refusal::Kernel("a closing IPv6 connection"));
