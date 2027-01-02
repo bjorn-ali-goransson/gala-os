@@ -241,6 +241,12 @@ pub mod tag {
     /// (`sockets::write_entry`: a listener's backlog, a connection's
     /// state and bytes in flight).
     pub const LX_INET: u32 = 62;
+    /// Pseudo-terminals (`lx::pty`): per pty its number, lock, the
+    /// session it is the controlling terminal of and its foreground
+    /// group, termios, window size and the line discipline's queues (the
+    /// line being edited, lines not read, raw bytes, the master's
+    /// output).
+    pub const LX_PTYS: u32 = 63;
 }
 
 /// What a kept physical range is (KEPT section).

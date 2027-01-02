@@ -163,6 +163,7 @@ pub struct Counts {
     pub entries: usize,
     pub maps: usize,
     pub inets: usize,
+    pub ptys: usize,
     pub pending: usize,
     pub children: usize,
     pub zombies: usize,
@@ -181,6 +182,7 @@ struct Collector {
     conns: Vec<usize>,
     epolls: Vec<usize>,
     inets: Vec<KArc<super::socket::Socket>>,
+    ptys: Vec<KArc<super::pty::Pty>>,
     /// The process whose fds are being written (a refusal names it).
     pid: u64,
 }
@@ -313,7 +315,7 @@ impl Collector {
             Object::Nt(_) => {
                 return refuse(pid, "a Windows handle (an NT program's standard handle)");
             }
-            Object::Pty(_) => return refuse(pid, "a pseudo-terminal"),
+            Object::Pty(end) => What::Pty { pty: self.pty(&end.pty)?, master: end.master },
             Object::Serial(_) => return refuse(pid, "a serial port"),
             Object::Drm(_) => {
                 return refuse(pid, "the GPU's render node or an object made from it");
@@ -512,6 +514,18 @@ impl Collector {
         Ok(id)
     }
 
+    /// A pseudo-terminal (its master, its slave or /dev/tty name it).
+    fn pty(&mut self, p: &KArc<super::pty::Pty>) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.ptys.iter().position(|k| KArc::ptr_eq(k, p)) {
+            return Ok(i as u32 + 1);
+        }
+        let id = self.ptys.len() as u32 + 1;
+        let r = super::pty::carried(p, id).map_err(|_| Refuse::NoMemory)?;
+        self.ptys.try_push(p.clone())?;
+        self.out.ptys.try_push(r)?;
+        Ok(id)
+    }
+
     /// A TCP socket with the stack's socket behind it (the network is
     /// stopped: nothing arrives or is acknowledged while it is read).
     fn inet(&mut self, s: &KArc<super::socket::Socket>) -> core::result::Result<u32, Refuse> {
@@ -639,6 +653,7 @@ pub fn collect(
         conns: Vec::new(),
         epolls: Vec::new(),
         inets: Vec::new(),
+        ptys: Vec::new(),
         pid: 0,
     };
     let linux: Vec<&KArc<Process>> = {
@@ -684,6 +699,7 @@ pub fn collect(
             c.out.conns.len(),
             c.out.epolls.len(),
             c.out.inets.len(),
+            c.out.ptys.len(),
         );
         let root = carried_path(lx.root)
             .ok_or(Refuse::Process(pid, "a root the next kernel would not find"))?;
@@ -785,6 +801,7 @@ pub fn collect(
             epolls: c.out.epolls.len() - before.5,
             maps: sections.len(),
             inets: c.out.inets.len() - before.6,
+            ptys: c.out.ptys.len() - before.7,
             pending: pending.queue.len()
                 + threads.iter().map(|t| t.pending.queue.len()).sum::<usize>(),
             children: running.len(),
@@ -833,8 +850,8 @@ pub fn collect(
         crate::info!(
             "handover: carrying Linux process {pid} ({name}): {} thread(s), {} fd(s), {} pipe(s), \
              {} memfd(s), {} unix socket(s) on {} connection(s), {} epoll set(s), {} file \
-             mapping(s), {} TCP socket(s), {} pending signal(s), {} child(ren) running, {} ended \
-             not waited for",
+             mapping(s), {} TCP socket(s), {} pty(s), {} pending signal(s), {} child(ren) \
+             running, {} ended not waited for",
             n.threads,
             n.fds,
             n.pipes,
@@ -844,6 +861,7 @@ pub fn collect(
             n.epolls,
             n.maps,
             n.inets,
+            n.ptys,
             n.pending,
             n.children,
             n.zombies
@@ -855,7 +873,7 @@ pub fn collect(
         "handover: carrying {} Linux process(es): {} thread(s), {} fd(s) on {} open file \
          description(s), {} pipe(s) ({} bytes), {} memfd(s) ({} bytes), {} unix socket(s), {} \
          connection(s) with {} message(s) queued and {} fd(s) in flight, {} epoll set(s) with {} \
-         entr(ies), {} file mapping(s) ({} of memfds), {}",
+         entr(ies), {} file mapping(s) ({} of memfds), {}, {}",
         c.out.processes.len(),
         total.threads,
         total.fds,
@@ -872,7 +890,8 @@ pub fn collect(
         total.entries,
         c.out.maps.len(),
         c.out.maps.iter().filter(|m| m.file.memfd != 0).count(),
-        InetTotals(&c.out.inets)
+        InetTotals(&c.out.inets),
+        PtyTotals(&c.out.ptys)
     );
     Ok(c.out)
 }
@@ -905,6 +924,31 @@ impl core::fmt::Display for InetTotals<'_> {
             f,
             "{} TCP socket(s) ({listening} listening with {waiting} connection(s) waiting, \
              {connected} connected, {bytes} bytes in flight)",
+            self.0.len()
+        )
+    }
+}
+
+/// The ptys' totals for the log: `N pty(s) (C controlling terminal(s),
+/// B bytes queued)`.
+struct PtyTotals<'a>(&'a [rec::PtyRec]);
+
+impl core::fmt::Display for PtyTotals<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let controlling = self.0.iter().filter(|p| p.session != 0).count();
+        let bytes: usize = self
+            .0
+            .iter()
+            .map(|p| {
+                p.line.len()
+                    + p.lines.iter().map(Vec::len).sum::<usize>()
+                    + p.raw.len()
+                    + p.out.len()
+            })
+            .sum();
+        write!(
+            f,
+            "{} pty(s) ({controlling} controlling terminal(s), {bytes} bytes queued)",
             self.0.len()
         )
     }
@@ -1140,6 +1184,23 @@ fn restore_with(
         })?;
         inets.try_push((s.id, sock)).map_err(no_memory)?;
     }
+    // Pseudo-terminals, before the descriptions that open them.
+    let mut ptys: Vec<(u32, KArc<super::pty::Pty>)> = Vec::new();
+    for p in &l.ptys {
+        let pty = super::pty::adopt(p).map_err(|e| {
+            crate::warn!(
+                "handover: Linux pty {} (pts {}) cannot be made again: errno {e}",
+                p.id,
+                p.number
+            );
+            if e == super::errno::EBUSY {
+                NtStatus::OBJECT_NAME_COLLISION
+            } else {
+                NtStatus::NO_MEMORY
+            }
+        })?;
+        ptys.try_push((p.id, pty)).map_err(no_memory)?;
+    }
     // The descriptions.
     let mut descs: Vec<(u32, KArc<Fd>)> = Vec::new();
     for d in &l.descs {
@@ -1175,6 +1236,13 @@ fn restore_with(
             What::EventFd { value, semaphore, changes } => Object::EventFd(
                 super::eventfd::EventFd::adopt(*value, *semaphore, *changes).map_err(no_memory)?,
             ),
+            What::Pty { pty, master } => Object::Pty(super::pty::End::new(
+                ptys.iter()
+                    .find(|x| x.0 == *pty)
+                    .map(|x| x.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
+                *master,
+            )),
             What::Inet(i) => Object::Socket(
                 inets
                     .iter()
@@ -1382,7 +1450,7 @@ fn restore_with(
     crate::info!(
         "handover: rebuilt {} Linux process(es): {} open file description(s), {} pipe(s), {} \
          memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s), {} file mapping(s), \
-         {}",
+         {}, {}",
         l.processes.len(),
         l.descs.len(),
         l.pipes.len(),
@@ -1391,7 +1459,8 @@ fn restore_with(
         l.conns.len(),
         l.epolls.len(),
         l.maps.len(),
-        InetTotals(&l.inets)
+        InetTotals(&l.inets),
+        PtyTotals(&l.ptys)
     );
     Ok(())
 }

@@ -42,6 +42,7 @@ pub mod kind {
     pub const EVENTFD: u32 = 8;
     pub const TIMERFD: u32 = 9;
     pub const INET: u32 = 10;
+    pub const PTY: u32 = 11;
 }
 
 /// Pending signals: the set and the queued siginfos, oldest first.
@@ -217,6 +218,38 @@ pub struct InetRec {
     pub entry: Option<crate::net::tcp::CarriedEntry>,
 }
 
+/// A pseudo-terminal (`lx::pty::Pty`): its number, whether its master
+/// is open (in the table of ptys: a slave outlives it, hung up), the
+/// session it is the controlling terminal of and that session's
+/// foreground group, its termios and size, and the line discipline's
+/// queues.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PtyRec {
+    pub id: u32,
+    pub number: u32,
+    pub locked: bool,
+    pub listed: bool,
+    pub session: u64,
+    pub pgrp: u64,
+    pub changes: u64,
+    /// c_iflag, c_oflag, c_cflag, c_lflag.
+    pub flags: [u32; 4],
+    pub line_discipline: u8,
+    pub cc: [u8; lx_abi::termios::NCCS],
+    /// Rows, columns, pixels across and down.
+    pub size: [u16; 4],
+    /// The canonical line being edited.
+    pub line: Vec<u8>,
+    /// Lines ended and not read.
+    pub lines: Vec<Vec<u8>>,
+    /// Bytes readable (non-canonical).
+    pub raw: Vec<u8>,
+    /// What the master reads.
+    pub out: Vec<u8>,
+    /// The next character typed is literal (VLNEXT).
+    pub literal: bool,
+}
+
 /// What a description is a view of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum What {
@@ -252,6 +285,11 @@ pub enum What {
     },
     /// A TCP socket (LX_INET's id).
     Inet(u32),
+    /// A pty's master or slave (LX_PTYS' id; /dev/tty is its slave).
+    Pty {
+        pty: u32,
+        master: bool,
+    },
 }
 
 /// An open file description.
@@ -390,6 +428,7 @@ pub struct Linux {
     pub epolls: Vec<EpollRec>,
     pub maps: Vec<MapRec>,
     pub inets: Vec<InetRec>,
+    pub ptys: Vec<PtyRec>,
 }
 
 fn flag(b: bool) -> u32 {
@@ -771,6 +810,62 @@ fn read_inet(r: &mut Reader<'_>) -> Result<Option<InetRec>, AllocError> {
     }))
 }
 
+fn write_pty(w: &mut Writer, p: &PtyRec) -> Result<(), AllocError> {
+    w.u32(p.id)?;
+    w.u32(p.number)?;
+    w.u32(flag(p.locked) | flag(p.listed) << 1 | flag(p.literal) << 2)?;
+    w.u32(u32::from(p.line_discipline))?;
+    w.u64(p.session)?;
+    w.u64(p.pgrp)?;
+    w.u64(p.changes)?;
+    for f in p.flags {
+        w.u32(f)?;
+    }
+    w.bytes(&p.cc)?;
+    for v in p.size {
+        w.u32(u32::from(v))?;
+    }
+    w.blob(&p.line)?;
+    w.u32(p.lines.len() as u32)?;
+    for l in &p.lines {
+        w.blob(l)?;
+    }
+    w.blob(&p.raw)?;
+    w.blob(&p.out)
+}
+
+fn read_pty(r: &mut Reader<'_>) -> Result<PtyRec, AllocError> {
+    let (id, number, bits) = (r.u32(), r.u32(), r.u32());
+    let line_discipline = r.u32() as u8;
+    let (session, pgrp, changes) = (r.u64(), r.u64(), r.u64());
+    let flags = [r.u32(), r.u32(), r.u32(), r.u32()];
+    let cc = r.array();
+    let size = [r.u32() as u16, r.u32() as u16, r.u32() as u16, r.u32() as u16];
+    let line = copy(r.blob())?;
+    let mut lines = Vec::new();
+    for _ in 0..r.u32() {
+        lines.try_push(copy(r.blob())?)?;
+    }
+    Ok(PtyRec {
+        id,
+        number,
+        locked: bits & 1 != 0,
+        listed: bits & 2 != 0,
+        literal: bits & 4 != 0,
+        session,
+        pgrp,
+        changes,
+        flags,
+        line_discipline,
+        cc,
+        size,
+        line,
+        lines,
+        raw: copy(r.blob())?,
+        out: copy(r.blob())?,
+    })
+}
+
 fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
     w.u32(d.id)?;
     w.u32(flag(d.nonblock))?;
@@ -828,6 +923,11 @@ fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
             w.u32(kind::INET)?;
             w.u32(*i)
         }
+        What::Pty { pty, master } => {
+            w.u32(kind::PTY)?;
+            w.u32(*pty)?;
+            w.u32(flag(*master))
+        }
     }
 }
 
@@ -877,6 +977,7 @@ fn read_desc(r: &mut Reader<'_>) -> Result<Option<Desc>, AllocError> {
             }
         }
         kind::INET => What::Inet(r.u32()),
+        kind::PTY => What::Pty { pty: r.u32(), master: r.u32() != 0 },
         _ => return Ok(None),
     };
     Ok(Some(Desc { id, nonblock, what }))
@@ -1088,7 +1189,8 @@ impl Linux {
         each(w, tag::LX_CONNECTIONS, &self.conns, write_conn)?;
         each(w, tag::LX_EPOLLS, &self.epolls, write_epoll)?;
         each(w, tag::LX_MAPS, &self.maps, write_map)?;
-        each(w, tag::LX_INET, &self.inets, write_inet)
+        each(w, tag::LX_INET, &self.inets, write_inet)?;
+        each(w, tag::LX_PTYS, &self.ptys, write_pty)
     }
 
     /// The LX_* sections of `rec` (empty when it has none). A description
@@ -1136,6 +1238,7 @@ impl Linux {
             let s = read_inet(e)?.ok_or(ReadError::Unknown(tag::LX_INET))?;
             Ok(l.inets.try_push(s)?)
         })?;
+        each(rec, tag::LX_PTYS, |e| Ok(l.ptys.try_push(read_pty(e)?)?))?;
         Ok(l)
     }
 }
@@ -1269,6 +1372,8 @@ mod tests {
                 Desc { id: 8, nonblock: false, what: What::Epoll(1) },
                 Desc { id: 9, nonblock: true, what: What::Inet(1) },
                 Desc { id: 10, nonblock: false, what: What::Inet(2) },
+                Desc { id: 11, nonblock: false, what: What::Pty { pty: 1, master: true } },
+                Desc { id: 12, nonblock: true, what: What::Pty { pty: 1, master: false } },
             ],
             pipes: vec![PipeRec {
                 id: 1,
@@ -1346,6 +1451,31 @@ mod tests {
                     },
                 ],
             }],
+            ptys: vec![
+                PtyRec {
+                    id: 1,
+                    number: 3,
+                    listed: true,
+                    session: 9,
+                    pgrp: 10,
+                    changes: 17,
+                    flags: [0x500, 5, 0xbf, 0x8a3b],
+                    cc: [3; lx_abi::termios::NCCS],
+                    size: [40, 100, 0, 0],
+                    line: b"partial".to_vec(),
+                    lines: vec![b"one\n".to_vec(), Vec::new()],
+                    out: b"ready\r\n".to_vec(),
+                    literal: true,
+                    ..PtyRec::default()
+                },
+                PtyRec {
+                    id: 2,
+                    number: 4,
+                    locked: true,
+                    raw: b"raw".to_vec(),
+                    ..PtyRec::default()
+                },
+            ],
             inets: vec![
                 InetRec {
                     id: 1,
@@ -1427,6 +1557,7 @@ mod tests {
             tag::LX_EPOLLS,
             tag::LX_MAPS,
             tag::LX_INET,
+            tag::LX_PTYS,
         ] {
             assert!(rec.section(t).is_some(), "section {t}");
         }

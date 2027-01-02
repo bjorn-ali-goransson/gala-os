@@ -2086,6 +2086,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_mapcarry_pie", "user/lx/bin/libmapc.so", "lx"),
     ("lx_tcpcarry", "user/lx/bin/tcpcarry_test", "lx"),
     ("lx_tcpcarry_pie", "user/lx/bin/tcpcarry_test-pie", "lx"),
+    ("lx_ptycarry", "user/lx/bin/ptycarry_test", "lx"),
+    ("lx_ptycarry_pie", "user/lx/bin/ptycarry_test-pie", "lx"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib64"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib/x86_64-linux-gnu"),
     ("glibc", "target/prebuilt/glibc/libc.so.6", "lib/x86_64-linux-gnu"),
@@ -9224,6 +9226,8 @@ const ARM64_TWINS: &[&str] = &[
     "lx_mapcarry_pie",
     "lx_tcpcarry",
     "lx_tcpcarry_pie",
+    "lx_ptycarry",
+    "lx_ptycarry_pie",
     "lx_gtk",
     "lx_gtk_x11",
     "lx_xterm",
@@ -9249,6 +9253,8 @@ const ARM64_TWINS: &[&str] = &[
     "handover_lx_tcp",
     "handover_lx_tcp_pie",
     "handover_lx_tcp_host",
+    "handover_lx_pty",
+    "handover_lx_pty_pie",
     "handover_upgrade",
     "handover_downgrade_refused",
     "handover_net",
@@ -17671,6 +17677,42 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's pseudo-terminals across
+        // a handover (user/lx/ptycarry_test, glibc, recorded on Linux): a
+        // pty that is a child's controlling terminal (its session, its
+        // foreground group, /dev/tty open, the child blocked in read on
+        // the slave) with its size and termios set, a line typed and not
+        // ended, output not read; a raw one with bytes typed; a locked
+        // one. After it the queues are read, the child's terminal is as it
+        // was, a resize raises SIGWINCH, the hang-up comes at the end.
+        name: "handover_lx_pty",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/ptycarry_test lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 2 Linux process(es)",
+            "3 pty(s) (1 controlling terminal(s), 27 bytes queued)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/ptycarry_test goes on from the previous kernel",
+            "run: end /lx/ptycarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_pty as a PIE.
+        name: "handover_lx_pty_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/ptycarry_test-pie lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/ptycarry_test-pie goes on from the previous kernel",
+            "run: end /lx/ptycarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // A Linux program's TCP connections to the host across a handover
         // (user/lx/tcpcarry_test `host`, its transcript recorded on Linux
         // with a client doing what xtask's does): xtask's client
@@ -18054,7 +18096,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 62 section kinds; with programs)",
+             extended state 0xe7, 63 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -18105,14 +18147,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 61 section kinds; with programs)",
+             extended state 0xe7, 62 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 4; this \
              kernel writes version 5, which needs a reader of version 5",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 61 section kinds)",
+             extended state 0xe7, 62 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -22461,6 +22503,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/mapcarry_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/ptycarry_test without a handover, so a difference from
+        // `handover_lx_pty` is the handover's.
+        name: "lx_ptycarry",
+        cmdline: "qemu_exit lxrun=/lx/ptycarry_test lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/ptycarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/ptycarry_test as a PIE, without a handover.
+        name: "lx_ptycarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/ptycarry_test-pie lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/ptycarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/tcpcarry_test without a handover, so a difference from
         // `handover_lx_tcp` is the handover's.
         name: "lx_tcpcarry",
@@ -24663,6 +24720,14 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_lx_tcp_pie", "glibc"),
     ("handover_lx_tcp_host", "lx_tcpcarry"),
     ("handover_lx_tcp_host", "glibc"),
+    ("lx_ptycarry", "lx_ptycarry"),
+    ("lx_ptycarry", "glibc"),
+    ("lx_ptycarry_pie", "lx_ptycarry_pie"),
+    ("lx_ptycarry_pie", "glibc"),
+    ("handover_lx_pty", "lx_ptycarry"),
+    ("handover_lx_pty", "glibc"),
+    ("handover_lx_pty_pie", "lx_ptycarry_pie"),
+    ("handover_lx_pty_pie", "glibc"),
     ("lx_simple_shm", "weston"),
     ("lx_simple_shm", "wayland_client"),
     ("lx_simple_shm", "glibc"),
@@ -26035,6 +26100,8 @@ const LX_FORKS: &[&str] = &[
     "lx_mapcarry_pie",
     "lx_tcpcarry",
     "lx_tcpcarry_pie",
+    "lx_ptycarry",
+    "lx_ptycarry_pie",
     "lx_eventfd",
     "lx_eventfd_pie",
     "lx_exec",

@@ -6767,8 +6767,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
    waits on it). In two layers, in this order:
    1. **Done**: the Linux processes themselves (ARCHITECTURE "Linux
       programs across a handover"): PROCESSES version 4 carries the
-      personality, and the lx state is in LX_PROCESSES to LX_INET
-      (tags 54-62, `handover::linux`, `lx::carry`): fds and their open
+      personality, and the lx state is in LX_PROCESSES to LX_PTYS
+      (tags 54-63, `handover::linux`, `lx::carry`): fds and their open
       file descriptions (flags, offsets, shared after fork, dup and
       SCM_RIGHTS), pipes with their bytes, memfds with their contents,
       AF_UNIX sockets (stream, datagram and seqpacket, pairs, listeners
@@ -6783,17 +6783,19 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       sockets (LX_INET over the stack's carried sockets: listeners
       with their backlog, connections with their bytes in flight both
       ways, shutdowns, options; lx makes no UDP socket, so there is none
-      to carry). A blocked
+      to carry), and pseudo-terminals (LX_PTYS: termios, window size,
+      the controlling terminal's session and foreground group, /dev/tty,
+      the line being typed, lines and output not read). A blocked
       call is stopped as Linux's freezer stops it and made again
       transparently with its deadline. `handover_lx` (user/lx/
       carry_test, recorded on Linux; aarch64 twin), `handover_lx_pie`
       and `handover_lx_map` (user/lx/mapcarry_test, glibc; aarch64
       twins), `handover_lx_tcp` (user/lx/tcpcarry_test over loopback)
       and `handover_lx_tcp_host` (the same program holding connections
-      to the host, xtask's client, across it) show it. Still refused,
-      each with the reason naming it (the next steps, in the order
-      programs need them): ptys and /dev/tty;
-      a unix socket with a path name (its socket file); inotify;
+      to the host, xtask's client, across it), `handover_lx_pty`
+      (user/lx/ptycarry_test) show it. Still refused, each with the
+      reason naming it (the next steps, in the order programs need
+      them): a unix socket with a path name (its socket file); inotify;
       pidfds; an IPv6 TCP socket (the record's addresses are IPv4, as
       NT's: N3); a file mapped shared and writable (its writes are in the
       file's pages only; a memfd's are carried); seccomp; a vfork

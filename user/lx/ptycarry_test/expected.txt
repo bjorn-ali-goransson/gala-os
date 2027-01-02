@@ -1,0 +1,28 @@
+-- before the handover
+pty = yes
+set size = 0
+child ready = yes
+type = 12
+foreground is the child's = yes
+raw = 0
+type raw = 10
+locked one = yes
+-- after the handover
+master reads = 7 "ready\r\n"
+end the line = 3
+child reports = 77 "line "partial line" echo off erase # size 40x100 foreground yes session yes\r\n"
+resize = 0
+child after the resize = 14 "winch 50x120\r\n"
+waitpid = yes
+child exit = 7
+master after the child = -1 EIO
+raw reads = 10 "raw\r bytes"
+raw name kept = yes
+raw kept = yes
+locked still = yes
+unlock = 0
+opens now = yes
+type on it = 2
+reads on it = 2 "x\n"
+ptycarry_test: ok
+-- exit status 0

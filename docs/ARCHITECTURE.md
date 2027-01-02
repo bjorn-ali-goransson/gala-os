@@ -32801,7 +32801,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 | 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 | 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
-| 54-62 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS, LX_INET | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared); TCP sockets (options, state, the stack socket as SOCKETS writes one) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
+| 54-63 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS, LX_INET, LX_PTYS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared); TCP sockets (options, state, the stack socket as SOCKETS writes one); ptys (termios, size, controlling session and foreground group, the line discipline's queues) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
 
 #### Memory
 
@@ -33154,7 +33154,7 @@ parent's and the child's pages: the frame allocator's owner counts are
 not in the record, so the next kernel counts each OWNED frame's pages
 and gives it back its owners (`carry::share_owned_frames`, logged
 `handover: N frame(s) shared copy-on-write again`; NT programs never
-list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-62,
+list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-63,
 `handover::linux`'s formats, host-tested), written and rebuilt by
 `lx::carry`.
 
@@ -33206,6 +33206,20 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   socket(2), ledgered): nothing of theirs to carry. An IPv6
   socket (AF_INET6, dual stack) refuses: the record's addresses are
   IPv4 (NT's alike, ROADMAP N3).
+- **Pseudo-terminals** (`lx::pty`): LX_PTYS holds per pty its number,
+  its lock, whether its master is open (a slave outlives it, hung up),
+  the session it is the controlling terminal of and that session's
+  foreground group (sessions and groups are pids, carried the same), its
+  termios and window size, and the line discipline's queues: the
+  canonical line being edited (and a VLNEXT pending), the lines ended
+  and not read, the raw bytes, the master's output (echo and what the
+  slave wrote). A description names its pty and end (What::Pty; an
+  open /dev/tty is its slave), and the next kernel makes each pty with
+  no description (`pty::adopt`: in the table of ptys again, by its
+  number, when its master was open) before the descriptions count
+  themselves on it (`End::new`). /dev/tty opens the same terminal after
+  it, TIOCSWINSZ raises SIGWINCH in the same group, and the last
+  master's close hangs up as before.
 
 - **Stopping a blocked call** (Linux's freezer): after the threads
   returning to user mode are held (`thread::hold_for_handover`),
@@ -33258,11 +33272,10 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   again). Futex waiters are threads whose wait was stopped and is made
   again, so nothing of the futex table is carried. The counts EPOLLET
   compares are carried with their objects, so an edge reported before
-  is not reported again. A TCP socket, above.
+  is not reported again. A TCP socket and a pty, above.
 - **Refused** (the handover refuses, naming the process and the thing):
   an IPv6 TCP socket, a pidfd, an inotify instance, a Windows handle
-  (an NT program's standard handle, `lx::ntio`), a pseudo-terminal or
-  /dev/tty, a serial port, the GPU's render node, seccomp state, a vfork
+  (an NT program's standard handle, `lx::ntio`), a serial port, the GPU's render node, seccomp state, a vfork
   child that has not exec'd, a System V shared memory segment (the
   segment table is not carried), a file mapped shared and writable (its
   writes are not carried; a memfd's are), a file or directory the
@@ -33277,8 +33290,9 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   (`handover: carrying 2 Linux process(es): ... {n} connection(s) with
   {m} message(s) queued and {k} fd(s) in flight, ... {f} file
   mapping(s) ({d} of memfds), {t} TCP socket(s) ({l} listening with
-  {w} connection(s) waiting, {c} connected, {b} bytes in flight)`, the
-  same numbers on the next kernel's `rebuilt` line); a refusal names the process and what it
+  {w} connection(s) waiting, {c} connected, {b} bytes in flight), {p}
+  pty(s) ({t} controlling terminal(s), {q} bytes queued)`, the same
+  numbers on the next kernel's `rebuilt` line); a refusal names the process and what it
   holds (`handover: refused: process 4 has an inotify instance`), and a
   file refused by its path is named on a `warn` line before it; the
   next kernel logs the mappings attached again (`handover: {f} Linux
@@ -33311,7 +33325,14 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   connection held across the handover and one waiting in its backlog
   with a line unread: `handover_lx_tcp_host` (and its twin; its
   transcript, `handover_lx_tcp_host.txt`, recorded on Linux with a
-  client doing the same).
+  client doing the same). user/lx/ptycarry_test (glibc) holds a pty that
+  is a child's controlling terminal with its size and termios set, a
+  line typed and not ended and output not read, the child blocked in
+  read on the slave with /dev/tty open, a raw pty with bytes typed and
+  a locked one, and checks after it the queues, the child's terminal
+  (termios, size, foreground group, session), SIGWINCH on a resize and
+  the hang-up: `handover_lx_pty` and `handover_lx_pty_pie` (and twins),
+  `lx_ptycarry` and `lx_ptycarry_pie` without one.
 
 #### Sockets across a handover
 
@@ -33902,7 +33923,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 62 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 63 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

@@ -34,6 +34,10 @@
 //!   read fails with EIO; once every master is closed, the slave reads
 //!   end of file and its writes fail with EIO, and the session's
 //!   foreground group gets SIGHUP.
+//! - **Across a kernel handover** (`lx::carry`, LX_PTYS): `carried`
+//!   writes a pty down whole but for its descriptions, `adopt` makes it
+//!   again (in the table by its number when its master was open), and
+//!   each carried description counts itself on it again (`End::new`).
 //! - **Waits**: readers and writers of both ends wait on the pty's
 //!   `Waiters` (`poll::Watch` puts poll, select and epoll there too);
 //!   every change wakes them all.
@@ -440,6 +444,101 @@ impl Drop for End {
             }
         }
     }
+}
+
+/// What a kernel handover carries of `pty` (`lx::carry`, LX_PTYS), as
+/// record `id`: everything but its descriptions, which count themselves
+/// again when they are made (`End::new`).
+pub fn carried(pty: &Pty, id: u32) -> core::result::Result<crate::handover::linux::PtyRec, u16> {
+    fn copy(b: impl IntoIterator<Item = u8>) -> core::result::Result<Vec<u8>, u16> {
+        let mut v = Vec::new();
+        for c in b {
+            v.try_push(c).map_err(|_| ENOMEM)?;
+        }
+        Ok(v)
+    }
+    let s = pty.state.lock();
+    let mut lines = Vec::new();
+    for l in &s.ld.lines {
+        lines.try_push(copy(l.iter().copied())?).map_err(|_| ENOMEM)?;
+    }
+    let t = &s.ld.t;
+    let ws = &s.ld.ws;
+    Ok(crate::handover::linux::PtyRec {
+        id,
+        number: pty.number,
+        locked: s.locked,
+        listed: s.masters > 0,
+        session: s.session,
+        pgrp: s.pgrp,
+        changes: s.changes,
+        flags: [t.iflag, t.oflag, t.cflag, t.lflag],
+        line_discipline: t.line,
+        cc: t.cc,
+        size: [ws.row, ws.col, ws.xpixel, ws.ypixel],
+        line: copy(s.ld.line.iter().copied())?,
+        lines,
+        raw: copy(s.ld.raw.iter().copied())?,
+        out: copy(s.ld.out.iter().copied())?,
+        literal: s.ld.literal,
+    })
+}
+
+/// A pty a kernel handover carried, made again with no description yet
+/// (the caller makes its `End`s); in the table of ptys again when its
+/// master was open. EBUSY when its number is taken.
+pub fn adopt(r: &crate::handover::linux::PtyRec) -> core::result::Result<KArc<Pty>, u16> {
+    fn queue(b: &[u8]) -> core::result::Result<VecDeque<u8>, u16> {
+        let mut q = VecDeque::new();
+        q.try_reserve_exact(b.len()).map_err(|_| ENOMEM)?;
+        q.extend(b.iter().copied());
+        Ok(q)
+    }
+    let mut lines = VecDeque::new();
+    lines.try_reserve_exact(r.lines.len()).map_err(|_| ENOMEM)?;
+    for l in &r.lines {
+        let mut v = Vec::new();
+        v.try_extend_from_slice(l).map_err(|_| ENOMEM)?;
+        lines.push_back(v);
+    }
+    let mut line = Vec::new();
+    line.try_extend_from_slice(&r.line).map_err(|_| ENOMEM)?;
+    let ld = Ldisc {
+        t: Termios {
+            iflag: r.flags[0],
+            oflag: r.flags[1],
+            cflag: r.flags[2],
+            lflag: r.flags[3],
+            line: r.line_discipline,
+            cc: r.cc,
+        },
+        ws: Winsize { row: r.size[0], col: r.size[1], xpixel: r.size[2], ypixel: r.size[3] },
+        line,
+        lines,
+        raw: queue(&r.raw)?,
+        out: queue(&r.out)?,
+        literal: r.literal,
+    };
+    let state = State {
+        ld,
+        locked: r.locked,
+        masters: 0,
+        slaves: 0,
+        session: r.session,
+        pgrp: r.pgrp,
+        changes: r.changes,
+    };
+    let waiters = KArc::try_new(Waiters::default()).map_err(|_| ENOMEM)?;
+    let pty = KArc::try_new(Pty { number: r.number, state: IrqMutex::new(state), waiters })
+        .map_err(|_| ENOMEM)?;
+    if r.listed {
+        let mut table = PTYS.lock();
+        if table.iter().any(|p| p.number == r.number) {
+            return Err(super::errno::EBUSY);
+        }
+        table.try_push(pty.clone()).map_err(|_| ENOMEM)?;
+    }
+    Ok(pty)
 }
 
 /// The ptys with a master open, by number.
