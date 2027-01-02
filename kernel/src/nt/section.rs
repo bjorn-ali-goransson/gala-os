@@ -67,10 +67,7 @@ struct FileMapping {
 /// closed and the name unlinked).
 enum FileHolder {
     Object(ObjectRef),
-    Linux(
-        #[expect(dead_code, reason = "held for its drop: the file stays open while mapped")]
-        KArc<crate::lx::file::OpenFile>,
-    ),
+    Linux(KArc<crate::lx::file::OpenFile>),
 }
 
 /// SEC_FILE: reported for sections backed by a file.
@@ -1661,6 +1658,21 @@ impl Section {
         match self.file.as_ref()? {
             FileMapping { holder: FileHolder::Object(o), node, .. } => Some((o, *node)),
             FileMapping { holder: FileHolder::Linux(_), .. } => None,
+        }
+    }
+
+    /// For a Linux file mapping's section (`new_linux_file`): the open
+    /// file description it keeps, the file's node, whether it is shared
+    /// (MAP_SHARED) and whether its views write the file (a kernel
+    /// handover makes it again on the same file: `lx::carry`).
+    pub fn linux_file(
+        &self,
+    ) -> Option<(&KArc<crate::lx::file::OpenFile>, crate::fs::ramfs::NodeId, bool, bool)> {
+        match self.file.as_ref()? {
+            FileMapping { holder: FileHolder::Linux(f), node, writable } => {
+                Some((f, *node, self.protect != vad::PAGE_EXECUTE_WRITECOPY, *writable))
+            }
+            FileMapping { holder: FileHolder::Object(_), .. } => None,
         }
     }
 

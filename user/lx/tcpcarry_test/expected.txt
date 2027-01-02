@@ -1,0 +1,48 @@
+-- before the handover
+setsockopt listener = 0
+bind listener = 0
+listen = 0
+connect = yes
+accept = yes
+nodelay = 0
+send to server = 13
+send to client = 27
+shutdown server's writing = 0
+bind only = 0
+fresh options = 0
+non-blocking = yes
+child's connection = yes
+connect waiting = yes
+send waiting = 6
+fork = yes
+-- after the handover
+server reads = 13
+server's bytes = to the server
+client reads = 27
+client's bytes = to the client, then the end
+client reads the end = 0
+client sends more = 4
+server reads more = 4 more
+accept waiting = yes
+waiting's bytes = 6 waited
+port kept = yes
+bound port kept = yes
+reuseaddr = 1
+keepalive = 1
+rcvbuf = 65536
+acceptconn = 1
+linger = 1 5
+rcvtimeo = 7
+nodelay = 1
+fresh nodelay = 1
+non-blocking kept = yes
+fresh connects = yes
+accept fresh = yes
+fresh sends = 3
+fresh's bytes = 3 new
+send to the child = 5
+waitpid = yes
+child exit = 9
+server reads the client's end = 0
+tcpcarry_test: ok
+-- exit status 0

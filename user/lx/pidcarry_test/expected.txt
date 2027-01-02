@@ -1,0 +1,19 @@
+-- before the handover
+running's pidfd = yes
+zombie's pidfd = yes
+zombie ended = yes
+reaped = yes
+-- after the handover
+running's readable = no
+running's signal 0 = 0
+zombie's readable = yes
+zombie's signal 0 = 0
+reaped's readable = yes
+reaped's signal 0 = ESRCH
+tell it to end = 1
+running's readable once it ends = yes
+waitid running = 0, pid yes, code CLD_EXITED, status 5
+waitid zombie = 0, pid yes, code CLD_EXITED, status 3
+waitid reaped = ECHILD
+pidcarry_test: ok
+-- exit status 0

@@ -638,6 +638,115 @@ impl SocketRec {
     }
 }
 
+/// A kernel socket alone (a Linux socket's, LX_INET: `handover::linux`),
+/// as a SOCKETS entry holds it: its kind, local address and two numbers
+/// (a listener's backlog and next sequence, a connection's connected
+/// flag), its connections (CONNECTION entries with their roles), then a
+/// UDP socket's peer and datagrams.
+pub fn write_entry(w: &mut Writer, entry: &Option<CarriedEntry>) -> Result<(), AllocError> {
+    let (kind, local, a, b) = match entry {
+        None => (socket_kind::NONE, Addr::default(), 0, 0),
+        Some(CarriedEntry { local, kind: CarriedKind::Bound }) => {
+            (socket_kind::BOUND, *local, 0, 0)
+        }
+        Some(CarriedEntry {
+            local,
+            kind: CarriedKind::Listener { backlog, next_sequence, .. },
+        }) => (socket_kind::LISTENER, *local, *backlog, *next_sequence),
+        Some(CarriedEntry { local, kind: CarriedKind::Conn { connected, .. } }) => {
+            (socket_kind::CONNECTION, *local, u32::from(*connected), 0)
+        }
+        Some(CarriedEntry { local, kind: CarriedKind::Udp { .. } }) => {
+            (socket_kind::UDP, *local, 0, 0)
+        }
+    };
+    w.u32(kind)?;
+    write_addr(w, local)?;
+    w.u32(a)?;
+    w.u32(b)?;
+    match entry.as_ref().map(|e| &e.kind) {
+        Some(CarriedKind::Conn { conn, .. }) => {
+            w.u32(1)?;
+            write_conn(w, role::CONNECTION, 0, conn)?;
+        }
+        Some(CarriedKind::Listener { ready, opening, .. }) => {
+            w.u32((ready.len() + opening.len()) as u32)?;
+            for (q, c) in ready {
+                write_conn(w, role::READY, *q, c)?;
+            }
+            for c in opening {
+                write_conn(w, role::OPENING, 0, c)?;
+            }
+        }
+        _ => w.u32(0)?,
+    }
+    let (peer, datagrams) = match entry.as_ref().map(|e| &e.kind) {
+        Some(CarriedKind::Udp { peer, datagrams }) => (*peer, datagrams.as_slice()),
+        _ => (None, &[][..]),
+    };
+    w.u32(u32::from(peer.is_some()))?;
+    write_addr(w, peer.unwrap_or_default())?;
+    w.u32(datagrams.len() as u32)?;
+    for (from, data) in datagrams {
+        let d = w.begin_entry()?;
+        write_addr(w, *from)?;
+        w.blob(data)?;
+        w.end_entry(d)?;
+    }
+    Ok(())
+}
+
+/// Reads what `write_entry` wrote. Err(None): damaged; Err(Some): out of
+/// memory.
+pub fn read_entry(r: &mut Reader<'_>) -> Result<Option<CarriedEntry>, Option<AllocError>> {
+    let kind = r.u32();
+    let local = read_addr(r);
+    let (a, b) = (r.u32(), r.u32());
+    let conns = r.u32();
+    let mut own = None;
+    let (mut ready, mut opening) = (Vec::new(), Vec::new());
+    for _ in 0..conns {
+        let mut e = r.entry().ok_or(None)?;
+        let (role, sequence, c) = read_conn(&mut e).map_err(Some)?;
+        match role {
+            role::CONNECTION if own.is_none() => own = Some(c),
+            role::READY => ready.try_push((sequence, c)).map_err(Some)?,
+            role::OPENING => opening.try_push(c).map_err(Some)?,
+            _ => return Err(None),
+        }
+    }
+    let has_peer = r.u32() != 0;
+    let peer_addr = read_addr(r);
+    let count = r.u32();
+    let mut queued = Vec::new();
+    for _ in 0..count {
+        let mut d = r.entry().ok_or(None)?;
+        let from = read_addr(&mut d);
+        queued.try_push((from, copy(d.blob()).map_err(Some)?)).map_err(Some)?;
+    }
+    let udp = kind == socket_kind::UDP;
+    if !udp && (has_peer || count != 0) {
+        return Err(None);
+    }
+    Ok(match kind {
+        socket_kind::NONE => None,
+        socket_kind::BOUND => Some(CarriedEntry { local, kind: CarriedKind::Bound }),
+        socket_kind::LISTENER => Some(CarriedEntry {
+            local,
+            kind: CarriedKind::Listener { backlog: a, next_sequence: b, ready, opening },
+        }),
+        socket_kind::CONNECTION => Some(CarriedEntry {
+            local,
+            kind: CarriedKind::Conn { conn: own.ok_or(None)?, connected: a != 0 },
+        }),
+        socket_kind::UDP => Some(CarriedEntry {
+            local,
+            kind: CarriedKind::Udp { peer: has_peer.then_some(peer_addr), datagrams: queued },
+        }),
+        _ => return Err(None),
+    })
+}
+
 /// SOCKETS' `must_read`: a record holding a UDP socket (or a request on
 /// one) is misread by a version-1 reader, which knows neither; one with an
 /// endpoint whose FIN waits for its sends (`after_sends`) by a version-2
@@ -859,6 +968,57 @@ mod tests {
             expires_ns: 86_400_000_000_000,
             rebinding: true,
         }
+    }
+
+    /// A kernel socket alone (a Linux socket's): each kind round-trips.
+    #[test]
+    fn entries_round_trip() {
+        let mut socks = sockets();
+        let entries = [
+            None,
+            Some(CarriedEntry { local: Addr::v4([127, 0, 0, 1], 49152), kind: CarriedKind::Bound }),
+            socks[0].entry.take(),
+            socks[1].entry.take(),
+            Some(CarriedEntry {
+                local: Addr::v4([0; 4], 53),
+                kind: CarriedKind::Udp {
+                    peer: Some(Addr::v4([10, 0, 2, 2], 9)),
+                    datagrams: [(Addr::v4([10, 0, 2, 2], 9), b"queued".to_vec())]
+                        .into_iter()
+                        .collect(),
+                },
+            }),
+        ];
+        let mut w = Writer::new(1).unwrap();
+        w.section(tag::LX_INET, 1, REQUIRED).unwrap();
+        for e in &entries {
+            let at = w.begin_entry().unwrap();
+            write_entry(&mut w, e).unwrap();
+            w.end_entry(at).unwrap();
+        }
+        let bytes = w.finish().unwrap();
+        let rec = record::parse(&bytes).unwrap();
+        let mut r = rec.section(tag::LX_INET).unwrap();
+        for want in &entries {
+            let mut e = r.entry().unwrap();
+            assert_eq!(&read_entry(&mut e).unwrap(), want);
+        }
+        // A bound socket with datagrams is damage.
+        let mut w = Writer::new(1).unwrap();
+        w.section(tag::LX_INET, 1, REQUIRED).unwrap();
+        let at = w.begin_entry().unwrap();
+        w.u32(socket_kind::BOUND).unwrap();
+        write_addr(&mut w, Addr::default()).unwrap();
+        for v in [0, 0, 0, 0] {
+            w.u32(v).unwrap();
+        }
+        write_addr(&mut w, Addr::default()).unwrap();
+        w.u32(1).unwrap();
+        w.end_entry(at).unwrap();
+        let bytes = w.finish().unwrap();
+        let rec = record::parse(&bytes).unwrap();
+        let mut e = rec.section(tag::LX_INET).unwrap().entry().unwrap();
+        assert_eq!(read_entry(&mut e), Err(None));
     }
 
     #[test]

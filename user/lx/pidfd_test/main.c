@@ -116,6 +116,21 @@ int main(void)
 	say_ret("waitid(P_PIDFD) again", sys5(SYS_waitid, P_PIDFD, fd, &in, WEXITED, 0));
 	sys1(SYS_close, fd);
 
+	/* A child that has ended and is not waited for still has its pid:
+	 * its pidfd is made, readable at once, and reaps it. */
+	pid = child_exiting(6, 0);
+	lx_memset(&in, 0, sizeof in);
+	say_info("waitid(P_PID, WEXITED|WNOWAIT) of an ended child", sys5(SYS_waitid, P_PID, pid, &in, WEXITED | WNOWAIT, 0), &in, pid);
+	fd = sys2(SYS_pidfd_open, pid, 0);
+	say_bool("pidfd_open(a zombie)", fd >= 0);
+	say_bool("  readable at once", readable(fd));
+	say_ret("  pidfd_send_signal(0)", sys4(SYS_pidfd_send_signal, fd, 0, 0, 0));
+	lx_memset(&in, 0, sizeof in);
+	say_info("  waitid(P_PIDFD, WEXITED)", sys5(SYS_waitid, P_PIDFD, fd, &in, WEXITED, 0), &in, pid);
+	say_ret("  pidfd_send_signal(0) once reaped", sys4(SYS_pidfd_send_signal, fd, 0, 0, 0));
+	sys1(SYS_close, fd);
+	say_ret("pidfd_open(a reaped child)", sys2(SYS_pidfd_open, pid, 0));
+
 	say_text("-- pidfd_send_signal");
 	pid = child_exiting(0, 5000);
 	fd = sys2(SYS_pidfd_open, pid, PIDFD_NONBLOCK);

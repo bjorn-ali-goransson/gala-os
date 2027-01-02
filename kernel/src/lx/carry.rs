@@ -39,8 +39,10 @@ use super::state::{self, Fd, LxProcess, LxThread, Object, Pipe, PipeState, Slot,
 use crate::fs::ramfs::{self, NodeId};
 use crate::handover::linux::{self as rec, Desc, FileRec, Linux, What};
 use crate::mm::heap::{AllocError, KArc, TryVec, try_box};
+use crate::nt::object::{ObjectBody, ObjectRef};
 use crate::nt::platform::{self, UserRegs};
 use crate::nt::process::Process;
+use crate::nt::section::Section;
 use crate::nt::status::NtStatus;
 use crate::sync::IrqMutex;
 use crate::unix::{self, CarriedPhase, ConnHandle, Cred, Right, Socket};
@@ -159,6 +161,9 @@ pub struct Counts {
     pub in_flight: usize,
     pub epolls: usize,
     pub entries: usize,
+    pub maps: usize,
+    pub inets: usize,
+    pub ptys: usize,
     pub pending: usize,
     pub children: usize,
     pub zombies: usize,
@@ -176,6 +181,11 @@ struct Collector {
     sockets: Vec<KArc<Socket>>,
     conns: Vec<usize>,
     epolls: Vec<usize>,
+    inets: Vec<KArc<super::socket::Socket>>,
+    ptys: Vec<KArc<super::pty::Pty>>,
+    inotifies: Vec<KArc<super::inotify::Inotify>>,
+    /// The Linux processes carried (a pidfd of another refuses).
+    carried: Vec<u64>,
     /// The process whose fds are being written (a refusal names it).
     pid: u64,
 }
@@ -197,6 +207,77 @@ fn carried_path(node: NodeId) -> Option<Vec<u16>> {
         }
         fs.path_of(node).ok()
     })
+}
+
+/// A bound unix socket's file: its path and mode, for the next kernel to
+/// make it again; None when it was unlinked (no one reaches the socket by
+/// its path, as on Linux). Refused: a file on a mounted volume, or in a
+/// directory the next kernel would not find.
+fn socket_file(node: NodeId) -> core::result::Result<Option<(Vec<u16>, u16)>, &'static str> {
+    let found = crate::nt::file::with_fs(|fs| {
+        let Some(n) = fs.node(node) else { return Ok(None) };
+        if n.detached() {
+            return Ok(None);
+        }
+        if n.volume() != ramfs::ROOT {
+            return Err("a unix socket named on a mounted volume (its file is not carried)");
+        }
+        let (mode, parent) = (n.mode.unwrap_or(0o777), n.parent());
+        let path = fs.path_of(node).map_err(|_| "a unix socket whose file has no path")?;
+        Ok(Some((path, mode, parent)))
+    })?;
+    let Some((path, mode, parent)) = found else { return Ok(None) };
+    if !crate::nt::file::survives_handover(parent) {
+        return Err("a unix socket in a directory the next kernel would not find");
+    }
+    Ok(Some((path, mode)))
+}
+
+/// A carried bound socket's file, at `path` with permission bits `mode`,
+/// opened for the socket: made anew, or the one there already when it is
+/// a socket file (the file system kept it: `persist`). Its directory must
+/// be there (the collector checked the previous kernel's survives).
+fn make_socket_file(path: &[u16], mode: u16) -> core::result::Result<NodeId, NtStatus> {
+    let parts = crate::nt::file::components(path, false)?;
+    let (name, dirs) = parts.split_last().ok_or(NtStatus::OBJECT_NAME_INVALID)?;
+    let now = crate::nt::platform::system_time();
+    crate::nt::file::with_fs(|fs| {
+        let dir = fs.resolve(ramfs::ROOT, dirs)?;
+        let node = match fs.create_socket(dir, name, mode, now) {
+            Ok(node) => node,
+            Err(crate::fs::ramfs::FsError::Exists) => {
+                let node = fs.resolve(dir, &[name])?;
+                if !fs.node(node).is_some_and(|n| n.is_socket()) {
+                    return Err(crate::fs::ramfs::FsError::Exists);
+                }
+                node
+            }
+            Err(e) => return Err(e),
+        };
+        fs.open(node, Default::default(), Default::default())?;
+        Ok(node)
+    })
+    .map_err(|e| {
+        crate::warn!(
+            "handover: a Linux socket's file {} cannot be made again: {e:?}",
+            crate::events::Utf16(path)
+        );
+        crate::nt::file::fs_status(e)
+    })
+}
+
+/// Undoes `make_socket_file` for a socket that could not be made.
+fn drop_socket_file(node: NodeId) {
+    crate::nt::file::with_fs(|fs| {
+        fs.close(node, Default::default(), Default::default());
+        let (parent, name) = match fs.node(node) {
+            Some(n) => (n.parent(), copy(n.name()).ok()),
+            None => return,
+        };
+        if let Some(name) = name {
+            let _ = fs.unlink(parent, &name);
+        }
+    });
 }
 
 /// The node at a carried path.
@@ -302,13 +383,21 @@ impl Collector {
                     changes: s.changes,
                 }
             }
-            Object::Socket(_) => return refuse(pid, "a TCP or UDP socket"),
-            Object::PidFd(_) => return refuse(pid, "a pidfd"),
-            Object::Inotify(_) => return refuse(pid, "an inotify instance"),
+            Object::Socket(sock) => What::Inet(self.inet(sock)?),
+            Object::PidFd(p) => {
+                let ended = p.ended();
+                // A running process outside the handover: every Linux
+                // process is carried, so none today; named all the same.
+                if !ended && !self.carried.contains(&p.pid) {
+                    return refuse(pid, "a pidfd of a process that is not carried");
+                }
+                What::PidFd { pid: p.pid, ended }
+            }
+            Object::Inotify(i) => What::Inotify(self.inotify(i)?),
             Object::Nt(_) => {
                 return refuse(pid, "a Windows handle (an NT program's standard handle)");
             }
-            Object::Pty(_) => return refuse(pid, "a pseudo-terminal"),
+            Object::Pty(end) => What::Pty { pty: self.pty(&end.pty)?, master: end.master },
             Object::Serial(_) => return refuse(pid, "a serial port"),
             Object::Drm(_) => {
                 return refuse(pid, "the GPU's render node or an object made from it");
@@ -393,10 +482,9 @@ impl Collector {
         }
         let pid = self.pid;
         let got = crate::nt::file::with_fs(|fs| -> core::result::Result<_, Refuse> {
+            // Its contents as its mappings (even shared writable ones:
+            // the threads are stopped) left them.
             let n = fs.node(node).ok_or(Refuse::Process(pid, "a memfd that is gone"))?;
-            if n.write_maps() > 0 {
-                return Err(Refuse::Process(pid, "a memfd mapped shared and writable"));
-            }
             let (size, mode, seals, name) = (n.size(), n.mode, n.seals(), copy(n.name())?);
             let mut data = Vec::new();
             data.try_reserve_exact(size as usize).map_err(|_| AllocError)?;
@@ -425,21 +513,30 @@ impl Collector {
         }
         let pid = self.pid;
         let c = s.carried()?;
-        let path_named =
-            |a: &Option<unix::CarriedAddress>| a.as_ref().is_some_and(|a| a.1.is_some());
-        if path_named(&c.address) || path_named(&c.peer_address) {
-            return refuse(pid, "a unix socket with a path name (its file is not carried)");
-        }
+        // A bound socket's path name: its socket file, made again by the
+        // next kernel where it was. Another socket showing a path (an
+        // accepted one its listener's, a peer's) holds no file: its bytes.
+        let own = match &c.address {
+            Some((_, Some(node))) if c.bound && !c.released => {
+                socket_file(*node).map_err(|what| Refuse::Process(pid, what))?
+            }
+            _ => None,
+        };
         self.sockets.try_push(s.clone())?;
         let id = self.sockets.len() as u32;
         let addr = |a: Option<unix::CarriedAddress>| {
-            a.map(|(bytes, _)| rec::AddressRec { bytes, node: None })
+            a.map(|(bytes, _)| rec::AddressRec { bytes, node: None, mode: 0 })
         };
+        let mut address = addr(c.address);
+        if let (Some(a), Some((path, mode))) = (address.as_mut(), own) {
+            a.node = Some(path);
+            a.mode = mode;
+        }
         self.out.sockets.try_push(rec::SocketRec {
             id,
             kind: s.kind as u32,
             cred: cred_rec(s.cred),
-            address: addr(c.address),
+            address,
             peer_address: addr(c.peer_address),
             peer_cred: c.peer_cred.map(cred_rec),
             shutdown: u32::from(c.shutdown),
@@ -508,6 +605,119 @@ impl Collector {
         Ok(id)
     }
 
+    /// An inotify instance, its watches by the watched files' paths.
+    fn inotify(&mut self, i: &KArc<super::inotify::Inotify>) -> core::result::Result<u32, Refuse> {
+        if let Some(k) = self.inotifies.iter().position(|k| KArc::ptr_eq(k, i)) {
+            return Ok(k as u32 + 1);
+        }
+        let c = i.carried()?;
+        let mut watches = Vec::new();
+        for (wd, node, mask) in c.watches {
+            let Some(path) = carried_path(node) else {
+                crate::warn!(
+                    "handover: pid {}: inotify watch {wd} is on a file the next kernel would \
+                     not find (written since boot, or on a mounted volume)",
+                    self.pid
+                );
+                return refuse(
+                    self.pid,
+                    "an inotify watch on a file the next kernel would not find",
+                );
+            };
+            watches.try_push((wd as u32, path, mask))?;
+        }
+        self.inotifies.try_push(i.clone())?;
+        let id = self.inotifies.len() as u32;
+        self.out.inotifies.try_push(rec::InotifyRec {
+            id,
+            next_wd: c.next_wd as u32,
+            watches,
+            queue: c.queue,
+            last: c.last.map(|l| l as u64),
+        })?;
+        Ok(id)
+    }
+
+    /// A pseudo-terminal (its master, its slave or /dev/tty name it).
+    fn pty(&mut self, p: &KArc<super::pty::Pty>) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.ptys.iter().position(|k| KArc::ptr_eq(k, p)) {
+            return Ok(i as u32 + 1);
+        }
+        let id = self.ptys.len() as u32 + 1;
+        let r = super::pty::carried(p, id).map_err(|_| Refuse::NoMemory)?;
+        self.ptys.try_push(p.clone())?;
+        self.out.ptys.try_push(r)?;
+        Ok(id)
+    }
+
+    /// A TCP socket with the stack's socket behind it (the network is
+    /// stopped: nothing arrives or is acknowledged while it is read).
+    fn inet(&mut self, s: &KArc<super::socket::Socket>) -> core::result::Result<u32, Refuse> {
+        if let Some(i) = self.inets.iter().position(|k| KArc::ptr_eq(k, s)) {
+            return Ok(i as u32 + 1);
+        }
+        let pid = self.pid;
+        let c = s.carried();
+        // The record's addresses are IPv4 (NT's IPv6 endpoints are refused
+        // alike: ROADMAP N3).
+        if c.family != super::socket::AF_INET {
+            return refuse(pid, "an IPv6 TCP socket (the record's addresses are IPv4)");
+        }
+        let entry = match c.id {
+            Some(id) => Some(crate::net::tcp::carry_entry(id).map_err(|e| match e {
+                crate::net::tcp::NetError::NoMemory => Refuse::NoMemory,
+                crate::net::tcp::NetError::Unreachable => Refuse::Process(
+                    pid,
+                    "a TCP socket on a second network card (only the first card's are carried)",
+                ),
+                _ => Refuse::Process(pid, "a TCP socket whose connection cannot be written down"),
+            })?),
+            None => None,
+        };
+        self.inets.try_push(s.clone())?;
+        let id = self.inets.len() as u32;
+        self.out.inets.try_push(rec::InetRec {
+            id,
+            family: u32::from(c.family),
+            phase: c.phase,
+            options: c.options,
+            error: u32::from(c.error),
+            shut_read: c.shut_read,
+            shut_write: c.shut_write,
+            taken: c.taken,
+            entry,
+        })?;
+        Ok(id)
+    }
+
+    /// A Linux file mapping's section, object `object` in the core's list
+    /// (once: the views cut from one mapping, and a fork's, share it).
+    fn map(&mut self, object: u32, section: &Section) -> core::result::Result<(), Refuse> {
+        if self.out.maps.iter().any(|m| m.object == object) {
+            return Ok(());
+        }
+        let pid = self.pid;
+        let Some((file, node, shared, writes)) = section.linux_file() else { return Ok(()) };
+        let detached = crate::nt::file::with_fs(|fs| fs.node(node).map(|n| n.detached()));
+        if writes && detached == Some(false) {
+            // What its views wrote is in the file's pages only: no record
+            // of the file system holds it (NT's writable views of a file
+            // are refused alike). A memfd's or unlinked file's contents
+            // are carried whole.
+            if let Ok(path) = super::file::path_of(ramfs::ROOT, node) {
+                crate::warn!(
+                    "handover: Linux process {pid} maps {} shared and writable: what it wrote \
+                     through the mapping would not be in the next kernel's file",
+                    crate::events::Str(core::str::from_utf8(&path).unwrap_or("?"))
+                );
+            }
+            return refuse(pid, "a file mapped shared and writable (its writes are not carried)");
+        }
+        let file = self.file(file)?;
+        self.out.maps.try_push(rec::MapRec { object, size: section.size, shared, writes, file })?;
+        Ok(())
+    }
+
     /// The epoll sets' entries, once every description is known.
     fn epoll_entries(&mut self) -> core::result::Result<(), Refuse> {
         let mut i = 0;
@@ -552,10 +762,12 @@ fn pending_rec(p: &Pending) -> core::result::Result<rec::Pending, AllocError> {
 
 /// Writes down the Linux state of `processes` (those with the Linux
 /// personality among the programs carried; their threads stopped), with
-/// each thread's thread pointers from `bases`; logs what is carried.
+/// each thread's thread pointers from `bases` and the object ids the
+/// core gave their views' sections (`object_id`); logs what is carried.
 pub fn collect(
     processes: &[KArc<Process>],
     bases: impl Fn(u64) -> Option<(u64, u64)>,
+    object_id: impl Fn(&ObjectRef) -> Option<u32>,
 ) -> core::result::Result<Linux, Refuse> {
     let mut c = Collector {
         out: Linux::default(),
@@ -565,6 +777,10 @@ pub fn collect(
         sockets: Vec::new(),
         conns: Vec::new(),
         epolls: Vec::new(),
+        inets: Vec::new(),
+        ptys: Vec::new(),
+        inotifies: Vec::new(),
+        carried: Vec::new(),
         pid: 0,
     };
     let linux: Vec<&KArc<Process>> = {
@@ -578,6 +794,9 @@ pub fn collect(
     };
     if linux.is_empty() {
         return Ok(c.out);
+    }
+    for p in &linux {
+        c.carried.try_push(p.id)?;
     }
     if super::shm::segments() > 0 {
         return refuse(
@@ -609,6 +828,8 @@ pub fn collect(
             c.out.sockets.len(),
             c.out.conns.len(),
             c.out.epolls.len(),
+            c.out.inets.len(),
+            c.out.ptys.len(),
         );
         let root = carried_path(lx.root)
             .ok_or(Refuse::Process(pid, "a root the next kernel would not find"))?;
@@ -671,6 +892,23 @@ pub fn collect(
             fds.try_push(rec::FdRec { fd: *fd, desc: c.desc(f)?, cloexec: *cloexec })?;
         }
         drop(slots);
+        // Its file mappings (ld.so's libraries among them): each view's
+        // section that keeps a Linux file open.
+        let mut sections = Vec::new();
+        for v in p.views.lock().iter() {
+            if let ObjectBody::Section(s) = &v.section.body
+                && s.linux_file().is_some()
+                && !sections.iter().any(|o: &ObjectRef| KArc::ptr_eq(o, &v.section))
+            {
+                sections.try_push(v.section.clone())?;
+            }
+        }
+        for o in &sections {
+            let ObjectBody::Section(s) = &o.body else { continue };
+            let id =
+                object_id(o).ok_or(Refuse::Process(pid, "a file mapping the core did not list"))?;
+            c.map(id, s)?;
+        }
         let children = lx.children.lock();
         let running = copy(&children.running)?;
         let mut ended = Vec::new();
@@ -691,6 +929,9 @@ pub fn collect(
             sockets: c.out.sockets.len() - before.3,
             connections: c.out.conns.len() - before.4,
             epolls: c.out.epolls.len() - before.5,
+            maps: sections.len(),
+            inets: c.out.inets.len() - before.6,
+            ptys: c.out.ptys.len() - before.7,
             pending: pending.queue.len()
                 + threads.iter().map(|t| t.pending.queue.len()).sum::<usize>(),
             children: running.len(),
@@ -738,8 +979,9 @@ pub fn collect(
     for (pid, name, n) in &counts {
         crate::info!(
             "handover: carrying Linux process {pid} ({name}): {} thread(s), {} fd(s), {} pipe(s), \
-             {} memfd(s), {} unix socket(s) on {} connection(s), {} epoll set(s), {} pending \
-             signal(s), {} child(ren) running, {} ended not waited for",
+             {} memfd(s), {} unix socket(s) on {} connection(s), {} epoll set(s), {} file \
+             mapping(s), {} TCP socket(s), {} pty(s), {} pending signal(s), {} child(ren) \
+             running, {} ended not waited for",
             n.threads,
             n.fds,
             n.pipes,
@@ -747,6 +989,9 @@ pub fn collect(
             n.sockets,
             n.connections,
             n.epolls,
+            n.maps,
+            n.inets,
+            n.ptys,
             n.pending,
             n.children,
             n.zombies
@@ -758,7 +1003,8 @@ pub fn collect(
         "handover: carrying {} Linux process(es): {} thread(s), {} fd(s) on {} open file \
          description(s), {} pipe(s) ({} bytes), {} memfd(s) ({} bytes), {} unix socket(s), {} \
          connection(s) with {} message(s) queued and {} fd(s) in flight, {} epoll set(s) with {} \
-         entr(ies)",
+         entr(ies), {} file mapping(s) ({} of memfds), {}, {}, {}, {} inotify instance(s) with {} \
+         watch(es) and {} bytes of events queued",
         c.out.processes.len(),
         total.threads,
         total.fds,
@@ -772,9 +1018,92 @@ pub fn collect(
         total.queued,
         total.in_flight,
         c.out.epolls.len(),
-        total.entries
+        total.entries,
+        c.out.maps.len(),
+        c.out.maps.iter().filter(|m| m.file.memfd != 0).count(),
+        InetTotals(&c.out.inets),
+        PtyTotals(&c.out.ptys),
+        PidFdTotals(&c.out),
+        c.out.inotifies.len(),
+        c.out.inotifies.iter().map(|i| i.watches.len()).sum::<usize>(),
+        c.out.inotifies.iter().map(|i| i.queue.len()).sum::<usize>()
     );
     Ok(c.out)
+}
+
+/// The TCP sockets' totals for the log: `N TCP socket(s) (L listening
+/// with W connection(s) waiting, C connected, B bytes in flight)`.
+struct InetTotals<'a>(&'a [rec::InetRec]);
+
+impl core::fmt::Display for InetTotals<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::net::tcp::CarriedKind;
+        let (mut listening, mut waiting, mut connected, mut bytes) = (0, 0, 0, 0);
+        for s in self.0 {
+            match s.entry.as_ref().map(|e| &e.kind) {
+                Some(CarriedKind::Listener { ready, opening, .. }) => {
+                    listening += 1;
+                    waiting += ready.len() + opening.len();
+                    for c in ready.iter().map(|r| &r.1).chain(opening) {
+                        bytes += c.received.len() + c.unsent.len();
+                    }
+                }
+                Some(CarriedKind::Conn { conn, .. }) => {
+                    connected += 1;
+                    bytes += conn.received.len() + conn.unsent.len();
+                }
+                _ => {}
+            }
+        }
+        write!(
+            f,
+            "{} TCP socket(s) ({listening} listening with {waiting} connection(s) waiting, \
+             {connected} connected, {bytes} bytes in flight)",
+            self.0.len()
+        )
+    }
+}
+
+/// The ptys' totals for the log: `N pty(s) (C controlling terminal(s),
+/// B bytes queued)`.
+struct PtyTotals<'a>(&'a [rec::PtyRec]);
+
+impl core::fmt::Display for PtyTotals<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let controlling = self.0.iter().filter(|p| p.session != 0).count();
+        let bytes: usize = self
+            .0
+            .iter()
+            .map(|p| {
+                p.line.len()
+                    + p.lines.iter().map(Vec::len).sum::<usize>()
+                    + p.raw.len()
+                    + p.out.len()
+            })
+            .sum();
+        write!(
+            f,
+            "{} pty(s) ({controlling} controlling terminal(s), {bytes} bytes queued)",
+            self.0.len()
+        )
+    }
+}
+
+/// The pidfds' totals for the log: `N pidfd(s) (E of processes that
+/// ended)`.
+struct PidFdTotals<'a>(&'a Linux);
+
+impl core::fmt::Display for PidFdTotals<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (mut all, mut ended) = (0, 0);
+        for d in &self.0.descs {
+            if let What::PidFd { ended: e, .. } = d.what {
+                all += 1;
+                ended += usize::from(e);
+            }
+        }
+        write!(f, "{all} pidfd(s) ({ended} of processes that ended)")
+    }
 }
 
 /// What `restore` rebuilt that the core needs: each Linux thread's
@@ -793,42 +1122,130 @@ fn pending_of(p: &rec::Pending) -> core::result::Result<Pending, NtStatus> {
     Ok(Pending::adopt(SigSet(p.set), queue))
 }
 
-/// Rebuilds the Linux state a handover record carries (its processes'
-/// core already rebuilt, their threads not started yet); returns their
-/// threads' pointers. Logs what it rebuilt.
-pub fn restore(l: &Linux) -> core::result::Result<Bases, NtStatus> {
-    let mut bases = Vec::new();
-    if l.processes.is_empty() {
-        return Ok(bases);
-    }
-    let now = platform::system_time();
-    // memfds: made again with their contents, held open until their
-    // descriptions are (their creation's open closed last).
-    let mut memfds: Vec<(u32, NodeId)> = Vec::new();
-    for m in &l.memfds {
-        let node = crate::nt::file::with_fs(|fs| -> core::result::Result<NodeId, ramfs::FsError> {
-            let node = fs.create_anonymous(
-                &m.name,
-                m.mode as u16,
-                Some(0),
-                super::file::READ_WRITE,
-                super::file::SHARE_ALL,
-                now,
-            )?;
-            fs.write(node, 0, &m.data, now)?;
-            fs.adopt_seals(node, (m.seals != u32::MAX).then_some(m.seals))?;
-            Ok(node)
-        })
-        .map_err(crate::nt::file::fs_status)?;
-        memfds.try_push((m.id, node)).map_err(no_memory)?;
-    }
-    let result = restore_with(l, &memfds, &mut bases);
-    crate::nt::file::with_fs(|fs| {
-        for &(_, node) in &memfds {
-            fs.close(node, super::file::READ_WRITE, super::file::SHARE_ALL);
+/// The Linux state being rebuilt from a handover record: begun before
+/// the processes' address spaces (their views name the file mappings'
+/// sections), finished once their core is rebuilt, their threads not
+/// started yet. The memfds are held open by their making until then
+/// (their descriptions and sections hold them after), and closed when it
+/// goes, finished or not.
+pub struct Rebuild {
+    memfds: Vec<(u32, NodeId)>,
+}
+
+impl Drop for Rebuild {
+    fn drop(&mut self) {
+        let memfds = core::mem::take(&mut self.memfds);
+        if memfds.is_empty() {
+            return;
         }
-    });
-    result.map(|()| bases)
+        crate::nt::file::with_fs(|fs| {
+            for &(_, node) in &memfds {
+                fs.close(node, super::file::READ_WRITE, super::file::SHARE_ALL);
+            }
+        });
+    }
+}
+
+/// A carried file's description made again: on its path, or on memfd
+/// `f.memfd` of `memfds`.
+fn open_file(f: &FileRec, memfds: &[(u32, NodeId)]) -> core::result::Result<OpenFile, NtStatus> {
+    let node = if f.memfd != 0 {
+        memfds.iter().find(|m| m.0 == f.memfd).map(|m| m.1).ok_or(NtStatus::INVALID_PARAMETER)?
+    } else {
+        node_at(&f.path)?
+    };
+    let cursor = Cursor {
+        index: f.cursor,
+        last: match &f.cursor_last {
+            Some(l) => Some(copy(l).map_err(no_memory)?),
+            None => None,
+        },
+    };
+    OpenFile::adopt(
+        node,
+        f.dir,
+        f.readable,
+        f.writable,
+        f.path_only,
+        f.append,
+        f.position,
+        cursor,
+        f.access,
+    )
+    .map_err(crate::nt::file::fs_status)
+}
+
+impl Rebuild {
+    /// Makes the memfds again with their contents, then the file
+    /// mappings' sections on their files (by the core's object ids, for
+    /// the views), then the memfds' seals (a seal against future writes
+    /// keeps the shared writable mappings made before it). Logs them.
+    pub fn begin(l: &Linux) -> core::result::Result<(Rebuild, Vec<(u32, Section)>), NtStatus> {
+        let mut rebuild = Rebuild { memfds: Vec::new() };
+        let mut sections = Vec::new();
+        if l.processes.is_empty() {
+            return Ok((rebuild, sections));
+        }
+        let now = platform::system_time();
+        for m in &l.memfds {
+            let node =
+                crate::nt::file::with_fs(|fs| -> core::result::Result<NodeId, ramfs::FsError> {
+                    let node = fs.create_anonymous(
+                        &m.name,
+                        m.mode as u16,
+                        Some(0),
+                        super::file::READ_WRITE,
+                        super::file::SHARE_ALL,
+                        now,
+                    )?;
+                    fs.write(node, 0, &m.data, now)?;
+                    Ok(node)
+                })
+                .map_err(crate::nt::file::fs_status)?;
+            rebuild.memfds.try_push((m.id, node)).map_err(no_memory)?;
+        }
+        for m in &l.maps {
+            let file = open_file(&m.file, &rebuild.memfds)?;
+            let node = file.node;
+            let file = KArc::try_new(file).map_err(no_memory)?;
+            let section = Section::new_linux_file(file, node, m.size, m.shared, m.writes)
+                .inspect_err(|e| {
+                    crate::warn!(
+                        "handover: Linux file mapping {} cannot be made again on its file: {e:?}",
+                        m.object
+                    );
+                })?;
+            sections.try_push((m.object, section)).map_err(no_memory)?;
+        }
+        for (m, &(_, node)) in l.memfds.iter().zip(&rebuild.memfds) {
+            crate::nt::file::with_fs(|fs| {
+                fs.adopt_seals(node, (m.seals != u32::MAX).then_some(m.seals))
+            })
+            .map_err(crate::nt::file::fs_status)?;
+        }
+        if !l.maps.is_empty() {
+            crate::info!(
+                "handover: {} Linux file mapping(s) attached again to their files ({} of memfds, \
+                 {} shared)",
+                l.maps.len(),
+                l.maps.iter().filter(|m| m.file.memfd != 0).count(),
+                l.maps.iter().filter(|m| m.shared).count()
+            );
+        }
+        Ok((rebuild, sections))
+    }
+
+    /// Rebuilds the rest of the Linux state (the processes' core rebuilt,
+    /// their threads not started yet); returns their threads' pointers.
+    /// Logs what it rebuilt.
+    pub fn finish(self, l: &Linux) -> core::result::Result<Bases, NtStatus> {
+        let mut bases = Vec::new();
+        if l.processes.is_empty() {
+            return Ok(bases);
+        }
+        restore_with(l, &self.memfds, &mut bases)?;
+        Ok(bases)
+    }
 }
 
 fn restore_with(
@@ -858,6 +1275,7 @@ fn restore_with(
         pipes.try_push((p.id, pipe)).map_err(no_memory)?;
     }
     let mut sockets: Vec<(u32, KArc<Socket>)> = Vec::new();
+    let mut files = 0;
     for s in &l.sockets {
         let kind = match s.kind {
             1 => unix::Kind::Stream,
@@ -871,10 +1289,24 @@ fn restore_with(
                 Some(a) => Ok(Some((copy(&a.bytes).map_err(no_memory)?, None))),
             }
         };
+        let mut address = addr(&s.address)?;
+        // A bound socket's file, made again where it was (held open while
+        // bound, as `lx::unix::bind_path` holds it).
+        let file = match (&s.address, address.as_mut()) {
+            (Some(rec::AddressRec { node: Some(path), mode, .. }), Some(a))
+                if s.bound && !s.released =>
+            {
+                let node = make_socket_file(path, *mode)?;
+                a.1 = Some(node);
+                files += 1;
+                Some(node)
+            }
+            _ => None,
+        };
         let socket = Socket::adopt(
             kind,
             cred_of(s.cred),
-            addr(&s.address)?,
+            address,
             addr(&s.peer_address)?,
             s.peer_cred.map(cred_of),
             s.shutdown as u8,
@@ -883,9 +1315,15 @@ fn restore_with(
         )
         .map_err(|e| {
             crate::warn!("handover: Linux socket {} cannot be made again: {e:?}", s.id);
+            if let Some(node) = file {
+                drop_socket_file(node);
+            }
             NtStatus::ADDRESS_ALREADY_EXISTS
         })?;
         sockets.try_push((s.id, socket)).map_err(no_memory)?;
+    }
+    if files > 0 {
+        crate::info!("handover: {files} unix socket file(s) made again at their paths");
     }
     let socket = |id: u32| {
         sockets.iter().find(|s| s.0 == id).map(|s| s.1.clone()).ok_or(NtStatus::INVALID_PARAMETER)
@@ -899,6 +1337,66 @@ fn restore_with(
             .try_push((e.id, super::epoll::Epoll::empty().map_err(no_memory)?))
             .map_err(no_memory)?;
     }
+    // TCP sockets, their stack sockets made again (the stack's own state
+    // is rebuilt before: NET).
+    let mut inets: Vec<(u32, KArc<super::socket::Socket>)> = Vec::new();
+    for s in &l.inets {
+        let carried = super::socket::Carried {
+            family: s.family as u16,
+            phase: s.phase,
+            id: None,
+            options: s.options,
+            error: s.error as u16,
+            shut_read: s.shut_read,
+            shut_write: s.shut_write,
+            taken: s.taken,
+        };
+        let sock = super::socket::Socket::adopt(carried, s.entry.as_ref()).map_err(|e| {
+            crate::warn!("handover: Linux TCP socket {} cannot be made again: {e:?}", s.id);
+            crate::nt::afd::status_of(e)
+        })?;
+        inets.try_push((s.id, sock)).map_err(no_memory)?;
+    }
+    // The processes' lives, which their pidfds share (`lx::pidfd`).
+    let mut lives: Vec<(u64, KArc<super::pidfd::Life>)> = Vec::new();
+    for p in &l.processes {
+        lives
+            .try_push((p.pid, super::pidfd::Life::new().map_err(no_memory)?))
+            .map_err(no_memory)?;
+    }
+    // inotify instances, their watches on the files found by their paths.
+    let mut inotifies: Vec<(u32, KArc<super::inotify::Inotify>)> = Vec::new();
+    for i in &l.inotifies {
+        let mut watches = Vec::new();
+        for (wd, path, mask) in &i.watches {
+            watches.try_push((*wd as i32, node_at(path)?, *mask)).map_err(no_memory)?;
+        }
+        let carried = super::inotify::Carried {
+            watches,
+            next_wd: i.next_wd as i32,
+            queue: copy(&i.queue).map_err(no_memory)?,
+            last: i.last.map(|l| l as usize),
+        };
+        let made = super::inotify::Inotify::adopt(carried).map_err(no_memory)?;
+        inotifies.try_push((i.id, made)).map_err(no_memory)?;
+    }
+    // Pseudo-terminals, before the descriptions that open them.
+    let mut ptys: Vec<(u32, KArc<super::pty::Pty>)> = Vec::new();
+    for p in &l.ptys {
+        let pty = super::pty::adopt(p).map_err(|e| {
+            crate::warn!(
+                "handover: Linux pty {} (pts {}) cannot be made again: errno {e}",
+                p.id,
+                p.number
+            );
+            if e == super::errno::EBUSY {
+                NtStatus::OBJECT_NAME_COLLISION
+            } else {
+                NtStatus::NO_MEMORY
+            }
+        })?;
+        ptys.try_push((p.id, pty)).map_err(no_memory)?;
+    }
     // The descriptions.
     let mut descs: Vec<(u32, KArc<Fd>)> = Vec::new();
     for d in &l.descs {
@@ -909,34 +1407,7 @@ fn restore_with(
             What::PipeRead(p) => Object::PipeRead(pipe(*p)?),
             What::PipeWrite(p) => Object::PipeWrite(pipe(*p)?),
             What::File(f) => {
-                let node = if f.memfd != 0 {
-                    memfds
-                        .iter()
-                        .find(|m| m.0 == f.memfd)
-                        .map(|m| m.1)
-                        .ok_or(NtStatus::INVALID_PARAMETER)?
-                } else {
-                    node_at(&f.path)?
-                };
-                let cursor = Cursor {
-                    index: f.cursor,
-                    last: match &f.cursor_last {
-                        Some(l) => Some(copy(l).map_err(no_memory)?),
-                        None => None,
-                    },
-                };
-                let file = OpenFile::adopt(
-                    node,
-                    f.dir,
-                    f.readable,
-                    f.writable,
-                    f.path_only,
-                    f.append,
-                    f.position,
-                    cursor,
-                    f.access,
-                )
-                .map_err(crate::nt::file::fs_status)?;
+                let file = open_file(f, memfds)?;
                 Object::File(KArc::try_new(file).map_err(no_memory)?)
             }
             What::Device { kind, readable, writable } => Object::Device(super::file::Device {
@@ -960,6 +1431,45 @@ fn restore_with(
             ),
             What::EventFd { value, semaphore, changes } => Object::EventFd(
                 super::eventfd::EventFd::adopt(*value, *semaphore, *changes).map_err(no_memory)?,
+            ),
+            What::Inotify(i) => Object::Inotify(
+                inotifies
+                    .iter()
+                    .find(|x| x.0 == *i)
+                    .map(|x| x.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
+            ),
+            What::PidFd { pid, ended } => {
+                let life = if *ended {
+                    // Ended (a zombie, or reaped): readable, and a signal
+                    // finds the zombie by its parent's children.
+                    let life = super::pidfd::Life::new().map_err(no_memory)?;
+                    life.end();
+                    life
+                } else {
+                    lives
+                        .iter()
+                        .find(|x| x.0 == *pid)
+                        .map(|x| x.1.clone())
+                        .ok_or(NtStatus::INVALID_PARAMETER)?
+                };
+                Object::PidFd(
+                    KArc::try_new(super::pidfd::PidFd { pid: *pid, life }).map_err(no_memory)?,
+                )
+            }
+            What::Pty { pty, master } => Object::Pty(super::pty::End::new(
+                ptys.iter()
+                    .find(|x| x.0 == *pty)
+                    .map(|x| x.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
+                *master,
+            )),
+            What::Inet(i) => Object::Socket(
+                inets
+                    .iter()
+                    .find(|x| x.0 == *i)
+                    .map(|x| x.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
             ),
             What::TimerFd { realtime, clock, next, interval, ticks, changes } => {
                 let setting = super::timerfd::Setting {
@@ -1120,8 +1630,14 @@ fn restore_with(
             *l = super::resource::Limit { cur, max };
         }
         let exe = node_at(&p.exe)?;
+        let life = lives
+            .iter()
+            .find(|x| x.0 == p.pid)
+            .map(|x| x.1.clone())
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
         let lx = state::adopt(state::Adopted {
             pid: p.pid,
+            life,
             main_tid: p.main_tid,
             threads,
             parent: p.parent,
@@ -1160,14 +1676,20 @@ fn restore_with(
     }
     crate::info!(
         "handover: rebuilt {} Linux process(es): {} open file description(s), {} pipe(s), {} \
-         memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s)",
+         memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s), {} file mapping(s), \
+         {}, {}, {}, {} inotify instance(s)",
         l.processes.len(),
         l.descs.len(),
         l.pipes.len(),
         l.memfds.len(),
         l.sockets.len(),
         l.conns.len(),
-        l.epolls.len()
+        l.epolls.len(),
+        l.maps.len(),
+        InetTotals(&l.inets),
+        PtyTotals(&l.ptys),
+        PidFdTotals(l),
+        l.inotifies.len()
     );
     Ok(())
 }

@@ -12,7 +12,8 @@
 //! its ends' descriptions, a memfd (LX_MEMFDS) by the descriptions open
 //! on it, a socket (LX_SOCKETS) by its description or the listener whose
 //! backlog holds it, a connection (LX_CONNECTIONS) by its two sockets, an
-//! epoll set (LX_EPOLLS) by its description. So what two processes share
+//! epoll set (LX_EPOLLS) by its description, a file mapping (LX_MAPS)
+//! by the core's object id its views name. So what two processes share
 //! after a fork, a dup or a descriptor passed along is shared again.
 //!
 //! Every section is version 1 and REQUIRED (a reader that skipped one
@@ -40,6 +41,10 @@ pub mod kind {
     pub const UNIX: u32 = 7;
     pub const EVENTFD: u32 = 8;
     pub const TIMERFD: u32 = 9;
+    pub const INET: u32 = 10;
+    pub const PTY: u32 = 11;
+    pub const PIDFD: u32 = 12;
+    pub const INOTIFY: u32 = 13;
 }
 
 /// Pending signals: the set and the queued siginfos, oldest first.
@@ -140,6 +145,28 @@ pub struct FileRec {
     pub access: u32,
 }
 
+/// A file mapped into memory (mmap of a file, ld.so's of a library): the
+/// section its views show (`lx::mm`), which the core names by object id
+/// in the process's views (ADDRESS_SPACES), made again on the file it
+/// keeps open. The pages a private mapping copied on a write are the
+/// process's own (carried with the address space); the others are the
+/// file's, mapped again from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MapRec {
+    /// The section's object id (the views' `section`).
+    pub object: u32,
+    /// What the file cannot shrink below while it is mapped.
+    pub size: u64,
+    /// MAP_SHARED (else MAP_PRIVATE: copy-on-write).
+    pub shared: bool,
+    /// A shared mapping that writes the file (it is open for writing and
+    /// not sealed against it).
+    pub writes: bool,
+    /// The file it keeps open: by path, or a memfd (an unlinked file's
+    /// contents are one).
+    pub file: FileRec,
+}
+
 /// A unix socket description's options (`lx::unix`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnixOptions {
@@ -148,6 +175,93 @@ pub struct UnixOptions {
     pub rcvbuf: Option<u32>,
     pub rcvtimeo: [u8; 16],
     pub sndtimeo: [u8; 16],
+}
+
+/// A TCP socket's options (`lx::socket`: kept and read back).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InetOptions {
+    pub reuseaddr: u32,
+    pub keepalive: u32,
+    pub reuseport: u32,
+    pub broadcast: u32,
+    pub nodelay: u32,
+    pub v6only: u32,
+    pub sndbuf: Option<u32>,
+    pub rcvbuf: Option<u32>,
+    pub linger: [u8; 8],
+    pub rcvtimeo: [u8; 16],
+    pub sndtimeo: [u8; 16],
+}
+
+/// Where a TCP socket is in its life (InetRec::phase).
+pub mod inet_phase {
+    pub const FRESH: u32 = 0;
+    pub const BOUND: u32 = 1;
+    pub const LISTENING: u32 = 2;
+    pub const CONNECTING: u32 = 3;
+    pub const CONNECTED: u32 = 4;
+}
+
+/// A TCP socket (`lx::socket::Socket`) and the kernel socket behind it
+/// (the stack's, as SOCKETS holds an AFD endpoint's: `sockets::write_entry`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InetRec {
+    pub id: u32,
+    /// AF_INET (the record's addresses are IPv4).
+    pub family: u32,
+    pub phase: u32,
+    pub options: InetOptions,
+    /// SO_ERROR: a non-blocking connect's failure not reported yet.
+    pub error: u32,
+    pub shut_read: bool,
+    pub shut_write: bool,
+    /// Bytes or connections taken (the count EPOLLET compares).
+    pub taken: u64,
+    pub entry: Option<crate::net::tcp::CarriedEntry>,
+}
+
+/// A pseudo-terminal (`lx::pty::Pty`): its number, whether its master
+/// is open (in the table of ptys: a slave outlives it, hung up), the
+/// session it is the controlling terminal of and that session's
+/// foreground group, its termios and size, and the line discipline's
+/// queues.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PtyRec {
+    pub id: u32,
+    pub number: u32,
+    pub locked: bool,
+    pub listed: bool,
+    pub session: u64,
+    pub pgrp: u64,
+    pub changes: u64,
+    /// c_iflag, c_oflag, c_cflag, c_lflag.
+    pub flags: [u32; 4],
+    pub line_discipline: u8,
+    pub cc: [u8; lx_abi::termios::NCCS],
+    /// Rows, columns, pixels across and down.
+    pub size: [u16; 4],
+    /// The canonical line being edited.
+    pub line: Vec<u8>,
+    /// Lines ended and not read.
+    pub lines: Vec<Vec<u8>>,
+    /// Bytes readable (non-canonical).
+    pub raw: Vec<u8>,
+    /// What the master reads.
+    pub out: Vec<u8>,
+    /// The next character typed is literal (VLNEXT).
+    pub literal: bool,
+}
+
+/// An inotify instance (`lx::inotify::Inotify`): its watches (wd, the
+/// watched file's path, mask), the next wd, the events queued (as read
+/// gives them) and where the last one starts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InotifyRec {
+    pub id: u32,
+    pub next_wd: u32,
+    pub watches: Vec<(u32, Vec<u16>, u32)>,
+    pub queue: Vec<u8>,
+    pub last: Option<u64>,
 }
 
 /// What a description is a view of.
@@ -183,6 +297,20 @@ pub enum What {
         ticks: u64,
         changes: u64,
     },
+    /// A TCP socket (LX_INET's id).
+    Inet(u32),
+    /// A pty's master or slave (LX_PTYS' id; /dev/tty is its slave).
+    Pty {
+        pty: u32,
+        master: bool,
+    },
+    /// A pidfd: its process by pid (a carried one's, or one that ended).
+    PidFd {
+        pid: u64,
+        ended: bool,
+    },
+    /// An inotify instance (LX_INOTIFY's id).
+    Inotify(u32),
 }
 
 /// An open file description.
@@ -219,12 +347,14 @@ pub struct MemfdRec {
 /// Credentials (pid, uid, gid).
 pub type Cred = (u64, u32, u32);
 
-/// A socket's name: `sun_path`'s bytes, and the path of the node a path
-/// name is (None: an abstract name).
+/// A socket's name: `sun_path`'s bytes, and the path of the socket file a
+/// bound socket's path name made (None: an abstract name, or a name whose
+/// file is gone or is not this socket's) with the file's permission bits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddressRec {
     pub bytes: Vec<u8>,
     pub node: Option<Vec<u16>>,
+    pub mode: u16,
 }
 
 /// Where a socket is in its life.
@@ -310,7 +440,7 @@ pub struct EpollRec {
 }
 
 /// Everything the LX_* sections hold.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Linux {
     pub processes: Vec<Process>,
     pub descs: Vec<Desc>,
@@ -319,6 +449,10 @@ pub struct Linux {
     pub sockets: Vec<SocketRec>,
     pub conns: Vec<ConnRec>,
     pub epolls: Vec<EpollRec>,
+    pub maps: Vec<MapRec>,
+    pub inets: Vec<InetRec>,
+    pub ptys: Vec<PtyRec>,
+    pub inotifies: Vec<InotifyRec>,
 }
 
 fn flag(b: bool) -> u32 {
@@ -379,7 +513,9 @@ fn put_address(w: &mut Writer, a: &Option<AddressRec>) -> Result<(), AllocError>
         Some(a) => {
             w.u32(if a.node.is_some() { 2 } else { 1 })?;
             w.blob(&a.bytes)?;
-            w.wide(a.node.as_deref().unwrap_or(&[]))
+            w.wide(a.node.as_deref().unwrap_or(&[]))?;
+            // Version 2: a socket file's mode.
+            if a.node.is_some() { w.u32(u32::from(a.mode)) } else { Ok(()) }
         }
     }
 }
@@ -391,7 +527,9 @@ fn get_address(r: &mut Reader<'_>) -> Result<Option<AddressRec>, AllocError> {
     }
     let bytes = copy(r.blob())?;
     let node = r.wide().to_vec()?;
-    Ok(Some(AddressRec { bytes, node: (present == 2).then_some(node) }))
+    // A version-1 writer never wrote a socket file (it refused them).
+    let mode = if present == 2 && r.version >= 2 { r.u32() as u16 } else { 0 };
+    Ok(Some(AddressRec { bytes, node: (present == 2).then_some(node), mode }))
 }
 
 /// A nested list: its count, then each item as an entry.
@@ -582,6 +720,205 @@ fn read_process(r: &mut Reader<'_>) -> Result<Process, AllocError> {
     })
 }
 
+fn write_file(w: &mut Writer, f: &FileRec) -> Result<(), AllocError> {
+    w.u32(f.memfd)?;
+    let bits = flag(f.dir)
+        | flag(f.readable) << 1
+        | flag(f.writable) << 2
+        | flag(f.path_only) << 3
+        | flag(f.append) << 4;
+    w.u32(bits)?;
+    w.u32(f.access)?;
+    w.u64(f.position)?;
+    w.u64(f.cursor)?;
+    w.wide(&f.path)?;
+    w.u32(flag(f.cursor_last.is_some()))?;
+    w.wide(f.cursor_last.as_deref().unwrap_or(&[]))
+}
+
+fn read_file(r: &mut Reader<'_>) -> Result<FileRec, AllocError> {
+    let memfd = r.u32();
+    let bits = r.u32();
+    let access = r.u32();
+    let position = r.u64();
+    let cursor = r.u64();
+    let path = r.wide().to_vec()?;
+    let has_last = r.u32() != 0;
+    let last = r.wide().to_vec()?;
+    Ok(FileRec {
+        path,
+        memfd,
+        dir: bits & 1 != 0,
+        readable: bits & 2 != 0,
+        writable: bits & 4 != 0,
+        path_only: bits & 8 != 0,
+        append: bits & 16 != 0,
+        position,
+        cursor,
+        cursor_last: has_last.then_some(last),
+        access,
+    })
+}
+
+fn write_map(w: &mut Writer, m: &MapRec) -> Result<(), AllocError> {
+    w.u32(m.object)?;
+    w.u32(flag(m.shared) | flag(m.writes) << 1)?;
+    w.u64(m.size)?;
+    write_file(w, &m.file)
+}
+
+fn read_map(r: &mut Reader<'_>) -> Result<MapRec, AllocError> {
+    let object = r.u32();
+    let bits = r.u32();
+    let size = r.u64();
+    let file = read_file(r)?;
+    Ok(MapRec { object, size, shared: bits & 1 != 0, writes: bits & 2 != 0, file })
+}
+
+fn write_inet(w: &mut Writer, s: &InetRec) -> Result<(), AllocError> {
+    w.u32(s.id)?;
+    w.u32(s.family)?;
+    w.u32(s.phase)?;
+    w.u32(s.error)?;
+    w.u32(flag(s.shut_read) | flag(s.shut_write) << 1)?;
+    w.u32(0)?;
+    w.u64(s.taken)?;
+    let o = &s.options;
+    for v in [o.reuseaddr, o.keepalive, o.reuseport, o.broadcast, o.nodelay, o.v6only] {
+        w.u32(v)?;
+    }
+    put_opt(w, o.sndbuf.map(u64::from))?;
+    put_opt(w, o.rcvbuf.map(u64::from))?;
+    w.bytes(&o.linger)?;
+    w.bytes(&o.rcvtimeo)?;
+    w.bytes(&o.sndtimeo)?;
+    super::sockets::write_entry(w, &s.entry)
+}
+
+/// A TCP socket; None: damaged (its kernel socket cannot be read).
+fn read_inet(r: &mut Reader<'_>) -> Result<Option<InetRec>, AllocError> {
+    let (id, family, phase, error) = (r.u32(), r.u32(), r.u32(), r.u32());
+    let bits = r.u32();
+    let _ = r.u32();
+    let taken = r.u64();
+    let mut v = [0u32; 6];
+    for x in &mut v {
+        *x = r.u32();
+    }
+    let sndbuf = get_opt(r).map(|v| v as u32);
+    let rcvbuf = get_opt(r).map(|v| v as u32);
+    let options = InetOptions {
+        reuseaddr: v[0],
+        keepalive: v[1],
+        reuseport: v[2],
+        broadcast: v[3],
+        nodelay: v[4],
+        v6only: v[5],
+        sndbuf,
+        rcvbuf,
+        linger: r.array(),
+        rcvtimeo: r.array(),
+        sndtimeo: r.array(),
+    };
+    let entry = match super::sockets::read_entry(r) {
+        Ok(e) => e,
+        Err(Some(e)) => return Err(e),
+        Err(None) => return Ok(None),
+    };
+    Ok(Some(InetRec {
+        id,
+        family,
+        phase,
+        options,
+        error,
+        shut_read: bits & 1 != 0,
+        shut_write: bits & 2 != 0,
+        taken,
+        entry,
+    }))
+}
+
+fn write_pty(w: &mut Writer, p: &PtyRec) -> Result<(), AllocError> {
+    w.u32(p.id)?;
+    w.u32(p.number)?;
+    w.u32(flag(p.locked) | flag(p.listed) << 1 | flag(p.literal) << 2)?;
+    w.u32(u32::from(p.line_discipline))?;
+    w.u64(p.session)?;
+    w.u64(p.pgrp)?;
+    w.u64(p.changes)?;
+    for f in p.flags {
+        w.u32(f)?;
+    }
+    w.bytes(&p.cc)?;
+    for v in p.size {
+        w.u32(u32::from(v))?;
+    }
+    w.blob(&p.line)?;
+    w.u32(p.lines.len() as u32)?;
+    for l in &p.lines {
+        w.blob(l)?;
+    }
+    w.blob(&p.raw)?;
+    w.blob(&p.out)
+}
+
+fn read_pty(r: &mut Reader<'_>) -> Result<PtyRec, AllocError> {
+    let (id, number, bits) = (r.u32(), r.u32(), r.u32());
+    let line_discipline = r.u32() as u8;
+    let (session, pgrp, changes) = (r.u64(), r.u64(), r.u64());
+    let flags = [r.u32(), r.u32(), r.u32(), r.u32()];
+    let cc = r.array();
+    let size = [r.u32() as u16, r.u32() as u16, r.u32() as u16, r.u32() as u16];
+    let line = copy(r.blob())?;
+    let mut lines = Vec::new();
+    for _ in 0..r.u32() {
+        lines.try_push(copy(r.blob())?)?;
+    }
+    Ok(PtyRec {
+        id,
+        number,
+        locked: bits & 1 != 0,
+        listed: bits & 2 != 0,
+        literal: bits & 4 != 0,
+        session,
+        pgrp,
+        changes,
+        flags,
+        line_discipline,
+        cc,
+        size,
+        line,
+        lines,
+        raw: copy(r.blob())?,
+        out: copy(r.blob())?,
+    })
+}
+
+fn write_inotify(w: &mut Writer, i: &InotifyRec) -> Result<(), AllocError> {
+    w.u32(i.id)?;
+    w.u32(i.next_wd)?;
+    put_opt(w, i.last)?;
+    w.u32(i.watches.len() as u32)?;
+    for (wd, path, mask) in &i.watches {
+        w.u32(*wd)?;
+        w.u32(*mask)?;
+        w.wide(path)?;
+    }
+    w.blob(&i.queue)
+}
+
+fn read_inotify(r: &mut Reader<'_>) -> Result<InotifyRec, AllocError> {
+    let (id, next_wd) = (r.u32(), r.u32());
+    let last = get_opt(r);
+    let mut watches = Vec::new();
+    for _ in 0..r.u32() {
+        let (wd, mask) = (r.u32(), r.u32());
+        let path = r.wide().to_vec()?;
+        watches.try_push((wd, path, mask))?;
+    }
+    Ok(InotifyRec { id, next_wd, watches, queue: copy(r.blob())?, last })
+}
+
 fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
     w.u32(d.id)?;
     w.u32(flag(d.nonblock))?;
@@ -600,19 +937,7 @@ fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
         }
         What::File(f) => {
             w.u32(kind::FILE)?;
-            w.u32(f.memfd)?;
-            let bits = flag(f.dir)
-                | flag(f.readable) << 1
-                | flag(f.writable) << 2
-                | flag(f.path_only) << 3
-                | flag(f.append) << 4;
-            w.u32(bits)?;
-            w.u32(f.access)?;
-            w.u64(f.position)?;
-            w.u64(f.cursor)?;
-            w.wide(&f.path)?;
-            w.u32(flag(f.cursor_last.is_some()))?;
-            w.wide(f.cursor_last.as_deref().unwrap_or(&[]))
+            write_file(w, f)
         }
         What::Device { kind: k, readable, writable } => {
             w.u32(kind::DEVICE)?;
@@ -647,6 +972,24 @@ fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
             w.u64(*ticks)?;
             w.u64(*changes)
         }
+        What::Inet(i) => {
+            w.u32(kind::INET)?;
+            w.u32(*i)
+        }
+        What::Pty { pty, master } => {
+            w.u32(kind::PTY)?;
+            w.u32(*pty)?;
+            w.u32(flag(*master))
+        }
+        What::PidFd { pid, ended } => {
+            w.u32(kind::PIDFD)?;
+            w.u64(*pid)?;
+            w.u32(flag(*ended))
+        }
+        What::Inotify(i) => {
+            w.u32(kind::INOTIFY)?;
+            w.u32(*i)
+        }
     }
 }
 
@@ -659,29 +1002,7 @@ fn read_desc(r: &mut Reader<'_>) -> Result<Option<Desc>, AllocError> {
         kind::CONSOLE => What::Console(r.u32()),
         kind::PIPE_READ => What::PipeRead(r.u32()),
         kind::PIPE_WRITE => What::PipeWrite(r.u32()),
-        kind::FILE => {
-            let memfd = r.u32();
-            let bits = r.u32();
-            let access = r.u32();
-            let position = r.u64();
-            let cursor = r.u64();
-            let path = r.wide().to_vec()?;
-            let has_last = r.u32() != 0;
-            let last = r.wide().to_vec()?;
-            What::File(FileRec {
-                path,
-                memfd,
-                dir: bits & 1 != 0,
-                readable: bits & 2 != 0,
-                writable: bits & 4 != 0,
-                path_only: bits & 8 != 0,
-                append: bits & 16 != 0,
-                position,
-                cursor,
-                cursor_last: has_last.then_some(last),
-                access,
-            })
-        }
+        kind::FILE => What::File(read_file(r)?),
         kind::DEVICE => {
             let k = r.u32();
             let bits = r.u32();
@@ -717,6 +1038,10 @@ fn read_desc(r: &mut Reader<'_>) -> Result<Option<Desc>, AllocError> {
                 changes: r.u64(),
             }
         }
+        kind::INET => What::Inet(r.u32()),
+        kind::PTY => What::Pty { pty: r.u32(), master: r.u32() != 0 },
+        kind::PIDFD => What::PidFd { pid: r.u64(), ended: r.u32() != 0 },
+        kind::INOTIFY => What::Inotify(r.u32()),
         _ => return Ok(None),
     };
     Ok(Some(Desc { id, nonblock, what }))
@@ -924,9 +1249,33 @@ impl Linux {
             w.wide(&m.name)?;
             w.blob(&m.data)
         })?;
-        each(w, tag::LX_SOCKETS, &self.sockets, write_socket)?;
+        // LX_SOCKETS: a version-1 reader misreads a socket file's entry
+        // (the mode after its path).
+        if !self.sockets.is_empty() {
+            let named = self.sockets.iter().any(|s| {
+                [&s.address, &s.peer_address]
+                    .iter()
+                    .any(|a| a.as_ref().is_some_and(|a| a.node.is_some()))
+            });
+            let must_read = super::version::kind_of(tag::LX_SOCKETS).map_or(0, |k| k.must_read);
+            w.section_needing(
+                tag::LX_SOCKETS,
+                super::programs::version_of(tag::LX_SOCKETS),
+                REQUIRED,
+                if named { must_read.max(2) } else { must_read },
+            )?;
+            for s in &self.sockets {
+                let e = w.begin_entry()?;
+                write_socket(w, s)?;
+                w.end_entry(e)?;
+            }
+        }
         each(w, tag::LX_CONNECTIONS, &self.conns, write_conn)?;
-        each(w, tag::LX_EPOLLS, &self.epolls, write_epoll)
+        each(w, tag::LX_EPOLLS, &self.epolls, write_epoll)?;
+        each(w, tag::LX_MAPS, &self.maps, write_map)?;
+        each(w, tag::LX_INET, &self.inets, write_inet)?;
+        each(w, tag::LX_PTYS, &self.ptys, write_pty)?;
+        each(w, tag::LX_INOTIFY, &self.inotifies, write_inotify)
     }
 
     /// The LX_* sections of `rec` (empty when it has none). A description
@@ -969,6 +1318,13 @@ impl Linux {
         })?;
         each(rec, tag::LX_CONNECTIONS, |e| Ok(l.conns.try_push(read_conn(e)?)?))?;
         each(rec, tag::LX_EPOLLS, |e| Ok(l.epolls.try_push(read_epoll(e)?)?))?;
+        each(rec, tag::LX_MAPS, |e| Ok(l.maps.try_push(read_map(e)?)?))?;
+        each(rec, tag::LX_INET, |e| {
+            let s = read_inet(e)?.ok_or(ReadError::Unknown(tag::LX_INET))?;
+            Ok(l.inets.try_push(s)?)
+        })?;
+        each(rec, tag::LX_PTYS, |e| Ok(l.ptys.try_push(read_pty(e)?)?))?;
+        each(rec, tag::LX_INOTIFY, |e| Ok(l.inotifies.try_push(read_inotify(e)?)?))?;
         Ok(l)
     }
 }
@@ -1100,6 +1456,13 @@ mod tests {
                     what: What::Device { kind: 4, readable: true, writable: false },
                 },
                 Desc { id: 8, nonblock: false, what: What::Epoll(1) },
+                Desc { id: 9, nonblock: true, what: What::Inet(1) },
+                Desc { id: 10, nonblock: false, what: What::Inet(2) },
+                Desc { id: 11, nonblock: false, what: What::Pty { pty: 1, master: true } },
+                Desc { id: 12, nonblock: true, what: What::Pty { pty: 1, master: false } },
+                Desc { id: 13, nonblock: false, what: What::PidFd { pid: 12, ended: false } },
+                Desc { id: 14, nonblock: true, what: What::PidFd { pid: 20, ended: true } },
+                Desc { id: 15, nonblock: true, what: What::Inotify(1) },
             ],
             pipes: vec![PipeRec {
                 id: 1,
@@ -1121,7 +1484,7 @@ mod tests {
                     id: 1,
                     kind: 1,
                     cred: (40, 1000, 1000),
-                    address: Some(AddressRec { bytes: b"\0gala".to_vec(), node: None }),
+                    address: Some(AddressRec { bytes: b"\0gala".to_vec(), node: None, mode: 0 }),
                     bound: true,
                     phase: PhaseRec::Listening {
                         backlog: 4,
@@ -1138,6 +1501,7 @@ mod tests {
                     peer_address: Some(AddressRec {
                         bytes: b"/tmp/s\0".to_vec(),
                         node: Some(wide("\\tmp\\s")),
+                        mode: 0o755,
                     }),
                     peer_cred: Some((40, 0, 0)),
                     shutdown: 1,
@@ -1177,6 +1541,99 @@ mod tests {
                     },
                 ],
             }],
+            inotifies: vec![InotifyRec {
+                id: 1,
+                next_wd: 3,
+                watches: vec![(1, wide("\\lx"), 0x302), (2, wide("\\"), 0x100)],
+                queue: vec![1, 0, 0, 0, 0, 1, 0, 0],
+                last: Some(0),
+            }],
+            ptys: vec![
+                PtyRec {
+                    id: 1,
+                    number: 3,
+                    listed: true,
+                    session: 9,
+                    pgrp: 10,
+                    changes: 17,
+                    flags: [0x500, 5, 0xbf, 0x8a3b],
+                    cc: [3; lx_abi::termios::NCCS],
+                    size: [40, 100, 0, 0],
+                    line: b"partial".to_vec(),
+                    lines: vec![b"one\n".to_vec(), Vec::new()],
+                    out: b"ready\r\n".to_vec(),
+                    literal: true,
+                    ..PtyRec::default()
+                },
+                PtyRec {
+                    id: 2,
+                    number: 4,
+                    locked: true,
+                    raw: b"raw".to_vec(),
+                    ..PtyRec::default()
+                },
+            ],
+            inets: vec![
+                InetRec {
+                    id: 1,
+                    family: 2,
+                    phase: inet_phase::LISTENING,
+                    options: InetOptions {
+                        reuseaddr: 1,
+                        keepalive: 1,
+                        rcvbuf: Some(32768),
+                        linger: [1, 0, 0, 0, 5, 0, 0, 0],
+                        rcvtimeo: [7; 16],
+                        ..InetOptions::default()
+                    },
+                    taken: 2,
+                    entry: Some(crate::net::tcp::CarriedEntry {
+                        local: crate::net::tcp::Addr::v4([127, 0, 0, 1], 40000),
+                        kind: crate::net::tcp::CarriedKind::Bound,
+                    }),
+                    ..InetRec::default()
+                },
+                InetRec {
+                    id: 2,
+                    family: 2,
+                    phase: inet_phase::FRESH,
+                    options: InetOptions {
+                        nodelay: 1,
+                        sndbuf: Some(4096),
+                        ..InetOptions::default()
+                    },
+                    error: 111,
+                    shut_write: true,
+                    ..InetRec::default()
+                },
+            ],
+            maps: vec![
+                MapRec {
+                    object: 7,
+                    size: 0x3000,
+                    shared: false,
+                    writes: false,
+                    file: FileRec {
+                        path: wide("\\lib\\x86_64-linux-gnu\\libc.so.6"),
+                        readable: true,
+                        access: 1,
+                        ..FileRec::default()
+                    },
+                },
+                MapRec {
+                    object: 9,
+                    size: 0x2000,
+                    shared: true,
+                    writes: true,
+                    file: FileRec {
+                        memfd: 1,
+                        readable: true,
+                        writable: true,
+                        access: 3,
+                        ..FileRec::default()
+                    },
+                },
+            ],
         }
     }
 
@@ -1195,6 +1652,10 @@ mod tests {
             tag::LX_SOCKETS,
             tag::LX_CONNECTIONS,
             tag::LX_EPOLLS,
+            tag::LX_MAPS,
+            tag::LX_INET,
+            tag::LX_PTYS,
+            tag::LX_INOTIFY,
         ] {
             assert!(rec.section(t).is_some(), "section {t}");
         }

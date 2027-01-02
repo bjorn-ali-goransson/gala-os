@@ -14,6 +14,13 @@ waitid(P_PIDFD, WEXITED|WNOWAIT) = 0: signo 17, code 1, status 7, the child's pi
 waitid(P_PIDFD, WEXITED) = 0: signo 17, code 1, status 7, the child's pid yes, our uid yes
   still readable, reaped = yes
 waitid(P_PIDFD) again = -10 (ECHILD)
+waitid(P_PID, WEXITED|WNOWAIT) of an ended child = 0: signo 17, code 1, status 6, the child's pid yes, our uid yes
+pidfd_open(a zombie) = yes
+  readable at once = yes
+  pidfd_send_signal(0) = 0
+  waitid(P_PIDFD, WEXITED) = 0: signo 17, code 1, status 6, the child's pid yes, our uid yes
+  pidfd_send_signal(0) once reaped = -3 (ESRCH)
+pidfd_open(a reaped child) = -3 (ESRCH)
 -- pidfd_send_signal
 pidfd_open(PIDFD_NONBLOCK) = yes
   O_NONBLOCK = yes

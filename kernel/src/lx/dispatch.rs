@@ -106,6 +106,12 @@ impl Call<'_> {
         d
     }
 
+    /// Whether a kernel handover stopped this call and made it again (a
+    /// call that set a deadline: `deadline_after`).
+    pub fn made_again(&self) -> bool {
+        self.carried.get().is_some()
+    }
+
     /// System call argument `i` (where the architecture's Linux ABI has
     /// it: `machine::syscall_arg`).
     pub fn arg(&self, i: usize) -> u64 {

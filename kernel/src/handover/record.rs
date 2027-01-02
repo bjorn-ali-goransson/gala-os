@@ -232,6 +232,24 @@ pub mod tag {
     pub const LX_CONNECTIONS: u32 = 59;
     /// epoll instances and their interest lists.
     pub const LX_EPOLLS: u32 = 60;
+    /// Files mapped into memory (mmap of a file, ld.so's libraries): per
+    /// section the views name, the file it keeps open, private or shared.
+    pub const LX_MAPS: u32 = 61;
+    /// TCP sockets (`lx::socket`): per socket its family, where it is in
+    /// its life, its options, a non-blocking connect's error, shutdowns
+    /// and counts, and the kernel socket behind it as SOCKETS holds one
+    /// (`sockets::write_entry`: a listener's backlog, a connection's
+    /// state and bytes in flight).
+    pub const LX_INET: u32 = 62;
+    /// Pseudo-terminals (`lx::pty`): per pty its number, lock, the
+    /// session it is the controlling terminal of and its foreground
+    /// group, termios, window size and the line discipline's queues (the
+    /// line being edited, lines not read, raw bytes, the master's
+    /// output).
+    pub const LX_PTYS: u32 = 63;
+    /// inotify instances (`lx::inotify`): per instance its watches (wd,
+    /// the watched file's path, mask), the next wd and the events queued.
+    pub const LX_INOTIFY: u32 = 64;
 }
 
 /// What a kept physical range is (KEPT section).

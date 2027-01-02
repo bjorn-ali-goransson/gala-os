@@ -584,6 +584,8 @@ pub fn fork(parent: &LxProcess, pid: u64, vfork: bool) -> Result<KArc<LxProcess>
 /// parts are in `signals`.
 pub struct Adopted {
     pub pid: u64,
+    /// Its life, which carried pidfds of it share (`lx::pidfd`).
+    pub life: KArc<super::pidfd::Life>,
     pub main_tid: u64,
     pub threads: Vec<LxThread>,
     pub parent: u64,
@@ -629,7 +631,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<LxProcess>, AllocError> {
         // Seccomp state is refused by the handover.
         seccomp_used: core::sync::atomic::AtomicBool::new(false),
         pdeathsig: core::sync::atomic::AtomicU32::new(a.pdeathsig),
-        life: super::pidfd::Life::new()?,
+        life: a.life,
         auxv: IrqMutex::new(a.auxv),
         alarm: IrqMutex::new(a.alarm),
         vfork: IrqMutex::new(Vfork { released: true, waiter: None }),
