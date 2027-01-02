@@ -593,7 +593,7 @@ static LRESULT CALLBACK lying_over(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 static HWND over(DWORD ex, int x) {
     HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | ex, L"over", L"", WS_POPUP, x,
-                             160, 100, 100, top, 0, 0, 0); /* its own: above it when it is clicked */
+                             160, 100, 100, 0, 0, 0, 0);
     is("a window to see through", h != 0, 1);
     return h;
 }
@@ -727,6 +727,8 @@ int main(int argc, char **argv) {
     layered();
     HWND fading = faded();
     look("see-through");
+    /* Above `top`, which the click may have raised. */
+    SetWindowPos(fading, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     is("faded in", SetLayeredWindowAttributes(fading, 0, 255, LWA_ALPHA), 1);
     UpdateWindow(fading);
     look("faded in");
