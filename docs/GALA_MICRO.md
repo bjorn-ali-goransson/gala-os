@@ -10,8 +10,8 @@ share is the x86-64 interpreter (`kernel/x64emu`; the translator beside it,
 constants (`kernel/lx_abi`), the pinned build's service numbers and the test programs,
 whose expected results are real Windows'.
 
-ROADMAP MI has its status and what is next. No real board has run it yet:
-all below is as QEMU and an emulator of the chip show it.
+ROADMAP MI has its status and what is next. It runs on a real Pico 2 W;
+the figures below are still as QEMU and an emulator of the chip show them.
 
 ## What it does
 

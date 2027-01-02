@@ -721,6 +721,10 @@ export type Planned = { name: string; what: string };
 
 export const planned: Planned[] = [
   {
+    name: "gala micro on a business card",
+    what: "a card-sized board with a small colour screen that plays the demonstration by itself when plugged into a phone or a charger, and Mines at the press of a button, to hand out at events",
+  },
+  {
     name: "Microsoft Edge and WebView2",
     what: "after Chromium, the stock Edge, and the WebView2 runtime that the new Outlook and many other apps embed",
   },
@@ -1017,7 +1021,7 @@ export const shots: Shot[] = [
 // ---------------------------------------------------------------------------
 // gala micro (`micro/`, ROADMAP MI). The pictures are the monitor's, as the
 // emulator of the chip decodes them (`cargo xtask micro-demo`); the figures
-// are of the same run. No real board has run it yet, which `limits` says.
+// are of the same run, not a real board's yet, which `limits` says.
 
 export const micro: {
   title: string;
@@ -1029,7 +1033,7 @@ export const micro: {
 } = {
   title: "gala micro: a computer on a $7 chip",
   intro:
-    "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.",
+    "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. It runs on a real board and in an emulator of the chip; the times on this page are the emulator's.",
   shots: [
     {
       src: "/shots/micro-edit.webp",
@@ -1071,7 +1075,7 @@ export const micro: {
     "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.",
   ],
   limits: [
-    "No real board has run it yet.",
+    "It runs on a real Pico 2 W, but the times here are still the emulator's.",
     "It runs one program at a time, with one window at most; there is no desktop.",
     "Edit takes about a tenth of a second to show what is typed, in the emulator.",
     "A move in Mines takes up to a third of a second, in the emulator, and up to two seconds on its largest board.",
@@ -1089,7 +1093,7 @@ export function microSteps(page: boolean): Step[] {
     { label: "Programs with windows", status: "works", detail: "one window, always maximized, with a title bar, menus and dialogs: Mines, in the emulator" },
     { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
     { label: "A Bluetooth keyboard", status: "works", detail: "pairs and types into Edit and vi, in the emulator" },
-    { label: "A real Pico 2 W", status: "planned" },
+    { label: "A real Pico 2 W", status: "works", detail: "its times not measured yet" },
     {
       label: "In your browser",
       status: page ? "works" : "planned",

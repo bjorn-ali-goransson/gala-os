@@ -494,6 +494,10 @@ export const ar: Record<string, string> = {
     "قلعة: شاشة إقلاع gala.",
   "Planned":
     "مُخطّط",
+  "gala micro on a business card":
+    "gala micro على بطاقة عمل",
+  "a card-sized board with a small colour screen that plays the demonstration by itself when plugged into a phone or a charger, and Mines at the press of a button, to hand out at events":
+    "لوحة بحجم البطاقة بشاشة ملوّنة صغيرة، تعرض العرض التوضيحي وحدها حين توصَل بهاتف أو شاحن، وتشغّل Mines بضغطة زر، لتوزيعها في الفعاليات",
   "after Chromium, the stock Edge, and the WebView2 runtime that the new Outlook and many other apps embed":
     "بعد Chromium، متصفح Edge الأصلي، وبيئة تشغيل WebView2 التي يضمّنها Outlook الجديد وتطبيقات كثيرة أخرى",
   "the Windows App on macOS, iOS and Android (mstsc on Windows and FreeRDP connect already), resizable desktops, the clipboard, RemoteApp, sound and drives":
@@ -1040,8 +1044,8 @@ export const ar: Record<string, string> = {
     "gala micro",
   "gala micro: a computer on a $7 chip":
     "gala micro: حاسوب على شريحة بسبعة دولارات",
-  "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. So far it runs in an emulator of the chip; a real board is next.":
-    "لوحة Raspberry Pi Pico 2 W متحكّم دقيق بنحو سبعة دولارات، فيه 520 كيلوبايت من الذاكرة و4 ميغابايت من ذاكرة الفلاش. يشغّل gala micro عليه برامج Windows وLinux دون أي تعديل، واحدًا في كل مرة: محررًا من كل منهما، ولعبة Windows بنافذتها وقوائمها. يعمل حتى الآن في محاكٍ للشريحة؛ واللوحة الحقيقية هي الخطوة التالية.",
+  "The Raspberry Pi Pico 2 W is a microcontroller board of about $7, with 520 KB of RAM and 4 MB of flash. gala micro runs unmodified Windows and Linux programs on it, one at a time: an editor of each, and a Windows game with its window and menus. It runs on a real board and in an emulator of the chip; the times on this page are the emulator's.":
+    "لوحة Raspberry Pi Pico 2 W متحكّم دقيق بنحو سبعة دولارات، فيه 520 كيلوبايت من الذاكرة و4 ميغابايت من ذاكرة الفلاش. يشغّل gala micro عليه برامج Windows وLinux دون أي تعديل، واحدًا في كل مرة: محررًا من كل منهما، ولعبة Windows بنافذتها وقوائمها. يعمل على لوحة حقيقية وفي محاكٍ للشريحة؛ والأزمنة في هذه الصفحة أزمنة المحاكي.",
   "Microsoft Edit":
     "Microsoft Edit",
   "vi":
@@ -1092,8 +1096,10 @@ export const ar: Record<string, string> = {
     "وللشاشة، محوّل DVI (مثل DVI Sock من Adafruit للوحة Pico) يُلحم باللوحة، وكابل HDMI.",
   "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.":
     "لوحة مفاتيح Bluetooth Low Energy بتخطيط أمريكي. ومن دونها يكتب نصٌّ برمجي العرض التوضيحي.",
-  "No real board has run it yet.":
-    "لم يعمل بعد على لوحة حقيقية.",
+  "It runs on a real Pico 2 W, but the times here are still the emulator's.":
+    "يعمل على لوحة Pico 2 W حقيقية، لكن الأزمنة هنا ما زالت أزمنة المحاكي.",
+  "its times not measured yet":
+    "لم تُقَس أزمنتها بعد",
   "It runs one program at a time, with one window at most; there is no desktop.":
     "يشغّل برنامجًا واحدًا في كل مرة، بنافذة واحدة على الأكثر؛ ولا سطح مكتب فيه.",
   "Edit takes about a tenth of a second to show what is typed, in the emulator.":
