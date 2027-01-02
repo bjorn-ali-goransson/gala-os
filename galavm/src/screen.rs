@@ -13,6 +13,7 @@
 //! Reading the hypervisor's record clears it, so it is read in one place
 //! and kept per viewer: no viewer takes a change away from another.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -152,6 +153,7 @@ pub struct Screen {
     ptr: *mut u8,
     _bytes: Box<dyn AsMut<[u8]> + Send>,
     tracking: Mutex<Tracking>,
+    remote: AtomicU32,
 }
 
 // SAFETY: `ptr` is into `_bytes`, which lives as long as the screen and is
@@ -173,6 +175,15 @@ pub struct Viewer {
     drawn: Option<Pointer>,
 }
 
+/// While it lives, a person elsewhere sees the screen ([`Screen::remote`]).
+pub struct Remote(Arc<Screen>);
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.0.remote.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// While it lives, the machine runs and its written pages are recorded.
 pub struct Attached<'a>(&'a Screen);
 
@@ -191,7 +202,25 @@ impl Screen {
             return Err(format!("{} bytes are no {mode:?} screen", slice.len()));
         }
         let ptr = slice.as_mut_ptr();
-        Ok(Screen { mode, ptr, _bytes: bytes, tracking: Mutex::default() })
+        Ok(Screen {
+            mode,
+            ptr,
+            _bytes: bytes,
+            tracking: Mutex::default(),
+            remote: AtomicU32::new(0),
+        })
+    }
+
+    /// A person elsewhere was let in, and is counted until what this
+    /// returns is dropped.
+    pub fn remote(self: &Arc<Self>) -> Remote {
+        self.remote.fetch_add(1, Ordering::Relaxed);
+        Remote(self.clone())
+    }
+
+    /// How many people elsewhere see the screen now.
+    pub fn remotes(&self) -> u32 {
+        self.remote.load(Ordering::Relaxed)
     }
 
     pub fn mode(&self) -> Mode {

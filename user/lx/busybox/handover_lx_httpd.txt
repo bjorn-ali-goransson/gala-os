@@ -1,0 +1,9 @@
+server answers: yes
+wget before: status 0
+handover asked for: status 0
+wget after: status 0
+the same file: yes
+wget missing: status 1
+server ended by SIGTERM: status 143
+httpd_handover.sh: ok
+-- exit status 0

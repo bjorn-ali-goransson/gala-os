@@ -358,6 +358,7 @@ fn a_client_sees_and_drives_the_machine() {
     let now = dot(3, 4, 0x00ff_8001);
     let mut c = Client::new(m.at, "right");
     assert_eq!(c.see(&now), 8, "the whole screen: 4 x 2 tiles");
+    assert_eq!(m.screen.remotes(), 1);
     // Then only what changes.
     let now = dot(199, 99, 0x0012_3456);
     assert_eq!(c.see(&now), 1);
@@ -386,6 +387,12 @@ fn a_client_sees_and_drives_the_machine() {
     // Leaving lets go of the button.
     c.s.write_all(&tpkt(&[2, 0xf0, 0x80, 0x21, 0x80])).unwrap();
     assert_eq!(m.read(3), [8, 0, 0]);
+    // And is no longer counted.
+    let end = Instant::now() + Duration::from_secs(5);
+    while m.screen.remotes() != 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(m.screen.remotes(), 0);
     // And another may come.
     Client::new(m.at, "right").see(&now);
 }

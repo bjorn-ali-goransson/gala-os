@@ -897,8 +897,18 @@ bootloader and the machine at once (its options are listed at the top of
   there, one pixel for one. Moves are merged only when neither axis
   turns back, here and in the kernel (`Coalescer`), because the pointer
   stops at the edges. Losing the focus lets go of every key and button.
+  Windows does not tell a window of every release (with both Shifts down,
+  of the last one only), so before each look at the screen the window asks
+  the keyboard whether the Shift, Ctrl, Alt and Windows keys it holds are
+  still down, and lets go of those that are not (`galavm: window: key ...
+  was let go and Windows did not say so`). Only its own: what a person
+  elsewhere holds is left alone.
   At its end the window logs the events sent and dropped; commands the
   controller does not know are logged as they come.
+- **Who else is there**: the window's title says how many people see the
+  machine from elsewhere (`gala - 1 remote user`): RDP clients from their
+  logon, a browser's visitor from both codes being right, each until the
+  connection ends, however it does (`Screen::remote`).
 - **RDP** (`rdp/`; `--rdp <address>:<port>`): a Remote Desktop server in
   galavm, for the clients people have (mstsc, FreeRDP), written from
   Microsoft's published specifications: [MS-RDPBCGR] (`pdu.rs`),
@@ -986,6 +996,16 @@ bootloader and the machine at once (its options are listed at the top of
     its trip from the page's word on what it has drawn, and keeps two
     trips' worth on its way, so a slow line drops pictures and never
     falls behind.
+  - **The view** is the page's own business; galavm sends the whole screen
+    and hears of pixels of it. 1 shows all of it, 8 times is the closest.
+    One finger is the mouse: it presses where it came down, once it is
+    known to be alone (it left, went 8 pixels away or rested 0.2 s). Two
+    fingers are the view's, and press nothing: zoom and place are worked
+    out from where they took hold, never added up, as the view stops at
+    its edges. A trackpad's pinch is a wheel with a Ctrl that no key
+    pressed; Ctrl and the wheel together stay the machine's. With a mouse
+    the zoomed view goes where the mouse is, edge to edge. The buttons go
+    away after 3 s unused, leaving a tab that brings them back.
   - **Observability**: `galavm: share:` lines: the addresses found, the
     reply, each stage, which way the sides reached each other, codes
     wrong or right, why it ended, and the pictures' number, size and time.
@@ -26388,8 +26408,8 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    - **Testing**: an xtask client (IronRDP's client crates on the host)
      through a forwarded port (built: `rdp_server`, with FreeRDP's
      `/auth-only` too; IronRDP with NTLM's own tokens and with SPNEGO);
-     real Windows' mstsc as the reference client in the Windows test
-     lab (WORKFLOW "Remote desktop into a running gala").
+     real Windows' mstsc as the reference client, which connects and
+     works (WORKFLOW "Remote desktop into a running gala").
 4. **Remote shasha** (later, only for what RDP cannot carry): gala's
    own protocol, in which the server owns window state and the client
    owns presentation (composition, chrome, hover; only input inside
@@ -26899,7 +26919,10 @@ The running parts (milestone 1; `lxrun=`):
     by pages, so the views are cut with them (`mm::cut`): a munmap,
     MAP_FIXED, mprotect or mremap over part of a view leaves views for
     the parts outside, each at its offset (host-tested); a removed view
-    is dropped after the locks (its section may close the file). Lock
+    is dropped after the locks (its section may close the file). Across
+    a kernel handover each section is made again on its file
+    (`Section::linux_file`, LX_MAPS: "Linux programs across a
+    handover"). Lock
     order: views, VAD, space.
   - **mremap** (mmap_test): shrinks in place; grows in place when the
     pages after it are free (anonymous memory, or the next pages of a
@@ -27196,7 +27219,10 @@ The running parts (milestone 1; `lxrun=`):
   PIDFD_NONBLOCK, ESRCH; always close-on-exec; `anon_inode:[pidfd]`) gives
   an `Object::PidFd` holding the process's `Life` (an ended flag and a
   wait queue, shared with the `LxProcess`: not the process, whose
-  descriptors would stay open); `state::ended` ends it before the parent
+  descriptors would stay open); a zombie (ended, not waited for: out of
+  the table, in its parent's `Children::ended`) still gets one, of a
+  `Life` that has ended, as on Linux, where a child that ended before
+  its parent asked is common; `state::ended` ends it before the parent
   hears, so poll and epoll see the pidfd readable once its process has
   ended. pidfd_send_signal is kill(2) of its process (flags: the thread,
   its group or its process group, one at most; EBADF for what is not a
@@ -27306,7 +27332,9 @@ The running parts (milestone 1; `lxrun=`):
   kept and read back without effect on the stack; others ENOPROTOOPT,
   ledgered), sendmsg/recvmsg (`lx::unix`'s: the iovecs gathered and
   scattered; control data on TCP EINVAL, ledgered). A socket closes
-  with its last description.
+  with its last description. An IPv4 one is carried across a kernel
+  handover with its connections and their bytes (LX_INET: "Linux
+  programs across a handover").
 - **AF_UNIX sockets** (`lx::unix` on the core's `unix`, "AF_UNIX
   sockets" above; unix_test, `lx_unix`): socket (SOCK_STREAM,
   SOCK_SEQPACKET, SOCK_DGRAM, SOCK_RAW as datagram as Linux takes it,
@@ -32898,7 +32926,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 | 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 | 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
-| 54-60 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets, their connections' queues with the descriptions in flight; epoll interest lists (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
+| 54-64 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS, LX_INET, LX_PTYS, LX_INOTIFY | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets (a bound one's file by path and mode), their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared); TCP sockets (options, state, the stack socket as SOCKETS writes one); ptys (termios, size, controlling session and foreground group, the line discipline's queues); inotify instances (watches by path, events queued) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
 
 #### Memory
 
@@ -33251,9 +33279,101 @@ parent's and the child's pages: the frame allocator's owner counts are
 not in the record, so the next kernel counts each OWNED frame's pages
 and gives it back its owners (`carry::share_owned_frames`, logged
 `handover: N frame(s) shared copy-on-write again`; NT programs never
-list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-60,
+list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-64,
 `handover::linux`'s formats, host-tested), written and rebuilt by
 `lx::carry`.
+
+- **Files mapped into memory** (mmap of a file; ld.so's mappings of a
+  dynamically linked program's libraries): a file mapping's view names
+  a section that keeps a Linux open file description
+  (`Section::new_linux_file`, `lx::mm`). The core gives the section an
+  object id with the process's views (ADDRESS_SPACES), as an NT
+  process's sections; `lx::carry` writes it in LX_MAPS by that id: the
+  size the file cannot shrink below, private or shared, whether it
+  writes through, and the file (by path, or a memfd of LX_MEMFDS: an
+  unlinked file's contents are one). The next kernel makes those
+  sections first (`lx::carry::Rebuild::begin`: the memfds with their
+  contents, then the sections on their files, then the memfds' seals,
+  so a seal against future writes keeps the mappings made before it),
+  before the processes whose views name them; the rest of the Linux
+  state after them (`Rebuild::finish`). The pages a private mapping
+  copied on a write are the process's own (OWNED, kept in place); the
+  others are the file's pages (ADDRESS_SPACES' Section pages), mapped
+  again from the next kernel's file, which is the same file: only a
+  file the next kernel finds is mapped (not written since boot, or
+  under `persist`), as for an open file. A private mapping's page never
+  written still shows what is written to the file, as on Linux. One
+  mapping cut into pieces (munmap of its middle) or shared by a fork is
+  one section, made again once. A shared writable mapping of a file
+  refuses: what its views wrote is in the file's pages only, which no
+  record of the file system holds (NT's writable views of a file are
+  refused alike); a memfd's (or an unlinked file's) is carried, its
+  contents whole.
+- **TCP sockets** (`lx::socket`, over the stack's sockets as AFD's
+  endpoints are): LX_INET holds per socket its family, where it is in
+  its life (fresh, bound, listening, connecting, connected), its
+  options (kept and read back: SO_REUSEADDR to the timeouts,
+  TCP_NODELAY, the buffer sizes), a non-blocking connect's SO_ERROR
+  not read yet, its shutdowns and the count EPOLLET compares, and the
+  stack's socket behind it written as SOCKETS writes an endpoint's
+  (`sockets::write_entry`: a listener's backlog with the connections
+  waiting for accept and their bytes, a connection's state, sequence
+  numbers and bytes received and not read, sent and not acknowledged,
+  not sent yet). The network is stopped before the Linux state is read
+  (`tcp::stop`), and NET (the stack's own state) is written when a
+  Linux process holds a socket too; the next kernel makes the stack
+  again from NET before the processes, then each socket again on it
+  (`Socket::adopt`, `tcp::adopt_entry`: charged to no quota, as a
+  carried AFD endpoint), its id this kernel's. A blocking connect a
+  handover stopped waits on when made again (`Call::made_again`), where
+  a connect the program itself makes again is EALREADY. Datagram
+  (UDP) and netlink sockets are not sockets lx makes (refused at
+  socket(2), ledgered): nothing of theirs to carry. An IPv6
+  socket (AF_INET6, dual stack) refuses: the record's addresses are
+  IPv4 (NT's alike, ROADMAP N3).
+- **Pseudo-terminals** (`lx::pty`): LX_PTYS holds per pty its number,
+  its lock, whether its master is open (a slave outlives it, hung up),
+  the session it is the controlling terminal of and that session's
+  foreground group (sessions and groups are pids, carried the same), its
+  termios and window size, and the line discipline's queues: the
+  canonical line being edited (and a VLNEXT pending), the lines ended
+  and not read, the raw bytes, the master's output (echo and what the
+  slave wrote). A description names its pty and end (What::Pty; an
+  open /dev/tty is its slave), and the next kernel makes each pty with
+  no description (`pty::adopt`: in the table of ptys again, by its
+  number, when its master was open) before the descriptions count
+  themselves on it (`End::new`). /dev/tty opens the same terminal after
+  it, TIOCSWINSZ raises SIGWINCH in the same group, and the last
+  master's close hangs up as before.
+- **Unix sockets with a path name** (`lx::unix`): a bound socket's
+  file is carried as its path and mode with the socket's name
+  (LX_SOCKETS 2), and the next kernel makes the socket file again where
+  it was (or takes the one there: `persist`), held open while the
+  socket is bound, so a connect by the path reaches it as before
+  (`handover: N unix socket file(s) made again at their paths`). A
+  socket whose file was unlinked keeps its name and no file, as on
+  Linux; an accepted socket and a peer show the listener's name and hold
+  no file. The file's directory must be one the next kernel finds.
+- **inotify** (`lx::inotify`): LX_INOTIFY holds per instance its
+  watches (wd, the watched file's path, mask), the next wd, the events
+  queued (as read gives them) and where the last one starts (an event
+  like it is not queued again); the next kernel finds each watched file
+  by its path and puts the instance back among those the change journal
+  feeds (`Inotify::adopt`, the journal on). A watch on a file the next
+  kernel would not find (written since boot, on a mounted volume)
+  refuses, named on a `warn` line. What the next kernel's own boot
+  makes for the programs is made before they go on (`lxrun=`'s /tmp,
+  before `handover::resume_programs`), so a watch never sees the boot
+  make what was there already.
+- **pidfds** (`lx::pidfd`): a description names its process by pid and
+  whether it had ended (LX_FILES, What::PidFd). The next kernel gives
+  each carried process a `Life` before the descriptions, so a running
+  process's pidfds share it again (readable when it ends, its waiters
+  woken); an ended one's (a zombie, or reaped) is a Life that has ended,
+  and pidfd_send_signal and waitid(P_PIDFD) find the zombie in its
+  parent's children as before. Every Linux process is carried, so a
+  pidfd of a running process outside the handover does not arise (it
+  would refuse, named).
 
 - **Stopping a blocked call** (Linux's freezer): after the threads
   returning to user mode are held (`thread::hold_for_handover`),
@@ -33306,36 +33426,92 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   again). Futex waiters are threads whose wait was stopped and is made
   again, so nothing of the futex table is carried. The counts EPOLLET
   compares are carried with their objects, so an edge reported before
-  is not reported again.
+  is not reported again. A TCP socket and a pty, above.
 - **Refused** (the handover refuses, naming the process and the thing):
-  a TCP or UDP socket, a pidfd, an inotify instance, a Windows handle
-  (an NT program's standard handle, `lx::ntio`), a pseudo-terminal or
-  /dev/tty, a serial port, the GPU's render node, seccomp state, a vfork
+  an IPv6 TCP socket, an inotify watch on a file the next kernel would
+  not find, a Windows handle
+  (an NT program's standard handle, `lx::ntio`), a serial port, the GPU's render node, seccomp state, a vfork
   child that has not exec'd, a System V shared memory segment (the
-  segment table is not carried), a file mapped into memory (mmap of a
-  file: its section holds a Linux description the record does not
-  name), a memfd mapped shared and writable, a file or directory the
+  segment table is not carried), a file mapped shared and writable (its
+  writes are not carried; a memfd's are), a file or directory the
   next kernel would not find (written since boot without `persist`, or
-  on a mounted volume), a unix socket with a path name (its socket file
-  is not carried), a process rooted in a WSL distribution (its volume
+  on a mounted volume; mapped or open alike), a unix socket whose file is
+  on a mounted volume or in a directory the next kernel would not find,
+  a process rooted in a WSL distribution (its volume
   is not carried), a Linux program's windows (the Wayland server's
   per-client state: layer 2, ROADMAP LX "Next" 8).
 - **Observability**: each process carried is logged with its counts
   (`handover: carrying Linux process 4 (carry_test): 4 thread(s), 21
-  fd(s), 4 pipe(s), ...`), then the totals (`handover: carrying 2 Linux
-  process(es): ... {n} connection(s) with {m} message(s) queued and {k}
-  fd(s) in flight, ...`); a refusal names the process and what it holds
-  (`handover: refused: process 4 has an inotify instance`); the next
-  kernel logs each process that goes on and what it rebuilt
-  (`handover: rebuilt 2 Linux process(es): ...`), and `run: /lx/<path>
-  goes on from the previous kernel` for `lxrun=`'s.
+  fd(s), 4 pipe(s), ... {m} file mapping(s), ...`), then the totals
+  (`handover: carrying 2 Linux process(es): ... {n} connection(s) with
+  {m} message(s) queued and {k} fd(s) in flight, ... {f} file
+  mapping(s) ({d} of memfds), {t} TCP socket(s) ({l} listening with
+  {w} connection(s) waiting, {c} connected, {b} bytes in flight), {p}
+  pty(s) ({t} controlling terminal(s), {q} bytes queued), {d} pidfd(s)
+  ({e} of processes that ended), {i} inotify instance(s) with {w}
+  watch(es) and {q} bytes of events queued`, the same
+  numbers on the next kernel's `rebuilt` line); a refusal names the process and what it
+  holds (`handover: refused: process 4 has an inotify instance`), and a
+  file refused by its path is named on a `warn` line before it; the
+  next kernel logs the mappings attached again (`handover: {f} Linux
+  file mapping(s) attached again to their files ({d} of memfds, {s}
+  shared)`, or why one cannot be), each process that goes on and what
+  it rebuilt (`handover: rebuilt 2 Linux process(es): ...`), and `run:
+  /lx/<path> goes on from the previous kernel` for `lxrun=`'s.
 - **Test**: user/lx/carry_test sets up each kind of state, asks for a
   handover (GalaRequestHandover 0x7f5a and GalaHandoverPause 0x7f5b, as
   NT's numbers: ENOSYS on Linux, where the program just goes on) and
   checks it all after; its expected.txt is real Linux's. Boot scenarios
   `handover_lx` (and its aarch64 twin) and `handover_lx_pie`; `lx_carry`
   (and its twin, and `lx_carry_pie`) runs it without a handover, so a
-  difference between the two is the handover's.
+  difference between the two is the handover's. user/lx/mapcarry_test
+  (glibc, dynamically linked, with a library of its own) maps files
+  and a memfd privately and shared, writes some pages, unmaps a piece
+  and forks a child holding a shared mapping, and checks after the
+  handover that each mapping holds what it held, that the library's
+  calls and data go on and that dlopen maps a library anew:
+  `handover_lx_map` and `handover_lx_map_pie` (and their aarch64
+  twins), `lx_mapcarry` and `lx_mapcarry_pie` without a handover.
+  user/lx/tcpcarry_test (glibc) holds over loopback a listener with
+  options and a connection waiting in its backlog with bytes, a
+  connection with bytes in flight both ways and one end shut down, a
+  bound socket, a fresh one with options and a child blocked in recv,
+  and checks each goes on: `handover_lx_tcp` and `handover_lx_tcp_pie`
+  (and twins), `lx_tcpcarry` and `lx_tcpcarry_pie` without one. With
+  `host` it serves xtask's client (handover_net's line protocol, TCP
+  only: `NetClient::HandoverTcp`) through QEMU's port forward, a
+  connection held across the handover and one waiting in its backlog
+  with a line unread: `handover_lx_tcp_host` (and its twin; its
+  transcript, `handover_lx_tcp_host.txt`, recorded on Linux with a
+  client doing the same); with `handover` it only asks for one, for a
+  script: `handover_lx_httpd`, a real server across it (busybox httpd
+  serving /lx, busybox wget before and after, busybox sh waiting;
+  user/lx/busybox/httpd_handover.sh, its transcript recorded on Linux;
+  no aarch64 twin, as `lx_httpd` has none). user/lx/ptycarry_test
+  (glibc) holds a pty that
+  is a child's controlling terminal with its size and termios set, a
+  line typed and not ended and output not read, the child blocked in
+  read on the slave with /dev/tty open, a raw pty with bytes typed and
+  a locked one, and checks after it the queues, the child's terminal
+  (termios, size, foreground group, session), SIGWINCH on a resize and
+  the hang-up: `handover_lx_pty` and `handover_lx_pty_pie` (and twins),
+  `lx_ptycarry` and `lx_ptycarry_pie` without one. user/lx/pidcarry_test
+  (glibc) holds pidfds of a running child, a zombie and a reaped one,
+  and polls, signals and reaps through them after it:
+  `handover_lx_pid` and `handover_lx_pid_pie` (and twins),
+  `lx_pidcarry` and `lx_pidcarry_pie` without one. user/lx/unixcarry_test
+  (glibc) binds a listener and a datagram socket to paths in its
+  working directory (a mode changed), connects by the path with bytes
+  queued and one waiting in the backlog, and unlinks a third's file;
+  after it the files and names are as they were and a new connection
+  reaches the listener by its path: `handover_lx_unix` and
+  `handover_lx_unix_pie` (and twins), `lx_unixcarry` and
+  `lx_unixcarry_pie` without one. user/lx/inotifycarry_test (glibc)
+  watches its working directory and the root with events queued and not
+  read; after it the events come in order, the watches keep their
+  numbers and new events come: `handover_lx_inotify` and
+  `handover_lx_inotify_pie` (and twins), `lx_inotifycarry` and
+  `lx_inotifycarry_pie` without one.
 
 #### Sockets across a handover
 
@@ -33913,7 +34089,8 @@ format differs; every format change follows these rules. Code
   THREADS 3 needs a version-3 reader only when a thread's
   extended-state blob is not empty (`programs::threads_must_read`);
   SOCKETS 2 only when a UDP socket is carried, SOCKETS 3 only when a
-  shutdown's FIN waits for pending sends.
+  shutdown's FIN waits for pending sends, LX_SOCKETS 2 only when a unix
+  socket's file (its path and mode) is carried.
 - **The note**: each kernel image carries its read facts in an ELF note
   (name "GALA", type 0x47410001, section `.gala_note` in a PT_NOTE
   segment, `boot::HANDOVER_NOTE`, built at compile time from `KINDS`):
@@ -33926,7 +34103,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 60 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 64 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

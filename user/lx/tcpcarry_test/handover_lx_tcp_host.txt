@@ -1,0 +1,6 @@
+tcpcarry_test: listening on port 7
+tcpcarry_test: connection 1: 15 line(s), 15 in all
+tcpcarry_test: connection 2: 2 line(s), 17 in all
+tcpcarry_test: connection 3: 2 line(s), 19 in all
+tcpcarry_test: ok
+-- exit status 0

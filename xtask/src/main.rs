@@ -2089,6 +2089,20 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_dyn_pie", "user/lx/bin/dyn_test-pie", "lx"),
     ("lx_dyn_pie", "user/lx/bin/libdyn.so", "lx"),
     ("lx_dyn_pie", "user/lx/bin/libdyn2.so", "lx"),
+    ("lx_mapcarry", "user/lx/bin/mapcarry_test", "lx"),
+    ("lx_mapcarry", "user/lx/bin/libmapc.so", "lx"),
+    ("lx_mapcarry_pie", "user/lx/bin/mapcarry_test-pie", "lx"),
+    ("lx_mapcarry_pie", "user/lx/bin/libmapc.so", "lx"),
+    ("lx_tcpcarry", "user/lx/bin/tcpcarry_test", "lx"),
+    ("lx_tcpcarry_pie", "user/lx/bin/tcpcarry_test-pie", "lx"),
+    ("lx_ptycarry", "user/lx/bin/ptycarry_test", "lx"),
+    ("lx_pidcarry", "user/lx/bin/pidcarry_test", "lx"),
+    ("lx_unixcarry", "user/lx/bin/unixcarry_test", "lx"),
+    ("lx_inotifycarry", "user/lx/bin/inotifycarry_test", "lx"),
+    ("lx_inotifycarry_pie", "user/lx/bin/inotifycarry_test-pie", "lx"),
+    ("lx_unixcarry_pie", "user/lx/bin/unixcarry_test-pie", "lx"),
+    ("lx_pidcarry_pie", "user/lx/bin/pidcarry_test-pie", "lx"),
+    ("lx_ptycarry_pie", "user/lx/bin/ptycarry_test-pie", "lx"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib64"),
     ("glibc", "target/prebuilt/glibc/ld-linux-x86-64.so.2", "lib/x86_64-linux-gnu"),
     ("glibc", "target/prebuilt/glibc/libc.so.6", "lib/x86_64-linux-gnu"),
@@ -2158,6 +2172,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_statedump", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("lx_httpd", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("lx_httpd", "user/lx/busybox/httpd.sh", "lx"),
+    ("handover_lx_httpd", "target/prebuilt/busybox-linux/busybox", "lx"),
+    ("handover_lx_httpd", "user/lx/busybox/httpd_handover.sh", "lx"),
+    ("handover_lx_httpd", "user/lx/bin/tcpcarry_test", "lx"),
     // ROADMAP CT step 2: gala's wsl.exe in System32 as Windows has it,
     // the busybox rootfs tarballs (`wsl_rootfs`) beside wsl_test.
     ("wsl", "user/bin/wsl.exe", "Windows/System32"),
@@ -8670,6 +8687,10 @@ enum NetClient {
     /// The same across a sleep (S3) the program asks for: the line
     /// `sleep` in place of `handover`.
     SleepNet,
+    /// handover_net_test's line protocol without its UDP part (a Linux
+    /// program's TCP connections across a handover: user/lx/tcpcarry_test
+    /// `host`).
+    HandoverTcp,
     /// UDP datagrams to the guest's port 7, echoed (`udp_client`), and a
     /// name resolved by the guest through QEMU's DNS (10.0.2.3).
     Udp,
@@ -8746,6 +8767,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("handover_net", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("handover_net_uefi", "handover_net_test: listening on port 7", NetClient::HandoverNet),
     ("handover_net_sleep", "handover_net_test: listening on port 7", NetClient::SleepNet),
+    ("handover_lx_tcp_host", "tcpcarry_test: listening on port 7", NetClient::HandoverTcp),
     ("go_http", "go_http: listening on port 7", NetClient::Http(GO_HTTP_PAGE)),
     ("net_reset", "go_http: listening on port 7", NetClient::Http(GO_HTTP_PAGE)),
     ("nginx", "using the \"select\" event method", NetClient::Nginx),
@@ -9222,6 +9244,18 @@ const ARM64_TWINS: &[&str] = &[
     "lx_wl_popup",
     "lx_dyn",
     "lx_dyn_pie",
+    "lx_mapcarry",
+    "lx_mapcarry_pie",
+    "lx_tcpcarry",
+    "lx_tcpcarry_pie",
+    "lx_ptycarry",
+    "lx_ptycarry_pie",
+    "lx_pidcarry",
+    "lx_pidcarry_pie",
+    "lx_unixcarry",
+    "lx_unixcarry_pie",
+    "lx_inotifycarry",
+    "lx_inotifycarry_pie",
     "lx_gtk",
     "lx_gtk_x11",
     "lx_xterm",
@@ -9242,6 +9276,19 @@ const ARM64_TWINS: &[&str] = &[
     "handover_k32",
     "handover_k32_twice",
     "handover_lx",
+    "handover_lx_map",
+    "handover_lx_map_pie",
+    "handover_lx_tcp",
+    "handover_lx_tcp_pie",
+    "handover_lx_tcp_host",
+    "handover_lx_pty",
+    "handover_lx_pty_pie",
+    "handover_lx_pid",
+    "handover_lx_pid_pie",
+    "handover_lx_unix",
+    "handover_lx_unix_pie",
+    "handover_lx_inotify",
+    "handover_lx_inotify_pie",
     "handover_upgrade",
     "handover_downgrade_refused",
     "handover_net",
@@ -17739,6 +17786,239 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP LX "Next" 8: a dynamically linked glibc program's files
+        // mapped into memory across a handover (user/lx/mapcarry_test,
+        // recorded on Linux): ld.so's mappings of libc.so.6 and
+        // libmapc.so, the program's own private and shared mappings of a
+        // file and of a memfd (written pages, a piece unmapped, a forked
+        // child sharing one), each section made again on its file.
+        name: "handover_lx_map",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/mapcarry_test lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 2 Linux process(es)",
+            "file mapping(s) (3 of memfds)",
+            "handover: generation 1 (from generation 0)",
+            "Linux file mapping(s) attached again to their files (3 of memfds, 3 shared)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/mapcarry_test goes on from the previous kernel",
+            "run: end /lx/mapcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_map as a PIE.
+        name: "handover_lx_map_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/mapcarry_test-pie lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "Linux file mapping(s) attached again to their files",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/mapcarry_test-pie goes on from the previous kernel",
+            "run: end /lx/mapcarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's TCP sockets across a
+        // handover (user/lx/tcpcarry_test, glibc, recorded on Linux), over
+        // loopback: a listener with its options and a connection waiting
+        // in its backlog with bytes, a connection with bytes in flight
+        // both ways and one end shut down, a bound socket, a fresh one with
+        // options, a forked child blocked in recv; each goes on after it.
+        name: "handover_lx_tcp",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/tcpcarry_test lxargs=./tcpcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 2 Linux process(es)",
+            "9 TCP socket(s) (1 listening with 1 connection(s) waiting, 5 connected, 46 bytes \
+             in flight)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/tcpcarry_test goes on from the previous kernel",
+            "run: end /lx/tcpcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_tcp as a PIE.
+        name: "handover_lx_tcp_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/tcpcarry_test-pie lxargs=./tcpcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/tcpcarry_test-pie goes on from the previous kernel",
+            "run: end /lx/tcpcarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's pseudo-terminals across
+        // a handover (user/lx/ptycarry_test, glibc, recorded on Linux): a
+        // pty that is a child's controlling terminal (its session, its
+        // foreground group, /dev/tty open, the child blocked in read on
+        // the slave) with its size and termios set, a line typed and not
+        // ended, output not read; a raw one with bytes typed; a locked
+        // one. After it the queues are read, the child's terminal is as it
+        // was, a resize raises SIGWINCH, the hang-up comes at the end.
+        name: "handover_lx_pty",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/ptycarry_test lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 2 Linux process(es)",
+            "3 pty(s) (1 controlling terminal(s), 27 bytes queued)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/ptycarry_test goes on from the previous kernel",
+            "run: end /lx/ptycarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's pidfds across a handover
+        // (user/lx/pidcarry_test, glibc, recorded on Linux): of a child
+        // running, of a zombie not waited for and of one reaped; after it
+        // they poll, take signals and reap (waitid P_PIDFD) as before.
+        name: "handover_lx_pid",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/pidcarry_test lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 2 Linux process(es)",
+            "3 pidfd(s) (2 of processes that ended)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/pidcarry_test goes on from the previous kernel",
+            "run: end /lx/pidcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's unix sockets with path
+        // names across a handover (user/lx/unixcarry_test, glibc, recorded
+        // on Linux): a stream listener with its file's mode changed, a
+        // connection by the path with bytes queued and one waiting in the
+        // backlog, a datagram socket with a datagram from a named sender,
+        // a listener whose file was unlinked. After it the files are there
+        // with their modes and the sockets are reached by their paths.
+        name: "handover_lx_unix",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/unixcarry_test lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 1 Linux process(es)",
+            "handover: generation 1 (from generation 0)",
+            "handover: 2 unix socket file(s) made again at their paths",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/unixcarry_test goes on from the previous kernel",
+            "run: end /lx/unixcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's inotify instance across
+        // a handover (user/lx/inotifycarry_test, glibc, recorded on
+        // Linux): watches on its working directory and the root, events
+        // queued and not read; after it the events, the watches' numbers
+        // and new events.
+        name: "handover_lx_inotify",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/inotifycarry_test lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 1 Linux process(es)",
+            "1 inotify instance(s) with 2 watch(es)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/inotifycarry_test goes on from the previous kernel",
+            "run: end /lx/inotifycarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_inotify as a PIE.
+        name: "handover_lx_inotify_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/inotifycarry_test-pie lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 1 Linux process(es)",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/inotifycarry_test-pie goes on from the previous kernel",
+            "run: end /lx/inotifycarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_unix as a PIE.
+        name: "handover_lx_unix_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/unixcarry_test-pie lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: 2 unix socket file(s) made again at their paths",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/unixcarry_test-pie goes on from the previous kernel",
+            "run: end /lx/unixcarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_pid as a PIE.
+        name: "handover_lx_pid_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/pidcarry_test-pie lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/pidcarry_test-pie goes on from the previous kernel",
+            "run: end /lx/pidcarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_pty as a PIE.
+        name: "handover_lx_pty_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/ptycarry_test-pie lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 2 Linux process(es)",
+            "handover: rebuilt 2 Linux process(es)",
+            "run: /lx/ptycarry_test-pie goes on from the previous kernel",
+            "run: end /lx/ptycarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // A Linux program's TCP connections to the host across a handover
+        // (user/lx/tcpcarry_test `host`, its transcript recorded on Linux
+        // with a client doing what xtask's does): xtask's client
+        // (`handover_net_client`, TCP only) talks to it through QEMU's
+        // port forward before, during and after the handover, a second
+        // connection waits in the backlog with a line unread across it, a
+        // third is accepted after it; no connection is reset.
+        name: "handover_lx_tcp_host",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/tcpcarry_test lxargs=./tcpcarry_test%20host",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "tcpcarry_test: listening on port 7",
+            "handover: carrying 1 Linux process(es)",
+            "TCP socket(s) (1 listening with 1 connection(s) waiting, 1 connected",
+            "handover: generation 1 (from generation 0)",
+            "socket(s) resumed; the network was stopped for",
+            "tcpcarry_test: connection 1: 15 line(s), 15 in all",
+            "tcpcarry_test: connection 2: 2 line(s), 17 in all",
+            "tcpcarry_test: connection 3: 2 line(s), 19 in all",
+            "tcpcarry_test: ok",
+            "xtask: net client: handover tcp ok",
+            "run: end /lx/tcpcarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // R9 (c), twice: the kernel32 program goes on across a second
         // handover (its DLL views, pipes and kernel32 state again).
         name: "handover_k32_twice",
@@ -18096,7 +18376,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 60 section kinds; with programs)",
+             extended state 0xe7, 64 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -18147,14 +18427,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 59 section kinds; with programs)",
+             extended state 0xe7, 63 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 4; this \
              kernel writes version 5, which needs a reader of version 5",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 59 section kinds)",
+             extended state 0xe7, 63 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -22487,6 +22767,97 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/dyn_test", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/mapcarry_test without a handover (outside `handover=`
+        // boots the request is refused and the program goes on at once),
+        // so a difference from `handover_lx_map` is the handover's.
+        name: "lx_mapcarry",
+        cmdline: "qemu_exit lxrun=/lx/mapcarry_test lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/mapcarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/mapcarry_test as a PIE, without a handover.
+        name: "lx_mapcarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/mapcarry_test-pie lxargs=./mapcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/mapcarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/inotifycarry_test without a handover, so a difference
+        // from `handover_lx_inotify` is the handover's.
+        name: "lx_inotifycarry",
+        cmdline: "qemu_exit lxrun=/lx/inotifycarry_test lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/inotifycarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/inotifycarry_test as a PIE, without a handover.
+        name: "lx_inotifycarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/inotifycarry_test-pie lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/inotifycarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/unixcarry_test without a handover, so a difference from
+        // `handover_lx_unix` is the handover's.
+        name: "lx_unixcarry",
+        cmdline: "qemu_exit lxrun=/lx/unixcarry_test lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/unixcarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/unixcarry_test as a PIE, without a handover.
+        name: "lx_unixcarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/unixcarry_test-pie lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/unixcarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/pidcarry_test without a handover, so a difference from
+        // `handover_lx_pid` is the handover's.
+        name: "lx_pidcarry",
+        cmdline: "qemu_exit lxrun=/lx/pidcarry_test lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/pidcarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/pidcarry_test as a PIE, without a handover.
+        name: "lx_pidcarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/pidcarry_test-pie lxargs=./pidcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/pidcarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/ptycarry_test without a handover, so a difference from
+        // `handover_lx_pty` is the handover's.
+        name: "lx_ptycarry",
+        cmdline: "qemu_exit lxrun=/lx/ptycarry_test lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/ptycarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/ptycarry_test as a PIE, without a handover.
+        name: "lx_ptycarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/ptycarry_test-pie lxargs=./ptycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/ptycarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/tcpcarry_test without a handover, so a difference from
+        // `handover_lx_tcp` is the handover's.
+        name: "lx_tcpcarry",
+        cmdline: "qemu_exit lxrun=/lx/tcpcarry_test lxargs=./tcpcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/tcpcarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/tcpcarry_test as a PIE, without a handover.
+        name: "lx_tcpcarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/tcpcarry_test-pie lxargs=./tcpcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/tcpcarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/dyn_test as a PIE with an interpreter.
         name: "lx_dyn_pie",
         cmdline: "qemu_exit lxrun=/lx/dyn_test-pie lxargs=./dyn_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
@@ -23661,6 +24032,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/busybox", BOOT_OK_MARKER],
     },
     Scenario {
+        // A real Linux server across a kernel handover (ROADMAP LX "Next"
+        // 8, R9): busybox httpd serves /lx on 127.0.0.1:8080, busybox
+        // wget fetches a file before and after `tcpcarry_test handover`
+        // asks for the handover; busybox sh waits for it meanwhile.
+        // user/lx/busybox/httpd_handover.sh, the transcript must be
+        // user/lx/busybox/handover_lx_httpd.txt (recorded on Linux).
+        name: "handover_lx_httpd",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/busybox lxargs=busybox%20sh%20/lx/httpd_handover.sh lxenv=PATH=/lx",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 3 Linux process(es)",
+            "1 TCP socket(s) (1 listening with 0 connection(s) waiting, 0 connected, 0 bytes in \
+             flight)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 3 Linux process(es)",
+            "run: /lx/busybox goes on from the previous kernel",
+            "run: end /lx/busybox",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // ROADMAP CT step 2: gala's wsl.exe as Windows' WSL answers
         // (user/wsl_test): --import of a busybox rootfs (tar and tar.gz),
         // `-d bb -- echo hi`, two distributions with separate file
@@ -24662,6 +25055,58 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_dyn", "glibc"),
     ("lx_dyn_pie", "lx_dyn_pie"),
     ("lx_dyn_pie", "glibc"),
+    ("lx_mapcarry", "lx_mapcarry"),
+    ("lx_mapcarry", "glibc"),
+    ("lx_mapcarry_pie", "lx_mapcarry_pie"),
+    ("lx_mapcarry_pie", "glibc"),
+    ("handover_lx_map", "lx_mapcarry"),
+    ("handover_lx_map", "glibc"),
+    ("handover_lx_map_pie", "lx_mapcarry_pie"),
+    ("handover_lx_map_pie", "glibc"),
+    ("lx_tcpcarry", "lx_tcpcarry"),
+    ("lx_tcpcarry", "glibc"),
+    ("lx_tcpcarry_pie", "lx_tcpcarry_pie"),
+    ("lx_tcpcarry_pie", "glibc"),
+    ("handover_lx_tcp", "lx_tcpcarry"),
+    ("handover_lx_tcp", "glibc"),
+    ("handover_lx_tcp_pie", "lx_tcpcarry_pie"),
+    ("handover_lx_tcp_pie", "glibc"),
+    ("handover_lx_tcp_host", "lx_tcpcarry"),
+    ("handover_lx_tcp_host", "glibc"),
+    ("handover_lx_httpd", "handover_lx_httpd"),
+    ("handover_lx_httpd", "glibc"),
+    ("lx_inotifycarry", "lx_inotifycarry"),
+    ("lx_inotifycarry", "glibc"),
+    ("lx_inotifycarry_pie", "lx_inotifycarry_pie"),
+    ("lx_inotifycarry_pie", "glibc"),
+    ("handover_lx_inotify", "lx_inotifycarry"),
+    ("handover_lx_inotify", "glibc"),
+    ("handover_lx_inotify_pie", "lx_inotifycarry_pie"),
+    ("handover_lx_inotify_pie", "glibc"),
+    ("lx_unixcarry", "lx_unixcarry"),
+    ("lx_unixcarry", "glibc"),
+    ("lx_unixcarry_pie", "lx_unixcarry_pie"),
+    ("lx_unixcarry_pie", "glibc"),
+    ("handover_lx_unix", "lx_unixcarry"),
+    ("handover_lx_unix", "glibc"),
+    ("handover_lx_unix_pie", "lx_unixcarry_pie"),
+    ("handover_lx_unix_pie", "glibc"),
+    ("lx_pidcarry", "lx_pidcarry"),
+    ("lx_pidcarry", "glibc"),
+    ("lx_pidcarry_pie", "lx_pidcarry_pie"),
+    ("lx_pidcarry_pie", "glibc"),
+    ("handover_lx_pid", "lx_pidcarry"),
+    ("handover_lx_pid", "glibc"),
+    ("handover_lx_pid_pie", "lx_pidcarry_pie"),
+    ("handover_lx_pid_pie", "glibc"),
+    ("lx_ptycarry", "lx_ptycarry"),
+    ("lx_ptycarry", "glibc"),
+    ("lx_ptycarry_pie", "lx_ptycarry_pie"),
+    ("lx_ptycarry_pie", "glibc"),
+    ("handover_lx_pty", "lx_ptycarry"),
+    ("handover_lx_pty", "glibc"),
+    ("handover_lx_pty_pie", "lx_ptycarry_pie"),
+    ("handover_lx_pty_pie", "glibc"),
     ("lx_simple_shm", "weston"),
     ("lx_simple_shm", "wayland_client"),
     ("lx_simple_shm", "glibc"),
@@ -26030,6 +26475,14 @@ const LX_FORKS: &[&str] = &[
     "lx_busybox",
     "lx_carry",
     "lx_carry_pie",
+    "lx_mapcarry",
+    "lx_mapcarry_pie",
+    "lx_tcpcarry",
+    "lx_tcpcarry_pie",
+    "lx_ptycarry",
+    "lx_ptycarry_pie",
+    "lx_pidcarry",
+    "lx_pidcarry_pie",
     "lx_eventfd",
     "lx_eventfd_pie",
     "lx_exec",
@@ -26040,6 +26493,7 @@ const LX_FORKS: &[&str] = &[
     "lx_jobserver_pie",
     "lx_gimp_batch",
     "lx_httpd",
+    "handover_lx_httpd",
     "lx_inkscape_batch",
     "lx_memfd",
     "lx_memfd_pie",
@@ -38473,7 +38927,7 @@ fn net_client(port: u16) -> Result {
 /// connection opened before the handover that waits in the listener's
 /// backlog with its first line unread, a third opened after it. Every
 /// answer must come, in order, and no connection may be reset.
-fn handover_net_client(port: u16, across: &str) -> Result {
+fn handover_net_client(port: u16, across: &str, udp: bool) -> Result {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     type Conn = (TcpStream, BufReader<TcpStream>);
@@ -38505,10 +38959,16 @@ fn handover_net_client(port: u16, across: &str) -> Result {
             Err(e) => Err(format!("{what}: closed with an error (reset?): {e}")),
         }
     };
-    // Datagrams to the program's UDP port 7 (the same host port, UDP).
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp: {e}"))?;
-    udp.connect(("127.0.0.1", port)).map_err(|e| format!("udp: {e}"))?;
-    udp.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+    // Datagrams to the program's UDP port 7 (the same host port, UDP),
+    // unless the program serves TCP alone.
+    let datagrams = if udp {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp: {e}"))?;
+        s.connect(("127.0.0.1", port)).map_err(|e| format!("udp: {e}"))?;
+        s.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+        Some(s)
+    } else {
+        None
+    };
     let mut first = open("first connection")?;
     ask(&mut first, "hello", "1 hello")?;
     ask(&mut first, "before", "2 before")?;
@@ -38517,7 +38977,9 @@ fn handover_net_client(port: u16, across: &str) -> Result {
     send(&mut second, "early")?;
     // A datagram that waits, unread, in the program's UDP socket across
     // the handover.
-    udp.send(b"early-udp").map_err(|e| format!("udp send: {e}"))?;
+    if let Some(udp) = &datagrams {
+        udp.send(b"early-udp").map_err(|e| format!("udp send: {e}"))?;
+    }
     thread::sleep(Duration::from_millis(500));
     ask(&mut first, across, &format!("3 {across} requested"))?;
     // Sent at once: it reaches a kernel that is stopping or starting.
@@ -38534,6 +38996,10 @@ fn handover_net_client(port: u16, across: &str) -> Result {
     let mut third = open("third connection")?;
     ask(&mut third, "after", "18 after")?;
     // One more datagram after the handover; then both are answered.
+    let Some(udp) = &datagrams else {
+        ask(&mut third, "bye", "19 bye")?;
+        return closed(&mut third, "third connection");
+    };
     udp.send(b"late-udp").map_err(|e| format!("udp send: {e}"))?;
     thread::sleep(Duration::from_millis(500));
     ask(&mut third, "udp", "19 udp 2")?;
@@ -38707,8 +39173,9 @@ fn run_net_client(
         NetClient::Ftp => ftp_client(port),
         NetClient::WebDriver => webdriver_client(port),
         NetClient::Wpt => wpt::client(port, serve_log, monitor),
-        NetClient::HandoverNet => handover_net_client(port, "handover"),
-        NetClient::SleepNet => handover_net_client(port, "sleep"),
+        NetClient::HandoverNet => handover_net_client(port, "handover", true),
+        NetClient::SleepNet => handover_net_client(port, "sleep", true),
+        NetClient::HandoverTcp => handover_net_client(port, "handover", false),
         NetClient::Udp => udp_client(port),
         NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
         NetClient::Rdp => rdp_client_check(port, "check"),
@@ -38733,6 +39200,7 @@ fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String
         NetClient::Psql => "psql",
         NetClient::Ftp => "ftp",
         NetClient::HandoverNet => "handover",
+        NetClient::HandoverTcp => "handover tcp",
         NetClient::SleepNet => "sleep",
         NetClient::Udp => "udp",
         NetClient::WebDriver => "webdriver",

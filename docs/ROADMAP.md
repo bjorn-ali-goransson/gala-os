@@ -120,10 +120,10 @@ In order, after it:
 2. **LX**: seams 1 and 5 as their areas are touched, seam 4's NT surface;
    milestone 2's rest (busybox runs; threads, futex, fs_test's links
    done) as filler.
-3. **RS**: B3b's next part, mstsc on real Windows as the reference
-   check (WORKFLOW "Remote desktop into a running gala"; SPNEGO in
-   secur32's Negotiate is done; compressed bitmaps and the damage
-   wake-up are done), then resizing;
+3. **RS**: B3b's next part, resizing (mstsc on real Windows, the
+   reference client, connects and works: WORKFLOW "Remote desktop into
+   a running gala"; the Windows App on macOS, iOS and Android not tried
+   yet);
    step B3a's rest
    (`presenter=` in gala-um, xtask's headless screen checks through
    SESSION_INPUT).
@@ -276,7 +276,7 @@ has a section under "Open items".
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
-| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; B6's first version (remote assistance from any browser: `gala remote allow`, a QR code to gala-os.com/connect, WebRTC Direct with no server between, a pairing code and the owner's yes, then the owner's own screen with a banner and its End) done; a relay (TURN) for networks that take no incoming connections next, mstsc on real Windows as the reference |
+| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; B6's first version (remote assistance from any browser: `gala remote allow`, a QR code to gala-os.com/connect, WebRTC Direct with no server between, a pairing code and the owner's yes, then the owner's own screen with a banner and its End) done; mstsc on real Windows connects and works; a relay (TURN) for networks that take no incoming connections next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
 | AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with the virtio, AHCI, NVMe and xHCI devices in translated domains, aliases behind bridges and IVMD ranges from the IVRS, faults logged on the unit's MSI, and their interrupts remapped); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
@@ -1723,11 +1723,11 @@ already have (mstsc, the Windows App, FreeRDP).
    Window stations' open ends: SwitchDesktop (a made desktop is never
    shown); atoms per station (the clipboard is the station's: LD step 3).
 2. B3b's rest (ARCHITECTURE "The RDP server", its limits), in this
-   order: mstsc and the Windows App on real Windows, the reference
-   (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
-   side, `sspi_test` and `rdp_server`; not yet seen from a real mstsc,
-   whose mechanism list, NEGOEX among it, and legs are checked there:
-   WORKFLOW "Remote desktop into a running gala"); resizing (Deactivate-
+   order: the Windows App on macOS, iOS and Android (mstsc on real
+   Windows, the reference, connects and works, its SPNEGO-wrapped NTLM
+   answered by secur32's Negotiate, the server side, as `sspi_test` and
+   `rdp_server` check: WORKFLOW "Remote desktop into a running gala");
+   resizing (Deactivate-
    Reactivate, [MS-RDPEDISP]); the pointer's shape (Pointer Update
    PDUs) with the compositor's cursor left out of remote frames; the
    middle and X buttons, the horizontal wheel, Unicode keys and the
@@ -1782,7 +1782,7 @@ already have (mstsc, the Windows App, FreeRDP).
 
 **Done when**: B3b: an RDP client (xtask's: done, `rdp_server`; then
 mstsc on real Windows) connects through a forwarded port with network
-level authentication, sees a test program's window, clicks, the program
+level authentication (both done: mstsc connects and works), sees a test program's window, clicks, the program
 reports WM_LBUTTONDOWN at the right client coordinates, and a reconnect
 after a disconnect gets the same session back. B4: two remote clients
 each log on to their own session and shell. B6: a browser on a network
@@ -6767,8 +6767,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
    waits on it). In two layers, in this order:
    1. **Done**: the Linux processes themselves (ARCHITECTURE "Linux
       programs across a handover"): PROCESSES version 4 carries the
-      personality, and the lx state is in LX_PROCESSES to LX_EPOLLS
-      (tags 54-60, `handover::linux`, `lx::carry`): fds and their open
+      personality, and the lx state is in LX_PROCESSES to LX_INOTIFY
+      (tags 54-64, `handover::linux`, `lx::carry`): fds and their open
       file descriptions (flags, offsets, shared after fork, dup and
       SCM_RIGHTS), pipes with their bytes, memfds with their contents,
       AF_UNIX sockets (stream, datagram and seqpacket, pairs, listeners
@@ -6776,21 +6776,38 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       flight), epoll sets, eventfds, timerfds and ITIMER_REAL, signal
       state (actions, masks, pending signals, sigaltstack), cwd, umask,
       rlimits, pids, tids, process groups and sessions, parents,
-      children and zombies, the break and the user memory. A blocked
+      children and zombies, the break and the user memory, and files
+      mapped into memory (LX_MAPS: each mapping's section made again on
+      its file, private or shared, the copied pages kept; ld.so's
+      libraries, so dynamically linked glibc programs go on), and TCP
+      sockets (LX_INET over the stack's carried sockets: listeners
+      with their backlog, connections with their bytes in flight both
+      ways, shutdowns, options; lx makes no UDP socket, so there is none
+      to carry), and pseudo-terminals (LX_PTYS: termios, window size,
+      the controlling terminal's session and foreground group, /dev/tty,
+      the line being typed, lines and output not read), and pidfds (a
+      running child's shares its life again; a zombie's and a reaped
+      one's have ended), and unix sockets with a path name (the socket
+      file made again at its path with its mode), and inotify instances
+      (LX_INOTIFY: watches by path, events queued). A blocked
       call is stopped as Linux's freezer stops it and made again
       transparently with its deadline. `handover_lx` (user/lx/
-      carry_test, recorded on Linux; aarch64 twin) and `handover_lx_pie`
-      show it. Still refused, each with the reason naming it (the next
-      steps, in the order programs need them): a file mapped into
-      memory (a dynamically linked program maps its libraries: the
-      section's Linux description needs a record of its own, the first
-      to do, and then busybox-style dynamic programs across a handover);
-      TCP and UDP sockets (the stack's sockets are carried for NT's
-      AFD, `handover::sockets`: the Linux view on them); a unix socket
-      with a path name (its socket file); ptys and /dev/tty; inotify;
-      pidfds; seccomp; a vfork under way; System V segments; a process
-      rooted in a WSL distribution (its volume); files the next kernel
-      would not find.
+      carry_test, recorded on Linux; aarch64 twin), `handover_lx_pie`
+      and `handover_lx_map` (user/lx/mapcarry_test, glibc; aarch64
+      twins), `handover_lx_tcp` (user/lx/tcpcarry_test over loopback)
+      and `handover_lx_tcp_host` (the same program holding connections
+      to the host, xtask's client, across it), `handover_lx_httpd`
+      (busybox httpd serving across it), `handover_lx_pty`
+      (user/lx/ptycarry_test), `handover_lx_pid` (user/lx/pidcarry_test)
+      `handover_lx_unix` (user/lx/unixcarry_test) and
+      `handover_lx_inotify` (user/lx/inotifycarry_test) show it. Still refused, each with the
+      reason naming it (the next steps, in the order programs need
+      them): an inotify watch on a file the next kernel would not find;
+      an IPv6 TCP socket (the record's addresses are IPv4, as
+      NT's: N3); a file mapped shared and writable (its writes are in the
+      file's pages only; a memfd's are carried); seccomp; a vfork
+      under way; System V segments; a process rooted in a WSL
+      distribution (its volume); files the next kernel would not find.
    2. The Wayland server's per-client state (ARCHITECTURE "Desktops
       across a handover", "Refused": a Linux program's windows): each
       connection's objects (surfaces, buffers on shm pools, which are
@@ -9425,9 +9442,8 @@ cannot be carried makes the handover refuse cleanly with the reason.
    "Refused"): a Linux program's windows (the Wayland server's
    connections), which wait on LX "Next" 8's second layer, the
    Wayland server's per-client state and Xwayland's window manager
-   (its first, the Linux processes themselves, is done; a Wayland
-   client also maps its libraries, which the first layer's next step
-   carries). Done: the Wi-Fi agent and its icon, the wlanapi sessions
+   (its first, the Linux processes themselves with their mapped
+   libraries and TCP sockets, is done). Done: the Wi-Fi agent and its icon, the wlanapi sessions
    and the connection (WIFI, `wifi_handover`). Real
    machines take the updater's handover request (only the updater's:
    `syscalls::take_handover_requests`, `update_desktop`). Also neither

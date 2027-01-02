@@ -259,6 +259,7 @@ impl Server {
         // Known now: its place among the strangers is another's.
         drop(place);
         let _guest = Place::take(self, |s| &s.guests, GUESTS).ok_or("too many clients")?;
+        let _remote = self.screen.remote();
         say(format_args!("client {n}: logged on, {} ms", began.elapsed().as_millis()));
         let client = self.connect(&mut tls, asked).map_err(text)?;
         say(format_args!(

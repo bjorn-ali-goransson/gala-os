@@ -1,0 +1,22 @@
+-- before the handover
+inotify = yes
+watches = yes, numbered 1 and 2 = yes
+unlink = 0
+queued before = yes
+-- after the handover
+queued the same = yes
+events from before:
+  cwd IN_CREATE before.txt
+  cwd IN_MODIFY before.txt
+  cwd IN_DELETE before.txt
+watch again = yes
+root's again = yes
+unlink = 0
+events from after:
+  cwd IN_CREATE after.txt
+  cwd IN_MODIFY after.txt
+  cwd IN_DELETE after.txt
+rm_watch root = 0
+rm_watch root again = EINVAL
+inotifycarry_test: ok
+-- exit status 0

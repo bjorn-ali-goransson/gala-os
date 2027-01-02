@@ -573,7 +573,7 @@ in Limine at 136 MiB and passes at 144).
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older
-build's, one fewer (it does not know WRITER; 60 and 59 now). `grep -n "section kinds"
+build's, one fewer (it does not know WRITER; 64 and 63 now). `grep -n "section kinds"
 xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
 
 A Linux process's own state crosses a handover only through
@@ -6838,8 +6838,8 @@ xfreerdp3 /v:127.0.0.1:3389 /u:galatest /cert:ignore   # FreeRDP, a window
 
 - **mstsc and the Windows App** send NTLM inside SPNEGO (Negotiate),
   which secur32 answers; IronRDP's Negotiate client proves it in
-  `rdp_server`, but a real mstsc has not been seen against gala yet, and
-  it is the reference check (ROADMAP RS). On a Windows machine, through
+  `rdp_server`, and mstsc on real Windows, the reference client,
+  connects and works (ROADMAP RS). On a Windows machine, through
   an SSH tunnel to the host serving gala (`ssh -L
   3390:127.0.0.1:3389 you@host`), run `mstsc /v:127.0.0.1:3390`, log on
   as `galatest` / `Gala-Test-1` (domain blank or `GALA`) and accept the
@@ -8536,6 +8536,10 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   `visit.mjs` beside it runs on Windows too, over the public STUN servers,
   and takes a speed and a delay for the line: use it to see what a change
   does to a slow one.
+  `zoom.mjs` needs no galavm: it puts fingers and a mouse on the page's
+  screen and checks the view and what the machine would be sent, in 25
+  seconds; website.yml runs it. The running page is the published one:
+  a change shows at a local copy, or once it is on gala-os.com.
 - **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its
   file, and cargo's "Access is denied" leaves the old program there; build
   with another `--target-dir`.

@@ -100,7 +100,7 @@ pub enum SockState {
 }
 
 impl SockState {
-    fn id(self) -> Option<SocketId> {
+    pub fn id(self) -> Option<SocketId> {
         match self {
             SockState::Fresh => None,
             SockState::Bound(id)
@@ -168,6 +168,126 @@ fn errno_of(e: NetError) -> u16 {
         NetError::TooLarge => super::errno::EMSGSIZE,
         // tcp(7): the peer did not answer (a connect, or data unacknowledged).
         NetError::TimedOut => super::errno::ETIMEDOUT,
+    }
+}
+
+/// What a kernel handover carries of a socket (`lx::carry`, LX_INET):
+/// its own state, and the stack's socket behind it (which the caller
+/// writes down with `tcp::carry_entry`).
+pub struct Carried {
+    pub family: u16,
+    /// Where it is in its life (`SockState` without the stack's id).
+    pub phase: u32,
+    /// The stack's socket (None when writing it back: `adopt` makes it).
+    pub id: Option<SocketId>,
+    pub options: crate::handover::linux::InetOptions,
+    pub error: u16,
+    pub shut_read: bool,
+    pub shut_write: bool,
+    pub taken: u64,
+}
+
+impl Socket {
+    pub fn carried(&self) -> Carried {
+        let o = *self.options.lock();
+        use crate::handover::linux::inet_phase;
+        let state = *self.state.lock();
+        Carried {
+            family: self.family,
+            phase: match state {
+                SockState::Fresh => inet_phase::FRESH,
+                SockState::Bound(_) => inet_phase::BOUND,
+                SockState::Listening(_) => inet_phase::LISTENING,
+                SockState::Connecting(_) => inet_phase::CONNECTING,
+                SockState::Connected(_) => inet_phase::CONNECTED,
+            },
+            id: state.id(),
+            options: crate::handover::linux::InetOptions {
+                reuseaddr: o.reuseaddr,
+                keepalive: o.keepalive,
+                reuseport: o.reuseport,
+                broadcast: o.broadcast,
+                nodelay: o.nodelay,
+                v6only: o.v6only,
+                sndbuf: o.sndbuf,
+                rcvbuf: o.rcvbuf,
+                linger: o.linger,
+                rcvtimeo: o.rcvtimeo,
+                sndtimeo: o.sndtimeo,
+            },
+            error: *self.error.lock(),
+            shut_read: self.shut_read.load(Ordering::Relaxed),
+            shut_write: self.shut_write.load(Ordering::Relaxed),
+            taken: self.taken.load(Ordering::Relaxed),
+        }
+    }
+
+    /// A socket a kernel handover carried, its stack socket made again
+    /// from `entry` (none for a fresh one) with the buffer sizes its
+    /// options set; charged to no process (as AFD's carried endpoints:
+    /// the quota's purse is not in the record).
+    pub fn adopt(
+        c: Carried,
+        entry: Option<&tcp::CarriedEntry>,
+    ) -> core::result::Result<KArc<Socket>, NetError> {
+        let o = c.options;
+        let options = Options {
+            reuseaddr: o.reuseaddr,
+            keepalive: o.keepalive,
+            reuseport: o.reuseport,
+            broadcast: o.broadcast,
+            nodelay: o.nodelay,
+            v6only: o.v6only,
+            sndbuf: o.sndbuf,
+            rcvbuf: o.rcvbuf,
+            linger: o.linger,
+            rcvtimeo: o.rcvtimeo,
+            sndtimeo: o.sndtimeo,
+        };
+        let id = match entry {
+            Some(e) => Some(tcp::adopt_entry(
+                e,
+                tcp::Owner {
+                    token: TOKEN,
+                    purse: None,
+                    rx: o.rcvbuf.unwrap_or(0) as usize,
+                    tx: o.sndbuf.unwrap_or(0) as usize,
+                    unchecked: true,
+                },
+            )?),
+            None => None,
+        };
+        use crate::handover::linux::inet_phase;
+        let state = match (c.phase, id) {
+            (inet_phase::FRESH, None) => SockState::Fresh,
+            (inet_phase::BOUND, Some(id)) => SockState::Bound(id),
+            (inet_phase::LISTENING, Some(id)) => SockState::Listening(id),
+            (inet_phase::CONNECTING, Some(id)) => SockState::Connecting(id),
+            (inet_phase::CONNECTED, Some(id)) => SockState::Connected(id),
+            // A stack socket where the socket has none, none where it has
+            // one, or a phase this kernel does not know: damage.
+            (_, id) => {
+                if let Some(id) = id {
+                    tcp::close(id, true);
+                }
+                return Err(NetError::InvalidState);
+            }
+        };
+        KArc::try_new(Socket {
+            family: c.family,
+            state: IrqMutex::new(state),
+            options: IrqMutex::new(options),
+            error: IrqMutex::new(c.error),
+            shut_read: AtomicBool::new(c.shut_read),
+            shut_write: AtomicBool::new(c.shut_write),
+            taken: AtomicU64::new(c.taken),
+        })
+        .map_err(|_| {
+            if let Some(id) = id {
+                tcp::close(id, true);
+            }
+            NetError::NoMemory
+        })
     }
 }
 
@@ -442,6 +562,10 @@ pub fn connect(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
         match *state {
             SockState::Connected(_) => return Err(EISCONN),
             SockState::Listening(_) => return Err(EINVAL),
+            // A blocking connect a kernel handover stopped, made again:
+            // it waits on, as if never stopped (Linux's EALREADY is for a
+            // connect the program makes again itself).
+            SockState::Connecting(_) if call.made_again() && !f.nonblock() => {}
             SockState::Connecting(_) => {
                 return match progress(&sock, &mut state, true) {
                     // Completed since: 0 this once (then EISCONN).
@@ -458,12 +582,14 @@ pub fn connect(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
             }
             SockState::Fresh | SockState::Bound(_) => {}
         }
-        if sock.family == AF_INET6 && scope(&sock) == Scope::V6 && !remote.ip.is_v6() {
-            return Err(ENETUNREACH);
+        if !matches!(*state, SockState::Connecting(_)) {
+            if sock.family == AF_INET6 && scope(&sock) == Scope::V6 && !remote.ip.is_v6() {
+                return Err(ENETUNREACH);
+            }
+            let id = tcp::connect(state.id(), remote, owner(call, &sock)).map_err(errno_of)?;
+            *state = SockState::Connecting(id);
+            tcp::kick();
         }
-        let id = tcp::connect(state.id(), remote, owner(call, &sock)).map_err(errno_of)?;
-        *state = SockState::Connecting(id);
-        tcp::kick();
     }
     if f.nonblock() {
         // The handshake goes on without the caller, even on loopback
@@ -471,6 +597,10 @@ pub fn connect(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
         // comes through poll and SO_ERROR, or the next connect).
         return Err(EINPROGRESS);
     }
+    // No timeout (SO_SNDTIMEO is kept, not applied); a deadline all the
+    // same, so a kernel handover that stops the wait makes the call again
+    // as one that was waiting (`Call::made_again`).
+    call.deadline_after(u64::MAX);
     loop {
         {
             let mut state = sock.state.lock();
@@ -483,8 +613,8 @@ pub fn connect(call: &Call<'_>, fd: u64, addr: u64, len: u64) -> Result {
                 }
             }
         }
-        // Interrupted, the connect goes on (EINTR; the next connect is
-        // EALREADY until it finishes).
+        // Interrupted by a signal, the connect goes on (EINTR; the next
+        // connect is EALREADY until it finishes).
         pause(call)?;
     }
 }
