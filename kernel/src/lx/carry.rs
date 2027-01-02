@@ -183,6 +183,7 @@ struct Collector {
     epolls: Vec<usize>,
     inets: Vec<KArc<super::socket::Socket>>,
     ptys: Vec<KArc<super::pty::Pty>>,
+    inotifies: Vec<KArc<super::inotify::Inotify>>,
     /// The Linux processes carried (a pidfd of another refuses).
     carried: Vec<u64>,
     /// The process whose fds are being written (a refusal names it).
@@ -392,7 +393,7 @@ impl Collector {
                 }
                 What::PidFd { pid: p.pid, ended }
             }
-            Object::Inotify(_) => return refuse(pid, "an inotify instance"),
+            Object::Inotify(i) => What::Inotify(self.inotify(i)?),
             Object::Nt(_) => {
                 return refuse(pid, "a Windows handle (an NT program's standard handle)");
             }
@@ -604,6 +605,39 @@ impl Collector {
         Ok(id)
     }
 
+    /// An inotify instance, its watches by the watched files' paths.
+    fn inotify(&mut self, i: &KArc<super::inotify::Inotify>) -> core::result::Result<u32, Refuse> {
+        if let Some(k) = self.inotifies.iter().position(|k| KArc::ptr_eq(k, i)) {
+            return Ok(k as u32 + 1);
+        }
+        let c = i.carried()?;
+        let mut watches = Vec::new();
+        for (wd, node, mask) in c.watches {
+            let Some(path) = carried_path(node) else {
+                crate::warn!(
+                    "handover: pid {}: inotify watch {wd} is on a file the next kernel would \
+                     not find (written since boot, or on a mounted volume)",
+                    self.pid
+                );
+                return refuse(
+                    self.pid,
+                    "an inotify watch on a file the next kernel would not find",
+                );
+            };
+            watches.try_push((wd as u32, path, mask))?;
+        }
+        self.inotifies.try_push(i.clone())?;
+        let id = self.inotifies.len() as u32;
+        self.out.inotifies.try_push(rec::InotifyRec {
+            id,
+            next_wd: c.next_wd as u32,
+            watches,
+            queue: c.queue,
+            last: c.last.map(|l| l as u64),
+        })?;
+        Ok(id)
+    }
+
     /// A pseudo-terminal (its master, its slave or /dev/tty name it).
     fn pty(&mut self, p: &KArc<super::pty::Pty>) -> core::result::Result<u32, Refuse> {
         if let Some(i) = self.ptys.iter().position(|k| KArc::ptr_eq(k, p)) {
@@ -744,6 +778,7 @@ pub fn collect(
         epolls: Vec::new(),
         inets: Vec::new(),
         ptys: Vec::new(),
+        inotifies: Vec::new(),
         carried: Vec::new(),
         pid: 0,
     };
@@ -967,7 +1002,8 @@ pub fn collect(
         "handover: carrying {} Linux process(es): {} thread(s), {} fd(s) on {} open file \
          description(s), {} pipe(s) ({} bytes), {} memfd(s) ({} bytes), {} unix socket(s), {} \
          connection(s) with {} message(s) queued and {} fd(s) in flight, {} epoll set(s) with {} \
-         entr(ies), {} file mapping(s) ({} of memfds), {}, {}, {}",
+         entr(ies), {} file mapping(s) ({} of memfds), {}, {}, {}, {} inotify instance(s) with {} \
+         watch(es) and {} bytes of events queued",
         c.out.processes.len(),
         total.threads,
         total.fds,
@@ -986,7 +1022,10 @@ pub fn collect(
         c.out.maps.iter().filter(|m| m.file.memfd != 0).count(),
         InetTotals(&c.out.inets),
         PtyTotals(&c.out.ptys),
-        PidFdTotals(&c.out)
+        PidFdTotals(&c.out),
+        c.out.inotifies.len(),
+        c.out.inotifies.iter().map(|i| i.watches.len()).sum::<usize>(),
+        c.out.inotifies.iter().map(|i| i.queue.len()).sum::<usize>()
     );
     Ok(c.out)
 }
@@ -1324,6 +1363,22 @@ fn restore_with(
             .try_push((p.pid, super::pidfd::Life::new().map_err(no_memory)?))
             .map_err(no_memory)?;
     }
+    // inotify instances, their watches on the files found by their paths.
+    let mut inotifies: Vec<(u32, KArc<super::inotify::Inotify>)> = Vec::new();
+    for i in &l.inotifies {
+        let mut watches = Vec::new();
+        for (wd, path, mask) in &i.watches {
+            watches.try_push((*wd as i32, node_at(path)?, *mask)).map_err(no_memory)?;
+        }
+        let carried = super::inotify::Carried {
+            watches,
+            next_wd: i.next_wd as i32,
+            queue: copy(&i.queue).map_err(no_memory)?,
+            last: i.last.map(|l| l as usize),
+        };
+        let made = super::inotify::Inotify::adopt(carried).map_err(no_memory)?;
+        inotifies.try_push((i.id, made)).map_err(no_memory)?;
+    }
     // Pseudo-terminals, before the descriptions that open them.
     let mut ptys: Vec<(u32, KArc<super::pty::Pty>)> = Vec::new();
     for p in &l.ptys {
@@ -1375,6 +1430,13 @@ fn restore_with(
             ),
             What::EventFd { value, semaphore, changes } => Object::EventFd(
                 super::eventfd::EventFd::adopt(*value, *semaphore, *changes).map_err(no_memory)?,
+            ),
+            What::Inotify(i) => Object::Inotify(
+                inotifies
+                    .iter()
+                    .find(|x| x.0 == *i)
+                    .map(|x| x.1.clone())
+                    .ok_or(NtStatus::INVALID_PARAMETER)?,
             ),
             What::PidFd { pid, ended } => {
                 let life = if *ended {
@@ -1614,7 +1676,7 @@ fn restore_with(
     crate::info!(
         "handover: rebuilt {} Linux process(es): {} open file description(s), {} pipe(s), {} \
          memfd(s), {} unix socket(s), {} connection(s), {} epoll set(s), {} file mapping(s), \
-         {}, {}, {}",
+         {}, {}, {}, {} inotify instance(s)",
         l.processes.len(),
         l.descs.len(),
         l.pipes.len(),
@@ -1625,7 +1687,8 @@ fn restore_with(
         l.maps.len(),
         InetTotals(&l.inets),
         PtyTotals(&l.ptys),
-        PidFdTotals(l)
+        PidFdTotals(l),
+        l.inotifies.len()
     );
     Ok(())
 }

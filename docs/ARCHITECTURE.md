@@ -32801,7 +32801,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 51 | CONSOLE_SESSIONS | the console sessions carried programs are in, with their output, keys and line (REQUIRED, written only when there is one; "Console windows across a handover") |
 | 52 | SLEEP | written only for a sleep (S3): the waking entry's page, every PCI function's address and header, the standard VGA's DISPI registers, the chipset registers to set again (optional: the next kernel is always this kernel's own file; "ACPI in the kernel", Sleep) |
 | 53 | WIFI | the wlanapi sessions (registration, queued notifications), the wireless interface's connection (profile and BSS, joined again by the next kernel) and last trial, and each desktop's network icon with its agent (REQUIRED, written only when the device was opened or a desktop has an agent; "The Wi-Fi agent across a handover") |
-| 54-63 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS, LX_INET, LX_PTYS | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets (a bound one's file by path and mode), their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared); TCP sockets (options, state, the stack socket as SOCKETS writes one); ptys (termios, size, controlling session and foreground group, the line discipline's queues) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
+| 54-64 | LX_PROCESSES, LX_FILES, LX_PIPES, LX_MEMFDS, LX_SOCKETS, LX_CONNECTIONS, LX_EPOLLS, LX_MAPS, LX_INET, LX_PTYS, LX_INOTIFY | the Linux processes' own state: per process its ids, parent, children and zombies, session and group, break, root, cwd and program by path, umask, limits, ITIMER_REAL, signal actions and pending signals, its threads (tid, clear-tid and robust list, name, alternate stack, mask, pending signals, rt_sigsuspend's saved mask, thread pointers, the call a handover stopped and its deadline) and its fd table; the open file descriptions (status flags, offsets, what each is a view of); pipes with their bytes; memfds with their contents; unix sockets (a bound one's file by path and mode), their connections' queues with the descriptions in flight; epoll interest lists; the file mappings (per section its file, private or shared); TCP sockets (options, state, the stack socket as SOCKETS writes one); ptys (termios, size, controlling session and foreground group, the line discipline's queues); inotify instances (watches by path, events queued) (REQUIRED, written only when a Linux process is carried; "Linux programs across a handover") |
 
 #### Memory
 
@@ -33154,7 +33154,7 @@ parent's and the child's pages: the frame allocator's owner counts are
 not in the record, so the next kernel counts each OWNED frame's pages
 and gives it back its owners (`carry::share_owned_frames`, logged
 `handover: N frame(s) shared copy-on-write again`; NT programs never
-list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-63,
+list a frame twice), and a write still copies. Their own state is in the LX_* sections (tags 54-64,
 `handover::linux`'s formats, host-tested), written and rebuilt by
 `lx::carry`.
 
@@ -33229,6 +33229,17 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   socket whose file was unlinked keeps its name and no file, as on
   Linux; an accepted socket and a peer show the listener's name and hold
   no file. The file's directory must be one the next kernel finds.
+- **inotify** (`lx::inotify`): LX_INOTIFY holds per instance its
+  watches (wd, the watched file's path, mask), the next wd, the events
+  queued (as read gives them) and where the last one starts (an event
+  like it is not queued again); the next kernel finds each watched file
+  by its path and puts the instance back among those the change journal
+  feeds (`Inotify::adopt`, the journal on). A watch on a file the next
+  kernel would not find (written since boot, on a mounted volume)
+  refuses, named on a `warn` line. What the next kernel's own boot
+  makes for the programs is made before they go on (`lxrun=`'s /tmp,
+  before `handover::resume_programs`), so a watch never sees the boot
+  make what was there already.
 - **pidfds** (`lx::pidfd`): a description names its process by pid and
   whether it had ended (LX_FILES, What::PidFd). The next kernel gives
   each carried process a `Life` before the descriptions, so a running
@@ -33292,7 +33303,8 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   compares are carried with their objects, so an edge reported before
   is not reported again. A TCP socket and a pty, above.
 - **Refused** (the handover refuses, naming the process and the thing):
-  an IPv6 TCP socket, an inotify instance, a Windows handle
+  an IPv6 TCP socket, an inotify watch on a file the next kernel would
+  not find, a Windows handle
   (an NT program's standard handle, `lx::ntio`), a serial port, the GPU's render node, seccomp state, a vfork
   child that has not exec'd, a System V shared memory segment (the
   segment table is not carried), a file mapped shared and writable (its
@@ -33311,7 +33323,8 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   mapping(s) ({d} of memfds), {t} TCP socket(s) ({l} listening with
   {w} connection(s) waiting, {c} connected, {b} bytes in flight), {p}
   pty(s) ({t} controlling terminal(s), {q} bytes queued), {d} pidfd(s)
-  ({e} of processes that ended)`, the same
+  ({e} of processes that ended), {i} inotify instance(s) with {w}
+  watch(es) and {q} bytes of events queued`, the same
   numbers on the next kernel's `rebuilt` line); a refusal names the process and what it
   holds (`handover: refused: process 4 has an inotify instance`), and a
   file refused by its path is named on a `warn` line before it; the
@@ -33368,7 +33381,12 @@ list a frame twice), and a write still copies. Their own state is in the LX_* se
   after it the files and names are as they were and a new connection
   reaches the listener by its path: `handover_lx_unix` and
   `handover_lx_unix_pie` (and twins), `lx_unixcarry` and
-  `lx_unixcarry_pie` without one.
+  `lx_unixcarry_pie` without one. user/lx/inotifycarry_test (glibc)
+  watches its working directory and the root with events queued and not
+  read; after it the events come in order, the watches keep their
+  numbers and new events come: `handover_lx_inotify` and
+  `handover_lx_inotify_pie` (and twins), `lx_inotifycarry` and
+  `lx_inotifycarry_pie` without one.
 
 #### Sockets across a handover
 
@@ -33960,7 +33978,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 63 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 64 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

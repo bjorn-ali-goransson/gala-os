@@ -2089,6 +2089,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_ptycarry", "user/lx/bin/ptycarry_test", "lx"),
     ("lx_pidcarry", "user/lx/bin/pidcarry_test", "lx"),
     ("lx_unixcarry", "user/lx/bin/unixcarry_test", "lx"),
+    ("lx_inotifycarry", "user/lx/bin/inotifycarry_test", "lx"),
+    ("lx_inotifycarry_pie", "user/lx/bin/inotifycarry_test-pie", "lx"),
     ("lx_unixcarry_pie", "user/lx/bin/unixcarry_test-pie", "lx"),
     ("lx_pidcarry_pie", "user/lx/bin/pidcarry_test-pie", "lx"),
     ("lx_ptycarry_pie", "user/lx/bin/ptycarry_test-pie", "lx"),
@@ -9239,6 +9241,8 @@ const ARM64_TWINS: &[&str] = &[
     "lx_pidcarry_pie",
     "lx_unixcarry",
     "lx_unixcarry_pie",
+    "lx_inotifycarry",
+    "lx_inotifycarry_pie",
     "lx_gtk",
     "lx_gtk_x11",
     "lx_xterm",
@@ -9270,6 +9274,8 @@ const ARM64_TWINS: &[&str] = &[
     "handover_lx_pid_pie",
     "handover_lx_unix",
     "handover_lx_unix_pie",
+    "handover_lx_inotify",
+    "handover_lx_inotify_pie",
     "handover_upgrade",
     "handover_downgrade_refused",
     "handover_net",
@@ -17756,6 +17762,39 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP LX "Next" 8: a Linux program's inotify instance across
+        // a handover (user/lx/inotifycarry_test, glibc, recorded on
+        // Linux): watches on its working directory and the root, events
+        // queued and not read; after it the events, the watches' numbers
+        // and new events.
+        name: "handover_lx_inotify",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/inotifycarry_test lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "handover: carrying 1 Linux process(es)",
+            "1 inotify instance(s) with 2 watch(es)",
+            "handover: generation 1 (from generation 0)",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/inotifycarry_test goes on from the previous kernel",
+            "run: end /lx/inotifycarry_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // handover_lx_inotify as a PIE.
+        name: "handover_lx_inotify_pie",
+        cmdline: "qemu_exit handover=1 lxrun=/lx/inotifycarry_test-pie lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "handover: carrying 1 Linux process(es)",
+            "handover: rebuilt 1 Linux process(es)",
+            "run: /lx/inotifycarry_test-pie goes on from the previous kernel",
+            "run: end /lx/inotifycarry_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // handover_lx_unix as a PIE.
         name: "handover_lx_unix_pie",
         cmdline: "qemu_exit handover=1 lxrun=/lx/unixcarry_test-pie lxargs=./unixcarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
@@ -18178,7 +18217,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 63 section kinds; with programs)",
+             extended state 0xe7, 64 section kinds; with programs)",
             "handover: carrying 1 process(es), 11 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -18229,14 +18268,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 62 section kinds; with programs)",
+             extended state 0xe7, 63 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 4; this \
              kernel writes version 5, which needs a reader of version 5",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 62 section kinds)",
+             extended state 0xe7, 63 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -22585,6 +22624,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/mapcarry_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/inotifycarry_test without a handover, so a difference
+        // from `handover_lx_inotify` is the handover's.
+        name: "lx_inotifycarry",
+        cmdline: "qemu_exit lxrun=/lx/inotifycarry_test lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/inotifycarry_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/inotifycarry_test as a PIE, without a handover.
+        name: "lx_inotifycarry_pie",
+        cmdline: "qemu_exit lxrun=/lx/inotifycarry_test-pie lxargs=./inotifycarry_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/inotifycarry_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/unixcarry_test without a handover, so a difference from
         // `handover_lx_unix` is the handover's.
         name: "lx_unixcarry",
@@ -24856,6 +24910,14 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_lx_tcp_host", "glibc"),
     ("handover_lx_httpd", "handover_lx_httpd"),
     ("handover_lx_httpd", "glibc"),
+    ("lx_inotifycarry", "lx_inotifycarry"),
+    ("lx_inotifycarry", "glibc"),
+    ("lx_inotifycarry_pie", "lx_inotifycarry_pie"),
+    ("lx_inotifycarry_pie", "glibc"),
+    ("handover_lx_inotify", "lx_inotifycarry"),
+    ("handover_lx_inotify", "glibc"),
+    ("handover_lx_inotify_pie", "lx_inotifycarry_pie"),
+    ("handover_lx_inotify_pie", "glibc"),
     ("lx_unixcarry", "lx_unixcarry"),
     ("lx_unixcarry", "glibc"),
     ("lx_unixcarry_pie", "lx_unixcarry_pie"),

@@ -44,6 +44,7 @@ pub mod kind {
     pub const INET: u32 = 10;
     pub const PTY: u32 = 11;
     pub const PIDFD: u32 = 12;
+    pub const INOTIFY: u32 = 13;
 }
 
 /// Pending signals: the set and the queued siginfos, oldest first.
@@ -251,6 +252,18 @@ pub struct PtyRec {
     pub literal: bool,
 }
 
+/// An inotify instance (`lx::inotify::Inotify`): its watches (wd, the
+/// watched file's path, mask), the next wd, the events queued (as read
+/// gives them) and where the last one starts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InotifyRec {
+    pub id: u32,
+    pub next_wd: u32,
+    pub watches: Vec<(u32, Vec<u16>, u32)>,
+    pub queue: Vec<u8>,
+    pub last: Option<u64>,
+}
+
 /// What a description is a view of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum What {
@@ -296,6 +309,8 @@ pub enum What {
         pid: u64,
         ended: bool,
     },
+    /// An inotify instance (LX_INOTIFY's id).
+    Inotify(u32),
 }
 
 /// An open file description.
@@ -437,6 +452,7 @@ pub struct Linux {
     pub maps: Vec<MapRec>,
     pub inets: Vec<InetRec>,
     pub ptys: Vec<PtyRec>,
+    pub inotifies: Vec<InotifyRec>,
 }
 
 fn flag(b: bool) -> u32 {
@@ -878,6 +894,31 @@ fn read_pty(r: &mut Reader<'_>) -> Result<PtyRec, AllocError> {
     })
 }
 
+fn write_inotify(w: &mut Writer, i: &InotifyRec) -> Result<(), AllocError> {
+    w.u32(i.id)?;
+    w.u32(i.next_wd)?;
+    put_opt(w, i.last)?;
+    w.u32(i.watches.len() as u32)?;
+    for (wd, path, mask) in &i.watches {
+        w.u32(*wd)?;
+        w.u32(*mask)?;
+        w.wide(path)?;
+    }
+    w.blob(&i.queue)
+}
+
+fn read_inotify(r: &mut Reader<'_>) -> Result<InotifyRec, AllocError> {
+    let (id, next_wd) = (r.u32(), r.u32());
+    let last = get_opt(r);
+    let mut watches = Vec::new();
+    for _ in 0..r.u32() {
+        let (wd, mask) = (r.u32(), r.u32());
+        let path = r.wide().to_vec()?;
+        watches.try_push((wd, path, mask))?;
+    }
+    Ok(InotifyRec { id, next_wd, watches, queue: copy(r.blob())?, last })
+}
+
 fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
     w.u32(d.id)?;
     w.u32(flag(d.nonblock))?;
@@ -945,6 +986,10 @@ fn write_desc(w: &mut Writer, d: &Desc) -> Result<(), AllocError> {
             w.u64(*pid)?;
             w.u32(flag(*ended))
         }
+        What::Inotify(i) => {
+            w.u32(kind::INOTIFY)?;
+            w.u32(*i)
+        }
     }
 }
 
@@ -996,6 +1041,7 @@ fn read_desc(r: &mut Reader<'_>) -> Result<Option<Desc>, AllocError> {
         kind::INET => What::Inet(r.u32()),
         kind::PTY => What::Pty { pty: r.u32(), master: r.u32() != 0 },
         kind::PIDFD => What::PidFd { pid: r.u64(), ended: r.u32() != 0 },
+        kind::INOTIFY => What::Inotify(r.u32()),
         _ => return Ok(None),
     };
     Ok(Some(Desc { id, nonblock, what }))
@@ -1228,7 +1274,8 @@ impl Linux {
         each(w, tag::LX_EPOLLS, &self.epolls, write_epoll)?;
         each(w, tag::LX_MAPS, &self.maps, write_map)?;
         each(w, tag::LX_INET, &self.inets, write_inet)?;
-        each(w, tag::LX_PTYS, &self.ptys, write_pty)
+        each(w, tag::LX_PTYS, &self.ptys, write_pty)?;
+        each(w, tag::LX_INOTIFY, &self.inotifies, write_inotify)
     }
 
     /// The LX_* sections of `rec` (empty when it has none). A description
@@ -1277,6 +1324,7 @@ impl Linux {
             Ok(l.inets.try_push(s)?)
         })?;
         each(rec, tag::LX_PTYS, |e| Ok(l.ptys.try_push(read_pty(e)?)?))?;
+        each(rec, tag::LX_INOTIFY, |e| Ok(l.inotifies.try_push(read_inotify(e)?)?))?;
         Ok(l)
     }
 }
@@ -1414,6 +1462,7 @@ mod tests {
                 Desc { id: 12, nonblock: true, what: What::Pty { pty: 1, master: false } },
                 Desc { id: 13, nonblock: false, what: What::PidFd { pid: 12, ended: false } },
                 Desc { id: 14, nonblock: true, what: What::PidFd { pid: 20, ended: true } },
+                Desc { id: 15, nonblock: true, what: What::Inotify(1) },
             ],
             pipes: vec![PipeRec {
                 id: 1,
@@ -1491,6 +1540,13 @@ mod tests {
                         disabled: true,
                     },
                 ],
+            }],
+            inotifies: vec![InotifyRec {
+                id: 1,
+                next_wd: 3,
+                watches: vec![(1, wide("\\lx"), 0x302), (2, wide("\\"), 0x100)],
+                queue: vec![1, 0, 0, 0, 0, 1, 0, 0],
+                last: Some(0),
             }],
             ptys: vec![
                 PtyRec {
@@ -1599,6 +1655,7 @@ mod tests {
             tag::LX_MAPS,
             tag::LX_INET,
             tag::LX_PTYS,
+            tag::LX_INOTIFY,
         ] {
             assert!(rec.section(t).is_some(), "section {t}");
         }

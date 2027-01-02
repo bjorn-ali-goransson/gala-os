@@ -6767,8 +6767,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
    waits on it). In two layers, in this order:
    1. **Done**: the Linux processes themselves (ARCHITECTURE "Linux
       programs across a handover"): PROCESSES version 4 carries the
-      personality, and the lx state is in LX_PROCESSES to LX_PTYS
-      (tags 54-63, `handover::linux`, `lx::carry`): fds and their open
+      personality, and the lx state is in LX_PROCESSES to LX_INOTIFY
+      (tags 54-64, `handover::linux`, `lx::carry`): fds and their open
       file descriptions (flags, offsets, shared after fork, dup and
       SCM_RIGHTS), pipes with their bytes, memfds with their contents,
       AF_UNIX sockets (stream, datagram and seqpacket, pairs, listeners
@@ -6788,7 +6788,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       the line being typed, lines and output not read), and pidfds (a
       running child's shares its life again; a zombie's and a reaped
       one's have ended), and unix sockets with a path name (the socket
-      file made again at its path with its mode). A blocked
+      file made again at its path with its mode), and inotify instances
+      (LX_INOTIFY: watches by path, events queued). A blocked
       call is stopped as Linux's freezer stops it and made again
       transparently with its deadline. `handover_lx` (user/lx/
       carry_test, recorded on Linux; aarch64 twin), `handover_lx_pie`
@@ -6798,9 +6799,11 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
       to the host, xtask's client, across it), `handover_lx_httpd`
       (busybox httpd serving across it), `handover_lx_pty`
       (user/lx/ptycarry_test), `handover_lx_pid` (user/lx/pidcarry_test)
-      and `handover_lx_unix` (user/lx/unixcarry_test) show it. Still refused, each with the
+      `handover_lx_unix` (user/lx/unixcarry_test) and
+      `handover_lx_inotify` (user/lx/inotifycarry_test) show it. Still refused, each with the
       reason naming it (the next steps, in the order programs need
-      them): inotify; an IPv6 TCP socket (the record's addresses are IPv4, as
+      them): an inotify watch on a file the next kernel would not find;
+      an IPv6 TCP socket (the record's addresses are IPv4, as
       NT's: N3); a file mapped shared and writable (its writes are in the
       file's pages only; a memfd's are carried); seccomp; a vfork
       under way; System V segments; a process rooted in a WSL

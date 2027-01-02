@@ -186,7 +186,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   when a carried Linux process holds one (NET with them).
 /// - LX_PTYS 1 (ROADMAP LX "Next" 8): the Linux pseudo-terminals; written
 ///   only when a carried Linux process holds one.
-pub const KINDS: [Kind; 63] = [
+/// - LX_INOTIFY 1 (ROADMAP LX "Next" 8): the Linux inotify instances;
+///   written only when a carried Linux process holds one.
+pub const KINDS: [Kind; 64] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -257,6 +259,7 @@ pub const KINDS: [Kind; 63] = [
     present(tag::LX_MAPS, "LX_MAPS", 1, 0),
     present(tag::LX_INET, "LX_INET", 1, 0),
     present(tag::LX_PTYS, "LX_PTYS", 1, 0),
+    present(tag::LX_INOTIFY, "LX_INOTIFY", 1, 0),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

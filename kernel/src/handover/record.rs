@@ -247,6 +247,9 @@ pub mod tag {
     /// line being edited, lines not read, raw bytes, the master's
     /// output).
     pub const LX_PTYS: u32 = 63;
+    /// inotify instances (`lx::inotify`): per instance its watches (wd,
+    /// the watched file's path, mask), the next wd and the events queued.
+    pub const LX_INOTIFY: u32 = 64;
 }
 
 /// What a kept physical range is (KEPT section).

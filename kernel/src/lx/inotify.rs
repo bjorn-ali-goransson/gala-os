@@ -17,6 +17,9 @@
 //! with NULs to a multiple of 16), an event like the last one still
 //! unread is not queued again, and rm_watch queues IN_IGNORED.
 //!
+//! Across a kernel handover (`lx::carry`, LX_INOTIFY) an instance goes
+//! with its watches (by the watched files' paths) and its queued events.
+//!
 //! Limits: no IN_ACCESS, IN_OPEN, IN_CLOSE_*, IN_ATTRIB, IN_DELETE_SELF or
 //! IN_MOVE_SELF (the journal has no such changes): asked for, they are
 //! ledgered; no IN_Q_OVERFLOW (the queue stops growing at QUEUE_MAX,
@@ -99,6 +102,48 @@ impl Inotify {
     /// A change counter for epoll's EPOLLET: the bytes queued.
     pub fn changes(&self) -> u64 {
         self.queued() as u64
+    }
+}
+
+/// What a kernel handover carries of an instance (`lx::carry`,
+/// LX_INOTIFY): its watches (wd, node, mask), the next wd, the events
+/// queued and where the last one starts.
+pub struct Carried {
+    pub watches: Vec<(i32, NodeId, u32)>,
+    pub next_wd: i32,
+    pub queue: Vec<u8>,
+    pub last: Option<usize>,
+}
+
+impl Inotify {
+    pub fn carried(&self) -> core::result::Result<Carried, crate::mm::heap::AllocError> {
+        let s = self.state.lock();
+        let mut watches = Vec::new();
+        for w in &s.watches {
+            watches.try_push((w.wd, w.node, w.mask))?;
+        }
+        let mut queue = Vec::new();
+        queue.try_extend_from_slice(&s.queue)?;
+        Ok(Carried { watches, next_wd: s.next_wd, queue, last: s.last })
+    }
+
+    /// An instance a kernel handover carried, its watches on this
+    /// kernel's nodes; in `INSTANCES`, and the journal on, as
+    /// `add_watch` leaves them.
+    pub fn adopt(c: Carried) -> core::result::Result<KArc<Inotify>, crate::mm::heap::AllocError> {
+        let mut watches = Vec::new();
+        for (wd, node, mask) in c.watches {
+            watches.try_push(Watch { wd, node, mask })?;
+        }
+        let last = c.last.filter(|&at| at < c.queue.len());
+        let state = State { watches, next_wd: c.next_wd, queue: c.queue, last };
+        let waiters = KArc::try_new(crate::unix::Waiters::default())?;
+        let i = KArc::try_new(Inotify { state: IrqMutex::new(state), waiters })?;
+        INSTANCES.lock().try_push(i.clone())?;
+        if !i.state.lock().watches.is_empty() {
+            crate::nt::file::with_fs(|fs| fs.journal = true);
+        }
+        Ok(i)
     }
 }
 

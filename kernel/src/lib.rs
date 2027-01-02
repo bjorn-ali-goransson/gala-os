@@ -503,6 +503,14 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     {
         error!("wlan: {mode:?}: not a mode (sim, off)");
     }
+    // `lxrun=`'s /tmp (1777) before the programs a handover carried go
+    // on: the previous kernel made it before they started, so none of
+    // them sees it made (an inotify watch on /: handover_lx_inotify).
+    if cmdline.value("lxrun").is_some()
+        && let Err(e) = nt::file::with_fs(lx::file::tmp_dir)
+    {
+        warn!("lxrun: no /tmp: {e:?}");
+    }
     // Programs the previous kernel handed over go on (ROADMAP R9 (b)).
     handover::resume_programs(&info);
     // After a sleep: the windows told the machine is back.
@@ -2620,7 +2628,8 @@ fn run_linux_programs(
         error!("lxrun: lxenv is not a list of words (an unclosed quote, or out of memory)");
         return;
     }
-    // The /tmp Linux programs expect (1777).
+    // The /tmp Linux programs expect (1777; made already when the boot
+    // has `lxrun=`, before the programs a handover carried go on).
     if let Err(e) = nt::file::with_fs(lx::file::tmp_dir) {
         warn!("lxrun: no /tmp: {e:?}");
     }
