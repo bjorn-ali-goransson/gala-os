@@ -1848,6 +1848,12 @@ unsafe fn coloured(factory: *mut c_void) {
             check(color(selawik) == 0, 74);
             drop_com(selawik);
         }
+        let noto = face2_at(factory, "C:\\Windows\\Fonts\\NotoSans-Regular.ttf");
+        if !noto.is_null() {
+            // It says to use its typographic metrics, as the emoji's does.
+            check(metrics1(noto)[..6] == [1000, 1069, 293, 0, 714, 536], 74);
+            drop_com(noto);
+        }
         let emoji = face2_at(factory, "C:\\Windows\\Fonts\\Twemoji.Mozilla.ttf");
         if !emoji.is_null() {
             check(

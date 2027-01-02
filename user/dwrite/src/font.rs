@@ -1511,16 +1511,25 @@ extern "system" fn font_create_face(this: *const c_void, out: *mut *const c_void
 }
 
 /// The four numbers a line of text is built from, in design units: the
-/// em, the Windows ascent and descent (OS/2, the face's own ascender and
-/// descender where it has no OS/2 table) and the line gap (hhea). Taking
+/// em, the ascent and descent and the line gap. OS/2 has them: its
+/// typographic ones when the font says to use those (USE_TYPO_METRICS:
+/// Noto's and the emoji's do), else Windows' ascent and descent with
+/// hhea's gap; without that table they are the face's own. Taking
 /// the parsed face rather than an index so that a caller which already
 /// has one does not parse it twice; `layout` measures with these.
 pub(crate) fn design(f: &ttf_parser::Face<'_>) -> (i32, i32, i32, i32) {
-    let (ascent, descent) = match f.tables().os2 {
-        Some(os2) => (os2.windows_ascender(), os2.windows_descender().unsigned_abs() as i16),
-        None => (f.ascender(), f.descender().abs()),
+    let (ascent, descent, gap) = match f.tables().os2 {
+        Some(os2) if os2.use_typographic_metrics() => (
+            os2.typographic_ascender(),
+            os2.typographic_descender().saturating_abs(),
+            os2.typographic_line_gap(),
+        ),
+        Some(os2) => {
+            (os2.windows_ascender(), os2.windows_descender().saturating_abs(), f.line_gap())
+        }
+        None => (f.ascender(), f.descender().saturating_abs(), f.line_gap()),
     };
-    (i32::from(f.units_per_em()), i32::from(ascent), i32::from(descent), i32::from(f.line_gap()))
+    (i32::from(f.units_per_em()), i32::from(ascent), i32::from(descent), i32::from(gap))
 }
 
 /// DWRITE_FONT_METRICS of font `i` (design units): the Windows ascent and
@@ -1538,8 +1547,9 @@ pub(crate) fn metrics(i: usize) -> [u8; 20] {
         ascent,
         descent,
         line_gap as i16,
-        f.capital_height().unwrap_or(ascent),
-        f.x_height().unwrap_or(ascent / 2),
+        // A font that leaves them out (0) is taken to have usual ones.
+        f.capital_height().filter(|&h| h != 0).unwrap_or((upem * 7 / 10) as i16),
+        f.x_height().filter(|&h| h != 0).unwrap_or((upem / 2) as i16),
         under.map_or(-(ascent / 10), |u| u.position),
         under.map_or(ascent / 20, |u| u.thickness),
         strike.map_or(ascent / 3, |s| s.position),
