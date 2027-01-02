@@ -320,8 +320,8 @@ export const ar: Record<string, string> = {
     "خادم RDP الخاص بـ gala: لكل مستخدم جلسته الخاصة عبر «سطح المكتب البعيد»، مع المصادقة على مستوى الشبكة، وسطح المكتب (يُرسل مضغوطًا، وفقط حين يتغير) ولوحة المفاتيح والفأرة، وإعادة الاتصال تجد الجلسة كما تُركت. يتصل اليوم «الاتصال بسطح المكتب البعيد» الخاص بـ Windows (mstsc) وFreeRDP؛ وWindows App على الأنظمة الأخرى هو الخطوة التالية، ثم مدير جلسات وجلسات تنتقل عبر التسليم.",
   "Sharing with a browser":
     "المشاركة مع متصفّح",
-  "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told.":
-    "برنامج الآلة الافتراضية الخاص بـ gala يتيح لشخص واحد الدخول من صفحة ويب: ترسل إليه رابطًا، فيعيد إليك نصًّا، ثم يكتب كلٌّ منكما الأرقام الستة التي يقرؤها الآخر. بعد ذلك يتصل الحاسوبان مباشرةً عبر WebRTC، بلا خادم ولا وسيط بينهما؛ وإن لم تسمح شبكتاهما بذلك أُخبر الطرفان.",
+  "gala's own virtual machine program lets one person in from a web page: you send them a link, they send a text back, and each types the six digits the other reads out. The two computers then talk directly over WebRTC, with no server and no relay between them; where their networks do not allow that, both are told. While they are in, the window's title says so.":
+    "برنامج الآلة الافتراضية الخاص بـ gala يتيح لشخص واحد الدخول من صفحة ويب: ترسل إليه رابطًا، فيعيد إليك نصًّا، ثم يكتب كلٌّ منكما الأرقام الستة التي يقرؤها الآخر. بعد ذلك يتصل الحاسوبان مباشرةً عبر WebRTC، بلا خادم ولا وسيط بينهما؛ وإن لم تسمح شبكتاهما بذلك أُخبر الطرفان. وما دام الزائر متصلًا يذكر عنوان النافذة ذلك.",
   "In progress now":
     "قيد العمل الآن",
   "The two large efforts under way. Filled dots are done, a ringed dot is being worked on, and hollow dots come later.":

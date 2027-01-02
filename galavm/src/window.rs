@@ -11,6 +11,13 @@
 //! F10 too; what Windows keeps for itself (Alt+Tab, Ctrl+Alt+Del) stays
 //! Windows'. The guest's pointer follows the host's, which is hidden over
 //! the picture: nothing is captured but while a button is held.
+//!
+//! Windows does not say of every key that it was let go: with both Shifts
+//! down it tells of the last one only, and a program's hook may keep a
+//! release to itself. So for the keys that change what others mean the
+//! keyboard itself is asked whether they are still down.
+//!
+//! The title says how many people elsewhere see the machine too.
 
 // SAFETY (every block below): Win32 calls of Microsoft's documentation, on
 // the thread that made the window, with structures that outlive the call.
@@ -28,8 +35,9 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_NUMLOCK, VK_PAUSE,
-    VK_SHIFT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NUMLOCK, VK_PAUSE, VK_RCONTROL, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -40,6 +48,19 @@ use crate::screen::{Pace, Screen, Viewer};
 /// Posted to the window: look at the screen.
 const LOOK: u32 = WM_APP;
 const STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+
+/// The keys that change what others mean: as Windows calls them, and their
+/// scan codes.
+const MODIFIERS: [(u16, u8, bool); 8] = [
+    (VK_LSHIFT, 0x2a, false),
+    (VK_RSHIFT, 0x36, false),
+    (VK_LCONTROL, 0x1d, false),
+    (VK_RCONTROL, 0x1d, true),
+    (VK_LMENU, 0x38, false),
+    (VK_RMENU, 0x38, true),
+    (VK_LWIN, 0x5b, true),
+    (VK_RWIN, 0x5c, true),
+];
 
 struct Shown {
     screen: Arc<Screen>,
@@ -54,29 +75,34 @@ struct Look {
     pace: Pace,
     /// The host's pointer is over the picture.
     inside: bool,
+    /// Which of `MODIFIERS` this window holds down in the machine.
+    held: [bool; 8],
     /// Parts of a wheel notch not sent yet (WHEEL_DELTA a notch).
     wheel: i32,
     looks: u64,
     changed: u64,
     pixels: u64,
+    /// The people elsewhere the title speaks of.
+    remotes: u32,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn title(remotes: u32) -> String {
+    match remotes {
+        0 => "gala".into(),
+        1 => "gala - 1 remote user".into(),
+        n => format!("gala - {n} remote users"),
+    }
 }
 
 /// Opens the window; returns once it is on the desktop, or why it is not.
 pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
     let (tell, told) = mpsc::channel();
     let run = move || {
-        let viewer = screen.viewer();
-        let look = Look {
-            viewer,
-            pace: Pace::default(),
-            inside: false,
-            wheel: 0,
-            looks: 0,
-            changed: 0,
-            pixels: 0,
-        };
-        let asked = Arc::new(AtomicBool::new(false));
-        let shown = Box::new(Shown { screen, input, look: RefCell::new(look), asked });
+        let shown = Box::new(Shown::new(screen, input));
         let began = Instant::now();
         let made = create(&shown);
         let ok = made.is_ok();
@@ -116,8 +142,7 @@ fn last_error(what: &str) -> String {
 }
 
 fn create(shown: &Shown) -> Result<(), String> {
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (class, title) = (wide("galavm"), wide("gala"));
+    let (class, title) = (wide("galavm"), wide(&title(0)));
     let mode = shown.screen.mode();
     // SAFETY: as the module says; `shown` outlives the window (`open`).
     unsafe {
@@ -177,8 +202,61 @@ fn create(shown: &Shown) -> Result<(), String> {
 }
 
 impl Shown {
+    fn new(screen: Arc<Screen>, input: Arc<Input>) -> Shown {
+        let viewer = screen.viewer();
+        let look = Look {
+            viewer,
+            pace: Pace::default(),
+            inside: false,
+            held: [false; 8],
+            wheel: 0,
+            looks: 0,
+            changed: 0,
+            pixels: 0,
+            remotes: 0,
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        Shown { screen, input, look: RefCell::new(look), asked }
+    }
+
+    /// Lets go of the modifiers that are up. Not while a key waits to be
+    /// told: it may have been pressed while they were down.
+    fn let_go(&self) {
+        // SAFETY: as the module says.
+        let waits = unsafe { GetQueueStatus(QS_KEY) } >> 16 & QS_KEY != 0;
+        if !waits {
+            // SAFETY: as the module says. Negative: the key is down.
+            self.let_go_of(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } >= 0);
+        }
+    }
+
+    fn let_go_of(&self, up: impl Fn(u16) -> bool) {
+        let mut l = self.look.borrow_mut();
+        for (held, (vk, scan, extended)) in l.held.iter_mut().zip(MODIFIERS) {
+            if *held && up(vk) {
+                *held = false;
+                self.input.key(scan, extended, false);
+                output::say(format_args!(
+                    "galavm: window: key {scan:#04x} (extended: {extended}) was let go and Windows did not say so"
+                ));
+            }
+        }
+    }
+
+    /// Keeps the title true.
+    fn entitle(&self, hwnd: HWND) {
+        let now = self.screen.remotes();
+        // Given back before the call, which sends this window messages.
+        if std::mem::replace(&mut self.look.borrow_mut().remotes, now) != now {
+            // SAFETY: as the module says.
+            unsafe { SetWindowTextW(hwnd, wide(&title(now)).as_ptr()) };
+        }
+    }
+
     /// Brings the picture up to date and has what changed painted.
     fn look(&self, hwnd: HWND) {
+        self.entitle(hwnd);
+        self.let_go();
         let mut l = self.look.borrow_mut();
         if !l.pace.due() {
             self.asked.store(false, Ordering::Release);
@@ -260,6 +338,10 @@ impl Shown {
         };
         // 0: made by a program (SendInput with no scan code).
         if (1..0x80).contains(&scan) {
+            let this = |m: &(u16, u8, bool)| (m.1, m.2) == (scan, extended);
+            if let Some(i) = MODIFIERS.iter().position(this) {
+                self.look.borrow_mut().held[i] = down;
+            }
             self.input.key(scan, extended, down);
         }
     }
@@ -327,7 +409,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         (WM_MOUSEMOVE..=WM_MBUTTONDBLCLK, Some(s)) => s.mouse(hwnd, msg, wp, lp),
         (WM_MOUSEWHEEL, Some(s)) => s.wheel(wp),
         (WM_MOUSELEAVE, Some(s)) => s.look.borrow_mut().inside = false,
-        (WM_KILLFOCUS, Some(s)) => s.input.release_all(),
+        (WM_KILLFOCUS, Some(s)) => {
+            s.look.borrow_mut().held = [false; 8];
+            s.input.release_all();
+        }
         // Over the picture the guest's pointer is the pointer.
         (WM_SETCURSOR, Some(_)) if lp as u32 & 0xffff == HTCLIENT => {
             // SAFETY: as the module says.
@@ -342,4 +427,106 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen::Mode;
+
+    /// A window nobody sees, with what it does to the machine.
+    fn with(f: impl Fn(HWND, &Shown, &dyn Fn() -> Vec<u8>)) {
+        let mode = Mode { width: 320, height: 320 };
+        let screen = Screen::new(mode, Box::new(vec![0u8; mode.bytes() as usize])).unwrap();
+        let (screen, input) = (Arc::new(screen), Arc::new(Input::new(mode)));
+        // The guest turns the keyboard and the wheel mouse on.
+        input.write(0xf4);
+        for b in [0xf3, 200, 0xf3, 100, 0xf3, 80, 0xf2, 0xf4] {
+            input.command(0xd4);
+            input.write(b);
+        }
+        let read = || {
+            let mut all = Vec::new();
+            while input.status() & 1 != 0 {
+                all.push(input.data());
+            }
+            all
+        };
+        read();
+        let shown = Shown::new(screen, input.clone());
+        // SAFETY: as the module says; `shown` outlives the window.
+        unsafe {
+            let class = wide("STATIC");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                9,
+                9,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert!(hwnd != 0);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const shown) as isize);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, procedure as usize as isize);
+            f(hwnd, &shown, &read);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn the_wheel() {
+        with(|hwnd, _, read| {
+            // SAFETY: as the module says.
+            let turn = |by: i16| unsafe {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, usize::from(by as u16) << 16, 0);
+            };
+            turn(120);
+            assert_eq!(read(), [8, 0, 0, 0xff]);
+            turn(-240);
+            assert_eq!(read(), [8, 0, 0, 2]);
+            // A touchpad's, in parts.
+            (0..3).for_each(|_| turn(-40));
+            assert_eq!(read(), [8, 0, 0, 1]);
+        });
+    }
+
+    #[test]
+    fn a_shift_windows_does_not_tell_of() {
+        with(|hwnd, shown, read| {
+            let key = |msg, scan: isize, up: isize| {
+                // SAFETY: as the module says.
+                unsafe {
+                    SendMessageW(hwnd, msg, usize::from(VK_SHIFT), scan << 16 | up << 30 | 1)
+                };
+            };
+            // Both down; only the right one's release is told of.
+            key(WM_KEYDOWN, 0x2a, 0);
+            key(WM_KEYDOWN, 0x36, 0);
+            key(WM_KEYUP, 0x36, 3);
+            assert_eq!(read(), [0x2a, 0x36, 0xb6]);
+            shown.let_go_of(|_| false);
+            assert_eq!(read(), [], "still down");
+            shown.let_go_of(|vk| vk == VK_LSHIFT);
+            assert_eq!(read(), [0xaa]);
+            shown.let_go_of(|_| true);
+            assert_eq!(read(), [], "once");
+            // What another person holds is theirs.
+            shown.input.key(0x2a, false, true);
+            shown.let_go_of(|_| true);
+            assert_eq!(read(), [0x2a]);
+        });
+    }
+
+    #[test]
+    fn titles() {
+        let all = [0, 1, 2].map(super::title);
+        assert_eq!(all, ["gala", "gala - 1 remote user", "gala - 2 remote users"]);
+    }
 }
