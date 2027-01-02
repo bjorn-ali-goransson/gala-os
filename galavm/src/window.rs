@@ -473,7 +473,7 @@ mod tests {
             );
             assert!(hwnd != 0);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const shown) as isize);
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, procedure as usize as isize);
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, procedure as *const () as isize);
             f(hwnd, &shown, &read);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
