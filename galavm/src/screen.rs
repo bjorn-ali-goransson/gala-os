@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::memory::LOW_END;
+use crate::pointer::{self, Shape};
 
 /// Where the framebuffer is in guest-physical memory: the start of the
 /// device hole below 4 GiB, which the boot's direct map covers.
@@ -57,9 +58,10 @@ impl Pace {
         self.left().is_zero()
     }
 
-    /// A picture is being shown.
-    pub fn show(&mut self) {
-        self.shown = Some(Instant::now());
+    /// A picture is being shown, of the screen as it was looked at `then`:
+    /// finding what changed is in the picture's time, not after it.
+    pub fn show(&mut self, then: Instant) {
+        self.shown = Some(then);
     }
 }
 
@@ -127,6 +129,22 @@ struct Tracking {
     written: Option<Written>,
     /// Per viewer, the pages written since its last update.
     pending: Vec<Vec<u64>>,
+    /// The guest's pointer, when it does not draw it itself.
+    pointer: Option<Pointer>,
+}
+
+/// What a pointer looks like, and the pixel it points at.
+pub type Pointer = (Arc<Shape>, u32, u32);
+
+/// The pixels of a pointer's picture on a screen: from, to (not in it).
+fn place((shape, x, y): &Pointer, mode: Mode) -> [usize; 4] {
+    let side = |at: u32, hot: u32, long: u32, most: u32| {
+        let end = |n: u32| (at + n).saturating_sub(hot).min(most) as usize;
+        (end(0), end(long))
+    };
+    let (x0, x1) = side(*x, shape.hot.0, shape.width, mode.width);
+    let (y0, y1) = side(*y, shape.hot.1, shape.height, mode.height);
+    [x0, x1, y0, y1]
 }
 
 pub struct Screen {
@@ -150,6 +168,11 @@ pub struct Viewer {
     id: usize,
     /// The screen as of the last update: rows of `width` 0x00RRGGBB pixels.
     pub picture: Vec<u32>,
+    /// Whoever looks has the pointer at their own hand: it is not to be in
+    /// the picture.
+    pub own_pointer: bool,
+    /// The pointer in the picture.
+    drawn: Option<Pointer>,
 }
 
 /// While it lives, a person elsewhere sees the screen ([`Screen::remote`]).
@@ -236,7 +259,17 @@ impl Screen {
         } else {
             t.pending[id] = all;
         }
-        Viewer { id, picture: vec![0; self.mode.pixels()] }
+        Viewer { id, picture: vec![0; self.mode.pixels()], own_pointer: false, drawn: None }
+    }
+
+    /// The guest's pointer from now on; None: it is in the guest's picture,
+    /// if anywhere.
+    pub fn set_pointer(&self, pointer: Option<Pointer>) {
+        self.lock().pointer = pointer;
+    }
+
+    pub fn pointer(&self) -> Option<Pointer> {
+        self.lock().pointer.clone()
     }
 
     /// `viewer` looks no more: nothing is kept for it.
@@ -246,7 +279,7 @@ impl Screen {
 
     /// Brings `viewer`'s picture up to date and says where it changed.
     pub fn update(&self, viewer: &mut Viewer) -> Result<Update, String> {
-        let pages = {
+        let (pages, pointer) = {
             let mut t = self.lock();
             let t = &mut *t;
             if let Some(written) = &mut t.written {
@@ -258,27 +291,62 @@ impl Screen {
             }
             let p = &mut t.pending[viewer.id];
             let cleared = vec![0; p.len()];
-            std::mem::replace(p, cleared)
+            (std::mem::replace(p, cleared), t.pointer.clone().filter(|_| !viewer.own_pointer))
         };
         // The record is cleared before the pixels are read: what the guest
         // writes meanwhile is in the next update.
         let width = self.mode.width as usize;
         let mut update = Update::default();
         let mut rows: Vec<Option<(usize, usize)>> = vec![None; self.mode.height as usize];
+        // Where the pointer was and is, a pixel is the guest's and the
+        // pointer's together.
+        let was = std::mem::replace(&mut viewer.drawn, pointer);
+        let areas = [&was, &viewer.drawn].map(|p| p.as_ref().map(|p| place(p, self.mode)));
+        let pointed = |x: usize, y: usize| {
+            let mut all = areas.iter().flatten();
+            all.any(|[x0, x1, y0, y1]| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y))
+        };
         for (word, bits) in pages.iter().enumerate() {
             let mut bits = *bits;
             while bits != 0 {
                 let page = word * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 update.pages += 1;
-                let first = page * PAGE / 4;
-                for i in first..(first + PAGE / 4).min(viewer.picture.len()) {
-                    let now = self.pixel(i);
-                    if viewer.picture[i] != now {
-                        viewer.picture[i] = now;
-                        let x = i % width;
-                        let row = &mut rows[i / width];
-                        *row = Some(row.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+                let end = ((page + 1) * PAGE / 4).min(viewer.picture.len());
+                let mut from = page * PAGE / 4;
+                // Row by row: what is asked of a whole row is not asked of
+                // each of its pixels, a million on a full screen.
+                while from < end {
+                    let (y, x) = (from / width, from % width);
+                    let to = end.min((y + 1) * width);
+                    let near = areas.iter().flatten().any(|[.., y0, y1]| (*y0..*y1).contains(&y));
+                    let mut changed: Option<(usize, usize)> = None;
+                    for (n, shown) in viewer.picture[from..to].iter_mut().enumerate() {
+                        let now = self.pixel(from + n);
+                        if *shown != now && !(near && pointed(x + n, y)) {
+                            *shown = now;
+                            changed = Some((changed.map_or(x + n, |(a, _)| a), x + n));
+                        }
+                    }
+                    if let Some((c, d)) = changed {
+                        rows[y] = Some(rows[y].map_or((c, d), |(a, b)| (a.min(c), b.max(d))));
+                    }
+                    from = to;
+                }
+            }
+        }
+        if update.pages > 0 || was != viewer.drawn {
+            for [x0, x1, y0, y1] in areas.into_iter().flatten() {
+                for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
+                    let mut now = self.pixel(y * width + x);
+                    if let Some((shape, px, py)) = &viewer.drawn {
+                        let at = |n: usize, hot: u32, p: u32| (n as u32 + hot).wrapping_sub(p);
+                        let (sx, sy) = (at(x, shape.hot.0, *px), at(y, shape.hot.1, *py));
+                        now = pointer::over(now, shape.pixel(sx, sy));
+                    }
+                    let shown = &mut viewer.picture[y * width + x];
+                    if std::mem::replace(shown, now) != now {
+                        rows[y] = Some(rows[y].map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
                     }
                 }
             }
@@ -331,7 +399,6 @@ pub fn ppm(mode: Mode, viewer: &Viewer) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     const MODE: Mode = Mode { width: 1280, height: 800 };
 
@@ -345,7 +412,8 @@ mod tests {
                 .map(|_| {
                     let began = Instant::now();
                     if show {
-                        pace.show();
+                        // Half of the time went to the picture.
+                        pace.show(began - PICTURE / 2);
                     }
                     pace.rest();
                     began.elapsed()
@@ -356,7 +424,7 @@ mod tests {
         };
         let (quiet, moving) = (middle(false), middle(true));
         assert!(quiet >= LOOK && quiet < Duration::from_millis(10), "{quiet:?}");
-        assert!(moving >= PICTURE && moving < Duration::from_millis(23), "{moving:?}");
+        assert!(moving >= PICTURE / 2 && moving < Duration::from_millis(15), "{moving:?}");
     }
 
     /// A screen whose "hypervisor" records the pages `put` writes.
@@ -431,6 +499,53 @@ mod tests {
         // Written again with what it holds: a page, but no change.
         f.put(10, 20, 0x00aa_bbcc);
         assert_eq!(f.screen.update(&mut v), Ok(Update { pages: 1, rects: vec![] }));
+    }
+
+    #[test]
+    fn the_pointer_is_drawn_for_whoever_has_none() {
+        let f = Fake::new();
+        let _on = f.run();
+        let (mut other, mut hand) = (f.screen.viewer(), f.screen.viewer());
+        hand.own_pointer = true;
+        f.put(10, 10, 0x0000_00ff);
+        f.screen.update(&mut other).unwrap();
+        f.screen.update(&mut hand).unwrap();
+        let shape = Arc::new(Shape {
+            width: 2,
+            height: 2,
+            hot: (1, 0),
+            pixels: vec![0xffff_ffff, 0xff00_ff00, 0, 0x8000_0000],
+        });
+        let point = |x, y| f.screen.set_pointer(Some((shape.clone(), x, y)));
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        point(10, 10);
+        let u = f.screen.update(&mut other).unwrap();
+        assert_eq!((u.pages, u.rects), (0, vec![rect(9, 10, 2, 1)]));
+        assert_eq!(other.picture[10 * 1280 + 9..][..2], [0xff_ffff, 0xff00]);
+        assert_eq!(f.screen.update(&mut hand), Ok(Update::default()));
+        // Still: nothing, though the page under it is written anew.
+        assert_eq!(f.screen.update(&mut other), Ok(Update::default()));
+        f.put(10, 10, 0x0000_00ff);
+        assert_eq!(f.screen.update(&mut other).unwrap().rects, []);
+        // What changes under it shows once it has gone, half of it before.
+        f.put(10, 11, 0x0000_0064);
+        assert_eq!(f.screen.update(&mut other).unwrap().rects, [rect(10, 11, 1, 1)]);
+        assert_eq!(other.picture[11 * 1280 + 10], 0x31);
+        point(1279, 799);
+        assert_eq!(
+            f.screen.update(&mut other).unwrap().rects,
+            [rect(9, 10, 2, 2), rect(1278, 799, 2, 1)]
+        );
+        assert_eq!(other.picture[10 * 1280 + 9..][..2], [0, 0xff]);
+        // At the left edge part of it is outside.
+        point(0, 0);
+        f.screen.update(&mut other).unwrap();
+        assert_eq!(other.picture[..2], [0xff00, 0]);
+        // The pointer comes to this viewer's own hand: gone from the picture.
+        other.own_pointer = true;
+        f.screen.update(&mut other).unwrap();
+        f.screen.update(&mut hand).unwrap();
+        assert!(other.picture == hand.picture);
     }
 
     #[test]

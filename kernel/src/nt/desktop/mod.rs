@@ -149,6 +149,22 @@ const CURSOR: [&[u8; 12]; 19] = [
     b"      #..#  ",
     b"       ##   ",
 ];
+/// The pointer with its shadow.
+const CURSOR_SIZE: (i64, i64) = (14, 21);
+
+/// The pointer's pixel (x, y) from its tip, 0xAARRGGBB: the arrow, its
+/// faint shadow, else nothing.
+fn cursor_pixel(x: i64, y: i64) -> u32 {
+    let row = |yy: i64, xx: i64| -> u8 {
+        CURSOR.get(yy as usize).and_then(|r| r.get(xx as usize)).copied().unwrap_or(b' ')
+    };
+    match row(y, x) {
+        b'#' => 0xff10_1010,
+        b'.' => 0xffff_ffff,
+        _ if row(y - 1, x - 1) != b' ' || row(y - 2, x - 1) != b' ' => 70 << 24,
+        _ => 0,
+    }
+}
 
 /// A start menu entry: one of gala's own programs, or a catalog entry
 /// (`package`) installed on a click (ROADMAP SM). An entry is what a
@@ -879,6 +895,12 @@ pub struct Desktop {
     /// The mouse pointer's hot spot and the buttons held (bit 0 left,
     /// bit 1 right).
     pointer: (i64, i64),
+    /// Whether the local mouse moved it last, and no program, touch or
+    /// helper.
+    pointer_by_mouse: bool,
+    /// Where the screen's host was last told the pointer is, while it
+    /// draws it (`tell_pointer`); None: it is drawn here.
+    pointer_told: Option<(i64, i64)>,
     buttons: u8,
     /// The touch contacts down (`touch`).
     touches: touch::Touches,
@@ -1017,6 +1039,8 @@ impl Desktop {
             menu_dirty: false,
             programs: Vec::new(),
             pointer: (0, 0),
+            pointer_by_mouse: false,
+            pointer_told: None,
             buttons: 0,
             touches: touch::Touches::NEW,
             swallowed: 0,
@@ -1118,7 +1142,9 @@ impl Desktop {
     /// the same terms as the mouse's moves. The areas to redraw.
     pub fn pointer_at(&mut self, x: i64, y: i64, buttons: u8) -> Vec<Rect> {
         let (dx, dy) = (x - self.pointer.0, y - self.pointer.1);
-        self.pointer(dx, dy, buttons)
+        let damage = self.pointer(dx, dy, buttons);
+        self.pointer_by_mouse = false;
+        damage
     }
 
     // ---- What programs do (the window state's, then drawn) -------------
@@ -1879,8 +1905,18 @@ impl Desktop {
         Some(Rect { x: m.x + c.x, y: m.y + c.y, w: linux::CONTEXT_W, h: c.height() })
     }
 
+    /// The pointer moved from `old`: what of the picture that changes,
+    /// nothing while the screen's host draws it.
+    fn pointer_moved(&mut self, old: Rect) {
+        let now = self.cursor_rect();
+        if old != now && self.pointer_told.is_none() {
+            self.s.add_damage(old);
+            self.s.add_damage(now);
+        }
+    }
+
     fn cursor_rect(&self) -> Rect {
-        Rect { x: self.pointer.0, y: self.pointer.1, w: 14, h: CURSOR.len() as i64 + 2 }
+        Rect { x: self.pointer.0, y: self.pointer.1, w: CURSOR_SIZE.0, h: CURSOR_SIZE.1 }
     }
 
     pub fn menu_open(&self) -> bool {
@@ -2052,11 +2088,8 @@ impl Desktop {
         self.pointer.0 = (self.pointer.0 + dx).clamp(0, self.s.screen.0 - 1);
         self.pointer.1 = (self.pointer.1 + dy).clamp(0, self.s.screen.1 - 1);
         let (x, y) = self.pointer;
-        if old_cursor != self.cursor_rect() {
-            self.s.add_damage(old_cursor);
-            let c = self.cursor_rect();
-            self.s.add_damage(c);
-        }
+        self.pointer_by_mouse = true;
+        self.pointer_moved(old_cursor);
         // The consent prompt takes every click while it is up.
         if self.consent.is_some() {
             let pressed = buttons & !self.buttons;
@@ -3896,19 +3929,9 @@ impl Desktop {
             }
         }
         // The pointer, with a faint shadow.
-        let (px, py) = self.pointer;
-        let row = |yy: i64, xx: i64| -> u8 {
-            CURSOR.get(yy as usize).and_then(|r| r.get(xx as usize)).copied().unwrap_or(b' ')
-        };
-        if x >= px && y >= py && x < px + 14 && y < py + 21 {
-            match row(y - py, x - px) {
-                b'#' => return 0x00_10_10_10,
-                b'.' => return 0x00ff_ffff,
-                _ => {}
-            }
-            if row(y - py - 1, x - px - 1) != b' ' || row(y - py - 2, x - px - 1) != b' ' {
-                c = blend(c, 0, 70);
-            }
+        if self.pointer_told.is_none() && self.cursor_rect().contains(x, y) {
+            let p = cursor_pixel(x - self.pointer.0, y - self.pointer.1);
+            c = blend(c, p & 0x00ff_ffff, (p >> 24) as u8);
         }
         c
     }
@@ -4281,6 +4304,7 @@ fn redraw(d: &mut Desktop, r: Rect) -> usize {
     // What changed the screen may have moved the typing (the start menu
     // opened, another window activated).
     note_typing(d);
+    tell_pointer(d);
     if d.presenter.kind() == Kind::None {
         return 0;
     }
@@ -4369,7 +4393,9 @@ impl Uncovered {
         // The pointer's box with its shadow (`pixel`: 14 x 21 and one
         // pixel more each way), the taskbar, the menu, the card.
         let (px, py) = d.pointer;
-        u.push_over(Rect { x: px, y: py, w: 16, h: 24 });
+        if d.pointer_told.is_none() {
+            u.push_over(Rect { x: px, y: py, w: 16, h: 24 });
+        }
         if d.taskbar.is_some() {
             u.push_over(d.taskbar_rect());
         }
@@ -4484,6 +4510,38 @@ static COPIED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 pub fn composed() -> (u64, u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;
     (COMPOSES.load(Relaxed), COMPOSED.load(Relaxed), COPIED.load(Relaxed))
+}
+
+/// Tells the screen's host where the pointer is, when it draws it
+/// (`platform::pointer_taken`): only on the console's own screen, and not
+/// while a helper sees the same picture (remote assistance), who has to see
+/// the pointer in it. Called by whatever moves the pointer, and by `redraw`
+/// before it composes, which every change of who shows the desktop goes
+/// through.
+fn tell_pointer(d: &mut Desktop) {
+    if d.presenter.kind() != Kind::Console {
+        // Another desktop's to say where its pointer is.
+        d.pointer_told = None;
+        return;
+    }
+    let hosted = platform::pointer_taken() && d.assist.is_none();
+    let now = hosted.then_some(d.pointer);
+    if d.pointer_told == now {
+        return;
+    }
+    let was = core::mem::replace(&mut d.pointer_told, now);
+    if was.is_none() {
+        let (w, h) = CURSOR_SIZE;
+        let size = (w as u32, h as u32);
+        let pixels = (0..size.0 * size.1).map(i64::from).map(|i| cursor_pixel(i % w, i / w));
+        platform::pointer_shape(size, (0, 0), pixels);
+    }
+    platform::pointer_place(now.map(|(x, y)| (x as u32, y as u32)), d.pointer_by_mouse);
+    if was.is_some() != now.is_some() {
+        // Out of the picture, or into it.
+        let r = d.cursor_rect();
+        redraw(d, r);
+    }
 }
 
 fn redraw_damage(d: &mut Desktop) {
@@ -5594,6 +5652,7 @@ fn pointer_on(
     }
     let bar_menu = d.bar_menu.is_some();
     let damage = go(&mut d);
+    tell_pointer(&mut d);
     for r in damage {
         redraw(&mut d, r);
     }

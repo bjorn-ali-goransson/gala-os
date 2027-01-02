@@ -11102,7 +11102,9 @@ runners have KVM) and WHP on Windows.
    (`--rdp`, ARCHITECTURE "galavm", "RDP"): Microsoft's published
    protocol, one more viewer of the same screen, sharing it; FreeRDP
    connects, sees and drives it. Open there: Unicode input, the client's
-   window size, the clipboard. Sessions of their own are RS's B3b,
+   window size, the clipboard. The pointer is drawn by whoever moves it
+   (ARCHITECTURE "galavm", "The pointer"); open: a browser's visitor,
+   who has it in the picture. Sessions of their own are RS's B3b,
    inside gala. A visitor from a browser without a server (`--share`,
    ARCHITECTURE "galavm", "Sharing with a browser"). Open there: a
    dialog in the window instead of the terminal; the first picture of a

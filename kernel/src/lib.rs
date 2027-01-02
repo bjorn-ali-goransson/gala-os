@@ -145,6 +145,8 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     // Where the event stream goes, where the machine says (aarch64's file).
     arch::debugcon::configure(&cmdline);
+    #[cfg(target_arch = "x86_64")]
+    arch::hostpointer::configure();
     // `bootstack`: the boot stack's use measured (boot::stack).
     if cmdline.flag("bootstack") {
         boot::stack::mark();

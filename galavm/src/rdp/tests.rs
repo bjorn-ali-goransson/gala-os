@@ -214,6 +214,9 @@ struct Client {
     s: Stream,
     picture: Vec<u32>,
     width: usize,
+    /// Its own pointer, drawn at the hand: where it points and what it
+    /// looks like, 32 x 32 from the top. None: hidden.
+    pointer: Option<((u16, u16), Vec<u32>)>,
 }
 
 impl Client {
@@ -274,7 +277,7 @@ impl Client {
             assert_eq!(body(message(&mut s).unwrap())[14], kind);
         }
         assert_eq!(message(&mut s).unwrap(), [0, 0x80, 6, 5, 0, 0]);
-        Client { s, picture: vec![0xdead; width * height], width }
+        Client { s, picture: vec![0xdead; width * height], width, pointer: None }
     }
 
     /// Takes tiles until the picture is `want`; how many it took.
@@ -287,9 +290,41 @@ impl Client {
         tiles
     }
 
-    /// Takes one tile; its bytes.
-    fn tile(&mut self) -> usize {
+    /// Takes a pointer.
+    fn take_pointer(&mut self, m: &[u8]) {
+        let mut r = Reader(&m[4..]);
+        assert_eq!(r.u16().map(usize::from), Some(r.0.len()));
+        if m[3] == 5 {
+            assert_eq!(r.0, []);
+            self.pointer = None;
+            return;
+        }
+        let v: [u16; 8] = std::array::from_fn(|_| r.u16().unwrap());
+        let [32, 0, x, y, 32, 32, 128, 4096] = v else { panic!("{v:x?}") };
+        let colours = r.take(4096).unwrap();
+        let mask = r.take(128).unwrap();
+        assert_eq!(r.0.len(), 1);
+        let pixel = |i: usize| {
+            let at = (31 - i / 32) * 32 + i % 32;
+            let p = u32::from_le_bytes(colours[at * 4..][..4].try_into().unwrap());
+            assert_eq!(mask[at / 8] >> (7 - at % 8) & 1 != 0, p >> 24 == 0);
+            p
+        };
+        self.pointer = Some(((x, y), (0..1024).map(pixel).collect()));
+    }
+
+    /// Takes one tile, and the pointers before it.
+    fn tile(&mut self) {
+        while self.part().is_none() {}
+    }
+
+    /// Takes a tile, and says its bytes, or a pointer.
+    fn part(&mut self) -> Option<usize> {
         let m = message(&mut self.s).expect("the picture comes");
+        if matches!(m[3], 5 | 0xb) {
+            self.take_pointer(&m);
+            return None;
+        }
         let mut r = Reader(&m);
         r.take(3);
         assert_eq!(r.u8(), Some(1));
@@ -302,7 +337,7 @@ impl Client {
         for (j, row) in tile.chunks(w).enumerate() {
             self.picture[(y + j) * self.width + x..][..w].copy_from_slice(row);
         }
-        m.len()
+        Some(m.len())
     }
 }
 
@@ -363,6 +398,50 @@ fn a_client_sees_and_drives_the_machine() {
 }
 
 #[test]
+fn the_pointer_is_drawn_by_whoever_moves_it() {
+    let m = Machine::new("pointer");
+    let shape = crate::pointer::Shape {
+        width: 2,
+        height: 1,
+        hot: (1, 0),
+        pixels: vec![0xffaa_bbcc, 0x4600_0000],
+    };
+    let shape = Arc::new(shape);
+    let point = |x, y| m.screen.set_pointer(Some((shape.clone(), x, y)));
+    point(100, 50);
+    let empty = vec![0; 200 * 100];
+    let with = |x: usize, y: usize| {
+        let mut p = empty.clone();
+        p[y * 200 + x - 1] = 0xaa_bbcc;
+        p
+    };
+    let (mut a, mut b) = (Client::new(m.at, "right"), Client::new(m.at, "right"));
+    a.see(&with(100, 50));
+    b.see(&with(100, 50));
+    assert!(a.pointer.is_none() && b.pointer.is_none());
+    let go = |c: &mut Client, x: u8, y: u8| {
+        c.s.write_all(&[1 << 2, 9, 1 << 5, 0, 8, x, 0, y, 0]).unwrap();
+    };
+    // Whoever moves it has it at the hand and no more in the picture,
+    // before the guest has said a word: the machine here never does.
+    go(&mut a, 20, 30);
+    a.see(&empty);
+    let (hot, pixels) = a.pointer.clone().unwrap();
+    assert_eq!((hot, pixels[..3].to_vec()), ((1, 0), vec![0xffaa_bbcc, 0x4600_0000, 0]));
+    assert!(pixels[2..].iter().all(|p| *p == 0));
+    // The other sees it go.
+    point(20, 30);
+    b.see(&with(20, 30));
+    assert!(b.pointer.is_none());
+    // And takes it over: the first has it in the picture again.
+    go(&mut b, 60, 60);
+    b.see(&empty);
+    assert!(b.pointer.is_some());
+    a.see(&with(20, 30));
+    assert!(a.pointer.is_none());
+}
+
+#[test]
 fn nobody_gets_in_without_the_password() {
     let m = Machine::new("password");
     let began = Instant::now();
@@ -418,7 +497,8 @@ fn save(c: &Client, name: &str) {
 #[ignore = "needs a machine that runs"]
 fn a_person() {
     let at = std::env::var("GALAVM_BENCH").unwrap().parse().unwrap();
-    let mut c = Client::new(at, &std::env::var("GALAVM_RDP_PASSWORD").unwrap());
+    let password = std::env::var("GALAVM_RDP_PASSWORD").unwrap();
+    let mut c = Client::new(at, &password);
     // Tiles until none comes for `quiet`: the first's time, the last's,
     // how many times something came, the tiles and their bytes.
     let settle = |c: &mut Client, quiet: u64| {
@@ -434,7 +514,8 @@ fn a_person() {
                 return (first.unwrap_or_default(), last, tiles, bytes);
             }
             c.s.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            bytes += c.tile();
+            let Some(n) = c.part() else { continue };
+            bytes += n;
             tiles += 1;
             last = began.elapsed();
             first.get_or_insert(last);
@@ -445,20 +526,28 @@ fn a_person() {
         c.s.write_all(&[1 << 2, 9, 1 << 5, f[0], f[1], x[0], x[1], y[0], y[1]]).unwrap();
         c.s.flush().unwrap();
     };
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
     let say = |what: &str, mut r: Vec<(Duration, Duration, usize, usize)>| {
         r.sort();
         let (first, _, tiles, bytes) = r[r.len() / 2];
         let mut ends: Vec<_> = r.iter().map(|r| r.1).collect();
         ends.sort();
         println!(
-            "{what:12} first {:>4} ms, done {:>4} ms (worst {:>4}), {tiles} tiles, {} KiB",
-            first.as_millis(),
-            ends[ends.len() / 2].as_millis(),
-            ends[ends.len() - 1].as_millis(),
+            "{what:12} first {:>5.1} ms, done {:>5.1} ms (worst {:>5.1}), {tiles} tiles, {} KiB",
+            ms(first),
+            ms(ends[ends.len() / 2]),
+            ms(ends[ends.len() - 1]),
             bytes >> 10
         );
     };
-    say("whole screen", vec![settle(&mut c, 700)]);
+    // A whole screen comes once a connection (GALAVM_SCREENS=<n>: that many).
+    let screens = std::env::var("GALAVM_SCREENS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let mut whole = vec![settle(&mut c, 700)];
+    for _ in 1..screens {
+        c = Client::new(at, &password);
+        whole.push(settle(&mut c, 300));
+    }
+    say("whole screen", whole);
     put(&mut c, 0x800, 100, 100);
     settle(&mut c, 300);
     say(
@@ -536,7 +625,10 @@ fn a_person() {
                 || at.peek(&mut [0]).is_ok();
             if there {
                 c.s.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                bytes += c.tile();
+                let part = c.part();
+                at.set_read_timeout(Some(Duration::from_micros(1))).unwrap();
+                let Some(n) = part else { continue };
+                bytes += n;
                 let now = Instant::now();
                 // Tiles that come together are one picture.
                 if now - before > Duration::from_millis(4) {
@@ -544,7 +636,6 @@ fn a_person() {
                 }
                 longest = longest.max(now - before);
                 before = now;
-                at.set_read_timeout(Some(Duration::from_micros(1))).unwrap();
             }
         }
         let after = settle(&mut c, 250);

@@ -4992,15 +4992,26 @@ status 2) stands on standard error too.
   processor's registers in the error); `galavm: input: ...` for a command
   of the keyboard controller, the keyboard or the mouse (the first
   sixteen); `galavm: virtio N: refused the driver's features ...`;
-  `galavm: pci: the guest moves a BAR ...`.
+  `galavm: pci: the guest moves a BAR ...`; `galavm: pointer: the guest
+  leaves it to whoever shows the screen, WxH ...`, or that it draws it
+  itself from now on (without the first line, and the kernel's `display:
+  the host draws the pointer`, it is in the picture and trails the hand).
 - **The end**: `galavm: the guest restarts the machine: it ends here`, or
   `galavm: window closed, the machine ends: N s, N looks at the screen, N
   with changes, N pixels painted; input: N key events, N mouse events, N
-  dropped`. Closing the window ends the program at once: the processors',
+  dropped, read by the guest after A/B/C ms` (the middle one, what 95 of
+  100 took at most, the worst; so are all the times here). Before it,
+  `galavm: window: N moves of the pointer, one every ...; N inputs
+  answered: the change noticed after ..., its picture gone after ...; a
+  picture was read from the screen in ..., painted in ...`. Closing the window ends the program at once: the processors',
   the memory's, the disks' and the network's last lines are then missing,
   and only a machine that ends by itself has them.
 - **Remote Desktop clients**: `galavm: rdp:` lines (ARCHITECTURE
-  "galavm").
+  "galavm"). For "it is slow", a client's last three: moves one every 100
+  ms and more are the client's own doing (mstsc's); a change noticed late
+  is the guest's, or, with many inputs, the 60 pictures a second; a long
+  time to code is a big change; a long time taken by the line is the
+  line.
 
 ### Screen
 

@@ -12,6 +12,7 @@ pub(in crate::arch) mod efi_cpu;
 pub mod fwcfg;
 pub mod gdt;
 pub mod handover;
+pub mod hostpointer;
 pub mod hotpatch;
 pub mod interrupts;
 pub mod ioapic;

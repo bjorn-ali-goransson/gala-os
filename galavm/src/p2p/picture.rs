@@ -8,6 +8,7 @@ use miniz_oxide::deflate::stream::deflate;
 use miniz_oxide::{MZFlush, MZStatus};
 
 use crate::screen::Rect;
+use crate::together;
 
 /// Deflate's effort: the lowest that looks for repeats further back than a
 /// run. More costs more time than it saves on any but the slowest lines.
@@ -140,10 +141,9 @@ pub fn png(picture: &[u32], width: usize, r: Rect) -> Vec<u8> {
     out
 }
 
-/// `rects` cut into parts of at most `ROWS` rows, each as a PNG, coded on
-/// as many threads as there is work for.
-pub fn parts(picture: &[u32], width: usize, rects: &[Rect]) -> Vec<(Rect, Vec<u8>)> {
-    let cut: Vec<Rect> = rects
+/// `rects` cut into parts of at most `ROWS` rows.
+pub fn cut(rects: &[Rect]) -> Vec<Rect> {
+    rects
         .iter()
         .flat_map(|r| {
             (r.y..r.y + r.height).step_by(ROWS as usize).map(|y| Rect {
@@ -152,26 +152,19 @@ pub fn parts(picture: &[u32], width: usize, rects: &[Rect]) -> Vec<(Rect, Vec<u8
                 ..*r
             })
         })
-        .collect();
-    let pixels: u64 = cut.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 6);
-    let threads = cores.min(1 + (pixels / 40_000) as usize).min(cut.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        while let Some(r) = cut.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            done.push((*r, png(picture, width, *r)));
-        }
-        done
-    };
-    std::thread::scope(|s| {
-        let others: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
-        let mut all = work();
-        for o in others {
-            all.extend(o.join().unwrap_or_default());
-        }
-        all
-    })
+        .collect()
+}
+
+/// Each of `cut` as a PNG, coded on as many threads as there is work for
+/// and given to `take` in their order, each as soon as it is there.
+pub fn parts<E>(
+    picture: &[u32],
+    width: usize,
+    cut: &[Rect],
+    take: impl FnMut((Rect, Vec<u8>)) -> Result<(), E>,
+) -> Result<(), E> {
+    let pixels = cut.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+    together::each(cut, pixels, |r| (*r, png(picture, width, *r)), take)
 }
 
 #[cfg(test)]
@@ -227,8 +220,12 @@ pub mod tests {
                 .map(|(x, y)| pixel(x, y))
                 .collect();
             let r = Rect { x: 13, y: 5, width: 180, height: 140 };
-            let done =
-                parts(&picture, width as usize, &[r, Rect { x: 0, y: 0, width: 1, height: 1 }]);
+            let cut = cut(&[r, Rect { x: 0, y: 0, width: 1, height: 1 }]);
+            let mut done = Vec::new();
+            let Ok(()) = parts(&picture, width as usize, &cut, |part| {
+                done.push(part);
+                Ok::<_, std::convert::Infallible>(())
+            });
             assert_eq!(done.len(), 4);
             for (r, png) in done {
                 let (w, h, pixels) = read(&png);

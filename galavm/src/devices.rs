@@ -21,6 +21,8 @@
 //! - The CMOS clock (0x70, 0x71): the host's UTC time, BCD, 24-hour.
 //! - The PS/2 controller (0x60, 0x64), on a machine with a keyboard and
 //!   mouse (`input`); its reset line ends the machine.
+//! - The pointer (0x404): what it looks like and where it is, for whoever
+//!   shows the screen to draw (`pointer`).
 //! - PCI configuration mechanism #1 (0xcf8, 0xcfc): the bus's (`pci`), on a
 //!   machine that has one; else no devices (all ones).
 
@@ -34,6 +36,7 @@ use crate::events::Events;
 use crate::input::{self, Input};
 use crate::memory::Ram;
 use crate::pci::Pci;
+use crate::pointer;
 use crate::portio;
 
 const COM1: u16 = 0x3f8;
@@ -77,6 +80,7 @@ pub struct Ports {
     line_at: Option<(u64, u64)>,
     phases: Option<Box<dyn Write + Send>>,
     input: Option<Arc<Input>>,
+    pointer: Option<pointer::Port>,
     pci: Option<Arc<Pci>>,
     started: Instant,
     cmos_index: u8,
@@ -99,6 +103,7 @@ impl Ports {
             line_at: None,
             phases: None,
             input: None,
+            pointer: None,
             pci: None,
             started: Instant::now(),
             cmos_index: 0,
@@ -120,6 +125,12 @@ impl Ports {
     /// Gives the machine a keyboard and mouse.
     pub fn with_input(mut self, input: Arc<Input>) -> Ports {
         self.input = Some(input);
+        self
+    }
+
+    /// Lets the guest leave its pointer to whoever shows the screen.
+    pub fn with_pointer(mut self, pointer: pointer::Port) -> Ports {
+        self.pointer = Some(pointer);
         self
     }
 
@@ -236,6 +247,10 @@ impl Ports {
                 }
                 self.notes.extend(i.take_notes());
             }
+            pointer::PORT if self.pointer.is_some() && data.len() == 4 => {
+                let word = u32::from_le_bytes(data.try_into().unwrap_or([0; 4]));
+                self.notes.extend(self.pointer.as_mut().and_then(|p| p.write(word)));
+            }
             // POST codes.
             0x80 => {}
             _ => self.note_unknown(port, true, data.len()),
@@ -262,6 +277,7 @@ impl Ports {
                 (ns * PM_TIMER_HZ / 1_000_000_000) as u64 & 0xffff_ffff
             }
             CMOS_DATA => u64::from(self.cmos()),
+            pointer::PORT if self.pointer.is_some() && data.len() == 4 => u64::from(pointer::THERE),
             DEBUGCON if data.len() == 4 => u64::from(BY_ADDRESS),
             input::DATA | input::COMMAND if self.input.is_some() => {
                 self.input.as_ref().map_or(0xff, |i| {
