@@ -40,6 +40,7 @@ use crate::input::{self, Input};
 use crate::pointer::Shape;
 use crate::screen::{Mode, Pace, Rect, Screen, Viewer};
 use crate::times::{Answers, Times};
+use crate::together;
 use identity::Identity;
 use pdu::{Mcs, Said};
 use planar::TILE;
@@ -649,24 +650,32 @@ impl Show {
     /// Codes and sends what changed; how long the line took of it.
     fn picture(&mut self, viewer: &Viewer, rects: &[Rect]) -> io::Result<Duration> {
         let (tile, pitch) = (TILE as u32, self.mode.width as usize);
-        let (mut batch, mut line) = (Vec::new(), Duration::ZERO);
+        let mut tiles = Vec::new();
         for r in rects {
             // Bitmaps are a multiple of 4 wide.
             let (left, right) =
                 (r.x & !3, (r.x + r.width).next_multiple_of(4).min(self.mode.width));
             for y in (r.y..r.y + r.height).step_by(TILE) {
                 let height = tile.min(r.y + r.height - y);
-                for x in (left..right).step_by(TILE) {
+                tiles.extend((left..right).step_by(TILE).map(|x| {
                     let width = tile.min(right - x);
-                    let coded = planar::compress(width as usize, height as usize, |i, j| {
-                        viewer.picture[(y as usize + j) * pitch + x as usize + i]
-                    });
-                    batch.extend(pdu::tile(x, y, width, height, &coded));
-                    if batch.len() >= BATCH {
-                        line += self.send(&batch)?;
-                        batch.clear();
-                    }
-                }
+                    Rect { x, y, width, height }
+                }));
+            }
+        }
+        let pixels = tiles.iter().map(|t| u64::from(t.width) * u64::from(t.height)).sum();
+        let coded = together::each(&tiles, pixels, |t| {
+            let coded = planar::compress(t.width as usize, t.height as usize, |i, j| {
+                viewer.picture[(t.y as usize + j) * pitch + t.x as usize + i]
+            });
+            pdu::tile(t.x, t.y, t.width, t.height, &coded)
+        });
+        let (mut batch, mut line) = (Vec::new(), Duration::ZERO);
+        for tile in coded {
+            batch.extend(tile);
+            if batch.len() >= BATCH {
+                line += self.send(&batch)?;
+                batch.clear();
             }
         }
         if !batch.is_empty() {

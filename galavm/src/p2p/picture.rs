@@ -8,6 +8,7 @@ use miniz_oxide::deflate::stream::deflate;
 use miniz_oxide::{MZFlush, MZStatus};
 
 use crate::screen::Rect;
+use crate::together;
 
 /// Deflate's effort: the lowest that looks for repeats further back than a
 /// run. More costs more time than it saves on any but the slowest lines.
@@ -154,24 +155,7 @@ pub fn parts(picture: &[u32], width: usize, rects: &[Rect]) -> Vec<(Rect, Vec<u8
         })
         .collect();
     let pixels: u64 = cut.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 6);
-    let threads = cores.min(1 + (pixels / 40_000) as usize).min(cut.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        while let Some(r) = cut.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            done.push((*r, png(picture, width, *r)));
-        }
-        done
-    };
-    std::thread::scope(|s| {
-        let others: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
-        let mut all = work();
-        for o in others {
-            all.extend(o.join().unwrap_or_default());
-        }
-        all
-    })
+    together::each(&cut, pixels, |r| (*r, png(picture, width, *r)))
 }
 
 #[cfg(test)]

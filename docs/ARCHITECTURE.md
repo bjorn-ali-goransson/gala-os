@@ -908,7 +908,8 @@ bootloader and the machine at once (its options are listed at the top of
   window share the desktop. (Sessions of their own are the RDP server
   inside gala: "Plan: sessions and remote desktops".)
   - **What a client gets**: changed rectangles as 64x64 lossless tiles,
-    32 bits a pixel, in fast-path updates. The screen is looked at again
+    32 bits a pixel, coded on several threads when they are many
+    (`together.rs`), in fast-path updates. The screen is looked at again
     only when the last tiles are written, so a slow line drops pictures,
     never falls behind; tiles leave together, about 16 KiB at a time.
     The client draws the pointer itself while its is what moves the
